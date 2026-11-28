@@ -1036,7 +1036,9 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128):
                         parent_uid = corpus.uid(mixed_sid)
                         attached = page.request.post(base + '/api/session/nest', data={'uid': uid, 'parent_uid': parent_uid})
                         assert attached.status == 200, attached.text()
-                        page.reload(wait_until='domcontentloaded')
+                        # Enter through the catalog to inspect the attached row under its
+                        # parent. Reloading the previous Agy deep link expands that branch.
+                        page.goto(base, wait_until='domcontentloaded')
                         page.locator(f'#side .item[data-uid="{parent_uid}"]').click()
                         expect(page.locator('#msgs')).to_contain_text('混合组父会话')
                         check_transfer_tree()
@@ -1053,6 +1055,11 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128):
                         # Keep the transcript to prove the catalog is the authority.
                         clear_search()
                         open_row(DECOY, '另一个回答')
+                        page.wait_for_function(
+                            'uid => !!S.sig && uiEventsReady && !uiEventApplying && '
+                            'S.sessions.some(row => row.uid === uid && !row.nest_parent)',
+                            arg=uid)
+                        expect(page.locator(f'#side .item[data-uid="{uid}"]')).to_be_visible()
                         execute(db, 'DELETE FROM conversation_summaries WHERE conversation_id=?', (SEEDED,))
                         expected_native = native_snapshot(native)
                         page.wait_for_function('sid => !S.sessions.some(r => r.source === "agy" && r.sid === sid)',
