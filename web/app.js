@@ -2506,7 +2506,10 @@ function tickSync() {
 setInterval(tickSync, TICK_MS);
 
 // ---- 活跃会话 ----
-async function refreshLive(force = false, onlineOnly = false) {
+function observationHeaders(token) {
+  return token ? {'X-SessionDock-Observation': token} : undefined;
+}
+async function refreshLive(force = false, onlineOnly = false, observation) {
   if (!SessionDockCapabilities.allows('live')) return;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
@@ -2515,7 +2518,7 @@ async function refreshLive(force = false, onlineOnly = false) {
     const query = new URLSearchParams();
     if (force) query.set('force', '1');
     if (HUB_MODE && onlineOnly) query.set('online_only', '1');
-    const response = await fetch(appUrl('api/live' + (query.size ? '?' + query : '')), {signal:controller.signal});
+    const response = await fetch(appUrl('api/live' + (query.size ? '?' + query : '')), {signal:controller.signal, headers:observationHeaders(observation)});
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     d = await response.json();
   } finally { clearTimeout(timeout); }
@@ -3162,25 +3165,25 @@ function resumeTransferSidebar() {
   // Reuse signature-based polling and its in-flight request coalescing.
   void pollSessions();
 }
-function pollSessions() {
+function pollSessions(observation) {
   if (transferSidebarPaused()) return Promise.resolve(true);
   if (SessionDockNetwork.paused) return Promise.resolve();
   if (document.hidden) return Promise.resolve();
   // An invalidation during the full load (the stream baseline at page start)
   // reconciles once that load is done instead of counting as a failed read.
-  if (sessionLoadActive) return sessionLoadDone.then(() => pollSessions());
+  if (sessionLoadActive) return sessionLoadDone.then(() => pollSessions(observation));
   if (!S.sig) return Promise.resolve(false);
   if (sessionPollRequest) return sessionPollRequest;
-  sessionPollRequest = runSessionPoll().finally(() => { sessionPollRequest = null; });
+  sessionPollRequest = runSessionPoll(observation).finally(() => { sessionPollRequest = null; });
   return sessionPollRequest;
 }
-async function runSessionPoll() {
+async function runSessionPoll(observation) {
   const run = sessionLoadRun, sig = S.sig;
   const ac = new AbortController();
   sessionPollController = ac;
   const timeout = setTimeout(() => ac.abort(), 15000);
   try {
-    const response = await fetch(sessionListUrl({sig}), {signal: ac.signal});
+    const response = await fetch(sessionListUrl({sig}), {signal: ac.signal, headers:observationHeaders(observation)});
     if (!response.ok) return false;
     const d = await response.json();
     if (ac.signal.aborted || run !== sessionLoadRun || sig !== S.sig) return false;
@@ -3287,6 +3290,7 @@ let uiEventPending = null, uiEventApplying = false;
 function queueUiChange(change) {
   if (!uiEventPending) uiEventPending = {live:false, term:false, sessions:false, cursors:new Map()};
   const pending = uiEventPending;
+  pending.observation = change.observation;
   for (const key of ['live', 'term', 'sessions']) pending[key] ||= !!(change.initial || change[key]);
   for (const row of change.cursors || []) pending.cursors.set(viewKey(row.uid, row.agent), row);
   void applyUiChanges();
@@ -3307,10 +3311,10 @@ async function applyUiChanges() {
       // reconcile once more so its old response cannot consume the event.
       if (change.sessions && sessionPollRequest) await sessionPollRequest;
       const results = await Promise.allSettled([
-        change.live ? refreshLive() : null,
+        change.live ? refreshLive(false, false, change.observation) : null,
         change.term && typeof loadTermList === 'function'
-          ? loadTermList().then(() => !T.listError) : null,
-        change.sessions ? pollSessions() : null,
+          ? loadTermList(false, '', change.observation).then(() => !T.listError) : null,
+        change.sessions ? pollSessions(change.observation) : null,
       ]);
       if (results.some(result => result.status === 'rejected' || result.value === false)) {
         // A delivered event is not an acknowledgement of a successful read.

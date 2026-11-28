@@ -682,6 +682,16 @@ pub async fn report(state: &AppState) -> Result<Report, ApiError> {
 }
 
 async fn catalog_report(state: &AppState, connections: bool) -> Result<Report, ApiError> {
+    catalog_exchange(state, connections, None)
+        .await
+        .map(|(report, _)| report)
+}
+
+pub async fn catalog_exchange(
+    state: &AppState,
+    connections: bool,
+    cursor: Option<&str>,
+) -> Result<(Report, Option<String>), ApiError> {
     if let Some(path) = agent_socket(state) {
         let encoded = agent_catalog(state).await?;
         let node_id = encoded.node_id;
@@ -692,11 +702,15 @@ async fn catalog_report(state: &AppState, connections: bool) -> Result<Report, A
         } else {
             encoded.bindings_bytes
         };
-        if let Ok(Ok(report)) = tokio::task::spawn_blocking(move || {
-            if connections {
+        let cursor = cursor.map(str::to_owned);
+        if let Ok(Ok((report, revision))) = tokio::task::spawn_blocking(move || {
+            if let Some(cursor) = cursor {
+                process_links::agent::connection_report(&path, &wire, &cursor)
+            } else if connections {
                 process_links::agent::request_encoded_typed::<Report>(&path, &wire)
+                    .map(|r| (r, None))
             } else {
-                process_links::agent::bindings_encoded(&path, &wire)
+                process_links::agent::bindings_encoded(&path, &wire).map(|r| (r, None))
             }
         })
         .await
@@ -704,12 +718,12 @@ async fn catalog_report(state: &AppState, connections: bool) -> Result<Report, A
             && report.boot_id == boot_id
         {
             remember_agent_parents(state, &report, Some(doc_cache)).await?;
-            return Ok(report);
+            return Ok((report, revision));
         }
     }
     let report = legacy_report(state).await?;
     remember_agent_parents(state, &report, None).await?;
-    Ok(report)
+    Ok((report, None))
 }
 /// Bindings of this machine's processes owned by sessions on other machines,
 /// for live work display. Empty without a node identity or attribution.
@@ -770,6 +784,36 @@ pub async fn demand_pss(state: &AppState, session: &process_links::Session, incl
     }
 }
 
+pub async fn session_resource_row(
+    state: &AppState,
+    session: &process_links::Session,
+    inclusive: bool,
+) -> serde_json::Value {
+    demand_pss(state, session, inclusive).await;
+    let node_id = state.local_node_id.as_deref().unwrap_or_default();
+    if let Some(path) = agent_socket(state) {
+        let request = process_links::agent::Request::SessionResources {
+            session: session.clone(),
+            inclusive,
+        };
+        if let Ok(Some(projected)) = tokio::task::spawn_blocking(move || {
+            let value = process_links::agent::request(&path, &request).ok()?;
+            serde_json::from_value(value).ok()
+        })
+        .await
+        {
+            return crate::hub::resources::projected_node_row(node_id, &state.hostname, projected);
+        }
+    }
+    // Collectors from an earlier release only provide the full resource view.
+    crate::hub::resources::node_row(
+        node_id,
+        &state.hostname,
+        resources(state).await,
+        session,
+        inclusive,
+    )
+}
 pub async fn resources(state: &AppState) -> serde_json::Value {
     if let Some(path) = agent_socket(state)
         && let Ok(Ok(value)) = tokio::task::spawn_blocking(move || {

@@ -339,6 +339,7 @@ enum Response {
     Usage(Arc<usage::Snapshot>),
     Resources {
         resources: Arc<PreparedResources>,
+        session: Option<(process_links::Session, bool)>,
         diagnostic: Value,
         io_active: bool,
     },
@@ -349,7 +350,12 @@ struct Envelope<T> {
     result: T,
 }
 impl Response {
-    fn write(self, writer: &mut impl Write, bindings_only: bool) -> io::Result<()> {
+    fn write(
+        self,
+        writer: &mut impl Write,
+        bindings_only: bool,
+        cursor: Option<&str>,
+    ) -> io::Result<()> {
         match self {
             Self::Value(value) => serde_json::to_writer(
                 writer,
@@ -391,6 +397,34 @@ impl Response {
                     },
                 )?;
             }
+            Self::Report(snapshot) if cursor.is_some() => {
+                #[derive(serde::Serialize)]
+                struct Versioned<T> {
+                    ok: bool,
+                    connection_revision: String,
+                    result: T,
+                }
+                let revision = format!("{}-{}", snapshot.epoch, snapshot.sequence);
+                if cursor == Some(&revision) {
+                    serde_json::to_writer(
+                        writer,
+                        &Versioned {
+                            ok: true,
+                            connection_revision: revision,
+                            result: &*snapshot.report,
+                        },
+                    )?;
+                } else {
+                    serde_json::to_writer(
+                        writer,
+                        &Versioned {
+                            ok: true,
+                            connection_revision: revision,
+                            result: &*snapshot,
+                        },
+                    )?;
+                }
+            }
             Self::Report(report) => serde_json::to_writer(
                 writer,
                 &Envelope {
@@ -400,9 +434,22 @@ impl Response {
             )?,
             Self::Resources {
                 resources,
+                session,
                 diagnostic,
                 io_active,
             } => {
+                if let Some((session, inclusive)) = session {
+                    let view = if io_active {
+                        resources.raw()
+                    } else {
+                        resources.inactive()
+                    };
+                    let result = process_links::resource_summary::SessionProjection::new(
+                        view, &session, inclusive, diagnostic,
+                    );
+                    serde_json::to_writer(&mut *writer, &Envelope { ok: true, result })?;
+                    return Ok(());
+                }
                 #[derive(serde::Serialize)]
                 struct ResourcesWire<'a, M: serde::Serialize> {
                     version: u32,
@@ -455,6 +502,8 @@ impl Response {
 // Report readers use the last completed sample without joining attribution or
 // persistence work. Publishing only swaps an Arc under this short-held lock.
 struct ReportSnapshot {
+    epoch: u128,
+    sequence: u64,
     report: Arc<Report>,
     records: Records,
 }
@@ -529,18 +578,24 @@ impl State {
         self.publish_report();
     }
     fn publish_report(&self) {
-        let next = Published {
-            report: Arc::new(ReportSnapshot {
-                report: self.report.clone(),
-                records: self.engine.connections.records(),
-            }),
-            health: self.health(),
-        };
+        let records = self.engine.connections.records();
+        let health = self.health();
         let previous = {
             let mut published = self
                 .published_report
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let old = &published.report;
+            let sequence = old.sequence + u64::from(!old.records.ptr_eq(&records));
+            let next = Published {
+                report: Arc::new(ReportSnapshot {
+                    epoch: old.epoch,
+                    sequence,
+                    report: self.report.clone(),
+                    records,
+                }),
+                health,
+            };
             std::mem::replace(&mut *published, next)
         };
         drop(previous);
@@ -648,11 +703,16 @@ impl State {
                 }
                 Ok(Response::Value(diagnostic.value()))
             }
-            Request::Resources => {
+            request @ (Request::Resources | Request::SessionResources { .. }) => {
+                let session = match request {
+                    Request::SessionResources { session, inclusive } => Some((session, inclusive)),
+                    _ => None,
+                };
                 let state = lock_state();
                 let diagnostic = state.diagnostic.lock().unwrap_or_else(|e| e.into_inner());
                 Ok(Response::Resources {
                     resources: state.resources.clone(),
+                    session,
                     diagnostic: diagnostic.value(),
                     io_active: diagnostic.state == "active"
                         && diagnostic.deadline.is_some_and(|d| d > Instant::now()),
@@ -1377,14 +1437,13 @@ fn serve(
     let started = Instant::now();
     static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
     let request_id = REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-    #[derive(serde::Deserialize)]
+    #[derive(Default, serde::Deserialize)]
     struct Projection {
+        connection_cursor: Option<String>,
         #[serde(default)]
         bindings_only: bool,
     }
-    let bindings_only = serde_json::from_str::<Projection>(&line)
-        .map(|projection| projection.bindings_only)
-        .unwrap_or(false);
+    let projection = serde_json::from_str::<Projection>(&line).unwrap_or_default();
     let decoded = serde_json::from_str::<Request>(&line);
     let op = match &decoded {
         Ok(Request::PssDemand { .. }) => "pss_demand",
@@ -1395,6 +1454,7 @@ fn serve(
         Ok(Request::Usage) => "usage",
         Ok(Request::Report) => "report",
         Ok(Request::Resources) => "resources",
+        Ok(Request::SessionResources { .. }) => "session_resources",
         Err(_) => "invalid",
     };
     let response = decoded
@@ -1409,7 +1469,11 @@ fn serve(
     }
     let mut writer = BufWriter::new(&mut stream);
     match response {
-        Ok(response) => response.write(&mut writer, bindings_only)?,
+        Ok(response) => response.write(
+            &mut writer,
+            projection.bindings_only,
+            projection.connection_cursor.as_deref(),
+        )?,
         Err(error) => serde_json::to_writer(&mut writer, &json!({"ok":false,"error":error}))?,
     }
     writer.write_all(b"\n")?;
@@ -1612,6 +1676,11 @@ pub fn run() -> io::Result<()> {
     let report = Arc::new(engine.update(&snapshot, data.sampled_at, status.clone()));
     let published_report = Arc::new(Mutex::new(Published {
         report: Arc::new(ReportSnapshot {
+            epoch: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            sequence: 0,
             report: report.clone(),
             records: engine.connections.records(),
         }),

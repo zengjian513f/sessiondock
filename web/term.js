@@ -175,7 +175,7 @@ function mergeUnavailableTermRows(rows, previous, errors) {
 let termListBootstrap = null;
 let termListBootstrapReady = null, termListBootstrapNode = '';
 let termListStarted = false;
-function loadTermList(force = false, readyNode = '') {
+function loadTermList(force = false, readyNode = '', observation) {
   if (SessionDockNetwork.paused) return Promise.resolve();
   if (termListBootstrap) return force ? termListBootstrap.then(() => loadTermList(true))
     : readyNode && readyNode === termListBootstrapNode ? termListBootstrapReady : termListBootstrap;
@@ -185,10 +185,10 @@ function loadTermList(force = false, readyNode = '') {
     ? (deepNode() || nodeOf(DEEP_SID || S.sel || store.get('sel', ''))) : '';
   termListStarted = true;
   const first = /^[a-f0-9]{32}$/.test(node) ? node : '';
-  const ready = first ? fetchTermList(first, force) : null;
+  const ready = first ? fetchTermList(first, force, observation) : null;
   const request = (ready
-    ? ready.then(() => fetchTermList('', force))
-    : fetchTermList('', force)).finally(() => {
+    ? ready.then(() => fetchTermList('', force, observation))
+    : fetchTermList('', force, observation)).finally(() => {
       if (T.listRequest === request) T.listRequest = null;
       if (termListBootstrap === request) {
         termListBootstrap = termListBootstrapReady = null;
@@ -203,7 +203,7 @@ function loadTermList(force = false, readyNode = '') {
   T.listRequest = request;
   return readyNode && readyNode === first ? ready : request;
 }
-async function fetchTermList(node = '', force = false) {
+async function fetchTermList(node = '', force = false, observation) {
   const requestSeq = ++termListRequestSeq;
   const openEpoch = termOpenEpoch;
   const fingerprint = () => [
@@ -224,7 +224,7 @@ async function fetchTermList(node = '', force = false) {
     const query = new URLSearchParams();
     if (node) query.set('nodes', node);
     if (force) query.set('force', '1');
-    const response = await fetch(appUrl('api/term/list' + (query.size ? '?' + query : '')), {signal:controller.signal});
+    const response = await fetch(appUrl('api/term/list' + (query.size ? '?' + query : '')), {signal:controller.signal, headers:observationHeaders(observation)});
     transient = response.status === 429 || response.status >= 500;
     data = await response.json();
     if (!response.ok || data.error) throw new Error(

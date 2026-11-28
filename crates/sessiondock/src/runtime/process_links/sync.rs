@@ -62,17 +62,26 @@ struct Journal {
 }
 
 #[derive(Default)]
-pub struct Store(Mutex<Journal>);
+pub struct Store {
+    journal: Mutex<Journal>,
+    // A conditional collector reply belongs to the journal that supplied its cursor.
+    pub collector: Arc<tokio::sync::Mutex<Option<String>>>,
+}
 
 impl Store {
     /// Only collector reports participate. Keep each record's last change and
     /// deletion sequence within the bounded journal. Older readers reset using
     /// the existing full-snapshot protocol.
-    pub fn update(&self, mut report: Report, since: Option<&str>) -> Result<Update, Box<Report>> {
+    pub fn update(
+        &self,
+        mut report: Report,
+        since: Option<&str>,
+        retained_unchanged: bool,
+    ) -> Result<Update, Box<Report>> {
         if report.collector.is_none() {
             return Err(Box::new(report));
         }
-        let mut journal = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         if journal.epoch.is_empty()
             || journal.node_id != report.node_id
             || journal.boot_id != report.boot_id
@@ -99,40 +108,44 @@ impl Store {
                     *sequence <= journal.sequence && *sequence >= journal.oldest_cursor
                 })
         });
-        let next = journal.sequence + 1;
-        let mut records = BTreeMap::new();
-        let mut changed = false;
-        for record in &report.connections {
-            let id = key(record);
-            let (changed_at, value) = match journal.records.get(&id) {
-                Some(old) if old.value.as_ref() == record => (old.changed_at, old.value.clone()),
-                _ => {
-                    changed = true;
-                    (next, Arc::new(record.clone()))
+        if !retained_unchanged {
+            let next = journal.sequence + 1;
+            let mut records = BTreeMap::new();
+            let mut changed = false;
+            for record in &report.connections {
+                let id = key(record);
+                let (changed_at, value) = match journal.records.get(&id) {
+                    Some(old) if old.value.as_ref() == record => {
+                        (old.changed_at, old.value.clone())
+                    }
+                    _ => {
+                        changed = true;
+                        (next, Arc::new(record.clone()))
+                    }
+                };
+                // Preserve the ordinary full report for duplicate native identities;
+                // never partially advance the journal or discard evidence.
+                if records.insert(id, Record { changed_at, value }).is_some() {
+                    return Err(Box::new(report));
                 }
-            };
-            // Preserve the ordinary full report for duplicate native identities;
-            // never partially advance the journal or discard evidence.
-            if records.insert(id, Record { changed_at, value }).is_some() {
-                return Err(Box::new(report));
             }
-        }
-        let removed: Vec<_> = journal
-            .records
-            .keys()
-            .filter(|id| !records.contains_key(*id))
-            .cloned()
-            .collect();
-        changed |= !removed.is_empty();
-        if changed {
-            for id in removed {
-                journal.removed.insert(id, next);
+            let removed: Vec<_> = journal
+                .records
+                .keys()
+                .filter(|id| !records.contains_key(*id))
+                .cloned()
+                .collect();
+            changed |= !removed.is_empty();
+            if changed {
+                for id in removed {
+                    journal.removed.insert(id, next);
+                }
+                // A reappearing identity is covered by its new record; it no longer
+                // needs a tombstone, even for readers that missed the deletion.
+                journal.removed.retain(|id, _| !records.contains_key(id));
+                journal.sequence = next;
+                journal.records = records;
             }
-            // A reappearing identity is covered by its new record; it no longer
-            // needs a tombstone, even for readers that missed the deletion.
-            journal.removed.retain(|id, _| !records.contains_key(id));
-            journal.sequence = next;
-            journal.records = records;
         }
         // At roughly 10k expired connections/day this retains several days of
         // removals, while current records remain unrestricted. Expiration only
@@ -143,17 +156,30 @@ impl Store {
         }
         baseline = baseline.filter(|sequence| *sequence >= journal.oldest_cursor);
         let mut remove = Vec::new();
-        if let Some(baseline) = baseline {
-            report
-                .connections
-                .retain(|record| journal.records[&key(record)].changed_at > baseline);
-            remove.extend(
-                journal
-                    .removed
-                    .iter()
-                    .filter(|(_, sequence)| **sequence > baseline)
-                    .map(|(id, _)| id.clone()),
-            );
+        if baseline == Some(journal.sequence) {
+            report.connections.clear();
+        } else {
+            if retained_unchanged {
+                report.connections = journal
+                    .records
+                    .values()
+                    .filter(|rec| baseline.is_none_or(|base| rec.changed_at > base))
+                    .map(|rec| (*rec.value).clone())
+                    .collect();
+            } else if let Some(base) = baseline {
+                report
+                    .connections
+                    .retain(|record| journal.records[&key(record)].changed_at > base);
+            }
+            if let Some(base) = baseline {
+                remove.extend(
+                    journal
+                        .removed
+                        .iter()
+                        .filter(|(_, seq)| **seq > base)
+                        .map(|(id, _)| id.clone()),
+                );
+            }
         }
         Ok(Update {
             revision: format!("{}{:016x}", journal.epoch, journal.sequence),
@@ -176,7 +202,7 @@ pub struct Remote {
     pub revision: String,
     node_id: String,
     boot_id: String,
-    records: BTreeMap<Key, ConnectionRecord>,
+    pub records: BTreeMap<Key, ConnectionRecord>,
 }
 
 impl Remote {
@@ -198,18 +224,17 @@ impl Remote {
             for id in remove {
                 cache.records.remove(&id);
             }
-            for record in report.connections {
+            for record in std::mem::take(&mut report.connections) {
                 cache.records.insert(key(&record), record);
             }
             cache.revision = revision;
-            report.connections = cache.records.values().cloned().collect();
         } else {
-            let records: BTreeMap<_, _> = report
-                .connections
-                .iter()
-                .map(|r| (key(r), r.clone()))
+            let count = report.connections.len();
+            let records: BTreeMap<_, _> = std::mem::take(&mut report.connections)
+                .into_iter()
+                .map(|r| (key(&r), r))
                 .collect();
-            if records.len() != report.connections.len() || !remove.is_empty() {
+            if records.len() != count || !remove.is_empty() {
                 *baseline = None;
                 return None;
             }

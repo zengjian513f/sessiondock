@@ -615,14 +615,14 @@ impl Session {
                         return;
                     }
                     let now = Instant::now();
-                    let mut wait = Duration::from_millis(200);
+                    let mut wait = None;
                     if let Some(deadline) = sync_deadline {
                         let left = deadline.saturating_duration_since(now);
                         if left.is_zero() {
                             woke_for_grid = true;
                             break;
                         }
-                        wait = wait.min(left);
+                        wait = Some(left);
                     }
                     // 网格：有新客户端等快照、增量到期或 finish 要求立刻 flush，都要在没有新字节时醒来。
                     if !lock(&self.grid_pending).is_empty()
@@ -633,13 +633,19 @@ impl Session {
                         break;
                     }
                     if let Some(left) = sync.policy.wait(now) {
-                        wait = wait.min(left.max(Duration::from_micros(200)));
+                        let left = left.max(Duration::from_micros(200));
+                        wait = Some(wait.map_or(left, |prior| prior.min(left)));
                     }
-                    let (guard, _) = self
-                        .backlog_cv
-                        .wait_timeout(backlog, wait)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    backlog = guard;
+                    backlog = if let Some(wait) = wait {
+                        self.backlog_cv
+                            .wait_timeout(backlog, wait)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .0
+                    } else {
+                        self.backlog_cv
+                            .wait(backlog)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    };
                 }
                 if woke_for_grid {
                     None
@@ -748,8 +754,11 @@ impl Session {
         // 网格客户端还差最后一帧增量：让屏幕线程立刻 flush，再发 Exit。
         if self.has_grid_audience() {
             let target = *lock(&self.grid_flush_done) + 1;
-            self.grid_flush_request.store(true, Ordering::Release);
-            self.backlog_cv.notify_all();
+            {
+                let _backlog = lock(&self.backlog);
+                self.grid_flush_request.store(true, Ordering::Release);
+                self.backlog_cv.notify_all();
+            }
             let deadline = Instant::now() + Duration::from_millis(250);
             let mut done = lock(&self.grid_flush_done);
             while *done < target {
@@ -830,6 +839,7 @@ impl Session {
         for client in clients {
             client.wait_closed(deadline);
         }
+        let _backlog = lock(&self.backlog);
         self.exited.store(true, Ordering::SeqCst);
         self.backlog_cv.notify_all();
     }

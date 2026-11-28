@@ -2,7 +2,7 @@
 //! No application transport, credentials or workload management.
 //! Observations describe exact process incarnations and direct SSH sockets.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub mod agent;
 pub mod connections;
@@ -152,6 +152,14 @@ pub struct Published {
 /// Exactly one launching process must explain a connection. Never choose by
 /// directory, timestamps, machine suffix or the nearest-looking session.
 pub fn correlate(reports: &[Report]) -> BTreeMap<String, Published> {
+    let views: Vec<_> = reports.iter().map(|r| (r, r.connections.iter())).collect();
+    correlate_views(&views)
+}
+
+pub fn correlate_views<'a, I>(reports: &[(&'a Report, I)]) -> BTreeMap<String, Published>
+where
+    I: Iterator<Item = &'a connections::ConnectionRecord> + Clone,
+{
     struct Candidate<'a> {
         source: &'a Report,
         process: &'a Process,
@@ -164,13 +172,21 @@ pub fn correlate(reports: &[Report]) -> BTreeMap<String, Published> {
         observed_connect: bool,
     }
     let mut outgoing: BTreeMap<&Connection, Vec<Candidate<'_>>> = BTreeMap::new();
-    for report in reports.iter().filter(|r| r.version == 1 && r.supported) {
+    for (report, records) in reports
+        .iter()
+        .filter(|(r, _)| r.version == 1 && r.supported)
+    {
+        let live: BTreeSet<_> = report
+            .outgoing
+            .iter()
+            .map(|edge| (&edge.process, &edge.connection))
+            .collect();
+        let recorded: BTreeSet<_> = records
+            .clone()
+            .map(|record| (&record.process, &record.connection))
+            .collect();
         for edge in &report.outgoing {
-            if report
-                .connections
-                .iter()
-                .any(|r| r.process == edge.process && r.connection == edge.connection)
-            {
+            if recorded.contains(&(&edge.process, &edge.connection)) {
                 continue;
             }
             outgoing
@@ -188,11 +204,8 @@ pub fn correlate(reports: &[Report]) -> BTreeMap<String, Published> {
                     eligible: true,
                 });
         }
-        for record in &report.connections {
-            let live_exclusive = report
-                .outgoing
-                .iter()
-                .any(|edge| edge.process == record.process && edge.connection == record.connection);
+        for record in records.clone() {
+            let live_exclusive = live.contains(&(&record.process, &record.connection));
             outgoing
                 .entry(&record.connection)
                 .or_default()
@@ -246,6 +259,7 @@ pub fn correlate(reports: &[Report]) -> BTreeMap<String, Published> {
 
     reports
         .iter()
+        .map(|(r, _)| *r)
         .filter(|r| r.version == 1 && r.supported)
         .map(|report| {
             let links = report

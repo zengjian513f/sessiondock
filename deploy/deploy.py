@@ -239,13 +239,16 @@ def cmd_build(args, targets: list[Target] | None = None) -> Path:
     print(f"stage {stage}")
 
     snapshot_tree = source_tree(dirty_paths(included), commit)
-    subprocess.run(["git", "archive", "--format=tar", snapshot_tree, "-o", str(stage / "source.tar")],
-                   cwd=ROOT, check=True, timeout=300)
+    source_archive = None
+    if not args.web_only:
+        source_archive = stage / "source.tar"
+        subprocess.run(["git", "archive", "--format=tar", snapshot_tree, "-o", str(source_archive)],
+                       cwd=ROOT, check=True, timeout=300)
+        checkout_build_tree(snapshot_tree)
     print(f"source: HEAD{' + ' + str(len(included)) + ' named uncommitted file(s)' if included else ''}"
           f" ({snapshot_tree})")
     for line in included:
         print("  + " + line)
-    checkout_build_tree(snapshot_tree)
     with subprocess.Popen(["git", "archive", "--format=tar", snapshot_tree, "web"], cwd=ROOT,
                           stdout=subprocess.PIPE) as ga:
         subprocess.run(["tar", "-x", "--strip-components=1", "-C", str(stage / "web")],
@@ -287,12 +290,12 @@ def cmd_build(args, targets: list[Target] | None = None) -> Path:
     art = Artifacts(commit=commit, short=short,
                     dirty=(crates_dirty and not args.web_only) or web_dirty,
                     built_at=started.isoformat(timespec="microseconds"), web_dir=stage / "web",
-                    binaries=binaries, source_archive=stage / "source.tar",
+                    binaries=binaries, source_archive=source_archive,
                     web_only=args.web_only)
     (stage / "web" / "release-version.txt").write_text(art.version + "\n")
     doc = {"commit": art.commit, "short": art.short, "dirty": art.dirty, "built_at": art.built_at,
            "web_dir": "web", "binaries": {n: f"bin/{n}" for n in binaries}, "version": art.version,
-           "source_archive": "source.tar", "web_only": art.web_only, "stage": str(stage),
+           "source_archive": source_archive.name if source_archive else None, "web_only": art.web_only, "stage": str(stage),
            "web_source": "snapshot", "frontend": "legacy",
            "dirty_files": included, "ignored_dirty_files": ignored,
            "cargo": cargo_argv, "with_ptyhost": "ptyhost" in binaries,
@@ -301,8 +304,9 @@ def cmd_build(args, targets: list[Target] | None = None) -> Path:
     print(f"commit {commit} ({short}) dirty={art.dirty} built_at={art.built_at}")
     for name, binary in binaries.items():
         print(f"  {name:16} version={art.version}  {binary.stat().st_size} bytes")
-    print(f"  web              {sum(1 for _ in (stage / 'web').rglob('*') if _.is_file())} files"
-          f"  source.tar {(stage / 'source.tar').stat().st_size} bytes")
+    print(f"  web              {sum(1 for _ in (stage / 'web').rglob('*') if _.is_file())} files")
+    if source_archive:
+        print(f"  source.tar {source_archive.stat().st_size} bytes")
     return stage
 
 
@@ -641,19 +645,21 @@ def run_test_gate(args, stage: Path, targets: list[Target] | None) -> None:
     """Validate exactly the snapshot used by build, with separate runtime fixtures."""
     stage = stage.resolve()
     doc = json.loads((stage / 'artifacts.json').read_text())
-    checkout_build_tree(doc['source_tree'])
+    if args.test != 'none':
+        checkout_build_tree(doc['source_tree'])
     plan, base = test_plan(args, BUILD_TREE, doc['commit'], targets, stage, source=doc['source_tree'])
     binary = stage / 'bin/sessiondock'
     if not binary.is_file():
         binary = Path(args.test_binary).resolve()
     # Some fixtures need a sibling hub and a debug ptyhost. Reuse existing test
     # binaries, never the live service directories, without publishing them.
-    test_target = BUILD_TREE / 'target'
-    test_target.mkdir(exist_ok=True)
-    for profile in ('debug', 'release'):
-        link = test_target / profile
-        if not link.exists() and not link.is_symlink():
-            link.symlink_to(ROOT / 'target' / profile, target_is_directory=True)
+    if args.test != 'none':
+        test_target = BUILD_TREE / 'target'
+        test_target.mkdir(exist_ok=True)
+        for profile in ('debug', 'release'):
+            link = test_target / profile
+            if not link.exists() and not link.is_symlink():
+                link.symlink_to(ROOT / 'target' / profile, target_is_directory=True)
     env = dict(os.environ, CARGO_TARGET_DIR=str(BUILD_TARGET))
     res = testplan.run(plan, str(binary), stage, args.test_timeout, root=BUILD_TREE,
                        cargo=build_config(args)['cargo'], env=env)

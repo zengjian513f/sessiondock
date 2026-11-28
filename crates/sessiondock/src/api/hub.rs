@@ -234,8 +234,42 @@ fn terminal_observer(
     }))
 }
 
+#[derive(Default)]
+struct ObservedReads {
+    generation: u64,
+    last: Option<(String, std::time::Instant, Arc<aggregate::Observation>)>,
+}
+
+impl ObservedReads {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.last = None;
+    }
+
+    fn publish(
+        &mut self,
+        generation: u64,
+        observed: Arc<aggregate::Observation>,
+    ) -> Option<String> {
+        if self.generation != generation {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let token = self.generation.to_string();
+        self.last = Some((token.clone(), std::time::Instant::now(), observed));
+        Some(token)
+    }
+
+    fn get(&self, token: &str) -> Option<Arc<aggregate::Observation>> {
+        self.last
+            .as_ref()
+            .filter(|(key, at, _)| key == token && at.elapsed() < Duration::from_secs(5))
+            .map(|(_, _, observation)| observation.clone())
+    }
+}
 #[derive(Clone)]
 pub struct HubState {
+    observations: Arc<std::sync::Mutex<ObservedReads>>,
     pub(crate) cleanup_counts: Arc<crate::cleanup::Counts>,
     pub registry: Arc<Registry>,
     pub client: Arc<Client>,
@@ -339,6 +373,7 @@ pub fn hub_app(config: &HubConfig, shutdown: CancellationToken) -> std::io::Resu
         .clone()
         .spawn(registry.clone(), client.clone(), shutdown.clone());
     let state = HubState {
+        observations: Default::default(),
         cleanup_counts: Arc::new(crate::cleanup::Counts::default()),
         resource_nodes: Arc::new(crate::hub::resources::RelatedNodes::default()),
         voice,
@@ -471,7 +506,25 @@ async fn hub_gate(State(state): State<HubState>, request: Request, next: Next) -
     if request.method().as_str().len() + request.uri().to_string().len() + 12 > 64 * 1024 {
         return error_json(StatusCode::URI_TOO_LONG, "请求 URI 过长", "uri_too_long");
     }
+    let may_change_lists = api_request
+        && request.method() != Method::GET
+        && request.method() != Method::HEAD
+        && !matches!(
+            request.uri().path(),
+            "/api/audit/browser"
+                | "/api/sessions/unread"
+                | "/api/session/conversation/check"
+                | "/api/sessions/resolve"
+                | "/api/native-sdk/background_tasks"
+        );
     let mut response = next.run(request).await;
+    if may_change_lists {
+        state
+            .observations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate();
+    }
     let headers = response.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -780,11 +833,18 @@ async fn handle(
         type CachedSessions = Option<(String, Arc<SessionsSnapshot>)>;
         let cached_sessions: Arc<std::sync::Mutex<CachedSessions>> =
             Arc::new(std::sync::Mutex::new(None));
+        let observations = state.observations.clone();
         let receiver = state.ui_events.subscribe(move || {
+            let observations = observations.clone();
             let registry = registry.clone();
             let client = client.clone();
             let cached_sessions = cached_sessions.clone();
             async move {
+                let generation = observations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .generation;
+                let observed = Arc::new(aggregate::Observation::collect(&registry, &client).await);
                 let prev = cached_sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -797,9 +857,14 @@ async fn handle(
                 // Registry::fetch returns cached state for known-offline nodes;
                 // only the existing health monitor probes them for recovery.
                 let (sessions, live, term) = tokio::join!(
-                    aggregate::sessions(&registry, &client, &sess_params),
-                    aggregate::live(&registry, &client, &empty_params),
-                    aggregate::term_list(&registry, &client, &empty_params),
+                    aggregate::observed_sessions(&registry, &client, &sess_params, Some(&observed)),
+                    aggregate::observed_live(&registry, &client, &empty_params, Some(&observed)),
+                    aggregate::observed_term_list(
+                        &registry,
+                        &client,
+                        &empty_params,
+                        Some(&observed)
+                    ),
                 );
                 let (mut sessions, live, term) = (sessions.ok()?, live.ok()?, term.ok()?);
                 if sessions["unchanged"] == true {
@@ -813,18 +878,28 @@ async fn handle(
                         };
                         if same_envelope {
                             let snap = prev_snap.clone();
-                            return client
+                            let mut snapshot = client
                                 .work(move || Snapshot::from_sessions(snap, live, term))
                                 .await
-                                .ok();
+                                .ok()?;
+                            snapshot.observation = observations
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .publish(generation, observed);
+                            return Some(snapshot);
                         }
                     }
-                    sessions = aggregate::sessions(&registry, &client, &empty_params)
-                        .await
-                        .ok()?;
+                    sessions = aggregate::observed_sessions(
+                        &registry,
+                        &client,
+                        &empty_params,
+                        Some(&observed),
+                    )
+                    .await
+                    .ok()?;
                 }
                 let sig = sessions["sig"].as_str().map(str::to_owned);
-                let (sessions_snap, snapshot) = client
+                let (sessions_snap, mut snapshot) = client
                     .work(move || {
                         let snap = Arc::new(SessionsSnapshot::new(sessions));
                         let full = Snapshot::from_sessions(snap.clone(), live, term);
@@ -836,6 +911,10 @@ async fn handle(
                     *cached_sessions.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some((sig, sessions_snap));
                 }
+                snapshot.observation = observations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .publish(generation, observed);
                 Some(snapshot)
             }
         });
@@ -1176,7 +1255,17 @@ async fn handle(
         }
     }
     if method == Method::GET && explicit.is_none() && AGGREGATED.contains(&path.as_str()) {
-        return aggregated(&state, &path, &pairs).await;
+        let observation = headers
+            .get("x-sessiondock-observation")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|token| {
+                state
+                    .observations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(token)
+            });
+        return aggregated(&state, &path, &pairs, observation.as_deref()).await;
     }
     if method == Method::GET
         && explicit.is_none()
@@ -1491,11 +1580,18 @@ async fn handle(
 }
 
 /// `HubHandler.aggregate`: the merged read, or the NDJSON search stream.
-async fn aggregated(state: &HubState, path: &str, query: &Params) -> Result<Response, Reply> {
+async fn aggregated(
+    state: &HubState,
+    path: &str,
+    query: &Params,
+    observation: Option<&aggregate::Observation>,
+) -> Result<Response, Reply> {
     let registry = &state.registry;
     let client = &state.client;
     let value = match path {
-        "/api/sessions" => aggregate::sessions(registry, client, query).await?,
+        "/api/sessions" => {
+            aggregate::observed_sessions(registry, client, query, observation).await?
+        }
         "/api/search" if aggregate::progress_requested(query) => {
             let stream = aggregate::search_stream(registry.clone(), client.clone(), query)?;
             let body = Body::from_stream(
@@ -1515,8 +1611,10 @@ async fn aggregated(state: &HubState, path: &str, query: &Params) -> Result<Resp
             return Ok(response);
         }
         "/api/search" => aggregate::search(registry, client, query).await?,
-        "/api/live" => aggregate::live(registry, client, query).await?,
-        "/api/term/list" => aggregate::term_list(registry, client, query).await?,
+        "/api/live" => aggregate::observed_live(registry, client, query, observation).await?,
+        "/api/term/list" => {
+            aggregate::observed_term_list(registry, client, query, observation).await?
+        }
         _ => aggregate::trash(registry, client, query).await?,
     };
     if path == "/api/sessions" && value.get("unchanged") == Some(&Value::Bool(true)) {

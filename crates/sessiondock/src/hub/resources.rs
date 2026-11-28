@@ -37,10 +37,6 @@ impl RelatedNodes {
             .collect()
     }
 }
-fn same_session(a: &Session, b: &Session) -> bool {
-    a.node_id == b.node_id && a.source == b.source && a.sid == b.sid
-}
-
 pub fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -107,7 +103,21 @@ pub fn node_row(
             "invalid_resource_protocol",
         );
     };
-    if resources.version != 1 || resources.node_id != node_id || resources.boot_id.is_empty() {
+    let projection = process_links::resource_summary::SessionProjection::new(
+        &resources, session, inclusive, diagnostic,
+    );
+    projected_node_row(node_id, node_name, projection)
+}
+
+pub fn projected_node_row(
+    node_id: &str,
+    node_name: &str,
+    projection: process_links::resource_summary::SessionProjection,
+) -> Value {
+    if projection.availability == "unavailable" {
+        return unavailable(node_id, node_name, "unsupported", "collector_unavailable");
+    }
+    if projection.version != 1 || projection.node_id != node_id || projection.boot_id.is_empty() {
         return unavailable(
             node_id,
             node_name,
@@ -115,30 +125,20 @@ pub fn node_row(
             "resource_identity_mismatch",
         );
     }
-    // Scope changes the sum, not which machines participated in the session.
-    let related = resources.bindings.iter().any(|b| {
-        same_session(&b.session, session)
-            || b.initiator
-                .as_ref()
-                .is_some_and(|s| same_session(s, session))
-            || b.launch_chain
-                .iter()
-                .any(|launch| same_session(&launch.session, session))
-    });
-    let age = now() - resources.sampled_at;
-    if !resources.sampled_at.is_finite() || !(-5.0..=15.0).contains(&age) {
+    let age = now() - projection.sampled_at;
+    if !projection.sampled_at.is_finite() || !(-5.0..=15.0).contains(&age) {
         let mut row = unavailable(
             node_id,
             node_name,
             "stale",
             "resource_sample_stale_or_clock_skew",
         );
-        row["session_related"] = json!(related);
-        row["diagnostic"] = diagnostic.clone();
+        row["session_related"] = json!(projection.related);
+        row["diagnostic"] = projection.diagnostic;
         return row;
     }
-    json!({"node_id":node_id,"node_name":node_name,"status":"ok", "sampled_at":resources.sampled_at,"session_related":related,
-        "diagnostic":diagnostic,"metrics": process_links::resource_summary::metrics(&resources, session, inclusive)})
+    json!({"node_id":node_id,"node_name":node_name,"status":"ok", "sampled_at":projection.sampled_at,"session_related":projection.related,
+        "diagnostic":projection.diagnostic,"metrics":projection.metrics})
 }
 
 pub fn response(rows: Vec<Value>) -> Value {

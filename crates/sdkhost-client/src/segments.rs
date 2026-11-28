@@ -44,6 +44,53 @@ fn pieces(path: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     }
     Ok(rows.into_iter().collect())
 }
+// All access to a stream's layout is under its storage lock. Only sealed
+// prefixes are immutable; the last raw file can grow or be replaced by gzip.
+type Parts = Vec<(u64, PathBuf)>;
+static PARTS: std::sync::Mutex<std::collections::VecDeque<(PathBuf, std::sync::Arc<Parts>)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn indexed_parts(path: &Path, refresh: bool) -> io::Result<std::sync::Arc<Parts>> {
+    let mut cache = PARTS.lock().unwrap();
+    if let Some(pos) = cache.iter().position(|(name, _)| name == path) {
+        let entry = cache.remove(pos).unwrap();
+        if !refresh {
+            let parts = entry.1.clone();
+            cache.push_back(entry);
+            return Ok(parts);
+        }
+    }
+    // Other streams have independent storage locks; directory I/O must not
+    // block their cache lookups.
+    drop(cache);
+    let parts = std::sync::Arc::new(pieces(path)?);
+    let mut cache = PARTS.lock().unwrap();
+    if cache.len() == 16 {
+        cache.pop_front();
+    }
+    cache.push_back((path.to_owned(), parts.clone()));
+    Ok(parts)
+}
+
+fn piece_size(part: &Path) -> io::Result<u64> {
+    if part.extension().is_some_and(|e| e == "gz") {
+        let mut file = File::open(part)?;
+        file.seek(SeekFrom::End(-4))?;
+        let mut bytes = [0; 4];
+        file.read_exact(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes) as u64)
+    } else {
+        Ok(fs::metadata(part)?.len())
+    }
+}
+
+fn find_piece(parts: &Parts, offset: u64) -> Option<&(u64, PathBuf)> {
+    parts
+        .partition_point(|(start, _)| *start <= offset)
+        .checked_sub(1)
+        .map(|i| &parts[i])
+}
+
 fn source(path: &Path) -> io::Result<Box<dyn Read>> {
     let file = File::open(path)?;
     Ok(if path.extension().is_some_and(|e| e == "gz") {
@@ -146,7 +193,27 @@ type DecodedSegment = (PathBuf, std::time::SystemTime, u64, Vec<u8>);
 static CACHE: std::sync::Mutex<Option<DecodedSegment>> = std::sync::Mutex::new(None);
 pub fn read(path: &Path, offset: u64, count: usize) -> io::Result<Vec<u8>> {
     let guard = lock(path)?;
-    if !exists(path) || (path.is_file() && pieces(path).is_ok_and(|p| p.is_empty())) {
+    let mut parts = if exists(path) {
+        Some(indexed_parts(path, false)?)
+    } else {
+        None
+    };
+    if let Some(known) = &parts {
+        // If another process rotated, finished, or recovered the stream,
+        // locate the requested offset in its current layout again.
+        let covered = find_piece(known, offset).is_some_and(|(start, part)| {
+            piece_size(part).is_ok_and(|size| offset - start < size)
+                && !(part.extension().is_some_and(|e| e == "raw")
+                    && part.with_extension("gz").is_file())
+        });
+        if !covered {
+            parts = Some(indexed_parts(path, true)?);
+        }
+    }
+    if parts
+        .as_ref()
+        .is_none_or(|rows| rows.is_empty() && path.is_file())
+    {
         drop(guard);
         let mut file = crate::cold::open(path)?;
         file.seek(SeekFrom::Start(offset))?;
@@ -155,8 +222,7 @@ pub fn read(path: &Path, offset: u64, count: usize) -> io::Result<Vec<u8>> {
         bytes.truncate(n);
         return Ok(bytes);
     }
-    let rows = pieces(path)?;
-    let Some((start, part)) = rows.iter().rev().find(|(start, _)| *start <= offset) else {
+    let Some((start, part)) = find_piece(parts.as_ref().unwrap(), offset) else {
         return Ok(Vec::new());
     };
     let within = offset - start;
@@ -192,19 +258,21 @@ pub fn len(path: &Path) -> io::Result<u64> {
     if !exists(path) {
         return Ok(fs::metadata(path)?.len());
     }
-    let Some((start, part)) = pieces(path)?.pop() else {
-        return Ok(fs::metadata(path).map(|m| m.len()).unwrap_or(0));
-    };
-    let size = if part.extension().is_some_and(|e| e == "gz") {
-        let mut file = File::open(part)?;
-        file.seek(SeekFrom::End(-4))?;
-        let mut bytes = [0; 4];
-        file.read_exact(&mut bytes)?;
-        u32::from_le_bytes(bytes) as u64
-    } else {
-        fs::metadata(part)?.len()
-    };
-    Ok(start + size)
+    let mut parts = indexed_parts(path, false)?;
+    // A raw tail without a published gzip sibling is the writer's last
+    // segment. Its current file size includes appends since the index was read.
+    if let Some((start, tail)) = parts.last()
+        && tail.extension().is_some_and(|e| e == "raw")
+        && !tail.with_extension("gz").is_file()
+        && let Ok(size) = fs::metadata(tail).map(|m| m.len())
+    {
+        return Ok(start + size);
+    }
+    parts = indexed_parts(path, true)?;
+    match parts.last() {
+        Some((start, part)) => Ok(start + piece_size(part)?),
+        None => Ok(fs::metadata(path).map(|m| m.len()).unwrap_or(0)),
+    }
 }
 
 /// A synchronous logical stream for read-only projection upgrades. It works

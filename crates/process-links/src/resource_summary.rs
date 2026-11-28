@@ -27,6 +27,45 @@ pub const FIELDS: &[&str] = &[
 fn same(a: &Session, b: &Session) -> bool {
     a.node_id == b.node_id && a.source == b.source && a.sid == b.sid
 }
+/// The compact collector response carries the same accounting and ancestry
+/// evidence as a full resource sample without transporting process-level rows.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SessionProjection {
+    pub version: u32,
+    pub node_id: String,
+    pub boot_id: String,
+    pub availability: String,
+    pub sampled_at: f64,
+    pub related: bool,
+    pub diagnostic: Value,
+    pub metrics: Value,
+}
+impl SessionProjection {
+    pub fn new(
+        resources: &Resources,
+        session: &Session,
+        inclusive: bool,
+        diagnostic: Value,
+    ) -> Self {
+        let related = resources.bindings.iter().any(|b| {
+            same(&b.session, session)
+                || b.initiator.as_ref().is_some_and(|s| same(s, session))
+                || b.launch_chain
+                    .iter()
+                    .any(|launch| same(&launch.session, session))
+        });
+        Self {
+            version: resources.version,
+            node_id: resources.node_id.clone(),
+            boot_id: resources.boot_id.clone(),
+            availability: resources.availability.clone(),
+            sampled_at: resources.sampled_at,
+            related,
+            diagnostic,
+            metrics: metrics(resources, session, inclusive),
+        }
+    }
+}
 fn unknown(reason: &str) -> Value {
     json!({"value":null,"status":"unavailable","reason":reason})
 }
