@@ -61,7 +61,8 @@ def fixture():
 
 SEED = '''rows => {
   S.sel = null; S.agent = null; S.results = null; S.term = ''; S.off.clear(); S.activeOnly = false;
-  S.view = 'tree'; S.nest = true; S.closed = new Set(); S.nestClosed = new Set();
+  S.view = 'tree';
+  S.closed = new Set(); S.nestClosed = new Set();
   S.sessions = rows; renderView(); renderSide();
 }'''
 
@@ -291,10 +292,16 @@ def check_selection_and_restore(page):
     }''')
     title = row(page, uid).locator('.t')
     text = title.text_content()
-    box = title.bounding_box()
-    page.mouse.move(box['x'] + 2, box['y'] + box['height'] / 2)
+    # Use the rendered glyphs. The title element spans the full card width,
+    # including space beyond the text that can sit under the row controls.
+    box = title.evaluate("""node => {
+      const range = new Range();
+      range.selectNodeContents(node);
+      return range.getBoundingClientRect().toJSON();
+    }""")
+    page.mouse.move(box['left'] + 0.5, box['y'] + box['height'] / 2)
     page.mouse.down()
-    page.mouse.move(box['x'] + box['width'] - 2, box['y'] + box['height'] / 2, steps=5)
+    page.mouse.move(box['right'] - 0.5, box['y'] + box['height'] / 2, steps=5)
     page.mouse.up()
     assert page.evaluate('getSelection().toString()') == text
     page.locator('#side').hover()
@@ -511,6 +518,11 @@ def main():
                     else:
                         route.continue_()
                 context.route('**/api/sessions*', sessions)
+                # Select expanded nesting before both seeding and opening the
+                # deep link so the reload also requests the complete list.
+                choose_toolbar_option(page, "nest", "nested")
+                page.wait_for_function("expected => S.nest && S.childMode === 'shown' && S.sessions.length === expected",
+                                       arg=len(listed['sessions']))
                 page.evaluate(SEED, rows + real)
                 measure(page, args.report_only)
                 if not args.report_only:
