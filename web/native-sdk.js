@@ -1120,7 +1120,7 @@ const NativeSdkView = {
     NativeSdkControls.paintHistoryAvailability(this);
     if (this.reconnecting) { this.setNotice('重连中', 'connecting'); return; }
     paintSelectedAgentStatus(this.uid, this.agent);
-    const send=this.pane.querySelector('#sdk-send');send.textContent=this.running?'排队':'发送';
+    const send=this.pane.querySelector('#sdk-send');SdkUI.setSendButtonMode(send,this.running?'queue':'send');
     sdkSyncSettings(this);
     send.title=this.running?'当前任务结束后发送；尚未投递的排队消息可撤销':'开始新回合';
     if(SdkUI.canSteer(this))send.title+='；Ctrl+Enter 引导当前任务';

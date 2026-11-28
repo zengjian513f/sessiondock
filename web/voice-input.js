@@ -55,12 +55,29 @@ globalThis.VoiceInput = (() => {
       hint: '边说边出字 · Gemini Live 双向流',
     }),
     Object.freeze({
-      id: 'google:gemini-3.8-flash',
+      id: 'google:gemini-3.5-transcribe',
       provider: 'google',
       realtime: false,
-      label: 'Gemini 3.8 Flash',
-      short: 'Gemini 3.8 Flash',
-      hint: '上下文热词与代码术语校准',
+      label: 'Gemini 3.5 Transcribe',
+      short: 'Gemini Transcribe',
+      hint: 'Google 专用高速语音识别 · 智能去口癖',
+    }),
+    Object.freeze({
+      id: 'google:gemini-4-hydrogen',
+      legacyAliases: Object.freeze(['google:gemini-3.8-flash']),
+      provider: 'google',
+      realtime: false,
+      label: 'Gemini 4 Hydrogen',
+      short: 'Gemini 4 Hydrogen',
+      hint: 'Gemini 4 高速多模态 · 上下文热词校准',
+    }),
+    Object.freeze({
+      id: 'google:gemini-4-neon',
+      provider: 'google',
+      realtime: false,
+      label: 'Gemini 4 Neon',
+      short: 'Gemini 4 Neon',
+      hint: 'Gemini 4 均衡旗舰 · 复杂语境精准纠错',
     }),
     Object.freeze({
       id: 'google:gemini-4-carbon',
@@ -68,7 +85,7 @@ globalThis.VoiceInput = (() => {
       realtime: false,
       label: 'Gemini 4 Carbon',
       short: 'Gemini 4 Carbon',
-      hint: '旗舰多模态复杂语境理解',
+      hint: 'Gemini 4 深度旗舰多模态理解',
     }),
     // OpenRouter (retaining legacy bare & mini aliases for backward compatibility)
     Object.freeze({
@@ -81,13 +98,17 @@ globalThis.VoiceInput = (() => {
       hint: '中文与中英混输推荐',
     }),
     Object.freeze({
-      id: 'openrouter:google/gemini-3.8-flash',
-      legacyAlias: 'google/gemini-3.8-flash',
+      id: 'openrouter:google/gemini-4-hydrogen',
+      legacyAliases: Object.freeze([
+        'google/gemini-4-hydrogen',
+        'openrouter:google/gemini-3.8-flash',
+        'google/gemini-3.8-flash',
+      ]),
       provider: 'openrouter',
       realtime: false,
-      label: 'Gemini 3.8 Flash (OR)',
-      short: 'Gemini 3.8 OR',
-      hint: 'OpenRouter 聚合多模态转写',
+      label: 'Gemini 4 Hydrogen (OR)',
+      short: 'Gemini 4 Hydrogen OR',
+      hint: 'OpenRouter 聚合 Gemini 4 高速转写',
     }),
     Object.freeze({
       id: 'openrouter:openai/gpt-audio',
@@ -121,6 +142,7 @@ globalThis.VoiceInput = (() => {
   const REFRESH_SVG = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 5.8A5.8 5.8 0 003 4.1L2 6.5h3"/><path d="M2.5 10.2A5.8 5.8 0 0013 11.9l1-2.4h-3"/></svg>`;
 
   const instances = new Set();
+  const inputInstances = new WeakMap();
   let activeModels = MODELS;
   let catalogHydrated = false;
   let refreshInFlight = false;
@@ -1741,8 +1763,48 @@ globalThis.VoiceInput = (() => {
       },
       refreshModels: triggerRefreshModels,
       closeMenu,
+      canStartExternalHold() {
+        return !computeDisabled() && state === 'idle';
+      },
+      startExternalHold() {
+        if (computeDisabled() || state !== 'idle') return false;
+        closeMenu();
+        savedSelection = snapshotInputSelection();
+        activePointer = {
+          id: -1,
+          startX: 0,
+          startY: 0,
+          longPressed: true,
+          movedTooFar: false,
+          external: true,
+        };
+        cancelReady = false;
+        button.dataset.cancelReady = 'false';
+        void startRecording();
+        return true;
+      },
+      setExternalHoldCancel(flag) {
+        if (!activePointer?.external || state !== 'recording') return;
+        const nextCancel = Boolean(flag);
+        if (nextCancel === cancelReady) return;
+        cancelReady = nextCancel;
+        button.dataset.cancelReady = String(cancelReady);
+        syncButtonMeta();
+        if (realtimeSession) renderRealtimeCard(realtimeSession, latestAudioLevel);
+        else renderBatchRecordingPill(latestAudioLevel);
+      },
+      endExternalHold(cancelled = false) {
+        if (!activePointer?.external && state !== 'recording') return;
+        if (activePointer?.external) {
+          activePointer = null;
+        }
+        if (state === 'recording') {
+          void finishRecording(Boolean(cancelled));
+        }
+      },
       destroy() {
         instances.delete(api);
+        if (inputInstances.get(input) === api) inputInstances.delete(input);
         cancelActiveWork(false);
         closeMenu();
         hidePill();
@@ -1755,6 +1817,7 @@ globalThis.VoiceInput = (() => {
     };
 
     instances.add(api);
+    inputInstances.set(input, api);
     syncButtonMeta();
     return api;
   }
@@ -1764,6 +1827,7 @@ globalThis.VoiceInput = (() => {
     MODELS,
     DEFAULT_MODEL,
     getModels: () => [...activeModels],
+    forInput: el => (el ? inputInstances.get(el) || null : null),
     validModelId,
     encodeWav16k,
     attach,

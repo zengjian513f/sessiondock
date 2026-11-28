@@ -2144,12 +2144,28 @@ body.stale-build #composer-input-status { display: none; }
   height: var(--composer-control-height); min-height: var(--composer-control-height);
   padding-block: 0; line-height: 1;
 }
-/* 发送中只把「发送」藏起来叠一个转圈，文案仍占位，按钮宽度不变。 */
+.cbtns .composer-icon-btn {
+  width: var(--composer-control-height); min-width: var(--composer-control-height);
+  padding: 0;
+}
+.cbtns .composer-icon-btn .ui-icon { width: 16px; height: 16px; flex: none; pointer-events: none; }
+#sdk-stop:not(:disabled) { color: #e5484d; }
+#sdk-stop:not(:disabled):hover {
+  border-color: color-mix(in srgb, #e5484d 55%, var(--border));
+  background: color-mix(in srgb, #e5484d 10%, var(--panel-2));
+}
+#sdk-send[data-send-mode="steer"]:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel-2));
+}
+/* 发送中只把图标藏起来叠一个转圈，按钮宽度不变。 */
 .cbtns .btn.go { position: relative; }
 .composer-row .btn:disabled, .composer-row textarea:disabled {
   color: var(--muted); opacity: .5; cursor: default;
 }
 .cbtns .btn.go[aria-busy="true"] { color: transparent; opacity: 1; }
+.cbtns .btn.go[aria-busy="true"] .ui-icon { opacity: 0; }
 .cbtns .btn.go[aria-busy="true"]:hover { background: var(--panel-2); color: transparent; }
 .cbtns .btn.go[aria-busy="true"]::after {
   content: ""; position: absolute; inset: 0; margin: auto;
@@ -2376,6 +2392,7 @@ body.dragging-v { cursor: row-resize; user-select: none; }
   #cinput, #sdk-input, #bug-report-description, #continue-session-description { padding: 7px 9px; }
   .cbtns { gap: 4px; }
   .cbtns .btn { padding-inline: 9px; }
+  .cbtns .composer-icon-btn { width: 34px; min-width: 34px; padding: 0; }
 
   #termpane {
     position: absolute; z-index: 6; top: calc(var(--mobile-terminal-top, 0px) / var(--interface-scale, 1));

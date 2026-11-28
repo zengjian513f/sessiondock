@@ -132,6 +132,18 @@ globalThis.WebIme = (() => {
     return false;
   }
 
+  function isNativeEditableElement(el) {
+    if (!el || !(el instanceof HTMLElement)) return false;
+    if (el.disabled || el.readOnly) return false;
+    if (el.isContentEditable) return true;
+    if (el.tagName === 'TEXTAREA') return true;
+    if (el.tagName === 'INPUT') {
+      const t = (el.type || 'text').toLowerCase();
+      return !['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'].includes(t);
+    }
+    return false;
+  }
+
   function readCursorContext(el) {
     if (!el) return { left: '', right: '' };
     if (typeof el.selectionStart === 'number' && typeof el.value === 'string') {
@@ -265,6 +277,7 @@ globalThis.WebIme = (() => {
         onModeChange: null,
         onCommit: null,
         onOpenSettings: null,
+        voiceHold: null,
       }, opts);
 
       this.baseUrl = normalizeBaseUrl(this.opts.endpoint);
@@ -662,6 +675,7 @@ globalThis.WebIme = (() => {
 
     pushKey(ch, touchPoint = null) {
       if (this.rawKeys.length >= 48) return;
+      this.ensureActiveInputFocus();
       this.rawKeys += ch;
       this.keyInputs.push({ key: ch, touch: touchPoint });
       this.drawerOpen = false;
@@ -799,6 +813,7 @@ globalThis.WebIme = (() => {
     }
 
     hideVirtualKeyboard() {
+      this.abortSpaceVoiceHold(true);
       if (this.kbVisible) {
         this.kbVisible = false;
         hideTopLayer(this.kbEl);
@@ -806,6 +821,32 @@ globalThis.WebIme = (() => {
         this.drawerOpen = false;
       }
       this.notifyKeyboardHeight();
+    }
+
+    ensureActiveInputFocus() {
+      if (!this.activeEl || !this.activeEl.isConnected || this.activeEl.disabled) return false;
+      if (this.enabled && this.virtualKbMode && !this.nativeKeyboardEscape) {
+        this.applyInputMode(this.activeEl);
+      }
+      if (document.activeElement !== this.activeEl) {
+        this.activeEl.focus({ preventScroll: true });
+      }
+      return true;
+    }
+
+    abortSpaceVoiceHold(cancelled = true) {
+      if (!this.spaceDrag) return;
+      clearTimeout(this.spaceDrag.voiceTimer);
+      this.spaceDrag.voiceTimer = null;
+      const wasVoice = this.spaceDrag.voiceActive;
+      this.spaceDrag = null;
+      if (this.kbSpaceBtn) {
+        this.kbSpaceBtn.dataset.pressed = 'false';
+        delete this.kbSpaceBtn.dataset.voiceState;
+      }
+      if (wasVoice) {
+        this.opts.voiceHold?.end?.(Boolean(cancelled));
+      }
     }
 
     notifyKeyboardHeight() {
@@ -869,7 +910,22 @@ globalThis.WebIme = (() => {
         const target = ev.target;
         if (target !== this.activeEl) return;
         setTimeout(() => {
-          if (document.activeElement === this.activeEl) return;
+          const focused = document.activeElement;
+          if (focused === this.activeEl) return;
+          // Keep the docked virtual keyboard visible when tapping non-input areas of the screen
+          // (messages, buttons, empty space) until explicitly dismissed or focusing a native-only field.
+          if (this.kbVisible && this.enabled && this.virtualKbMode && !this.nativeKeyboardEscape) {
+            const activeAlive = Boolean(this.activeEl && this.activeEl.isConnected && !this.activeEl.disabled);
+            const movedToExcludedInput = Boolean(
+              focused
+              && focused !== this.activeEl
+              && isNativeEditableElement(focused)
+              && !isEditableTarget(focused, this.opts.selector)
+            );
+            if (activeAlive && !movedToExcludedInput) {
+              return;
+            }
+          }
           if (this.activeEl) {
             this.clearComposing();
             this.restoreInputMode(this.activeEl);
@@ -907,6 +963,10 @@ globalThis.WebIme = (() => {
       window.addEventListener('scroll', () => {
         if (this.rawKeys && !this.kbVisible) this.positionFloat();
       }, { signal, capture: true });
+
+      window.addEventListener('blur', () => {
+        this.abortSpaceVoiceHold(true);
+      }, { signal });
     }
 
     consumeEvent(ev) {
@@ -1310,7 +1370,13 @@ globalThis.WebIme = (() => {
         e.preventDefault();
         this.clearComposing();
         this.hideVirtualKeyboard();
-        this.activeEl?.blur();
+        const prev = this.activeEl;
+        this.activeEl = null;
+        if (prev) {
+          this.restoreInputMode(prev);
+          prev.blur();
+        }
+        this.render();
       });
 
       this.kbSymPanelEl.querySelectorAll('[data-sym-tab]').forEach(btn => {
@@ -1338,6 +1404,7 @@ globalThis.WebIme = (() => {
 
         const key = info.key;
         if (!key) return;
+        this.ensureActiveInputFocus();
         const touch = this.computeNormalizedTouch(finalClientX, finalClientY);
         if (!this.cnMode) {
           const out = this.kbShifted ? key.toUpperCase() : key;
@@ -1413,6 +1480,7 @@ globalThis.WebIme = (() => {
 
       const bsBtn = this.kbEl.querySelector('[data-fn="backspace"]');
       const doBackspace = () => {
+        this.ensureActiveInputFocus();
         if (this.rawKeys) {
           this.popKey();
         } else {
@@ -1447,6 +1515,7 @@ globalThis.WebIme = (() => {
 
       this.kbCommaBtn.addEventListener('pointerdown', e => {
         e.preventDefault();
+        this.ensureActiveInputFocus();
         const ch = this.cnMode ? '，' : ',';
         if (this.rawKeys) {
           this.commitCandidateAt(0, ch);
@@ -1457,6 +1526,7 @@ globalThis.WebIme = (() => {
 
       this.kbPeriodBtn.addEventListener('pointerdown', e => {
         e.preventDefault();
+        this.ensureActiveInputFocus();
         const ch = this.cnMode ? this.mapChinesePunctuation('.') : '.';
         if (this.rawKeys) {
           this.commitCandidateAt(0, ch);
@@ -1465,45 +1535,96 @@ globalThis.WebIme = (() => {
         }
       });
 
+      const SPACE_VOICE_HOLD_MS = 320;
+      const SPACE_VOICE_CANCEL_PX = 48;
       this.kbSpaceBtn.addEventListener('pointerdown', e => {
         e.preventDefault();
+        this.ensureActiveInputFocus();
+        this.abortSpaceVoiceHold(true);
         this.kbSpaceBtn.dataset.pressed = 'true';
         try { this.kbSpaceBtn.setPointerCapture(e.pointerId); } catch {}
-        this.spaceDrag = { pid: e.pointerId, startX: e.clientX, lastStepX: e.clientX, moved: false };
+        const drag = {
+          pid: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          lastStepX: e.clientX,
+          moved: false,
+          voiceActive: false,
+          voiceCancel: false,
+          voiceTimer: null,
+        };
+        this.spaceDrag = drag;
+        const vh = this.opts.voiceHold;
+        if (!this.rawKeys && vh && this.activeEl && (!vh.canStart || vh.canStart(this.activeEl))) {
+          drag.voiceTimer = setTimeout(() => {
+            drag.voiceTimer = null;
+            if (this.spaceDrag !== drag || drag.moved || this.rawKeys) return;
+            const started = vh.start?.(this.activeEl, this.kbSpaceBtn);
+            if (!started) return;
+            drag.voiceActive = true;
+            this.kbSpaceBtn.dataset.voiceState = 'recording';
+            this.kbSpaceBtn.textContent = '松开发送语音 · 上滑取消';
+            if (this.opts.haptics) navigator.vibrate?.(12);
+          }, SPACE_VOICE_HOLD_MS);
+        }
       });
       this.kbSpaceBtn.addEventListener('pointermove', e => {
-        if (!this.spaceDrag || this.spaceDrag.pid !== e.pointerId) return;
+        const drag = this.spaceDrag;
+        if (!drag || drag.pid !== e.pointerId) return;
+        if (drag.voiceActive) {
+          const nextCancel = (drag.startY - e.clientY) >= SPACE_VOICE_CANCEL_PX;
+          if (nextCancel !== drag.voiceCancel) {
+            drag.voiceCancel = nextCancel;
+            this.kbSpaceBtn.dataset.voiceState = nextCancel ? 'cancel' : 'recording';
+            this.kbSpaceBtn.textContent = nextCancel ? '松开取消语音' : '松开发送语音 · 上滑取消';
+            this.opts.voiceHold?.setCancel?.(nextCancel);
+          }
+          return;
+        }
+        if (drag.voiceTimer && (Math.abs(e.clientX - drag.startX) >= 12 || Math.abs(e.clientY - drag.startY) >= 14)) {
+          clearTimeout(drag.voiceTimer);
+          drag.voiceTimer = null;
+        }
         if (this.rawKeys) return;
-        const dx = e.clientX - this.spaceDrag.lastStepX;
+        const dx = e.clientX - drag.lastStepX;
         const stepPx = 14;
         if (Math.abs(dx) >= stepPx) {
           const steps = Math.trunc(dx / stepPx);
-          this.spaceDrag.lastStepX += steps * stepPx;
-          this.spaceDrag.moved = true;
+          drag.lastStepX += steps * stepPx;
+          drag.moved = true;
           moveCursorInElement(this.activeEl, steps);
           if (this.opts.haptics) navigator.vibrate?.(4);
         }
       });
-      const finishSpace = e => {
-        if (!this.spaceDrag || this.spaceDrag.pid !== e.pointerId) return;
-        const wasMoved = this.spaceDrag.moved;
+      const finishSpace = (e, cancelledEvent = false) => {
+        const drag = this.spaceDrag;
+        if (!drag || (e && drag.pid !== e.pointerId)) return;
+        clearTimeout(drag.voiceTimer);
+        drag.voiceTimer = null;
+        const wasMoved = drag.moved;
+        const wasVoice = drag.voiceActive;
+        const voiceCancel = drag.voiceCancel || cancelledEvent;
         this.spaceDrag = null;
         this.kbSpaceBtn.dataset.pressed = 'false';
-        if (wasMoved) return;
+        delete this.kbSpaceBtn.dataset.voiceState;
+        if (wasVoice) {
+          this.opts.voiceHold?.end?.(Boolean(voiceCancel));
+          this.renderVirtualKeyboard();
+          return;
+        }
+        if (cancelledEvent || wasMoved) return;
         if (this.rawKeys) {
           this.commitCandidateAt(0);
         } else {
           insertTextIntoElement(this.activeEl, ' ');
         }
       };
-      this.kbSpaceBtn.addEventListener('pointerup', finishSpace);
-      this.kbSpaceBtn.addEventListener('pointercancel', () => {
-        this.spaceDrag = null;
-        this.kbSpaceBtn.dataset.pressed = 'false';
-      });
+      this.kbSpaceBtn.addEventListener('pointerup', e => finishSpace(e, false));
+      this.kbSpaceBtn.addEventListener('pointercancel', e => finishSpace(e, true));
 
       this.kbEl.querySelector('[data-fn="enter"]').addEventListener('pointerdown', e => {
         e.preventDefault();
+        this.ensureActiveInputFocus();
         if (this.opts.haptics) navigator.vibrate?.(8);
         if (this.rawKeys) {
           this.commitRaw();
@@ -1547,6 +1668,7 @@ globalThis.WebIme = (() => {
         b.textContent = sym;
         b.addEventListener('pointerdown', e => {
           e.preventDefault();
+          this.ensureActiveInputFocus();
           if (this.opts.haptics) navigator.vibrate?.(5);
           insertTextIntoElement(this.activeEl, sym);
         });
@@ -1679,9 +1801,18 @@ globalThis.WebIme = (() => {
       this.kbShiftBtn.dataset.active = String(!this.cnMode);
       this.kbCommaBtn.textContent = this.cnMode ? '，' : ',';
       this.kbPeriodBtn.textContent = this.cnMode ? '。' : '.';
-      this.kbSpaceBtn.textContent = this.rawKeys
-        ? '首选上屏'
-        : (this.cnMode ? '拼音加加 · 滑动移光标' : 'Space · 滑动移光标');
+      if (!this.spaceDrag?.voiceActive) {
+        const hasVoice = Boolean(
+          this.opts.voiceHold
+          && this.activeEl
+          && (!this.opts.voiceHold.canStart || this.opts.voiceHold.canStart(this.activeEl))
+        );
+        this.kbSpaceBtn.textContent = this.rawKeys
+          ? '首选上屏'
+          : (hasVoice
+            ? (this.cnMode ? '拼音加加 · 滑移 / 长按语音' : 'Space · 滑移 / 长按语音')
+            : (this.cnMode ? '拼音加加 · 滑动移光标' : 'Space · 滑动移光标'));
+      }
 
       this.kbGridEl.hidden = this.symMode;
       this.kbSymPanelEl.hidden = !this.symMode;

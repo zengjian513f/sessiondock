@@ -391,8 +391,8 @@ DELTA：当 `voice_input` 能力开启时，独立语音组件 [voice-input.js](
 
 - **三家服务与模型选择（单击 `< 220ms`）**：向上弹出无标题面板，可滚动模型列表在上方、底部栏左侧提供三栏分段标签（`OpenAI`、`Google`、`OpenRouter`）、右侧提供模型刷新按钮（`.voice-model-refresh`，点击调用 `GET /api/voice/models?refresh=1` 并行拉取三家上游最新语音／多模态音频模型目录），按 `voice_providers` 能力标注可用性：
   - **OpenAI**：默认内置 `openai:gpt-live-transcribe`（**实时**，默认）、`openai:gpt-transcribe`、`openai:gpt-audio-1.5`（兼容旧 `4o` 别名自动升级），刷新后自动纳入上游新发布的语音／音频模型。
-  - **Google AI Studio**：默认内置 `google:gemini-3.5-transcribe-live`（**实时**）、`google:gemini-3.8-flash`、`google:gemini-4-carbon`，刷新后自动拉取分页目录中的新一代 Gemini 多模态及 Live 转写模型（如 `gemini-4-hydrogen` 等）。
-  - **OpenRouter**：默认内置 `openrouter:qwen/qwen3.8-omni-flash`、`openrouter:google/gemini-3.8-flash`、`openrouter:openai/gpt-audio`、`openrouter:xiaomi/mimo-v2.6-flash`（兼容无前缀及 `gpt-audio-mini` 旧模型名），刷新后自动筛选 `input_modalities` 含 `audio` 的最新聚合模型。
+  - **Google AI Studio**：默认内置 `google:gemini-3.5-transcribe-live`（**实时**）、`google:gemini-3.5-transcribe`（专用高速语音识别，请求自动省略 `systemInstruction`）、`google:gemini-4-hydrogen`（兼容旧 `google:gemini-3.8-flash` 别名）、`google:gemini-4-neon`、`google:gemini-4-carbon`（Gemini 4 自动携带 `thinkingLevel: "LOW"` 降低转写延迟），刷新后自动拉取分页目录中的最新 Gemini 语音及多模态模型。
+  - **OpenRouter**：默认内置 `openrouter:qwen/qwen3.8-omni-flash`、`openrouter:google/gemini-4-hydrogen`（兼容旧 `google/gemini-3.8-flash` 别名）、`openrouter:openai/gpt-audio`、`openrouter:xiaomi/mimo-v2.6-flash`（兼容无前缀及 `gpt-audio-mini` 旧模型名），刷新后自动筛选 `input_modalities` 含 `audio` 的最新聚合模型。
   - 仅在用户显式选择模型或点击刷新按钮时，才分别写入 `sessiondock.*`（Hub 为 `sessiondock.hub.*`）下的 `voiceModel` 与 `voiceModelCatalog` 键；后端同时支持任意刷新发现模型的实时 WebSocket 与 HTTP/SSE 转写调用。
 - **实时流式听写（`realtime: true`，长按 `>= 220ms`）**：按住话筒即同时打开麦克风与 `GET /api/voice/realtime` WebSocket，将 16kHz 单声道 PCM 音频帧实时上行，展示专属 `.voice-live-card` 实时听写浮层（实时状态徽章、动态五柱声波、流式已确认文本与虚线过渡预览词、闪烁听写光标），并在说话过程中**边说边将文字写入输入框选区**、同步高度与草稿；上滑或按 `Escape` 取消时自动撤回本次已写入输入框的流式文字并恢复原选区；松手后发送 `commit` 完成尾句校准。
 - **分段流式转写（`realtime: false`，长按 `>= 220ms`）**：按住录音并显示紧凑录音状态条（上滑或 `Escape` 取消，静音自动拦截），松手后编码为 16kHz 单声道 WAV 发送至 `POST /api/voice/transcribe`，通过 SSE 流式插入按下时的光标选区；识别期间再次点击可中止请求。
