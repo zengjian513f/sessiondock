@@ -4,7 +4,11 @@
 use super::{Parser, clip, first_nonempty, normalized, string};
 use crate::sessions::index::summary::codebuddy::real_user_text;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 /// Native bookkeeping kinds that carry no conversation content.
 const BOOKKEEPING: [&str; 6] = [
@@ -88,67 +92,117 @@ pub(super) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) ->
         "model":model,"branch":Value::Null})
 }
 
+struct CronTask {
+    expires: Option<i64>,
+    entry: Value,
+}
+
+type ProjectSchedule = BTreeMap<String, Vec<CronTask>>;
+
+// Cache only projected jobs. These bounds control retention, even when a
+// native project has a large schedule or many projects are being read.
+const CRON_PROJECTS: usize = 16;
+const CRON_CACHE_FILE_BYTES: u64 = 1024 * 1024;
+type CronCacheEntry = (PathBuf, crate::files::FileVersion, Arc<ProjectSchedule>);
+static CRON_CACHE: Mutex<VecDeque<CronCacheEntry>> = Mutex::new(VecDeque::new());
+
 /// The project's durable Cron store is shared, but each row may explicitly
 /// name a conversation. Dedicated-agent jobs and legacy unbound jobs have no
 /// evidence that they will run in the selected conversation.
 pub(crate) fn background_timers(cwd: &Path, sid: &str) -> Vec<Value> {
-    use crate::files::{FileBody, FileService, ReadOptions};
     if !cwd.is_absolute() || sid.is_empty() {
         return Vec::new();
     }
     let path = cwd.join(".codebuddy").join("scheduled_tasks.json");
-    let files = FileService::default();
-    let schedule = path
-        .to_str()
-        .and_then(|path| files.navigation(path).ok())
-        .and_then(|target| {
-            files
-                .read(
-                    target,
-                    &ReadOptions {
-                        download: true,
-                        ..Default::default()
-                    },
-                )
-                .ok()
-        })
-        .and_then(|response| match response.body {
-            FileBody::Reader(reader) => {
-                serde_json::from_reader::<_, Value>(std::io::BufReader::new(reader)).ok()
-            }
-            _ => None,
-        });
-    let Some(schedule) = schedule else {
+    let Some(schedule) = project_schedule(path) else {
         return Vec::new();
     };
     let now =
         chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp_millis();
-    schedule["tasks"]
-        .as_array()
+    schedule
+        .get(sid)
         .into_iter()
         .flatten()
-        .filter(|task| {
-            task["sessionId"] == sid
-                && task["agentId"].is_null()
-                && task["enabled"] != false
-                && task["expiresAt"].as_i64().is_none_or(|expiry| expiry > now)
-        })
-        .filter_map(|task| {
-            let id = task["id"].as_str().filter(|id| !id.is_empty())?;
-            let prompt = task["prompt"]
-                .as_str()
-                .filter(|prompt| !prompt.is_empty())?;
-            let cron = task["cron"].as_str().filter(|cron| !cron.is_empty())?;
-            let mut entry = json!({"task":id,"prompt":prompt,"schedule":cron});
-            if let Some(created) = task["createdAt"]
-                .as_i64()
-                .and_then(chrono::DateTime::from_timestamp_millis)
-            {
-                entry["created_at"] = json!(created.to_rfc3339());
-            }
-            Some(entry)
-        })
+        .filter(|task| task.expires.is_none_or(|expiry| expiry > now))
+        .map(|task| task.entry.clone())
         .collect()
+}
+
+fn project_schedule(path: PathBuf) -> Option<Arc<ProjectSchedule>> {
+    use crate::files::{FileBody, FileService, ReadOptions};
+
+    let files = FileService::default();
+    let target = files.navigation(path.to_str()?).ok()?;
+    let response = files
+        .read(
+            target,
+            &ReadOptions {
+                download: true,
+                ..Default::default()
+            },
+        )
+        .ok()?;
+    let FileBody::Reader(reader) = response.body else {
+        return None;
+    };
+    let version = reader.version();
+    let cacheable = reader.remaining() <= CRON_CACHE_FILE_BYTES;
+    if cacheable {
+        let mut cache = CRON_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(index) = cache
+            .iter()
+            .position(|(key, stamp, _)| key == &path && stamp == &version)
+        {
+            let entry = cache.remove(index).expect("cached project");
+            let schedule = entry.2.clone();
+            cache.push_back(entry);
+            return Some(schedule);
+        }
+    }
+
+    let raw = serde_json::from_reader::<_, Value>(std::io::BufReader::new(reader)).ok()?;
+    let mut schedule = ProjectSchedule::new();
+    for task in raw["tasks"].as_array().into_iter().flatten() {
+        if let Some((sid, task)) = cron_task(task) {
+            schedule.entry(sid.to_owned()).or_default().push(task);
+        }
+    }
+    let schedule = Arc::new(schedule);
+    if cacheable {
+        let mut cache = CRON_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|(key, _, _)| key != &path);
+        if cache.len() == CRON_PROJECTS {
+            cache.pop_front();
+        }
+        cache.push_back((path, version, schedule.clone()));
+    }
+    Some(schedule)
+}
+
+fn cron_task(task: &Value) -> Option<(&str, CronTask)> {
+    if !task["agentId"].is_null() || task["enabled"] == false {
+        return None;
+    }
+    let sid = task["sessionId"].as_str()?;
+    let id = task["id"].as_str().filter(|id| !id.is_empty())?;
+    let prompt = task["prompt"]
+        .as_str()
+        .filter(|prompt| !prompt.is_empty())?;
+    let cron = task["cron"].as_str().filter(|cron| !cron.is_empty())?;
+    let mut entry = json!({"task":id,"prompt":prompt,"schedule":cron});
+    if let Some(created) = task["createdAt"]
+        .as_i64()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+    {
+        entry["created_at"] = json!(created.to_rfc3339());
+    }
+    Some((
+        sid,
+        CronTask {
+            expires: task["expiresAt"].as_i64(),
+            entry,
+        },
+    ))
 }
 
 impl Parser<'_> {
