@@ -52,7 +52,6 @@ axum.workspace = true
 serde = { workspace = true, features = ["rc"] }
 tokio = { workspace = true, features = ["process", "fs"] }
 serde_json = { workspace = true, features = ["raw_value"] }
-im = "15.1"
 indexmap.workspace = true
 sha1.workspace = true
 sha2.workspace = true
