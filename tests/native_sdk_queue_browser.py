@@ -15,7 +15,7 @@ import tempfile
 import time
 
 from playwright.sync_api import expect, sync_playwright
-from history_fixtures import BINARY, REPO
+from history_fixtures import BINARY
 from native_sdk_queue_fixtures import NativeQueueFixture
 from popups import on_popup
 from sdk_ui_fixtures import start_sdk
@@ -758,9 +758,10 @@ def check_recovery_logs(fixtures):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
-    parser.add_argument('--host-binary', type=Path, default=REPO / 'target/debug/ptyhost')
+    parser.add_argument('--host-binary', type=Path, help='ptyhost path (default: beside the server binary)')
     parser.add_argument('--screenshots', type=Path)
     args = parser.parse_args()
+    args.host_binary = args.host_binary or args.binary.resolve().with_name('ptyhost')
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sessiondock-native-queue-') as temporary, sync_playwright() as pw:

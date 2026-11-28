@@ -12,7 +12,7 @@ from droid_sdk_fixtures import DroidFixture
 from codex_sdk_browser import build, server
 from codex_sdk_status_browser import StatusDaemon
 from grok_sdk_fixtures import GrokFixture
-from history_fixtures import REPO, Corpus, isolated_server
+from history_fixtures import Corpus, isolated_server
 from node_auth_fixtures import node_env
 from hub_fixtures import free_port
 from kiro_sdk_fixtures import KiroFixture
@@ -24,6 +24,7 @@ from sdkhost_fixtures import register_private_sdkhosts, stop_private_sdkhosts
 @contextmanager
 def provider(source, root, binary):
     register_private_sdkhosts(root)
+    host_binary = binary.resolve().with_name('ptyhost')
     extra = node_env(root, free_port(), '127.0.0.0/8')
     extra['SESSIONDOCK_CODEX_ROOT'] = str(root/'codex')
     try:
@@ -50,7 +51,7 @@ def provider(source, root, binary):
             }) as base:
                 yield base, peer, extra
         elif source == 'agy':
-            peer = AgyFixture(root, REPO/'target/debug/ptyhost')
+            peer = AgyFixture(root, host_binary)
             with patch.dict('os.environ', peer.env):
                 initialize('--initialize-lifecycle', root/'ledger', binary.resolve())
                 with isolated_server(Corpus(root), binary, host_dir=root/'host', lifecycle_dir=root/'ledger',
@@ -60,7 +61,7 @@ def provider(source, root, binary):
         elif source == 'kiro':
             for name in ('claude', 'codex', 'grok', 'state'):
                 (root/name).mkdir()
-            peer = KiroFixture(root, host_binary=binary.resolve().with_name('ptyhost'))
+            peer = KiroFixture(root, host_binary=host_binary)
             initialize('--initialize-lifecycle', root/'ledger', binary.resolve())
             with server(SimpleNamespace(root=root), binary, 'off', {
                 **peer.env, **extra, 'SESSIONDOCK_NATIVE_SDKS': 'auto',
@@ -75,7 +76,7 @@ def provider(source, root, binary):
             (root/'proc/stat').write_text('btime 1700000000\n')
             with FakeOpenCode(root) as peer:
                 launcher = root/'launcher.json'
-                launcher.write_text(json.dumps({'schema': 2, 'host_binary': str(REPO/'target/debug/ptyhost'),
+                launcher.write_text(json.dumps({'schema': 2, 'host_binary': str(host_binary),
                     'host_dir': str(root/'host'), 'profiles': [peer.profile()]}))
                 initialize('--initialize-lifecycle', root/'ledger', binary.resolve())
                 with isolated_server(Corpus(root), binary, host_dir=root/'host', state_dir=root/'state',
