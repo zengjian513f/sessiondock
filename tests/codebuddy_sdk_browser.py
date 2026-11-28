@@ -407,11 +407,16 @@ def startup_recovery_check(fixture, binary, screenshots):
             screenshots.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=str(screenshots / filename), full_page=True)
         status = page.locator(".native-sdk-pane .sdk-status")
-        expect(status).to_have_text("未完成")
+        expect(status.get_by_role("status")).to_have_text("就绪")
+        expect(status).to_have_attribute("data-state", "ready")
+        expect(page.locator("#sdk-send")).to_be_enabled()
         status.click()
-        expect(page.locator("#sdk-status-menu")).to_contain_text("上一回合未正常结束")
+        details = page.get_by_role("dialog", name="完整状态")
+        expect(details).to_be_visible()
+        expect(details).to_contain_text("未完成：上一回合未正常结束")
         page.keyboard.press("Escape")
         raw = snapshot(page, fixture.uid)["raw"]
+        assert not raw["running"], raw
         assert raw["error"] is None and raw["runtime_error"] is None, raw
         assert raw["last_turn"] == {"status": "incomplete", "error": detail}, raw
         assert len(user_prompts(fixture, "wrong SID at startup")) == 1
