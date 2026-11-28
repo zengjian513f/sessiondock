@@ -331,7 +331,7 @@ impl Client {
                     Stream::Stderr => (status.stderr_len, status.stderr_eof),
                 };
                 let buf = tokio::task::spawn_blocking(move || {
-                    if !eof {
+                    if !eof && offset >= len {
                         len = len.max(crate::segments::len(&path).unwrap_or(len));
                     }
                     if offset < len {

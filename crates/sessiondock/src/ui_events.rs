@@ -20,6 +20,7 @@ pub struct SessionsSnapshot {
 }
 
 pub struct Snapshot {
+    pub observation: Option<String>,
     sessions: Arc<SessionsSnapshot>,
     live: Value,
     term: Value,
@@ -156,6 +157,7 @@ impl Snapshot {
         stable(&mut live);
         stable(&mut term);
         Self {
+            observation: None,
             sessions,
             live,
             term,
@@ -260,13 +262,17 @@ impl EventBus {
                 // for the next one; this snapshot may predate their HTTP reads.
                 let observed_epoch = bus.subscriber_epoch.load(Ordering::Acquire);
                 if let Some(snapshot) = observe().await {
-                    if previous.is_none() || observed_epoch != reconciled_epoch {
-                        let _ = sender.send(json!({"initial":true}));
+                    let change = if previous.is_none() || observed_epoch != reconciled_epoch {
                         reconciled_epoch = observed_epoch;
-                    } else if let Some(old) = &previous {
-                        if let Some(change) = snapshot.change(old) {
-                            let _ = sender.send(change);
+                        Some(json!({"initial":true}))
+                    } else {
+                        previous.as_ref().and_then(|old| snapshot.change(old))
+                    };
+                    if let Some(mut change) = change {
+                        if let Some(token) = &snapshot.observation {
+                            change["observation"] = json!(token);
                         }
+                        let _ = sender.send(change);
                     }
                     previous = Some(snapshot);
                 } else {

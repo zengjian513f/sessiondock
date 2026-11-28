@@ -63,8 +63,22 @@ async fn tick(
             reports.push(report);
         }
     }
-    let mut links = process_links::correlate(&reports);
-    let reports: BTreeMap<_, _> = reports.iter().map(|r| (r.node_id.as_str(), r)).collect();
+    let views: Vec<_> = reports
+        .iter()
+        .map(|(report, incremental)| {
+            let retained = incremental
+                .then(|| baselines.get(&report.node_id))
+                .flatten()
+                .into_iter()
+                .flat_map(|(_, cache)| cache.records.values());
+            (report, report.connections.iter().chain(retained))
+        })
+        .collect();
+    let mut links = process_links::correlate_views(&views);
+    let reports: BTreeMap<_, _> = reports
+        .iter()
+        .map(|(r, _)| (r.node_id.as_str(), r))
+        .collect();
     stream::iter(targets)
         .map(|(id, target)| {
             let published = links.remove(&id).filter(|p| !p.links.is_empty());
@@ -111,7 +125,7 @@ async fn fetch(
     id: &str,
     target: &Target,
     mut baseline: Option<sync::Remote>,
-) -> (Option<sync::Remote>, Option<process_links::Report>) {
+) -> (Option<sync::Remote>, Option<(process_links::Report, bool)>) {
     let mut path = "/api/process-links?connection_sync=1".to_owned();
     if let Some(cache) = &baseline {
         // Revisions are locally generated hexadecimal tokens.
@@ -194,7 +208,7 @@ async fn fetch(
                     .ok()
                     .filter(|report| report.node_id == id)
             };
-            (baseline, report)
+            (baseline, report.map(|report| (report, incremental)))
         })
         .await
         .unwrap_or((None, None))

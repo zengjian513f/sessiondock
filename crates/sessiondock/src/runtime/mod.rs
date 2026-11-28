@@ -582,6 +582,17 @@ impl RuntimeSnapshot {
         let target = sessions
             .iter()
             .find(|row| row.uid == uid && row.source == "codex")?;
+        self.codex_row_host(scan, target)
+    }
+
+    pub fn codex_row_host(
+        &self,
+        scan: &procscan::Scan,
+        target: &procscan::SessionRow,
+    ) -> Option<&ManagedHost> {
+        if target.source != "codex" {
+            return None;
+        }
         let pids: Vec<_> = scan
             .session_path_pids(target)
             .into_iter()

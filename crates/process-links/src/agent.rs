@@ -34,6 +34,10 @@ pub enum Request {
     Health,
     Report,
     Resources,
+    SessionResources {
+        session: Session,
+        inclusive: bool,
+    },
     PssDemand {
         session: Session,
         inclusive: bool,
@@ -110,13 +114,34 @@ fn response_encoded<T: serde::de::DeserializeOwned>(
     path: &Path,
     encoded: &[u8],
 ) -> std::io::Result<Option<T>> {
+    response_versioned(path, encoded, None).map(|(data, _)| data)
+}
+
+#[cfg(unix)]
+fn response_versioned<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    encoded: &[u8],
+    cursor: Option<&str>,
+) -> std::io::Result<(Option<T>, Option<String>)> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(path)?;
     let timeout = Some(std::time::Duration::from_secs(2));
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
-    stream.write_all(encoded)?;
+    if let Some(cursor) = cursor {
+        // Keep the pre-encoded catalog shared; only the small cursor varies.
+        stream.write_all(br#"{"connection_cursor":"#)?;
+        serde_json::to_writer(&mut stream, cursor)?;
+        stream.write_all(b",")?;
+        stream.write_all(
+            encoded
+                .strip_prefix(b"{")
+                .ok_or_else(|| std::io::Error::other("invalid catalog frame"))?,
+        )?;
+    } else {
+        stream.write_all(encoded)?;
+    }
     stream.flush()?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
@@ -124,6 +149,7 @@ fn response_encoded<T: serde::de::DeserializeOwned>(
     struct Envelope<T> {
         ok: bool,
         result: Option<T>,
+        connection_revision: Option<String>,
         error: Option<String>,
     }
     let response: Envelope<T> = serde_json::from_str(&line)?;
@@ -132,7 +158,7 @@ fn response_encoded<T: serde::de::DeserializeOwned>(
             response.error.as_deref().unwrap_or("agent unavailable"),
         ));
     }
-    Ok(response.result)
+    Ok((response.result, response.connection_revision))
 }
 
 #[cfg(unix)]
@@ -232,6 +258,26 @@ pub fn request_encoded_typed<T: serde::de::DeserializeOwned>(
         std::io::ErrorKind::Unsupported,
         "resource-agent requires Unix",
     ))
+}
+
+pub fn connection_report(
+    path: &Path,
+    encoded: &[u8],
+    cursor: &str,
+) -> std::io::Result<(Report, Option<String>)> {
+    #[cfg(unix)]
+    {
+        let (report, revision) = response_versioned(path, encoded, Some(cursor))?;
+        Ok((
+            report.ok_or_else(|| std::io::Error::other("agent response has no result"))?,
+            revision,
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cursor;
+        request_encoded_typed(path, encoded).map(|report| (report, None))
+    }
 }
 
 pub fn bindings_encoded(path: &Path, encoded: &[u8]) -> std::io::Result<Report> {

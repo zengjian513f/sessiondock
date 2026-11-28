@@ -1012,13 +1012,7 @@ async fn build_list_value(
                     .await?;
                 let rows = crate::runtime::procscan::SessionRow::from_list(&document);
                 for row in &rows {
-                    if row.source != "codex" {
-                        continue;
-                    }
-                    if let Some(host) = observed
-                        .snapshot
-                        .codex_process_host(&scan.scan, &rows, &row.uid)
-                    {
+                    if let Some(host) = observed.snapshot.codex_row_host(&scan.scan, row) {
                         current
                             .entry(host.summary.name.clone())
                             .or_default()

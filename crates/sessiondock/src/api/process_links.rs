@@ -18,11 +18,22 @@ pub async fn get(
     Extension(store): Extension<Arc<sync::Store>>,
     Query(query): Query<SyncQuery>,
 ) -> Result<Response, ApiError> {
-    let report = crate::runtime::process_links::report(&state).await?;
-    // Large first snapshots and diffs must not serialize on an async worker.
+    let sync = query.connection_sync.as_deref() == Some("1");
+    let mut guard = if sync {
+        Some(store.collector.clone().lock_owned().await)
+    } else {
+        None
+    };
+    let cursor = guard.as_ref().map(|g| g.as_deref().unwrap_or(""));
+    let (report, revision) =
+        crate::runtime::process_links::catalog_exchange(&state, true, cursor).await?;
+    let unchanged = revision.is_some() && revision.as_deref() == cursor;
     tokio::task::spawn_blocking(move || {
-        if query.connection_sync.as_deref() == Some("1") {
-            match store.update(report, query.since.as_deref()) {
+        if let Some(mut guard) = guard.take() {
+            let result = store.update(report, query.since.as_deref(), unchanged);
+            *guard = if result.is_ok() { revision } else { None };
+            drop(guard);
+            match result {
                 Ok(update) => ([(sync::HEADER, "1")], Json(update)).into_response(),
                 Err(report) => Json(report).into_response(),
             }
@@ -71,16 +82,14 @@ pub async fn compact_session_resources(
     State(state): State<AppState>,
     Json(query): Json<CompactSessionQuery>,
 ) -> Json<serde_json::Value> {
-    crate::runtime::process_links::demand_pss(&state, &query.session, query.inclusive).await;
-    let value = crate::runtime::process_links::resources(&state).await;
-    let node_id = state.local_node_id.as_deref().unwrap_or_default();
-    Json(crate::hub::resources::node_row(
-        node_id,
-        &state.hostname,
-        value,
-        &query.session,
-        query.inclusive,
-    ))
+    Json(
+        crate::runtime::process_links::session_resource_row(
+            &state,
+            &query.session,
+            query.inclusive,
+        )
+        .await,
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -106,10 +115,8 @@ pub async fn session_resources(
         .await?;
     let session = crate::hub::resources::session_from_list(&document, &query.uid, &node_id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "session_not_found", "会话不存在"))?;
-    crate::runtime::process_links::demand_pss(&state, &session, inclusive).await;
-    let value = crate::runtime::process_links::resources(&state).await;
     let row =
-        crate::hub::resources::node_row(&node_id, &state.hostname, value, &session, inclusive);
+        crate::runtime::process_links::session_resource_row(&state, &session, inclusive).await;
     Ok(Json(crate::hub::resources::response(vec![row])))
 }
 

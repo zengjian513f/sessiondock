@@ -157,6 +157,68 @@ impl Answer {
     }
 }
 
+/// Node replies from one successful UI observation. Pages acknowledging its
+/// event can reuse the same immutable replies for a matching read.
+pub struct Observation {
+    replies: HashMap<&'static str, Vec<Answer>>,
+    offline: HashMap<String, (usize, Node, bool)>,
+}
+
+impl Observation {
+    pub async fn collect(registry: &Registry, client: &Client) -> Self {
+        let nodes = registry.all();
+        let (sessions, live, term) = tokio::join!(
+            gather(registry, client, nodes.clone(), "/api/sessions", &[]),
+            gather(registry, client, nodes.clone(), "/api/live", &[]),
+            gather(registry, client, nodes.clone(), "/api/term/list", &[]),
+        );
+        Self {
+            replies: HashMap::from([
+                ("/api/sessions", sessions),
+                ("/api/live", live),
+                ("/api/term/list", term),
+            ]),
+            offline: nodes
+                .into_iter()
+                .enumerate()
+                .map(|(position, node)| {
+                    let down = registry.offline(&node.id);
+                    (node.id.clone(), (position, node, down))
+                })
+                .collect(),
+        }
+    }
+}
+
+async fn observed_gather(
+    registry: &Registry,
+    client: &Client,
+    nodes: Vec<Node>,
+    path: &str,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Vec<Answer> {
+    if query.is_empty()
+        && let Some(observed) = observation
+        && let Some(replies) = observed.replies.get(path)
+    {
+        let matching: Option<Vec<_>> = nodes
+            .iter()
+            .map(|node| {
+                let (position, known, down) = observed.offline.get(&node.id)?;
+                if known != node || *down != registry.offline(&node.id) {
+                    return None;
+                }
+                replies.get(*position).cloned()
+            })
+            .collect();
+        if let Some(replies) = matching {
+            return replies;
+        }
+    }
+    gather(registry, client, nodes, path, query).await
+}
+
 /// Query every selected node at once, answers in selection order.
 async fn gather(
     registry: &Registry,
@@ -240,9 +302,26 @@ pub async fn sessions(
     client: &Client,
     query: &Params,
 ) -> Result<Value, AggregateError> {
+    observed_sessions(registry, client, query, None).await
+}
+
+pub async fn observed_sessions(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<Value, AggregateError> {
     let nodes = selected(registry, query)?;
     let upstream_query = upstream(query);
-    let mut answers = gather(registry, client, nodes, "/api/sessions", &upstream_query).await;
+    let mut answers = observed_gather(
+        registry,
+        client,
+        nodes,
+        "/api/sessions",
+        &upstream_query,
+        observation,
+    )
+    .await;
     let (nesting_rev, move_records) = registry.nesting_snapshot();
     let nodes = registry.public();
     let known = first(query, "sig").unwrap_or("").to_owned();
@@ -485,8 +564,25 @@ pub async fn live(
     client: &Client,
     query: &Params,
 ) -> Result<Value, AggregateError> {
+    observed_live(registry, client, query, None).await
+}
+
+pub async fn observed_live(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<Value, AggregateError> {
     let nodes = selected(registry, query)?;
-    let answers = gather(registry, client, nodes, "/api/live", &upstream(query)).await;
+    let answers = observed_gather(
+        registry,
+        client,
+        nodes,
+        "/api/live",
+        &upstream(query),
+        observation,
+    )
+    .await;
     let nodes = registry.public();
     client
         .work(move || live_body(nodes, &answers))
@@ -546,8 +642,25 @@ pub async fn term_list(
     client: &Client,
     query: &Params,
 ) -> Result<Value, AggregateError> {
+    observed_term_list(registry, client, query, None).await
+}
+
+pub async fn observed_term_list(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<Value, AggregateError> {
     let nodes = selected(registry, query)?;
-    let answers = gather(registry, client, nodes, "/api/term/list", &upstream(query)).await;
+    let answers = observed_gather(
+        registry,
+        client,
+        nodes,
+        "/api/term/list",
+        &upstream(query),
+        observation,
+    )
+    .await;
     let nodes = registry.public();
     client
         .work(move || term_list_body(nodes, &answers))

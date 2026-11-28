@@ -1,7 +1,7 @@
 //! Process-owned metadata logger. No dependency on a parent pipe or async runtime.
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{self, BufRead, Read, Write},
     path::PathBuf,
@@ -97,12 +97,14 @@ pub fn init(directory: Option<PathBuf>, layer: &str, identity: Value) {
                         Scope::All
                     },
                     cache: BTreeMap::new(),
+                    owned_segments: None,
                 };
                 let mut host_sink = if layer_owned == "server" {
                     std::env::var_os("SESSIONDOCK_PTYHOST_DIR").map(|p| Sink {
                         directory: Some(PathBuf::from(p).join("runtime-logs")),
                         scope: Scope::Exited,
                         cache: BTreeMap::new(),
+                        owned_segments: None,
                     })
                 } else {
                     None
@@ -112,7 +114,16 @@ pub fn init(directory: Option<PathBuf>, layer: &str, identity: Value) {
                 let mut health = Instant::now();
                 let mut reported = (0, 0, 0);
                 loop {
-                    match rx.recv_timeout(Duration::from_millis(100)) {
+                    let maintenance_due = maintenance + Duration::from_secs(60);
+                    let deadline = buckets
+                        .values()
+                        .map(|b| b.since + Duration::from_secs(5))
+                        .min()
+                        .unwrap_or(maintenance_due)
+                        .min(maintenance_due);
+                    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        // Shutdown wakes an idle receiver with an empty message.
+                        Ok(bytes) if bytes.is_empty() => {}
                         Ok(bytes) => {
                             worker.bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
                             let row: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -270,6 +281,7 @@ pub fn shutdown() -> bool {
         return true;
     };
     l.state.stop.store(true, Ordering::Release);
+    let _ = l.tx.try_send(Vec::new());
     let start = Instant::now();
     while !l.state.done.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(1) {
         std::thread::sleep(Duration::from_millis(10));
@@ -311,6 +323,7 @@ fn alive(pid: u32) -> bool {
 }
 struct Sink {
     scope: Scope,
+    owned_segments: Option<BTreeSet<PathBuf>>,
     directory: Option<PathBuf>,
     cache: BTreeMap<PathBuf, (u64, SystemTime, u64)>,
 }
@@ -338,11 +351,15 @@ impl Sink {
                     opts.mode(0o600)
                         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
                 }
-                let mut file = opts.open(path)?;
+                let mut file = opts.open(&path)?;
                 if !file.metadata()?.is_file() {
                     return Err(io::Error::other("runtime sink is not a regular file"));
                 }
-                file.write_all(bytes)
+                file.write_all(bytes)?;
+                if let Some(known) = self.owned_segments.as_mut() {
+                    known.insert(path);
+                }
+                Ok(())
             } else {
                 std::io::stderr().lock().write_all(bytes)
             }
@@ -359,14 +376,6 @@ impl Sink {
         let Some(dir) = &self.directory else {
             return;
         };
-        let entries = match fs::read_dir(dir) {
-            Ok(v) => v,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
-            Err(_) => {
-                s.cleanup_errors.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        };
         // A persistent coordination inode is never unlinked. Lock contention skips
         // this sweep, never blocks the writer or the independent host lifecycle.
         let mut options = OpenOptions::new();
@@ -380,6 +389,7 @@ impl Sink {
         }
         let lock = match options.open(dir.join(".runtime-maintenance.lock")) {
             Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
             Err(_) => {
                 s.cleanup_errors.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -397,27 +407,66 @@ impl Sink {
                 return;
             }
         }
+        // Every host knows the segments it has written. One shared directory
+        // discovery per minute also finds old cleanup temporaries. A newly
+        // started host enumerates once to recover files from a reused PID.
+        let own = matches!(self.scope, Scope::Own);
+        let discovery = !own
+            || self.owned_segments.is_none()
+            || lock
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_none_or(|age| age >= Duration::from_secs(60));
+        let entries: Box<dyn Iterator<Item = io::Result<PathBuf>> + '_> = if discovery {
+            let listing = match fs::read_dir(dir) {
+                Ok(listing) => listing,
+                Err(_) => {
+                    s.cleanup_errors.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            };
+            if own {
+                // Older hosts ignore this scheduling timestamp and use the same lock.
+                let _ = lock.set_modified(SystemTime::now());
+                self.owned_segments.get_or_insert_with(BTreeSet::new);
+            }
+            Box::new(listing.map(|entry| entry.map(|entry| entry.path())))
+        } else {
+            Box::new(
+                self.owned_segments
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .map(Ok),
+            )
+        };
+        let mut retained = BTreeSet::new();
         let cutoff = now().saturating_sub(DAY);
         for entry in entries {
             let result = (|| -> io::Result<()> {
-                let entry = entry?;
-                let name = entry.file_name();
+                let path = entry?;
+                let Some(name) = path.file_name() else {
+                    return Ok(());
+                };
                 let name = name.to_string_lossy();
                 if let Some(pid) = name.strip_prefix(".runtime-clean-") {
                     if matches!(pid.split('-').count(), 1 | 3)
                         && pid
                             .split('-')
                             .all(|part| !part.is_empty() && part.parse::<u64>().is_ok())
-                        && entry.file_type()?.is_file()
-                        && entry
-                            .metadata()?
+                        && path.symlink_metadata()?.is_file()
+                        && path
+                            .symlink_metadata()?
                             .modified()?
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_millis()
                             < cutoff as u128
                     {
-                        fs::remove_file(entry.path())?;
+                        fs::remove_file(&path)?;
                     }
                     return Ok(());
                 }
@@ -430,10 +479,7 @@ impl Sink {
                 let Some((pid, minute)) = middle.split_once('-') else {
                     return Ok(());
                 };
-                if pid.parse::<u32>().is_err()
-                    || minute.parse::<u64>().is_err()
-                    || !entry.file_type()?.is_file()
-                {
+                if pid.parse::<u32>().is_err() || minute.parse::<u64>().is_err() {
                     return Ok(());
                 }
                 let owner = pid.parse::<u32>().unwrap();
@@ -442,11 +488,18 @@ impl Sink {
                 {
                     return Ok(());
                 }
+                let meta = match path.symlink_metadata() {
+                    Ok(meta) if meta.is_file() => meta,
+                    Ok(_) => return Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                if own {
+                    retained.insert(path.clone());
+                }
                 if minute.parse::<u64>().unwrap_or(u64::MAX) >= now() / 60_000 {
                     return Ok(());
                 }
-                let path = entry.path();
-                let meta = entry.metadata()?;
                 let modified = meta.modified()?;
                 if self.cache.get(&path).is_some_and(|&(len, mtime, expiry)| {
                     len == meta.len() && mtime == modified && expiry > now()
@@ -537,6 +590,9 @@ impl Sink {
             if result.is_err() {
                 s.cleanup_errors.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        if own {
+            self.owned_segments = Some(retained);
         }
         self.cache.retain(|path, _| path.exists());
     }
