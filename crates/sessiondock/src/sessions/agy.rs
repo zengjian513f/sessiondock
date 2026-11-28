@@ -166,14 +166,21 @@ pub(super) fn record_command_log(record: &Value, summary: &Value) -> Option<Valu
 /// The catalog can be IDLE while a background command or schedule still owns
 /// work. Native task steps remain RUNNING even after their completion notice;
 /// reconcile by task identity, including timers whose notice is just a prompt.
-fn project_background_tasks(session: &mut Value, sid: &str, transcript: &Path, bytes: &[u8]) {
+fn project_transcript_summary(session: &mut Value, sid: &str, transcript: &Path, bytes: &[u8]) {
     let mut tasks = BTreeMap::new();
     let mut cancellations = BTreeSet::new();
+    let mut latest = None;
     for record in bytes
         .split_inclusive(|byte| *byte == b'\n')
         .filter(|line| line.ends_with(b"\n"))
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
     {
+        if record["step_index"].is_i64() && !zero_time(&record["created_at"]) {
+            let created = record["created_at"]
+                .as_str()
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
+            latest = latest.max(created);
+        }
         let text = record["content"].as_str().unwrap_or_default();
         if matches!(
             record["type"].as_str(),
@@ -280,6 +287,7 @@ fn project_background_tasks(session: &mut Value, sid: &str, transcript: &Path, b
             }
         }
     }
+    session["transcript_updated"] = json!(latest.map(|value| value.to_rfc3339()));
     session["background_tasks"] = json!(tasks.len());
     let (timers, commands): (Vec<_>, Vec<_>) = tasks.into_values().unzip();
     session["background_timers"] = json!(timers.into_iter().flatten().collect::<Vec<_>>());
@@ -550,7 +558,7 @@ impl Mirror {
         let mut cache_session = session.clone();
         cache_session["native_database_version"] = database_version.clone();
         // Recompute existing mirrors when the transcript projection changes.
-        cache_session["activity_projection"] = json!(7);
+        cache_session["activity_projection"] = json!(8);
         let directory = root.join("cli").join(sid);
         let mut native = home
             .join("brain")
@@ -652,6 +660,7 @@ impl Mirror {
             .map(|v| v["session"]["model"].clone())
             .unwrap_or(Value::Null);
         for field in [
+            "transcript_updated",
             "background_tasks",
             "background_timers",
             "background_logs",
@@ -699,7 +708,7 @@ impl Mirror {
             value["model"] = transcript_model(&bytes[..complete])
                 .map(|name| json!({"id":name}))
                 .unwrap_or(Value::Null);
-            project_background_tasks(&mut value, sid, &native, &bytes[..complete]);
+            project_transcript_summary(&mut value, sid, &native, &bytes[..complete]);
             publish(&messages, &bytes[..complete], true)?;
         }
         if (current.is_none() && projection_changed)
@@ -716,7 +725,7 @@ impl Mirror {
                 .as_ref()
                 .and_then(|v| v["native_transcript"].as_str())
                 .map(Path::new);
-            project_background_tasks(
+            project_transcript_summary(
                 &mut value,
                 sid,
                 recorded_path.unwrap_or(&native),

@@ -435,6 +435,10 @@ const NativeSdkControls = {
       ? '正在等待回合结束回执，收到后可以回退或分支。'
       : '请等当前回合结束，再回退或分支。';
   },
+  async explainHistoryUnavailable(view, method, reason) {
+    if (method === 'revert') await appAlert(`暂时无法回退\n\n${reason}`);
+    else view.setFeedback(reason);
+  },
   paintHistoryAvailability(view) {
     const reason = this.historyUnavailable(view);
     if (view.historyActionReason === reason) return;
@@ -475,10 +479,15 @@ const NativeSdkControls = {
   async action(view,method,body={}) {
     const generation=view.generation,droid=view.uid.startsWith('droid:');
     const agyCompact=method==='compact' && view.uid.startsWith('agy:');
+    const agyRevert=method==='revert' && view.uid.startsWith('agy:');
+    const trackPending=droid || agyCompact || agyRevert;
     view.setFeedback('');
     if (['fork', 'revert', 'compact'].includes(method)) {
       const unavailable = this.historyUnavailable(view);
-      if (unavailable) { view.setFeedback(unavailable); return false; }
+      if (unavailable) {
+        await this.explainHistoryUnavailable(view, method, unavailable);
+        return false;
+      }
     }
     if(agyCompact && (view.nativeActionPending || view.running || view.raw?.compact?.state==='compacting')){
       view.setFeedback('请等待当前 Agy 操作结束后压缩。',true);return false;
@@ -486,11 +495,11 @@ const NativeSdkControls = {
     if(agyCompact && view.capabilities.compact===true && view.raw?.compact_available!==true){
       view.setFeedback('压缩需要此会话已有 Agy SDK 运行实例。',true);return false;
     }
-    if(droid && view.nativeActionPending){view.setNotice('会话操作正在进行，请稍候。');return false;}
+    if((droid || agyRevert) && view.nativeActionPending){view.setNotice('会话操作正在进行，请稍候。');return false;}
     if(droid && method==='fork' && (body.before!=null || body.prompt_index!=null) && !view.capabilities.fork_before){view.setFeedback('当前原生接口尚未提供按消息分支，输入已保留。',true);return false;}
     const kiroAllowed=view.uid.startsWith('kiro:') && method==='compact' && view.capabilities.compact!==false;
     if(!this.supportsAction(view,method) && !kiroAllowed){view.setFeedback('当前原生接口未提供此操作',true);return false;}
-    if(droid || agyCompact){view.nativeActionPending=true;this.paint(view);}
+    if(trackPending){view.nativeActionPending=true;this.paint(view);}
     try{
       if(droid && method==='compact' && view.capabilities.compact_creates_session && !await appConfirm('压缩当前上下文？原生将压缩会话记录；若生成新会话，将切换到新会话继续。',{ok:'压缩'}))return false;
       if(method==='fork'){
@@ -525,13 +534,14 @@ const NativeSdkControls = {
       }
       if(method==='shell' && !body.command){const modal=CodexSdkActions.form('运行命令','在会话工作目录由原生接口直接运行 Shell 命令，不经过模型推理，使用该来源的实际权限策略。','运行');const input=document.createElement('textarea');input.setAttribute('aria-label','命令');modal.fields.append(input);modal.form.onsubmit=event=>{event.preventDefault();if(input.value.trim())modal.finish(input.value);};body.command=await modal.answer;if(!body.command)return false;}
       if(method==='revert' && !body.message_id){
-        const modal=CodexSdkActions.form('回退对话','选择要回退到的消息之前；不回滚工作区文件。','回退');
         const select=document.createElement('select');select.setAttribute('aria-label','回退消息');
         const messages=new Map();
         for(const item of [...(view.historyData?.messages || []),...view.items]){
           const id=this.messageIdentity(view,item);
           if(id && !messages.has(id)){messages.set(id,item);select.add(new Option((item.text || item.content || id).slice(0,100),id));}
         }
+        if(agyRevert && !messages.size)throw new Error('当前历史没有可选择的用户消息。');
+        const modal=CodexSdkActions.form('回退对话','选择要回退到的消息之前；不回滚工作区文件。','回退');
         modal.fields.append(select);modal.form.onsubmit=event=>{event.preventDefault();if(select.value)modal.finish(select.value);};
         body.message_id=await modal.answer;if(!body.message_id)return false;
         const item=messages.get(body.message_id);body.restore_text=item?.text || item?.content || '';
@@ -616,11 +626,12 @@ const NativeSdkControls = {
     }catch(error){
       if(view.current(generation)){
         if(method==='compact' && !agyCompact && view.raw?.compact?.state==='compacting')view.raw={...view.raw,status:'idle',compact:{state:'failed',error:error.message}};
-        view.setFeedback(`操作失败：${error.message}`,true);
+        if(agyRevert)await appAlert(`回退失败\n\n${error.message}`);
+        else view.setFeedback(`操作失败：${error.message}`,true);
       }
       return false;
     }finally{
-      if((droid || agyCompact) && view.current(generation)){view.nativeActionPending=false;this.paint(view);}
+      if(trackPending && view.current(generation)){view.nativeActionPending=false;this.paint(view);}
     }
   },
   async command(view,text) {
@@ -738,14 +749,15 @@ const NativeSdkControls = {
       if(!view.capabilities[method] || method==='fork' && droid && !view.capabilities.fork_before)continue;
       items.push([label,async()=>{
         await this.action(view,method,{...(grok?{prompt_index:Number(identity.slice(7))}:method==='fork' || droid?{before:identity}:{message_id:identity}),restore_text:item.text || item.content || ''});
-      },tooltip,view.uid.startsWith('agy:')]);
+      },tooltip,view.uid.startsWith('agy:') ? reason=>this.explainHistoryUnavailable(view,method,reason) : null]);
     }
     SdkUI.decorateUserBubble(view,node,items);
   },
   decorateAssistant(view,node) {
     SdkUI.decorateUserBubble(view,node,[
       ['从此处创建分支',()=>this.assistantFork(view,node),
-        '保留到此回复创建分支：携带截至此回复的对话在新会话继续，原会话保持不变',view.uid.startsWith('agy:')],
+        '保留到此回复创建分支：携带截至此回复的对话在新会话继续，原会话保持不变',
+        view.uid.startsWith('agy:') ? reason=>this.explainHistoryUnavailable(view,'fork',reason) : null],
     ]);
   },
   async assistantFork(view,node) {
