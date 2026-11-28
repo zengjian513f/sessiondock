@@ -25,12 +25,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::CandidateRef;
 use super::agent_stops::{Stops, claude_active};
 use super::summary::owner_path;
+use super::{CandidateRef, Candidates};
 use crate::sessions::{NativeScope, SessionError, path_text};
 
 /// What the index learned about a parent's fixed-prefix cut.
@@ -67,7 +68,7 @@ pub struct Built {
     /// missing relation, 413 depth); the code an open of that uid answers
     /// with. Orphans (owner not indexed) are only here, never in `fresh_rows`.
     pub agent_errors: BTreeMap<String, SessionError>,
-    pub catalog: Vec<CatalogSeed>,
+    pub catalog: im::OrdMap<String, Arc<CatalogSeed>>,
     pub rollouts: BTreeMap<String, Vec<String>>,
 }
 
@@ -121,9 +122,7 @@ struct Agent {
 }
 
 /// Non-subagent Codex entries by native sid.
-pub(super) fn mains_by_sid(
-    entries: &BTreeMap<String, CandidateRef>,
-) -> BTreeMap<&str, Vec<&CandidateRef>> {
+pub(super) fn mains_by_sid(entries: &Candidates) -> BTreeMap<&str, Vec<&CandidateRef>> {
     let mut mains: BTreeMap<&str, Vec<&CandidateRef>> = BTreeMap::new();
     for entry in entries
         .values()
@@ -220,9 +219,7 @@ pub(super) fn generations(mut entries: Vec<&CandidateRef>) -> Option<Vec<&Candid
     Some(entries)
 }
 
-pub(super) fn rollout_index(
-    entries: &BTreeMap<String, CandidateRef>,
-) -> BTreeMap<String, Vec<String>> {
+pub(super) fn rollout_index(entries: &Candidates) -> BTreeMap<String, Vec<String>> {
     let mut rollouts: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (uid, entry) in entries {
         if let Some(id) = entry.codex_rollout_id() {
@@ -235,7 +232,7 @@ pub(super) fn rollout_index(
 /// A declared physical UUID wins over stable-thread/latest-version lookup.
 /// Ambiguous copies of that UUID remain a conflict, even if bytes agree.
 pub(super) fn rollout_parent<'a>(
-    entries: &'a BTreeMap<String, CandidateRef>,
+    entries: &'a Candidates,
     rollouts: &BTreeMap<String, Vec<String>>,
     id: &str,
 ) -> Option<Result<&'a CandidateRef, SessionError>> {
@@ -342,9 +339,7 @@ fn inherited_size(entry: &CandidateRef, chain: &[&CandidateRef]) -> u64 {
 /// written. Every uid for a path is kept, in `entries` order (the order
 /// the per-agent scan collected). Callers still treat one uid as the
 /// owner, none as missing, and more than one as ambiguous.
-fn project_path_index(
-    entries: &BTreeMap<String, CandidateRef>,
-) -> BTreeMap<(&str, &Path), Vec<&str>> {
+fn project_path_index(entries: &Candidates) -> BTreeMap<(&str, &Path), Vec<&str>> {
     let mut paths: BTreeMap<_, Vec<&str>> = BTreeMap::new();
     for (uid, entry) in entries {
         if matches!(entry.source, "claude" | "codebuddy") && !entry.is_agent() {
@@ -385,7 +380,7 @@ fn project_owner(
 }
 
 struct Graph<'a> {
-    entries: &'a BTreeMap<String, CandidateRef>,
+    entries: &'a Candidates,
     sids: BTreeMap<(&'a str, &'a str), Vec<String>>,
     rollouts: BTreeMap<String, Vec<String>>,
     mains: BTreeMap<&'a str, Vec<&'a CandidateRef>>,
@@ -402,7 +397,7 @@ struct Graph<'a> {
 
 impl<'a> Graph<'a> {
     fn new(
-        entries: &'a BTreeMap<String, CandidateRef>,
+        entries: &'a Candidates,
         check_cut: &mut dyn FnMut(&CandidateRef, u64) -> CutCheck,
         stops: &'a BTreeMap<String, Stops>,
     ) -> Self {
@@ -428,6 +423,7 @@ impl<'a> Graph<'a> {
         }
         let mut claude_mains: Vec<&CandidateRef> = entries
             .values()
+            .map(Arc::as_ref)
             .filter(|entry| entry.source == "claude" && entry.summary.agent.is_none())
             .collect();
         // Owners are sorted as path strings (`sorted(owners)`).
@@ -515,7 +511,7 @@ impl<'a> Graph<'a> {
         }
         match self.sids.get(&(source, sid)).map(Vec::as_slice) {
             Some([uid]) => Ok(uid.clone()),
-            Some(ids) => generations(ids.iter().map(|uid| &self.entries[uid]).collect())
+            Some(ids) => generations(ids.iter().map(|uid| self.entries[uid].as_ref()).collect())
                 .and_then(|entries| entries.last().map(|entry| entry.uid.clone()))
                 .ok_or_else(|| SessionError::new(409, "父线程 ID 在已配置索引中存在歧义")),
             None => Err(unsupported(
@@ -530,7 +526,7 @@ impl<'a> Graph<'a> {
         }
         let uid = match self.sids.get(&("codex", sid)) {
             Some(ids) if ids.len() > 1 => physical_parent(
-                ids.iter().map(|uid| &self.entries[uid]).collect(),
+                ids.iter().map(|uid| self.entries[uid].as_ref()).collect(),
                 child,
                 base,
             )
@@ -645,17 +641,7 @@ impl<'a> Graph<'a> {
             if let Some(latest) = self.later_generation(uid) {
                 row["continued_in"] = json!(latest);
             }
-            if let Some(turn) = entry.summary.turn {
-                row["turn"] = json!(turn);
-            }
-            // A main turn that ended while its background tasks still run
-            // waits for them (an open question still wins).
-            if entry.summary.background > 0 {
-                row["background"] = json!(entry.summary.background);
-                if row["turn"] != "waiting" {
-                    row["turn"] = json!("working");
-                }
-            }
+            main_activity(&mut row, entry);
         }
         row
     }
@@ -669,7 +655,7 @@ impl<'a> Graph<'a> {
             && let Some(ids) = self.sids.get(&("codex", entry.summary.sid.as_str()))
             && let Some(versions) = generations(
                 ids.iter()
-                    .map(|id| &self.entries[id])
+                    .map(|id| self.entries[id].as_ref())
                     .filter(|version| version.summary.agent.is_none())
                     .collect(),
             )
@@ -698,7 +684,7 @@ impl<'a> Graph<'a> {
         let ids = self.sids.get(&("codex", entry.summary.sid.as_str()))?;
         let mains = ids
             .iter()
-            .map(|id| &self.entries[id])
+            .map(|id| self.entries[id].as_ref())
             .filter(|entry| entry.summary.agent.is_none())
             .collect();
         let latest = generations(mains)?.last()?.uid.as_str();
@@ -781,24 +767,59 @@ impl<'a> Graph<'a> {
     }
 
     fn native_scope(&self, uid: &str) -> Result<NativeScope, SessionError> {
-        let entry = &self.entries[uid];
-        if !matches!(
-            entry.source,
-            "claude" | "codex" | "grok" | "opencode" | "agy" | "kiro" | "codebuddy" | "droid"
-        ) {
-            return Err(unsupported("此数据源尚不支持原生操作范围"));
-        }
-        if let Some(error) = &entry.summary.unsupported {
-            return Err(unsupported(error.clone()));
-        }
-        let id = entry.summary.native_id.clone()?;
-        Ok(NativeScope {
-            source: entry.source.to_owned(),
-            uid: uid.to_owned(),
-            session_id: id,
-            agent_id: None,
-        })
+        native_scope(&self.entries[uid])
     }
+}
+
+fn native_scope(entry: &CandidateRef) -> Result<NativeScope, SessionError> {
+    if !matches!(
+        entry.source,
+        "claude" | "codex" | "grok" | "opencode" | "agy" | "kiro" | "codebuddy" | "droid"
+    ) {
+        return Err(unsupported("此数据源尚不支持原生操作范围"));
+    }
+    if let Some(error) = &entry.summary.unsupported {
+        return Err(unsupported(error.clone()));
+    }
+    let id = entry.summary.native_id.clone()?;
+    Ok(NativeScope {
+        source: entry.source.to_owned(),
+        uid: entry.uid.clone(),
+        session_id: id,
+        agent_id: None,
+    })
+}
+
+fn main_activity(row: &mut Value, entry: &CandidateRef) {
+    if let Some(turn) = entry.summary.turn {
+        row["turn"] = json!(turn);
+    }
+    // A main turn that ended while its background tasks still run
+    // waits for them (an open question still wins).
+    if entry.summary.background > 0 {
+        row["background"] = json!(entry.summary.background);
+        if row["turn"] != "waiting" {
+            row["turn"] = json!("working");
+        }
+    }
+}
+
+/// Same row and native scope as the full graph for a main entry proven
+/// independent of the ownership graph, generations and inherited history.
+pub(super) fn independent(entry: &CandidateRef) -> (Value, CatalogSeed) {
+    let mut row = base_row(entry);
+    if let Some(reason) = &entry.summary.unsupported {
+        mark_unsupported(&mut row, reason);
+    }
+    main_activity(&mut row, entry);
+    let seed = CatalogSeed {
+        uid: entry.uid.clone(),
+        source: entry.source,
+        declared_ids: entry.summary.declared_ids.clone(),
+        scope: native_scope(entry),
+        subagent: false,
+    };
+    (row, seed)
 }
 
 /// The public fields today's `parse_candidate` + `public_meta` leave on a
@@ -869,7 +890,7 @@ pub(super) fn history_link(entry: &CandidateRef) -> Result<Option<(&str, u64)>, 
 /// `reuse` selects standalone main sessions whose row and serialized bytes
 /// can be carried forward from the previous snapshot without rebuilding.
 pub fn build(
-    entries: &BTreeMap<String, CandidateRef>,
+    entries: &Candidates,
     check_cut: &mut dyn FnMut(&CandidateRef, u64) -> CutCheck,
     stops: &BTreeMap<String, Stops>,
     reuse: impl Fn(&str, &CandidateRef) -> bool,
@@ -952,15 +973,20 @@ pub fn build(
     }
     let catalog = entries
         .iter()
-        .map(|(uid, entry)| CatalogSeed {
-            uid: uid.clone(),
-            source: entry.source,
-            declared_ids: entry.summary.declared_ids.clone(),
-            scope: graph.select_main(uid).and_then(|()| {
-                graph.chain(uid)?;
-                graph.native_scope(uid)
-            }),
-            subagent: graph.agents.contains_key(uid),
+        .map(|(uid, entry)| {
+            (
+                uid.clone(),
+                Arc::new(CatalogSeed {
+                    uid: uid.clone(),
+                    source: entry.source,
+                    declared_ids: entry.summary.declared_ids.clone(),
+                    scope: graph.select_main(uid).and_then(|()| {
+                        graph.chain(uid)?;
+                        graph.native_scope(uid)
+                    }),
+                    subagent: graph.agents.contains_key(uid),
+                }),
+            )
         })
         .collect();
     Built {

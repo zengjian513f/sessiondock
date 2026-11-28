@@ -172,7 +172,7 @@ impl NameIndex {
     /// otherwise the first named ancestor along the `forked_from_id`
     /// lineage (`graph::lineage`), otherwise the root's base title the
     /// graph already set.
-    pub fn enrich(&self, rows: &mut [Value], entries: &BTreeMap<String, CandidateRef>) {
+    pub fn enrich(&self, rows: &mut [Value], entries: &super::Candidates) {
         let mains = graph::mains_by_sid(entries);
         for row in rows {
             let Some(entry) = row["uid"].as_str().and_then(|uid| entries.get(uid)) else {
@@ -181,20 +181,34 @@ impl NameIndex {
             if entry.source != "codex" || entry.summary.agent.is_some() {
                 continue;
             }
-            let own = self.names.get(entry.summary.sid.as_str());
-            row["renamed_at"] = own.map(|name| name.updated.clone()).unwrap_or(Value::Null);
-            row["renamed_to"] = own
-                .filter(|name| !name.updated.is_null())
-                .map(|name| json!(name.title))
-                .unwrap_or(Value::Null);
-            let named = own.or_else(|| {
+            self.enrich_row(row, entry, || {
                 graph::lineage(entry, &mains)
                     .iter()
                     .find_map(|parent| self.names.get(parent.summary.sid.as_str()))
             });
-            if let Some(name) = named {
-                row["title"] = json!(clip(&name.title, 110));
-            }
+        }
+    }
+
+    pub(super) fn enrich_independent(&self, row: &mut Value, entry: &CandidateRef) {
+        if entry.source == "codex" {
+            self.enrich_row(row, entry, || None);
+        }
+    }
+
+    fn enrich_row<'a>(
+        &'a self,
+        row: &mut Value,
+        entry: &CandidateRef,
+        inherited_name: impl FnOnce() -> Option<&'a Name>,
+    ) {
+        let own = self.names.get(entry.summary.sid.as_str());
+        row["renamed_at"] = own.map(|name| name.updated.clone()).unwrap_or(Value::Null);
+        row["renamed_to"] = own
+            .filter(|name| !name.updated.is_null())
+            .map(|name| json!(name.title))
+            .unwrap_or(Value::Null);
+        if let Some(name) = own.or_else(inherited_name) {
+            row["title"] = json!(clip(&name.title, 110));
         }
     }
 }

@@ -205,19 +205,22 @@ pub(crate) fn codex_rollout_id<'a>(path: &'a Path, sid: &str) -> Option<&'a str>
     (uuid(thread) && uuid(rollout) && thread == sid).then_some(rollout)
 }
 
+type Candidates = im::OrdMap<String, Arc<CandidateRef>>;
+
 /// Immutable published list state.
 #[derive(Debug)]
 pub struct IndexSnapshot {
     document: Value,
-    candidates: BTreeMap<String, CandidateRef>,
-    aliases: BTreeMap<String, String>,
+    candidates: Candidates,
+    aliases: Arc<BTreeMap<String, String>>,
+    codex_parents: Arc<BTreeSet<String>>,
     /// (source, native sid) → uids of every entry declaring it.
-    threads: BTreeMap<(String, String), Vec<String>>,
+    threads: Arc<BTreeMap<(String, String), Vec<String>>>,
     /// Immutable Codex rollout UUID → all matching physical entries.
-    rollouts: BTreeMap<String, Vec<String>>,
+    rollouts: Arc<BTreeMap<String, Vec<String>>>,
     /// Owner uid → uids of its healthy agents.
-    agents: BTreeMap<String, Vec<String>>,
-    catalog: Vec<graph::CatalogSeed>,
+    agents: Arc<BTreeMap<String, Vec<String>>>,
+    catalog: im::OrdMap<String, Arc<graph::CatalogSeed>>,
 }
 
 impl IndexSnapshot {
@@ -231,14 +234,17 @@ impl IndexSnapshot {
         self.document["sig"].as_str().unwrap_or("")
     }
     pub fn candidate(&self, uid: &str) -> Option<&CandidateRef> {
-        self.candidates.get(uid).or_else(|| {
-            self.aliases
-                .get(uid)
-                .and_then(|canonical| self.candidates.get(canonical))
-        })
+        self.candidates
+            .get(uid)
+            .or_else(|| {
+                self.aliases
+                    .get(uid)
+                    .and_then(|canonical| self.candidates.get(canonical))
+            })
+            .map(Arc::as_ref)
     }
     pub fn candidates(&self) -> impl Iterator<Item = &CandidateRef> {
-        self.candidates.values()
+        self.candidates.values().map(Arc::as_ref)
     }
     /// The healthy agent `id` listed under the main session `owner`
     /// (`row["agent_items"]`), by exact id; never by joining paths.
@@ -248,6 +254,7 @@ impl IndexSnapshot {
             .iter()
             .filter_map(|uid| self.candidates.get(uid))
             .find(|entry| entry.agent_id.as_deref() == Some(id))
+            .map(Arc::as_ref)
     }
     /// The unique main (non-subagent) `source` transcript declaring the
     /// native thread id `sid`: a Codex fixed-prefix parent
@@ -299,7 +306,9 @@ impl IndexSnapshot {
             && ids.len() > 1
         {
             return graph::physical_parent(
-                ids.iter().map(|uid| &self.candidates[uid]).collect(),
+                ids.iter()
+                    .map(|uid| self.candidates[uid].as_ref())
+                    .collect(),
                 child,
                 base,
             )
@@ -317,6 +326,7 @@ impl IndexSnapshot {
         let mut current = self
             .candidates
             .get(uid)
+            .map(Arc::as_ref)
             .ok_or_else(|| SessionError::new(404, "会话不存在"))?;
         let mut chain = Vec::new();
         let mut seen = std::collections::BTreeSet::from([uid.to_owned()]);
@@ -339,7 +349,7 @@ impl IndexSnapshot {
     pub fn catalog(&self) -> crate::runtime::NativeCatalog {
         let mut catalog = crate::runtime::NativeCatalog::from_native_entries(
             self.catalog
-                .iter()
+                .values()
                 .map(|seed| NativeCatalogEntry {
                     uid: seed.uid.clone(),
                     source: seed.source.to_owned(),
@@ -351,11 +361,13 @@ impl IndexSnapshot {
             self.sessions(),
         );
         for ids in self.threads.values() {
-            if let Some(entries) =
-                graph::generations(ids.iter().map(|uid| &self.candidates[uid]).collect())
-                && entries
-                    .iter()
-                    .all(|entry| self.physical_chain(&entry.uid).is_ok())
+            if let Some(entries) = graph::generations(
+                ids.iter()
+                    .map(|uid| self.candidates[uid].as_ref())
+                    .collect(),
+            ) && entries
+                .iter()
+                .all(|entry| self.physical_chain(&entry.uid).is_ok())
             {
                 let latest = &entries.last().unwrap().uid;
                 catalog.alias_generations(
@@ -410,6 +422,33 @@ impl Discovered {
             events_stamp: self.events_stamp,
         }
     }
+
+    fn entry(&self, cached: &Cached) -> Option<CandidateRef> {
+        let uid = if self.source == "kiro" {
+            cached.kiro_identity.as_ref()?.0.clone()
+        } else {
+            uid_for(self.source, &self.path)
+        };
+        Some(CandidateRef {
+            uid,
+            source: self.source,
+            root: self.root.clone(),
+            path: self.path.clone(),
+            data: self.data.clone(),
+            summary_path: self.summary_path.clone(),
+            stamp: cached.key.stamp,
+            summary_stamp: cached.key.summary_stamp,
+            agent_id: cached
+                .summary
+                .agent
+                .as_ref()
+                .map(|agent| agent.id.clone())
+                .or_else(|| self.agent_id.clone()),
+            owner: None,
+            owner_error: None,
+            summary: cached.summary.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -442,6 +481,13 @@ struct AssembledRow {
     bytes: Arc<[u8]>,
 }
 
+fn row_order(left: &Value, right: &Value) -> std::cmp::Ordering {
+    right["updated"]
+        .as_str()
+        .cmp(&left["updated"].as_str())
+        .then_with(|| left["uid"].as_str().cmp(&right["uid"].as_str()))
+}
+
 #[derive(Default)]
 struct State {
     discovery: watch::DiscoveryCache,
@@ -459,6 +505,101 @@ struct State {
     names: Option<Arc<names::NameIndex>>,
     snapshot: Option<Arc<IndexSnapshot>>,
     checked: Option<Instant>,
+}
+
+impl State {
+    /// Replace one relationship-free row. The graph fallback still handles
+    /// membership, changes to native identity and any possible dependencies.
+    fn refresh_independent(
+        &mut self,
+        candidate: &Discovered,
+        read: &ReadOutcome,
+    ) -> Option<Arc<IndexSnapshot>> {
+        if read.transient || read.key != candidate.key() {
+            return None;
+        }
+        let cached = self.cache.get(&candidate.path)?;
+        if cached.kiro_identity != read.kiro_identity {
+            return None;
+        }
+        let cached = Cached {
+            key: read.key,
+            summary: read.summary.clone(),
+            native_state: read.native_state.clone(),
+            kiro_identity: read.kiro_identity.clone(),
+        };
+        let updated = candidate.entry(&cached)?;
+        let previous = self.snapshot.as_ref()?;
+        let original = previous.candidates.get(&updated.uid)?;
+        let at = self.rows.get(&updated.uid)?;
+        if !at.standalone
+            || original.is_agent()
+            || updated.is_agent()
+            || original.summary.agent.is_some()
+            || updated.summary.agent.is_some()
+            || original.source != updated.source
+            || original.path != updated.path
+            || original.root != updated.root
+            || original.data != updated.data
+            || original.summary_path != updated.summary_path
+            || original.summary.sid != updated.summary.sid
+            || original.summary.forked_from_id != updated.summary.forked_from_id
+            || original.summary.continued_in_sid != updated.summary.continued_in_sid
+            || updated.summary.continued_in_sid.is_some()
+            || original.summary.codex != updated.summary.codex
+            || original.codex_rollout_id() != updated.codex_rollout_id()
+            || (updated.source == "codex"
+                && (previous.codex_parents.contains(&updated.summary.sid)
+                    || updated
+                        .codex_rollout_id()
+                        .is_some_and(|id| previous.codex_parents.contains(id))))
+        {
+            return None;
+        }
+
+        let (mut row, seed) = graph::independent(&updated);
+        if let Some(names) = &self.names {
+            names.enrich_independent(&mut row, &updated);
+        }
+        let exact: Arc<[u8]> = serde_json::to_vec(&row).expect("row serialize").into();
+        let mut rows = previous.sessions().to_vec();
+        rows.remove(at.index);
+        let insertion = rows.partition_point(|other| row_order(other, &row).is_lt());
+        rows.insert(insertion, row);
+        self.rows.get_mut(&updated.uid)?.bytes = exact;
+        let mut hasher = Sha1::new();
+        hasher.update(b"[");
+        for (index, row) in rows.iter().enumerate() {
+            if index != 0 {
+                hasher.update(b",");
+            }
+            let cached = self
+                .rows
+                .get_mut(row["uid"].as_str().expect("indexed row"))
+                .expect("indexed row");
+            cached.index = index;
+            hasher.update(&cached.bytes);
+        }
+        hasher.update(b"]");
+        let sig = format!("{:x}", hasher.finalize());
+        let mut candidates = previous.candidates.clone();
+        let mut catalog = previous.catalog.clone();
+        catalog.insert(updated.uid.clone(), Arc::new(seed));
+        candidates.insert(updated.uid.clone(), Arc::new(updated));
+        let snapshot = Arc::new(IndexSnapshot {
+            document: json!({"sessions": rows, "sig": sig, "built_at": epoch_now()}),
+            candidates,
+            catalog,
+            aliases: previous.aliases.clone(),
+            codex_parents: previous.codex_parents.clone(),
+            threads: previous.threads.clone(),
+            rollouts: previous.rollouts.clone(),
+            agents: previous.agents.clone(),
+        });
+        self.cache.insert(candidate.path.clone(), cached);
+        self.snapshot = Some(snapshot.clone());
+        Some(snapshot)
+    }
 }
 
 pub struct Index {
@@ -613,6 +754,23 @@ impl Index {
             .iter()
             .map(|candidate| candidate.path.as_path())
             .collect();
+        let same_names = match (&state.names, &names) {
+            (None, None) => true,
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            _ => false,
+        };
+        // A single existing path changed; the set test also excludes a
+        // concurrent removal hidden by a duplicated discovery path.
+        if same_names
+            && live_paths.len() == discovered.len()
+            && live_paths.len() == state.cache.len()
+            && let ([candidate], [Some(read)]) = (pending.as_slice(), results.as_slice())
+            && let Some(snapshot) = state.refresh_independent(candidate, read)
+        {
+            state.discovery_generation = Some(discovery_gen);
+            state.checked = Some(Instant::now());
+            return Ok(snapshot);
+        }
         state
             .cache
             .retain(|path, _| live_paths.contains(path.as_path()));
@@ -636,48 +794,23 @@ impl Index {
             );
         }
 
-        let mut entries = BTreeMap::new();
+        let mut entries = Candidates::new();
         let mut aliases = BTreeMap::new();
-        for candidate in discovered.iter().cloned() {
+        for candidate in discovered.iter() {
             let Some(cached) = state.cache.get(&candidate.path) else {
                 continue;
             };
-            let uid = if candidate.source == "kiro" {
-                let Some(identity) = &cached.kiro_identity else {
-                    continue;
-                };
+            if candidate.source == "kiro"
+                && let Some(identity) = &cached.kiro_identity
+            {
                 let (uid, old_uids) = identity.as_ref();
-                for alias in old_uids {
-                    if alias != uid {
-                        aliases.insert(alias.clone(), uid.clone());
-                    }
+                for alias in old_uids.iter().filter(|alias| *alias != uid) {
+                    aliases.insert(alias.clone(), uid.clone());
                 }
-                uid.clone()
-            } else {
-                uid_for(candidate.source, &candidate.path)
-            };
-            entries.insert(
-                uid.clone(),
-                CandidateRef {
-                    uid,
-                    source: candidate.source,
-                    root: candidate.root,
-                    path: candidate.path,
-                    data: candidate.data,
-                    summary_path: candidate.summary_path,
-                    stamp: cached.key.stamp,
-                    summary_stamp: cached.key.summary_stamp,
-                    agent_id: cached
-                        .summary
-                        .agent
-                        .as_ref()
-                        .map(|agent| agent.id.clone())
-                        .or(candidate.agent_id),
-                    owner: None,
-                    owner_error: None,
-                    summary: cached.summary.clone(),
-                },
-            );
+            }
+            if let Some(entry) = candidate.entry(cached) {
+                entries.insert(entry.uid.clone(), Arc::new(entry));
+            }
         }
         let stops = self.refresh_stops(&mut state, &entries);
         let mut cuts = std::mem::take(&mut state.cuts);
@@ -693,18 +826,16 @@ impl Index {
             next_cuts.insert(key, outcome);
             outcome
         };
-        let same_names = match (&state.names, &names) {
-            (None, None) => true,
-            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-            _ => false,
-        };
-        let aliased_kiro: BTreeSet<&str> = aliases.values().map(String::as_str).collect();
+        let mut aliases_by_uid: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (alias, uid) in &aliases {
+            aliases_by_uid.entry(uid).or_default().push(alias);
+        }
         let built = {
             let prev_snapshot = state.snapshot.as_ref();
             let prev_rows = &state.rows;
             graph::build(&entries, &mut check, &stops, |uid, entry| {
                 (entry.source != "codex" || same_names)
-                    && (entry.source != "kiro" || !aliased_kiro.contains(uid))
+                    && (entry.source != "kiro" || !aliases_by_uid.contains_key(uid))
                     && prev_snapshot.is_some_and(|snap| {
                         snap.candidates.get(uid).is_some_and(|prev_entry| {
                             prev_entry.source == entry.source
@@ -723,18 +854,31 @@ impl Index {
         state.cuts = next_cuts;
         let mut agents: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (agent, owner) in &built.owners {
-            if let Some(entry) = entries.get_mut(agent) {
+            if let Some(entry) = entries.get_mut(agent).map(Arc::make_mut) {
                 entry.owner = Some(owner.clone());
             }
             agents.entry(owner.clone()).or_default().push(agent.clone());
         }
         for (agent, error) in built.agent_errors {
-            if let Some(entry) = entries.get_mut(&agent) {
+            if let Some(entry) = entries.get_mut(&agent).map(Arc::make_mut) {
                 entry.owner_error = Some(error);
             }
         }
         let mut threads: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+        let mut codex_parents = BTreeSet::new();
         for (uid, entry) in &entries {
+            if let Some(codex) = &entry.summary.codex {
+                codex_parents.extend(
+                    [
+                        codex.forked_from_id.as_str(),
+                        codex.history_base["thread_id"].as_str().unwrap_or_default(),
+                        codex.parent_thread_id.as_str(),
+                    ]
+                    .into_iter()
+                    .filter(|sid| !sid.is_empty())
+                    .map(str::to_owned),
+                );
+            }
             if !entry.summary.sid.is_empty() {
                 threads
                     .entry((entry.source.to_owned(), entry.summary.sid.clone()))
@@ -745,8 +889,8 @@ impl Index {
         let mut fresh_meta = Vec::with_capacity(built.fresh_rows.len());
         let mut fresh_values = Vec::with_capacity(built.fresh_rows.len());
         for (uid, standalone, row) in built.fresh_rows {
-            let standalone =
-                standalone && (row["source"] != "kiro" || !aliased_kiro.contains(uid.as_str()));
+            let standalone = standalone
+                && (row["source"] != "kiro" || !aliases_by_uid.contains_key(uid.as_str()));
             fresh_meta.push((uid, standalone));
             fresh_values.push(row);
         }
@@ -754,15 +898,11 @@ impl Index {
             names.enrich(&mut fresh_values, &entries);
         }
         for row in &mut fresh_values {
-            if row["source"] == "kiro" {
-                let uid = row["uid"].as_str().unwrap_or("");
-                let previous: Vec<&str> = aliases
-                    .iter()
-                    .filter_map(|(alias, canonical)| (canonical == uid).then_some(alias.as_str()))
-                    .collect();
-                if !previous.is_empty() {
-                    row["aliases"] = json!(previous);
-                }
+            if row["source"] == "kiro"
+                && let Some(uid) = row["uid"].as_str()
+                && let Some(previous) = aliases_by_uid.get(uid)
+            {
+                row["aliases"] = json!(previous);
             }
         }
         let total_rows = built.reused_uids.len() + fresh_values.len();
@@ -790,17 +930,11 @@ impl Index {
                 row,
             })
             .collect();
-        let compare = |left: &AssembledRow, right: &AssembledRow| {
-            right.row["updated"]
-                .as_str()
-                .cmp(&left.row["updated"].as_str())
-                .then_with(|| left.uid.cmp(&right.uid))
-        };
-        fresh.sort_by(compare);
+        fresh.sort_by(|left, right| row_order(&left.row, &right.row));
         let mut fresh = fresh.into_iter().peekable();
         let mut reused = reused.into_iter().flatten().peekable();
         let sorted = std::iter::from_fn(|| match (reused.peek(), fresh.peek()) {
-            (Some(left), Some(right)) if compare(left, right).is_gt() => fresh.next(),
+            (Some(left), Some(right)) if row_order(&left.row, &right.row).is_gt() => fresh.next(),
             (Some(_), _) => reused.next(),
             (None, _) => fresh.next(),
         });
@@ -828,11 +962,12 @@ impl Index {
         let document = json!({"sessions": rows, "sig": sig, "built_at": epoch_now()});
         let snapshot = Arc::new(IndexSnapshot {
             document,
-            rollouts: built.rollouts,
+            rollouts: Arc::new(built.rollouts),
             candidates: entries,
-            aliases,
-            threads,
-            agents,
+            aliases: Arc::new(aliases),
+            codex_parents: Arc::new(codex_parents),
+            threads: Arc::new(threads),
+            agents: Arc::new(agents),
             catalog: built.catalog,
         });
         let has_transient = !transient.is_empty();
@@ -853,13 +988,10 @@ impl Index {
     /// be true). Cached by the owner's stamp: an unchanged owner costs
     /// nothing, a grown one is read from its last consumed LF, all in the
     /// bounded pool. Scans of owners that stay indexed are retained.
-    fn refresh_stops(
-        &self,
-        state: &mut State,
-        entries: &BTreeMap<String, CandidateRef>,
-    ) -> BTreeMap<String, Stops> {
+    fn refresh_stops(&self, state: &mut State, entries: &Candidates) -> BTreeMap<String, Stops> {
         let mains: HashMap<&Path, &CandidateRef> = entries
             .values()
+            .map(Arc::as_ref)
             .filter(|entry| entry.source == "claude" && entry.summary.agent.is_none())
             .map(|entry| (entry.path.as_path(), entry))
             .collect();
