@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use super::{MetadataError, Predecessor};
 
@@ -111,7 +112,7 @@ impl GroupCatalog {
 pub(super) struct Document {
     pub schema_version: u32,
     pub revision: u64,
-    pub sessions: im::OrdMap<String, Row>,
+    pub sessions: im::OrdMap<String, Arc<Row>>,
     #[serde(
         default,
         alias = "label_catalog",
@@ -272,7 +273,7 @@ impl MetadataSnapshot {
         let empty_rows = document
             .sessions
             .iter()
-            .filter(|(_, row)| *row == &Row::default())
+            .filter(|(_, row)| row.as_ref() == &Row::default())
             .map(|(uid, _)| uid.clone())
             .collect();
         Self {
@@ -324,14 +325,14 @@ impl MetadataSnapshot {
                 DiffItem::Add(uid, row)
                 | DiffItem::Update {
                     new: (uid, row), ..
-                } if row == &empty => Some(uid.clone()),
+                } if row.as_ref() == &empty => Some(uid.clone()),
                 _ => None,
             })
             .collect();
         remove.extend(
             self.empty_rows
                 .iter()
-                .filter(|uid| next.document.sessions.get(*uid) == Some(&empty))
+                .filter(|uid| next.document.sessions.get(*uid).map(Arc::as_ref) == Some(&empty))
                 .cloned(),
         );
         for uid in remove {
@@ -352,7 +353,7 @@ impl MetadataSnapshot {
     }
     fn change(
         &self,
-        update: impl FnOnce(&mut im::OrdMap<String, Row>) -> Result<(), MetadataError>,
+        update: impl FnOnce(&mut im::OrdMap<String, Arc<Row>>) -> Result<(), MetadataError>,
     ) -> Result<Self, MetadataError> {
         let mut next = self.clone();
         update(&mut next.document.sessions)?;
@@ -377,7 +378,7 @@ impl MetadataSnapshot {
                 }
                 if remove {
                     if let Some(current) = rows.get(uid) {
-                        if current != &expected {
+                        if current.as_ref() != &expected {
                             return Err(MetadataError::new(
                                 409,
                                 "move_recovery_required",
@@ -394,7 +395,7 @@ impl MetadataSnapshot {
                             "克隆元数据身份已存在",
                         ));
                     }
-                    rows.insert(uid.clone(), expected);
+                    rows.insert(uid.clone(), Arc::new(expected));
                 }
             }
             Ok(())
@@ -429,7 +430,7 @@ impl MetadataSnapshot {
                 .as_deref()
                 .is_some_and(|name| catalog.deleted(name))
             {
-                next.document.sessions.get_mut(uid).unwrap().group = None;
+                Arc::make_mut(next.document.sessions.get_mut(uid).unwrap()).group = None;
             }
         }
         next.document.group_catalog = catalog;
@@ -456,7 +457,7 @@ impl MetadataSnapshot {
             }
             next.document.group_catalog.groups.insert(name.clone());
         }
-        let row = next.document.sessions.entry(uid.to_owned()).or_default();
+        let row = Arc::make_mut(next.document.sessions.entry(uid.to_owned()).or_default());
         if let Some(group) = group {
             row.group = group;
         }
@@ -467,7 +468,7 @@ impl MetadataSnapshot {
         validate_uid(uid)?;
         epoch(at)?;
         self.change(|rows| {
-            let row = rows.entry(uid.to_owned()).or_default();
+            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
             row.starred = starred;
             row.starred_at = if starred {
                 Some(row.starred_at.unwrap_or(at))
@@ -488,7 +489,7 @@ impl MetadataSnapshot {
         validate_uid(uid)?;
         validate_attachment(&attachment)?;
         self.change(|rows| {
-            let row = rows.entry(uid.to_owned()).or_default();
+            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
             if row
                 .attachments
                 .iter()
@@ -516,7 +517,7 @@ impl MetadataSnapshot {
         validate_uid(uid)?;
         validate_uid(&edge.session_uid)?;
         self.change(|rows| {
-            let row = rows.entry(uid.to_owned()).or_default();
+            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
             if row.continuation_initialized == Some(true) {
                 return Ok(());
             }
@@ -541,7 +542,7 @@ impl MetadataSnapshot {
         validate_uid(uid)?;
         validate_uid(&edge.session_uid)?;
         self.change(|rows| {
-            let row = rows.entry(uid.to_owned()).or_default();
+            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
             row.predecessors
                 .retain(|old| old.session_uid != edge.session_uid || old.node_id != edge.node_id);
             if !remove {
@@ -604,6 +605,7 @@ impl MetadataSnapshot {
                     && row.nest_initialized == Some(false)
                     && row.nest_parent.as_ref() == Some(parent)
                 {
+                    let row = Arc::make_mut(row);
                     row.nest_parent = None;
                     row.nest_initialized = Some(true);
                 }
@@ -617,7 +619,7 @@ impl MetadataSnapshot {
     pub fn with_initial_nest_decision(&self, uid: &str) -> Result<Self, MetadataError> {
         validate_uid(uid)?;
         self.change(|rows| {
-            rows.entry(uid.to_owned()).or_default().nest_initialized = Some(true);
+            Arc::make_mut(rows.entry(uid.to_owned()).or_default()).nest_initialized = Some(true);
             Ok(())
         })
     }
@@ -654,7 +656,7 @@ impl MetadataSnapshot {
                 if cycle {
                     continue;
                 }
-                let row = rows.entry(uid.clone()).or_default();
+                let row = Arc::make_mut(rows.entry(uid.clone()).or_default());
                 if row.nest_initialized != Some(true) && row.nest_parent.is_none() {
                     row.nest_parent = Some(parent.clone());
                     row.nest_initialized = Some(true);
@@ -684,7 +686,7 @@ impl MetadataSnapshot {
             None
         };
         self.change(|rows| {
-            let row = rows.entry(uid.to_owned()).or_default();
+            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
             row.nest_parent = parent;
             row.nest_initialized = Some(true);
             Ok(())
@@ -701,7 +703,7 @@ impl MetadataSnapshot {
         }
         self.change(|rows| {
             for uid in uids {
-                rows.entry(uid.clone()).or_default().fork_parent_visible = visible
+                Arc::make_mut(rows.entry(uid.clone()).or_default()).fork_parent_visible = visible
             }
             Ok(())
         })
@@ -720,7 +722,7 @@ impl MetadataSnapshot {
             epoch(at)?
         }
         self.change(|rows| {
-            let row = rows.entry(uid.to_owned()).or_default();
+            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
             if row.timeline.as_ref().is_some_and(|current| {
                 current.tip == pin.tip
                     && current.stale_end == pin.stale_end

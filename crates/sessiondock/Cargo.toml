@@ -49,7 +49,7 @@ libc = "0.2"
 # Atomic no-clobber file/directory/symlink rename through checked parent handles.
 rustix = { version = "1", features = ["fs"] }
 axum.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 tokio = { workspace = true, features = ["process", "fs"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 indexmap.workspace = true
@@ -64,6 +64,9 @@ native-tls = "0.2"
 # bundled SQLite builds with the C toolchain every node already has.
 rusqlite = { version = "0.37", features = ["bundled"] }
 tokio-native-tls = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile = "3"
 
 # Process identity on Windows (OpenProcess + GetProcessTimes,
 # token user SID for the owner check), plus retained-handle file renames.

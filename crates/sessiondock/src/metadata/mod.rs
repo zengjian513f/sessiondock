@@ -126,27 +126,28 @@ impl MetadataStore {
 
     fn update(
         &self,
-        transform: impl FnOnce(&MetadataSnapshot) -> Result<MetadataSnapshot, MetadataError>,
+        transform: impl Fn(&MetadataSnapshot) -> Result<MetadataSnapshot, MetadataError>,
     ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
         let _writer = self.writers.lock().unwrap_or_else(|e| e.into_inner());
-        let base = self.snapshot();
-        let next = transform(&base)?;
-        if next.revision() == base.revision() {
-            return Ok(base);
-        }
-        let staged = self.disk.stage(&next)?;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match self.disk.publish(staged) {
-            Ok(fingerprint) => {
-                // Publish only after every durability step has succeeded.
-                state.snapshot = Arc::new(next);
-                state.fingerprint = Some(fingerprint);
-                // Recheck once after publication: a concurrent external rename
-                // must not attach its version to the bytes we just wrote.
-                state.version = None;
-                Ok(state.snapshot.clone())
+        loop {
+            let base = self.snapshot();
+            let next = transform(&base)?;
+            if next.revision() == base.revision() {
+                return Ok(base);
             }
-            Err(error) => Err(error),
+            let staged = self.disk.stage(&next)?;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Staging may take long enough for an independent metadata editor
+            // to publish. Reapply our requested row change to its latest data.
+            self.reload(&mut state);
+            if !Arc::ptr_eq(&base, &state.snapshot) {
+                continue;
+            }
+            let (fingerprint, version) = self.disk.publish(staged)?;
+            state.snapshot = Arc::new(next);
+            state.fingerprint = Some(fingerprint);
+            state.version = version;
+            return Ok(state.snapshot.clone());
         }
     }
 
@@ -170,7 +171,7 @@ impl MetadataStore {
         uid: &str,
         group: Option<Option<String>>,
     ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_group(uid, group))
+        self.update(|snapshot| snapshot.with_group(uid, group.clone()))
     }
 
     pub fn set_starred(
@@ -197,7 +198,7 @@ impl MetadataStore {
         uid: &str,
         attachment: Attachment,
     ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_attachment(uid, attachment))
+        self.update(|snapshot| snapshot.with_attachment(uid, attachment.clone()))
     }
 
     pub fn set_fork_visibility(
@@ -239,7 +240,7 @@ impl MetadataStore {
         uid: &str,
         edge: Predecessor,
     ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_initial_continuation(uid, edge))
+        self.update(|snapshot| snapshot.with_initial_continuation(uid, edge.clone()))
     }
 
     pub fn set_predecessor(
@@ -248,7 +249,7 @@ impl MetadataStore {
         edge: Predecessor,
         remove: bool,
     ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_predecessor(uid, edge, remove))
+        self.update(|snapshot| snapshot.with_predecessor(uid, edge.clone(), remove))
     }
 
     pub fn set_nest_display(
@@ -256,7 +257,7 @@ impl MetadataStore {
         uid: &str,
         parent: Option<NestParent>,
     ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_nest_display(uid, parent))
+        self.update(|snapshot| snapshot.with_nest_display(uid, parent.clone()))
     }
 
     /// Persist a pin that follows a rewind the CLI made on its own screen. The
@@ -267,6 +268,6 @@ impl MetadataStore {
         uid: &str,
         pin: TimelinePin,
     ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_timeline_pin(uid, pin))
+        self.update(|snapshot| snapshot.with_timeline_pin(uid, pin.clone()))
     }
 }
