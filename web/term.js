@@ -174,11 +174,26 @@ function mergeUnavailableTermRows(rows, previous, errors) {
 
 let termListBootstrap = null;
 let termListBootstrapReady = null, termListBootstrapNode = '';
-let termListStarted = false;
-function loadTermList(force = false, readyNode = '', observation) {
+let termListStarted = false, termListQueued = null;
+function loadTermList(force = false, readyNode = '', invalidated = false, observation) {
   if (SessionDockNetwork.paused) return Promise.resolve();
-  if (termListBootstrap) return force ? termListBootstrap.then(() => loadTermList(true))
-    : readyNode && readyNode === termListBootstrapNode ? termListBootstrapReady : termListBootstrap;
+  if (T.listRequest) {
+    if (!force && !invalidated) return readyNode && readyNode === termListBootstrapNode
+      ? termListBootstrapReady : T.listRequest;
+    if (termListQueued) {
+      termListQueued.force ||= force;
+      if (invalidated) termListQueued.observation = observation;
+      return termListQueued.request;
+    }
+    const queued = {force, observation};
+    const follow = () => {
+      if (termListQueued === queued) termListQueued = null;
+      return loadTermList(queued.force, '', false, queued.observation);
+    };
+    queued.request = T.listRequest.then(follow, follow);
+    termListQueued = queued;
+    return queued.request;
+  }
   // A linked/reloaded conversation needs its own machine's observation, not
   // the slowest member of the fleet. Complete the inventory afterwards.
   const node = !termListStarted && HUB_MODE
@@ -243,8 +258,7 @@ async function fetchTermList(node = '', force = false, observation) {
   // 请求在终端打开/切换之前发出时，它的“没有该视图”结论已经过期。丢弃
   // 整份结果并立刻重取，不能先销毁刚打开的常驻终端视图再补回来。
   if (openEpoch !== termOpenEpoch) {
-    if (termListBootstrap) await fetchTermList(node, force);
-    else void loadTermList(force);
+    await fetchTermList(node, force);
     return;
   }
   T.listLoaded = true;
@@ -2146,7 +2160,7 @@ function notePendingEnded(name) {
   refreshPendingStage(name);
   if (row && typeof renderSide === 'function') renderSide();
   paintLive();
-  void loadTermList();
+  void loadTermList(false, '', true);
 }
 
 /** 选中的启动型行在两次列表之间从服务端消失（另一个页面删了它）：详情页不能
@@ -3821,7 +3835,7 @@ async function attachOwnedTerm(view, allowRefresh = true, auto = false, directCl
       return;
     }
     if (recordHostExit(view, uid, event)) {
-      void loadTermList();
+      void loadTermList(false, '', true);
       return;
     }
     if (view.revoked) return;

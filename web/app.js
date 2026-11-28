@@ -3128,9 +3128,10 @@ async function loadSessions(force, preserveList = false) {
   const timeout = setTimeout(() => ac.abort(), 15000);
   let d;
   try {
-    const r = await fetch(sessionListUrl(force ? {force: '1'} : {}), { signal: ac.signal });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    d = await r.json();
+    const {response, data} = await SessionDockNetwork.readList(
+      sessionListUrl(force ? {force: '1'} : {}), {signal: ac.signal});
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    d = data;
     if (!Array.isArray(d.sessions)) throw new Error('会话列表格式错误');
     d.sessions = PROJECT_VIEW.rows(d.sessions);
   } catch (e) {
@@ -3191,9 +3192,8 @@ async function runSessionPoll(observation) {
   sessionPollController = ac;
   const timeout = setTimeout(() => ac.abort(), 15000);
   try {
-    const response = await fetch(sessionListUrl({sig}), {signal: ac.signal, headers:observationHeaders(observation)});
+    const {response, data: d} = await SessionDockNetwork.readList(sessionListUrl({sig}), {signal: ac.signal, headers:observationHeaders(observation)});
     if (!response.ok) return false;
-    const d = await response.json();
     if (ac.signal.aborted || run !== sessionLoadRun || sig !== S.sig) return false;
     applyNodeState(d, 'sessions');
     if (d.unchanged || !d.sessions) return true;
@@ -3295,6 +3295,33 @@ async function runNetworkRecovery() {
 addEventListener('offline', renderNetworkNotice);
 addEventListener('online', () => { void recoverNetworkConnection(); });
 let uiEventPending = null, uiEventApplying = false;
+let indexedSearchRows = null, searchRowsByUid = new Map();
+
+function sidebarCursorKeepsOrder(session, agent, before, after) {
+  const oldTime = +new Date(before) || 0, newTime = +new Date(after) || 0;
+  if (oldTime === newTime) return true;
+  if (agent || S.term || newTime <= oldTime) return false;
+  const firstGroup = $('#side').querySelector(':scope > .group');
+  const first = firstGroup?._rows?.[0];
+  if (first?.s !== session || first.agent || first.depth) return false;
+  return S.view !== 'date' || (
+    !sidebarNested() && dayKey(oldTime) === dayKey(newTime));
+}
+
+function paintSidebarCursorRows(updates) {
+  if (sidebarTextSelectionProtected() || transferSidebarPaused()) {
+    sidebarRenderDeferred = true;
+    return;
+  }
+  for (const {uid, agent} of updates) {
+    const node = sidebarRowNode(uid, agent), row = node?._nestRow;
+    if (!row) continue;
+    const meta = node.querySelector('.m');
+    const text = row.agent ? agentMeta(uid, row.agent) : itemMeta(row.s);
+    if (meta && meta.textContent !== text) meta.textContent = text;
+  }
+}
+
 function queueUiChange(change) {
   if (!uiEventPending) uiEventPending = {live:false, term:false, sessions:false, cursors:new Map()};
   const pending = uiEventPending;
@@ -3321,7 +3348,7 @@ async function applyUiChanges() {
       const results = await Promise.allSettled([
         change.live ? refreshLive(false, false, change.observation) : null,
         change.term && typeof loadTermList === 'function'
-          ? loadTermList(false, '', change.observation).then(() => !T.listError) : null,
+          ? loadTermList(false, '', true, change.observation).then(() => !T.listError) : null,
         change.sessions ? pollSessions(change.observation) : null,
       ]);
       if (results.some(result => result.status === 'rejected' || result.value === false)) {
@@ -3334,23 +3361,36 @@ async function applyUiChanges() {
       // unread state. Do not overwrite it with the preceding event snapshot.
       if (change.sessions) continue;
       const rows = [];
-      const sessions = new Map(S.sessions.map(row => [row.uid, row]));
-      const searchRows = new Map((S.results || []).map(row => [row.uid, row]));
-      let metadataChanged = false;
+      if (!change.cursors.size) continue;
+      const sessions = indexedSessions().byUid;
+      if (indexedSearchRows !== S.results) {
+        indexedSearchRows = S.results;
+        searchRowsByUid = new Map((S.results || []).map(row => [row.uid, row]));
+      }
+      let reorder = false;
+      const metadata = [];
       for (const update of change.cursors.values()) {
         const session = sessions.get(update.uid);
         if (!session) continue; // A later list invalidation introduces new rows.
         // Activity belongs to the list even while this conversation's body is
         // unopened. Apply it to main/agent rows and existing search results.
-        for (const row of [session, searchRows.get(update.uid)]) {
+        const fields = {};
+        for (const row of [session, searchRowsByUid.get(update.uid)]) {
           const target = update.agent ? row?.agent_items?.find(a => a.id === update.agent) : row;
           if (!target) continue;
           for (const field of ['updated', 'size']) {
             if (Object.hasOwn(update, field) && target[field] !== update[field]) {
+              if (field === 'updated')
+                reorder ||= !sidebarCursorKeepsOrder(session, update.agent, target.updated, update.updated);
               target[field] = update[field];
-              metadataChanged = true;
+              fields[field] = update[field];
             }
           }
+        }
+        if (Object.keys(fields).length) {
+          const entry = cache.get(viewKey(update.uid, update.agent));
+          if (entry) Object.assign(entry.meta, fields);
+          metadata.push(update);
         }
         if (update.agent) {
           const agent = session.agent_items?.find(row => row.id === update.agent);
@@ -3362,10 +3402,8 @@ async function applyUiChanges() {
         }
       }
       if (rows.length) syncSidebarUpdates(rows);
-      if (metadataChanged) {
-        refreshSessionMeta();
-        patchSide(visible());
-      }
+      if (reorder) patchSide(visible());
+      else if (metadata.length) paintSidebarCursorRows(metadata);
     }
   } finally { uiEventApplying = false; }
 }
@@ -4037,12 +4075,12 @@ function paintTreeStopAvailability(button, row) {
 
 /** 停止前读完整目录与运行状态：范围是此会话及所有挂载的下级会话，不受筛选和按需折叠影响。 */
 async function sessionTreeStopTargets(uid) {
-  const [response, live] = await Promise.all([
-    fetch(appUrl('api/sessions' + (HUB_MODE ? '?online_only=1' : '')), {signal: AbortSignal.timeout(15000)}),
+  const [{response, data}, live] = await Promise.all([
+    SessionDockNetwork.readList(appUrl('api/sessions' + (HUB_MODE ? '?online_only=1' : '')),
+      {signal: AbortSignal.timeout(15000)}),
     refreshLive(true, true),
   ]);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const data = await response.json();
   if (!Array.isArray(data.sessions)) throw new Error('会话列表格式错误');
   applyNodeState(data, 'sessions');
   if (!live || live.known === false) throw new Error('运行状态未知');
@@ -4148,12 +4186,12 @@ function sessionCleanupDays() {
   return Number.isInteger(days) && days > 0 ? days : 2;
 }
 async function staleActiveSessions(days) {
-  const [response, live] = await Promise.all([
-    fetch(appUrl('api/sessions?force=1' + (HUB_MODE ? '&online_only=1' : '')), {signal: AbortSignal.timeout(15000)}),
+  const [{response, data}, live] = await Promise.all([
+    SessionDockNetwork.readList(appUrl('api/sessions?force=1' + (HUB_MODE ? '&online_only=1' : '')),
+      {signal: AbortSignal.timeout(15000)}),
     refreshLive(true, true),
   ]);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  const data = await response.json();
   if (!Array.isArray(data.sessions)) throw new Error('会话列表格式错误');
   applyNodeState(data, 'sessions');
   if (!live || live.known === false) throw new Error('运行状态未知');
@@ -5431,7 +5469,8 @@ function createSidebarRow(r, picked = pickedSessions) {
  * 行高按行键记住实测值，未渲染过的行用同类行的平均高度估计。 */
 const SIDE_WINDOW_MIN = 400, SIDE_WINDOW_OVERSCAN = 600;
 const sideRowHeights = new Map(), sideRowAverages = new Map();
-let sideWindowBusy = false;
+let sideWindowBusy = false, sideHeightRevision = 0;
+let sideMeasuredWidth = 0, sideMeasuredZoom = 0;
 
 const sideHeightScope = () => `${S.view}\u0000${S.term ? 1 : 0}\u0000${timelineTintOnly ? 1 : 0}`;
 function sideRowHeight(r, scope = sideHeightScope()) {
@@ -5521,6 +5560,28 @@ function sidebarWindowGroups(side) {
     ? [...side.querySelectorAll(':scope > .group:not(.closed)')].filter(group => group._rows?.length) : [];
 }
 
+function sidebarRowOffsets(group, scope) {
+  const rows = group._rows;
+  const cached = group._rowOffsets;
+  if (cached?.rows === rows && cached.scope === scope && cached.revision === sideHeightRevision) return cached;
+  const offsets = [0], positions = new Map();
+  for (const row of rows) {
+    positions.set(rowKey(row), offsets.length - 1);
+    offsets.push(offsets.at(-1) + sideRowHeight(row, scope));
+  }
+  return group._rowOffsets = {rows, scope, revision: sideHeightRevision, offsets, positions};
+}
+
+function sidebarOffsetIndex(offsets, y, after = false) {
+  let low = 0, high = offsets.length - 1;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (after ? offsets[mid] <= y : offsets[mid] < y) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
 /** Place every windowed group's visible rows. `top` is the scroll position the
  *  caller will restore; `force` rerenders groups whose window still covers the
  *  viewport (their rows changed). Returns the groups that changed. */
@@ -5530,11 +5591,19 @@ function layoutSidebarWindow({force = false, top = null} = {}) {
   if (!groups.length || sideWindowBusy) return [];
   sideWindowBusy = true;
   try {
+    const width = side.clientWidth, zoom = side.currentCSSZoom || 1;
+    const resized = width > 0 && (sideMeasuredWidth !== width || sideMeasuredZoom !== zoom);
+    if (resized) {
+      sideMeasuredWidth = width;
+      sideMeasuredZoom = zoom;
+      sideRowHeights.clear();
+      sideRowAverages.clear();
+      sideHeightRevision++;
+    }
     const scope = sideHeightScope();
-    const heights = new Map(groups.map(group => [group, group._rows.map(r => sideRowHeight(r, scope))]));
+    const geometry = new Map(groups.map(group => [group, sidebarRowOffsets(group, scope)]));
     const box = side.getBoundingClientRect();
     // Rects use scaled viewport pixels; scrollTop and row heights use layout pixels.
-    const zoom = side.currentCSSZoom || 1;
     // The row under the viewport top, read before any write (see the end).
     const anchor = force ? null : [...side.querySelectorAll('.glist > .item')]
       .find(node => node.getBoundingClientRect().bottom > box.top);
@@ -5543,20 +5612,18 @@ function layoutSidebarWindow({force = false, top = null} = {}) {
     // whatever rows each list currently holds.
     for (const group of groups) {
       const ul = group.querySelector(':scope > .glist');
-      ul.style.height = `${heights.get(group).reduce((sum, h) => sum + h, 0)}px`;
+      ul.style.height = `${geometry.get(group).offsets.at(-1)}px`;
     }
     const viewTop = top ?? side.scrollTop, viewBottom = viewTop + side.clientHeight;
     const pinned = sidebarPinnedKeys(side);
     const plans = groups.map(group => {
-      const ul = group.querySelector(':scope > .glist'), rows = group._rows, list = heights.get(group);
+      const ul = group.querySelector(':scope > .glist'), rows = group._rows;
+      const {offsets, positions} = geometry.get(group);
       const listTop = (ul.getBoundingClientRect().top - box.top) / zoom + side.scrollTop;
       const span = margin => {
-        let y = listTop, start = rows.length, end = rows.length;
-        for (let i = 0; i < rows.length; i++) {
-          if (start === rows.length && y + list[i] > viewTop - margin) start = i;
-          if (y >= viewBottom + margin) { end = i; break; }
-          y += list[i];
-        }
+        const first = viewTop - margin - listTop;
+        const start = first >= offsets.at(-1) ? rows.length : Math.max(0, sidebarOffsetIndex(offsets, first, true) - 1);
+        const end = sidebarOffsetIndex(offsets, viewBottom + margin - listTop);
         return [Math.min(start, end), end];
       };
       let [start, end] = span(SIDE_WINDOW_OVERSCAN);
@@ -5569,22 +5636,21 @@ function layoutSidebarWindow({force = false, top = null} = {}) {
           [start, end] = [window.start, window.end];
         }
       }
-      if (pinned.size) rows.forEach((r, i) => {
-        if (!pinned.has(rowKey(r))) return;
+      for (const key of pinned) {
+        const i = positions.get(key);
+        if (i === undefined) continue;
         start = Math.min(start, i);
         end = Math.max(end, i + 1);
-      });
+      }
       const changed = force || !window || window.start !== start || window.end !== end;
-      return {group, ul, rows, list, start, end, changed};
+      return {group, ul, rows, offsets, start, end, changed};
     });
     const context = {picked: pickedSessions, sessionSignatures: new Map(),
       highlightKey: JSON.stringify([S.term, S.opts, S.opts.regex ? regexResultRevision : 0])};
     const changed = plans.filter(plan => plan.changed);
     for (const plan of plans) {
-      const {group, ul, rows, list, start, end} = plan;
-      let before = 0, after = 0;
-      for (let i = 0; i < start; i++) before += list[i];
-      for (let i = end; i < rows.length; i++) after += list[i];
+      const {group, ul, rows, offsets, start, end} = plan;
+      const before = offsets[start], after = offsets.at(-1) - offsets[end];
       if (plan.changed) placeSidebarRows(ul, rows.slice(start, end), context, {before, after});
       else {
         // New measurements change the estimates even when the row range stays
@@ -5602,12 +5668,13 @@ function layoutSidebarWindow({force = false, top = null} = {}) {
     }
     // Remember real heights; a hidden sidebar has none to measure.
     if (side.clientHeight) {
-      for (const plan of changed) {
+      for (const plan of resized ? plans : changed) {
         for (const node of plan.ul.children) {
           if (!node._nestRow || !node.offsetHeight) continue;
           const key = `${scope}\u0000${rowKey(node._nestRow)}`, h = node.offsetHeight;
           if (sideRowHeights.get(key) === h) continue;
           sideRowHeights.set(key, h);
+          sideHeightRevision++;
           const kind = `${scope}\u0000${node._nestRow.agent ? 'agent' : 'session'}`;
           const average = sideRowAverages.get(kind) || {mean: 0, count: 0};
           average.count = Math.min(average.count + 1, 200);
@@ -5638,16 +5705,15 @@ function sidebarRowNode(uid, agent = null, reveal = false) {
   if (found || !reveal || !side._windowed) return found;
   const key = agent ? `${uid}#${agent}` : uid;
   for (const group of sidebarWindowGroups(side)) {
-    const index = group._rows.findIndex(r => rowKey(r) === key);
-    if (index < 0) continue;
+    const scope = sideHeightScope();
+    const index = sidebarRowOffsets(group, scope).positions.get(key);
+    if (index === undefined) continue;
     const ul = group.querySelector(':scope > .glist');
     layoutSidebarWindow();
-    const scope = sideHeightScope();
-    let offset = 0;
-    for (let i = 0; i < index; i++) offset += sideRowHeight(group._rows[i], scope);
+    const {offsets} = sidebarRowOffsets(group, scope);
     const box = side.getBoundingClientRect();
-    const rowTop = (ul.getBoundingClientRect().top - box.top) / (side.currentCSSZoom || 1) + side.scrollTop + offset;
-    const height = sideRowHeight(group._rows[index], scope);
+    const rowTop = (ul.getBoundingClientRect().top - box.top) / (side.currentCSSZoom || 1) + side.scrollTop + offsets[index];
+    const height = offsets[index + 1] - offsets[index];
     const head = group.querySelector(':scope > .ghead')?.offsetHeight || 0;
     if (rowTop - head < side.scrollTop) side.scrollTop = rowTop - head;
     else if (rowTop + height > side.scrollTop + side.clientHeight) side.scrollTop = rowTop + height - side.clientHeight;
@@ -5667,8 +5733,16 @@ function sidebarPickOrder() {
   return order;
 }
 
-$('#side').addEventListener('scroll', () => { if ($('#side')._windowed) layoutSidebarWindow(); }, {passive: true});
-new ResizeObserver(() => { if ($('#side')._windowed) layoutSidebarWindow(); }).observe($('#side'));
+let sidebarWindowFrame = 0;
+function queueSidebarWindow() {
+  if (sidebarWindowFrame || !$('#side')._windowed) return;
+  sidebarWindowFrame = requestAnimationFrame(() => {
+    sidebarWindowFrame = 0;
+    layoutSidebarWindow();
+  });
+}
+$('#side').addEventListener('scroll', queueSidebarWindow, {passive: true});
+new ResizeObserver(queueSidebarWindow).observe($('#side'));
 
 function renderSide(suppliedList = null) {
   globalThis.SessionDockWatchdog?.mark('sidebar.render');
@@ -5744,6 +5818,7 @@ function renderSide(suppliedList = null) {
     if (head !== oldHead) { if (oldHead) oldHead.replaceWith(head); else g.prepend(head); }
     g._pickUids = groupUids;
     g._rows = rows;
+    g._rowOffsets = null;
     g._window = null;
     const ul = g.querySelector(':scope > .glist') || el('div', 'glist');
     const open = !sidebarGroupClosed(key);
@@ -5959,6 +6034,36 @@ function activeSearchBox() {
 }
 
 let hasActiveSearchMarks = false, hasActiveSearchHashits = false;
+const searchMarkCounts = new WeakMap();
+
+function searchMarkBudget(root) {
+  const box = root.closest('.msgs');
+  if (!box) return MARK_MAX - root.querySelectorAll('mark').length;
+  let state = searchMarkCounts.get(box);
+  if (!state) {
+    const marks = new Set(box.querySelectorAll('mark'));
+    const update = mark => {
+      if (box.contains(mark)) marks.add(mark);
+      else marks.delete(mark);
+    };
+    const visit = node => {
+      if (node.nodeType !== 1) return;
+      if (node.matches('mark')) update(node);
+      node.querySelectorAll('mark').forEach(update);
+    };
+    const apply = records => {
+      for (const {addedNodes, removedNodes} of records) {
+        addedNodes.forEach(visit);
+        removedNodes.forEach(visit);
+      }
+    };
+    state = {marks, apply, observer: new MutationObserver(apply)};
+    searchMarkCounts.set(box, state);
+    state.observer.observe(box, {childList: true, subtree: true});
+  }
+  state.apply(state.observer.takeRecords());
+  return Math.max(0, MARK_MAX - state.marks.size);
+}
 
 // Query changes only repaint annotations. Keep the opened conversation, its
 // disclosure choices and scroll position, including the hidden ordinary view.
@@ -5997,9 +6102,8 @@ function markMatches(root) {
   if (S.opts.regex) { markRegexMatches(root); return 0; }
   const re = reTerm(true);
   if (!re) return 0;
-  const messageBox = root.closest('.msgs');
-  const existing = hasActiveSearchMarks ? (messageBox?.querySelectorAll('mark').length || 0) : 0;
-  const budget = Math.max(0, MARK_MAX - existing);
+  const budget = searchMarkBudget(root);
+  if (!budget) { S.markCapped = true; return 0; }
   // 只高亮正文: 折叠预览是正文副本, 高亮在那里会造成重复计数。
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode: n => {
@@ -6009,14 +6113,9 @@ function markMatches(root) {
         ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
     },
   });
-  const targets = [];
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    re.lastIndex = 0;                 // 带 g 的 test 会推进 lastIndex
-    if (re.test(n.nodeValue)) targets.push(n);
-  }
   let count = 0;
-  for (const t of targets) {
-    if (count >= budget) { S.markCapped = true; break; }   // 搜 "a" 会生成上万节点, 会卡死
+  // Advance the walker before replacing its current node.
+  for (let t = walker.nextNode(); t && count < budget;) {
     const frag = document.createDocumentFragment();
     let last = 0, m;
     re.lastIndex = 0;
@@ -6030,14 +6129,19 @@ function markMatches(root) {
       last = m.index + m[0].length;
       if (++count >= budget) { S.markCapped = true; break; }
     }
-    frag.append(t.nodeValue.slice(last));
-    t.parentNode.replaceChild(frag, t);
+    const next = count < budget ? walker.nextNode() : null;
+    if (last) {
+      frag.append(t.nodeValue.slice(last));
+      t.replaceWith(frag);
+    }
+    t = next;
   }
   return count;
 }
 
 async function markRegexMatches(root) {
   for (const node of [root, ...root.querySelectorAll('.msg')]) node._applyRegexMatch?.();
+  if (!searchMarkBudget(root)) { S.markCapped = true; updateMatchNav(); return; }
   const generation = `${S.term}\0${JSON.stringify(S.opts)}`;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode: n => {
@@ -6054,7 +6158,7 @@ async function markRegexMatches(root) {
     const ranges = await regexMatches(text);
     if (generation !== `${S.term}\0${JSON.stringify(S.opts)}` || !root.isConnected) return;
     if (!node.isConnected || node.nodeValue !== text || node.parentElement.closest('mark')) continue;
-    const budget = MARK_MAX - (hasActiveSearchMarks ? (root.closest('.msgs')?.querySelectorAll('mark').length || 0) : 0);
+    const budget = searchMarkBudget(root);
     if (budget <= 0) { S.markCapped = true; break; }
     if (!ranges.length) continue;
     const fragment = document.createDocumentFragment();
@@ -6069,6 +6173,7 @@ async function markRegexMatches(root) {
     }
     fragment.append(text.slice(last));
     node.replaceWith(fragment);
+    if (ranges.length >= budget) { S.markCapped = true; break; }
   }
   updateMatchNav();
 }
@@ -6766,7 +6871,8 @@ let HISTORY_PAGE_CHAIN = true;
 
 function currentHistoryPage(request) {
   return currentHistoryPageEntry(request)
-    && request.entry.partial?.cursor === request.cursor;
+    && (request.basePartial ? request.entry.partial === request.basePartial
+      : request.entry.partial?.cursor === request.cursor);
 }
 
 function sdkHistoryPageGeneration(uid, agent, button) {
@@ -6904,7 +7010,7 @@ async function loadHistoryPage(uid, agent, button, mode = 'all') {
   const request = {key, uid, agent, entry, cursor: entry.partial.cursor, viewRequest: inflight,
     sdkGeneration: sdkHistoryPageGeneration(uid, agent, button), mode,
     chain: mode === 'all' && HISTORY_PAGE_CHAIN, aborted: false,
-    target: Number(entry.partial.omitted || 0), loaded: 0};
+    basePartial: entry.partial, target: Number(entry.partial.omitted || 0), loaded: 0};
   if (!currentHistoryPage(request)) return;
   const ac = new AbortController();
   request.ac = ac;
@@ -6914,28 +7020,26 @@ async function loadHistoryPage(uid, agent, button, mode = 'all') {
   const top = gap.getBoundingClientRect().top, scrollTop = box?.scrollTop || 0;
   // 连续翻页时按钮保持可点（用于中止），并显示进度。
   paintHistoryPageControls(gap, request);
-  let changed = false, failure = null;
+  const pages = [];
+  let partial = request.basePartial, pageBytes = 0, changed = false, failure = null;
   try {
     for (;;) {
       if (!/^[0-9a-f]{32}$/.test(request.cursor || '')) throw new Error('历史分页凭据缺失，请重新载入当前历史。');
-      const {data, bytes} = await fetchHistoryPage(uid, agent, request.cursor, ac.signal, entry.partial, mode);
+      const {data, bytes} = await fetchHistoryPage(uid, agent, request.cursor, ac.signal, partial, mode);
       if (!currentHistoryPage(request)) return;
       const backward = mode === 'backward';
-      const page = validateHistoryPage(data, entry.partial, request.cursor, backward);
-      // Ordinary SSE appends may have advanced this same entry while HTTP was
-      // pending. Keep that tail and every live cursor field exactly as observed.
-      const at = entry.partial.head;
-      entry.msgs = [...entry.msgs.slice(0, at), ...data.messages, ...entry.msgs.slice(at)];
-      entry.partial = page.remaining ? {...entry.partial,
+      const page = validateHistoryPage(data, partial, request.cursor, backward);
+      pages.push(data.messages);
+      pageBytes += bytes;
+      const at = partial.head;
+      partial = page.remaining ? {...partial,
         head: backward ? at : page.end,
-        tail: entry.partial.tail + (backward ? data.messages.length : 0),
+        tail: partial.tail + (backward ? data.messages.length : 0),
         omitted: page.remaining, cursor: page.next,
-        resume: entry.partial.resume ? {...entry.partial.resume, stop: backward ? page.start : page.stop} : undefined} : null;
-      entry.bytes = (entry.bytes || 0) + bytes;
-      changed = true;
+        resume: partial.resume ? {...partial.resume, stop: backward ? page.start : page.stop} : undefined} : null;
       request.loaded += data.messages.length;
-      request.cursor = entry.partial?.cursor || null;
-      if (!request.chain || !entry.partial) break;
+      request.cursor = partial?.cursor || null;
+      if (!request.chain || !partial) break;
       const currentGap = historyPageRoot(request)?.querySelector('.history-gap');
       if (currentGap) paintHistoryPageControls(currentGap, request);
       clearTimeout(timer);
@@ -6946,6 +7050,19 @@ async function loadHistoryPage(uid, agent, button, mode = 'all') {
     if (!(error?.name === 'AbortError' && request.aborted)) failure = error;
   } finally {
     clearTimeout(timer);
+    // Publish accepted pages together. Live appends can continue to update
+    // the original tail and checkpoints while the gap is being filled.
+    if (pages.length && cache.get(key) === entry && entry.partial === request.basePartial) {
+      const at = request.basePartial.head;
+      const merged = entry.msgs.slice(0, at);
+      for (const page of pages) for (const message of page) merged.push(message);
+      for (let i = at; i < entry.msgs.length; i++) merged.push(entry.msgs[i]);
+      entry.msgs = merged;
+      entry.partial = partial;
+      entry.bytes = (entry.bytes || 0) + pageBytes;
+      markInterruptedTurn(entry.msgs, entry.activity);
+      changed = true;
+    }
     const currentGap = currentHistoryPageEntry(request) ? historyPageRoot(request)?.querySelector('.history-gap') : null;
     for (const control of currentGap?.querySelectorAll('.history-gap-button') || []) {
       control.disabled = false;
@@ -14426,20 +14543,34 @@ function paintTransferFreezeControls() {
     else if (composer.title === transferFrozenReason) composer.removeAttribute('title');
   }
 }
-let transferFrozenLoading = false;
-async function refreshTransferFrozen() {
-  if (transferFrozenLoading || SessionDockNetwork.paused) return;
+let transferFrozenLoading = false, transferFrozenPending = false, transferFrozenAt = 0;
+async function refreshTransferFrozen(invalidated = false) {
+  if (SessionDockNetwork.paused) return;
+  if (transferFrozenLoading) {
+    transferFrozenPending ||= invalidated;
+    return;
+  }
   transferFrozenLoading = true;
   try {
     const response = await fetch(appUrl('api/session/frozen'));
     if (!response.ok) return;
-    transferFrozenUids = new Set((await response.json()).uids || []);
-    paintTransferFreezeControls();
+    const uids = new Set((await response.json()).uids || []);
+    transferFrozenAt = Date.now();
+    if (uids.size !== transferFrozenUids.size || [...uids].some(uid => !transferFrozenUids.has(uid))) {
+      transferFrozenUids = uids;
+      paintTransferFreezeControls();
+    }
   } catch (error) { console.warn('迁移冻结状态读取失败', error); }
-  finally { transferFrozenLoading = false; }
+  finally {
+    transferFrozenLoading = false;
+    if (transferFrozenPending) {
+      transferFrozenPending = false;
+      void refreshTransferFrozen();
+    }
+  }
 }
-async function refreshTransferTasks() {
-  void refreshTransferFrozen();
+async function refreshTransferTasks(refreshFreeze = true) {
+  if (refreshFreeze) void refreshTransferFrozen(true);
   if (!HUB_MODE || transferTasksLoading || SessionDockNetwork.paused) return;
   transferTasksLoading = true;
   try {
@@ -14538,20 +14669,27 @@ $('#transfer-tasks').onclick = () => {
 // started elsewhere, and polling stays fast while the event channel is down.
 const TRANSFER_TASKS_MS = 5000, TRANSFER_TASKS_IDLE_MS = 60000;
 refreshTransferFrozen();
-setInterval(() => { if (!document.hidden) void refreshTransferFrozen(); }, TRANSFER_TASKS_MS);
-addEventListener('sessiondock-ui-sessions', () => refreshTransferFrozen());
+setInterval(() => {
+  if (document.hidden) return;
+  if (uiEventsReady && !transferFrozenUids.size && !transferTasksOpen
+      && !$('#transfer-tasks-dialog') && Date.now() - transferFrozenAt < TRANSFER_TASKS_IDLE_MS) return;
+  void refreshTransferFrozen();
+}, TRANSFER_TASKS_MS);
+addEventListener('sessiondock-ui-sessions', () => refreshTransferFrozen(true));
+addEventListener('sessiondock-network-resumed', () => refreshTransferFrozen(true));
+document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshTransferFrozen(true); });
 if (HUB_MODE) {
   $('#transfer-tasks').hidden = false;
   layoutHeader();
-  refreshTransferTasks();
+  refreshTransferTasks(false);
   setInterval(() => {
     if (document.hidden || SessionDockNetwork.paused) return;
     if (!transferTasksOpen && uiEventsReady && !$('#transfer-tasks-dialog')
         && Date.now() - transferTasksAt < TRANSFER_TASKS_IDLE_MS) return;
-    refreshTransferTasks();
+    refreshTransferTasks(false);
   }, TRANSFER_TASKS_MS);
-  addEventListener('sessiondock-ui-sessions', () => refreshTransferTasks());
-  addEventListener('sessiondock-network-resumed', () => refreshTransferTasks());
+  addEventListener('sessiondock-ui-sessions', () => refreshTransferTasks(false));
+  addEventListener('sessiondock-network-resumed', () => refreshTransferTasks(false));
 }
 
 function treeDeleteUnavailable(row) {
