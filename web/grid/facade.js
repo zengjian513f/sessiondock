@@ -670,12 +670,13 @@ export class GridTerm {
     this.model.tailSync = null;
   }
 
-  /// 立即完成尚未做完的重排（查找等需要稳定行号的操作之前）。
-  flushReflow() {
-    if (!this.model.reflowPending) return;
-    this.model.finishReflow();
-    this._stickFollow();
-    this._scheduleRender();
+  async waitForReflow(current) {
+    const model = this.model;
+    while (model.reflowPending && current() && !this._disposed && this.model === model) {
+      this._scheduleReflow();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    return current() && !this._disposed && this.model === model;
   }
 
   proposeDimensions(widthCss, heightCss) {
