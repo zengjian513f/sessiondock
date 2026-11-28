@@ -255,7 +255,7 @@ pub fn hub_router(state: HubState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .fallback(any(dispatch))
-        .layer(middleware::from_fn(crate::log::requests))
+        .layer(middleware::from_fn(crate::log::hub_requests))
         .layer(middleware::from_fn_with_state(
             Arc::new(crate::list_sync::Store::default()),
             crate::list_sync::middleware,

@@ -256,6 +256,7 @@ impl Connection {
         if super::query::repeatable(method) {
             return self.query.request(method, params).await;
         }
+        crate::log::rpc_phase("codex_hosted_rpc", method);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.request_id(id, method, params).await
     }

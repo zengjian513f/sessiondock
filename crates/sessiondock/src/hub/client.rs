@@ -501,10 +501,13 @@ impl Client {
         target: &Target,
         request: Request<'_>,
     ) -> Result<Response, ClientError> {
+        crate::log::phase("upstream_connect");
         let mut pending = self.connect(target, &request).await?;
         if let Some(body) = request.body {
+            crate::log::phase("upstream_request_body");
             pending.send(body).await?;
         }
+        crate::log::phase("upstream_headers");
         pending.response().await
     }
 

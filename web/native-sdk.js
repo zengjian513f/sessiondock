@@ -478,6 +478,7 @@ const NativeSdkView = {
     query.set('snapshot_delta', '1');
     query.set('resume', '1');
     if (this.sdkCursor) query.set('cursor', this.sdkCursor);
+    identifySdkStream(query, this.uid);
     const es = new EventSource(appUrl(`api/native-sdk/events?${query}`));
     let {raw: snapshotRaw, version: snapshotVersion} = this.wireSnapshot || {};
     this.es = es;

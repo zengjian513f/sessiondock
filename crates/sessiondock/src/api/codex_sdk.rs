@@ -218,7 +218,9 @@ pub async fn open(
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
     let sdk = service(&state)?;
+    crate::log::phase("sdk_thread_identity");
     let thread = thread_id(&state, &body.uid, &body.agent).await?;
+    crate::log::phase("sdk_open");
     let summary = sdk.open(&thread).await.map_err(rpc)?;
     Ok(Json(
         json!({"ok": true, "thread_id": thread, "raw": summary}),
@@ -230,7 +232,9 @@ pub async fn events(
     Query(query): Query<Target>,
 ) -> Result<Response, ApiError> {
     let sdk = service(&state)?;
+    crate::log::phase("sdk_thread_identity");
     let thread = thread_id(&state, &query.uid, &query.agent).await?;
+    crate::log::phase("sdk_stream_attach");
     let scope = super::sdk_resume::Scope(
         "codex_sdk",
         thread.clone(),
@@ -498,6 +502,7 @@ pub async fn limits(
     let sdk = service(&state)?;
     let _ = &query.uid;
     let (value, captured_at) = sdk.rate_limits(true).await.map_err(rpc)?;
+    crate::log::phase("codex_quota_persist");
     let quota = state.quotas.record_codex(&value, &captured_at).await;
     Ok(Json(
         json!({"ok": true, "raw": value, "captured_at": captured_at, "quota": quota}),
