@@ -6,8 +6,11 @@ Synthetic catalog and transcripts only; no CLI or production session is used.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+from datetime import datetime
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 
@@ -16,6 +19,56 @@ from playwright.sync_api import expect, sync_playwright
 from agy_history_browser import (SEEDED, ORPHAN, seed_catalog, write_transcript,
                                 record, private_environment)
 from history_fixtures import BINARY, Corpus, isolated_server, encoded
+
+
+def tool_metadata(timestamp, call_id):
+    seconds = int(datetime.fromisoformat(timestamp).timestamp())
+    varint = bytearray()
+    while seconds >= 128:
+        varint.append((seconds & 127) | 128)
+        seconds >>= 7
+    varint.append(seconds)
+    created = b'\x08' + varint
+    call = call_id.encode()
+    return bytes((10, len(created))) + created + bytes((34, len(call) + 2, 10, len(call))) + call
+
+
+def check_sqlite_projection(page, native, transcript, uid):
+    database = native / 'conversations' / (SEEDED + '.db')
+    database.parent.mkdir()
+    result = record(1, 'GENERIC', 'SQLite 注释复核 fixture result')
+
+    def check(call):
+        page.wait_for_function("""async ({uid, call}) => {
+            const response = await fetch(appUrl('api/messages/' + encodeURIComponent(uid)));
+            if (!response.ok) return false;
+            const data = await response.json();
+            const row = data.messages.find(item => item.text === 'SQLite 注释复核 fixture result');
+            return call === null ? !row : row?.call_id === call;
+        }""", arg={'uid': uid, 'call': call})
+
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute('PRAGMA journal_mode=WAL')
+        connection.execute('CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)')
+        connection.executemany('INSERT INTO steps VALUES (?, ?)',
+                               [(0, None), (1, tool_metadata(result['created_at'], 'fixture-tool-before'))])
+        connection.commit()
+        with transcript.open('ab') as output:
+            output.write(encoded(result))
+        expect(page.locator('#msgs')).to_contain_text('SQLite 注释复核 fixture result')
+        check('fixture-tool-before')
+
+        # Only SQLite changes. The old transcript range must acquire the new
+        # annotation, then disappear when the native step is removed.
+        connection.execute('UPDATE steps SET metadata=? WHERE idx=1',
+                           (tool_metadata(result['created_at'], 'fixture-tool-after'),))
+        connection.commit()
+        check('fixture-tool-after')
+        connection.execute('DELETE FROM steps WHERE idx=1')
+        connection.commit()
+        check(None)
+        expect(page.locator('#msgs')).not_to_contain_text('SQLite 注释复核 fixture result')
+    print('PASS Agy SQLite-only tool annotation update and step rollback on the alternate transcript', flush=True)
 
 
 def main():
@@ -97,13 +150,14 @@ def main():
                         # Switching to another explicitly configured store must invalidate
                         # the source association as well as its file metadata.
                     second = root / 'other-shared'
-                    write_transcript(second, SEEDED, [record(0, 'USER_INPUT', '切换只读目录 agyalternatechanged')])
+                    second_log = write_transcript(second, SEEDED, [record(0, 'USER_INPUT', '切换只读目录 agyalternatechanged')])
                     env['SESSIONDOCK_AGY_TRANSCRIPT_HOME'] = str(second)
                     with server() as (base, _):
                         assert open_history(base) == uid
                         expect(page.locator('#msgs')).to_contain_text('agyalternatechanged')
                         expect(page.locator('#msgs')).not_to_contain_text('agyalternaterestored')
                         assert summary()['native_database'] == str(native / 'conversations' / (SEEDED + '.db'))
+                        check_sqlite_projection(page, native, second_log, uid)
                         if args.screenshots:
                             args.screenshots.mkdir(parents=True, exist_ok=True)
                             page.screenshot(path=str(args.screenshots / 'agy-transcript-home.png'), full_page=True)

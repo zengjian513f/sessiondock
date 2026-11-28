@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+mod projection;
 pub(crate) mod steps;
 
 pub const FORMAT: &str = "sessiondock-agy-mirror";
@@ -174,156 +175,190 @@ fn project_transcript_summary(
     bytes: &[u8],
     refresh_model: bool,
 ) {
-    let mut tasks = BTreeMap::new();
-    let mut cancellations = BTreeSet::new();
-    let mut latest = None;
-    let mut model = None;
-    for (index, line) in bytes
-        .split_inclusive(|byte| *byte == b'\n')
-        .filter(|line| line.ends_with(b"\n"))
-        .enumerate()
-    {
-        let Ok(record) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        if refresh_model {
-            if index == 0
-                && let Some(created) = record.get("created_at")
-            {
-                session["time_created"] = created.clone();
+    let mut summary = TranscriptSummary::default();
+    summary.extend(sid, transcript, bytes, refresh_model);
+    summary.apply(session, refresh_model);
+}
+
+#[derive(Default)]
+struct TranscriptSummary {
+    tasks: BTreeMap<String, (Option<BackgroundTimer>, Option<Value>)>,
+    cancellations: BTreeSet<String>,
+    latest: Option<chrono::DateTime<chrono::FixedOffset>>,
+    model: Option<String>,
+    created: Option<Value>,
+    seen_line: bool,
+}
+
+impl TranscriptSummary {
+    fn extend(&mut self, sid: &str, transcript: &Path, bytes: &[u8], refresh_model: bool) {
+        for line in bytes
+            .split_inclusive(|byte| *byte == b'\n')
+            .filter(|line| line.ends_with(b"\n"))
+        {
+            let first = !std::mem::replace(&mut self.seen_line, true);
+            let Ok(record) = serde_json::from_slice::<Value>(line) else {
+                continue;
+            };
+            if refresh_model {
+                if first {
+                    self.created = record.get("created_at").cloned();
+                }
+                if let Some(name) = record_model(&record) {
+                    self.model = Some(name);
+                }
             }
-            if let Some(name) = record_model(&record) {
-                model = Some(name);
+            if record["step_index"].is_i64() && !zero_time(&record["created_at"]) {
+                let created = record["created_at"]
+                    .as_str()
+                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
+                self.latest = self.latest.max(created);
             }
-        }
-        if record["step_index"].is_i64() && !zero_time(&record["created_at"]) {
-            let created = record["created_at"]
-                .as_str()
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok());
-            latest = latest.max(created);
-        }
-        let text = record["content"].as_str().unwrap_or_default();
-        if matches!(
-            record["type"].as_str(),
-            Some("PLANNER_RESPONSE" | "USER_INPUT")
-        ) {
-            cancellations.clear();
-            if record["type"] == "PLANNER_RESPONSE" {
-                for call in record["tool_calls"].as_array().into_iter().flatten() {
-                    if call["name"] == "manage_task" && call["args"]["Action"] == "kill" {
-                        if let Some(id) = call["args"]["TaskId"].as_str() {
-                            cancellations.insert(id.to_owned());
+            let text = record["content"].as_str().unwrap_or_default();
+            if matches!(
+                record["type"].as_str(),
+                Some("PLANNER_RESPONSE" | "USER_INPUT")
+            ) {
+                self.cancellations.clear();
+                if record["type"] == "PLANNER_RESPONSE" {
+                    for call in record["tool_calls"].as_array().into_iter().flatten() {
+                        if call["name"] == "manage_task" && call["args"]["Action"] == "kill" {
+                            if let Some(id) = call["args"]["TaskId"].as_str() {
+                                self.cancellations.insert(id.to_owned());
+                            }
                         }
                     }
                 }
             }
-        }
-        if record["type"] == "GENERIC" {
-            // manage_task returns a separate DONE step, not a task-sender notice
-            // or an update to the original RUNNING step. Require its native
-            // result and matching kill request, never quoted output or intent alone.
-            if record["status"] == "DONE" {
-                let body = text
-                    .lines()
-                    .skip_while(|line| {
-                        line.starts_with("Created At: ") || line.starts_with("Completed At: ")
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if let Some(id) = body
-                    .strip_prefix("Task \"")
-                    .and_then(|v| v.strip_suffix("\" cancelled."))
-                {
-                    if cancellations.remove(id) {
-                        tasks.remove(id);
+            if record["type"] == "GENERIC" {
+                // manage_task returns a separate DONE step, not a task-sender notice
+                // or an update to the original RUNNING step. Require its native
+                // result and matching kill request, never quoted output or intent alone.
+                if record["status"] == "DONE" {
+                    let body = text
+                        .lines()
+                        .skip_while(|line| {
+                            line.starts_with("Created At: ") || line.starts_with("Completed At: ")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if let Some(id) = body
+                        .strip_prefix("Task \"")
+                        .and_then(|v| v.strip_suffix("\" cancelled."))
+                    {
+                        if self.cancellations.remove(id) {
+                            self.tasks.remove(id);
+                        }
                     }
                 }
-            }
-            let Some(index) = record["step_index"].as_u64() else {
-                continue;
-            };
-            let id = format!("{sid}/task-{index}");
-            // Only the native task header, before arbitrary command/log text.
-            if record["status"] == "RUNNING" {
-                let Some(mut lines) = task_header(text, &id) else {
+                let Some(index) = record["step_index"].as_u64() else {
                     continue;
                 };
-                let log = command_log(lines.clone(), index, transcript);
-                let task = format!("task-{index}");
-                let description = lines
-                    .next()
-                    .and_then(|line| line.strip_prefix("Task Description: "))
-                    .map(|first| {
-                        std::iter::once(first)
-                            .chain(lines.take_while(|line| {
-                                *line != "Log output:"
-                                    && !line.starts_with("Task logs are available at:")
-                            }))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    });
-                let timer = description
-                    .as_deref()
-                    .and_then(|text| text.strip_prefix("Timer: "))
-                    .and_then(|text| text.split_once(", Prompt: "))
-                    .map(|(delay, prompt)| BackgroundTimer {
-                        task: task.clone(),
-                        delay: delay.to_owned(),
-                        prompt: prompt.trim().to_owned(),
-                        created_at: record["created_at"].as_str().map(str::to_owned),
-                    });
-                let command = timer.is_none().then(|| {
+                let id = format!("{sid}/task-{index}");
+                // Only the native task header, before arbitrary command/log text.
+                if record["status"] == "RUNNING" {
+                    let Some(mut lines) = task_header(text, &id) else {
+                        continue;
+                    };
+                    let log = command_log(lines.clone(), index, transcript);
+                    let task = format!("task-{index}");
+                    let description = lines
+                        .next()
+                        .and_then(|line| line.strip_prefix("Task Description: "))
+                        .map(|first| {
+                            std::iter::once(first)
+                                .chain(lines.take_while(|line| {
+                                    *line != "Log output:"
+                                        && !line.starts_with("Task logs are available at:")
+                                }))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        });
+                    let timer = description
+                        .as_deref()
+                        .and_then(|text| text.strip_prefix("Timer: "))
+                        .and_then(|text| text.split_once(", Prompt: "))
+                        .map(|(delay, prompt)| BackgroundTimer {
+                            task: task.clone(),
+                            delay: delay.to_owned(),
+                            prompt: prompt.trim().to_owned(),
+                            created_at: record["created_at"].as_str().map(str::to_owned),
+                        });
+                    let command = timer.is_none().then(|| {
                     json!({
                         "task": task, "command": description, "ref": log.as_ref().map(|v| &v["ref"])
                     })
                 });
-                tasks.insert(id, (timer, command));
-            } else if matches!(record["status"].as_str(), Some("DONE" | "ERROR")) {
-                tasks.remove(&id);
-            }
-        } else if record["type"] == "SYSTEM_MESSAGE" && record["status"] == "DONE" {
-            let (body, meta) = system_message(text);
-            if let Some(sender) = meta["system_sender"].as_str() {
-                // A command also sends periodic progress notices with the same sender.
-                // Only its own completion header closes it. Timer wakeups carry the prompt.
-                let outcome = body
-                    .lines()
-                    .next()
-                    .and_then(|line| line.strip_prefix("Task id \"")?.split_once("\" "));
-                if outcome.is_some_and(|(id, status)| {
-                    id == sender
-                        && matches!(
-                            status,
-                            "finished with result:" | "was canceled with result:"
-                        )
-                }) || tasks.get(sender).is_some_and(|(timer, _)| timer.is_some())
-                {
-                    tasks.remove(sender);
+                    self.tasks.insert(id, (timer, command));
+                } else if matches!(record["status"].as_str(), Some("DONE" | "ERROR")) {
+                    self.tasks.remove(&id);
                 }
-                if sender == "system"
-                    && body == "[Notice] Native runtime restarted; background tasks have stopped."
-                {
-                    tasks.clear();
+            } else if record["type"] == "SYSTEM_MESSAGE" && record["status"] == "DONE" {
+                let (body, meta) = system_message(text);
+                if let Some(sender) = meta["system_sender"].as_str() {
+                    // A command also sends periodic progress notices with the same sender.
+                    // Only its own completion header closes it. Timer wakeups carry the prompt.
+                    let outcome = body
+                        .lines()
+                        .next()
+                        .and_then(|line| line.strip_prefix("Task id \"")?.split_once("\" "));
+                    if outcome.is_some_and(|(id, status)| {
+                        id == sender
+                            && matches!(
+                                status,
+                                "finished with result:" | "was canceled with result:"
+                            )
+                    }) || self
+                        .tasks
+                        .get(sender)
+                        .is_some_and(|(timer, _)| timer.is_some())
+                    {
+                        self.tasks.remove(sender);
+                    }
+                    if sender == "system"
+                        && body
+                            == "[Notice] Native runtime restarted; background tasks have stopped."
+                    {
+                        self.tasks.clear();
+                    }
                 }
             }
         }
     }
-    if refresh_model {
-        session["model"] = model.map(|name| json!({"id":name})).unwrap_or(Value::Null);
+
+    fn apply(&self, session: &mut Value, refresh_model: bool) {
+        if refresh_model {
+            if let Some(created) = &self.created {
+                session["time_created"] = created.clone();
+            }
+            session["model"] = self
+                .model
+                .as_ref()
+                .map(|name| json!({"id":name}))
+                .unwrap_or(Value::Null);
+        }
+        session["transcript_updated"] = json!(self.latest.map(|value| value.to_rfc3339()));
+        session["background_tasks"] = json!(self.tasks.len());
+        let timers: Vec<_> = self
+            .tasks
+            .values()
+            .filter_map(|(timer, _)| timer.as_ref())
+            .collect();
+        let commands: Vec<_> = self
+            .tasks
+            .values()
+            .filter_map(|(_, command)| command.as_ref())
+            .collect();
+        session["background_timers"] = json!(timers);
+        session["background_logs"] = json!(
+            commands
+                .iter()
+                .filter(|c| c["ref"].is_string())
+                .map(|c| json!({"task": c["task"], "ref": c["ref"]}))
+                .collect::<Vec<_>>()
+        );
+        session["background_commands"] = json!(commands);
     }
-    session["transcript_updated"] = json!(latest.map(|value| value.to_rfc3339()));
-    session["background_tasks"] = json!(tasks.len());
-    let (timers, commands): (Vec<_>, Vec<_>) = tasks.into_values().unzip();
-    session["background_timers"] = json!(timers.into_iter().flatten().collect::<Vec<_>>());
-    let commands: Vec<_> = commands.into_iter().flatten().collect();
-    session["background_logs"] = json!(
-        commands
-            .iter()
-            .filter(|c| c["ref"].is_string())
-            .map(|c| json!({"task": c["task"], "ref": c["ref"]}))
-            .collect::<Vec<_>>()
-    );
-    session["background_commands"] = Value::Array(commands);
 }
 
 #[cfg(unix)]
@@ -336,21 +371,31 @@ struct Stamp {
     size: u64,
     modified: Option<std::time::SystemTime>,
     identity: FileIdentity,
-}
-fn stamp(path: &Path) -> io::Result<Stamp> {
-    let metadata = fs::metadata(path)?;
     #[cfg(unix)]
-    let identity = {
+    #[serde(default)]
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn of(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        (metadata.dev(), metadata.ino())
-    };
-    #[cfg(not(unix))]
-    let identity = format!("{:?}", metadata.created().ok());
-    Ok(Stamp {
-        size: metadata.len(),
-        modified: metadata.modified().ok(),
-        identity,
-    })
+        #[cfg(unix)]
+        let identity = (metadata.dev(), metadata.ino());
+        #[cfg(not(unix))]
+        let identity = format!("{:?}", metadata.created().ok());
+        Self {
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            identity,
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+fn stamp(path: &Path) -> io::Result<Stamp> {
+    Ok(Stamp::of(&fs::metadata(path)?))
 }
 
 /// A successful native deletion remains authoritative when a stale native
@@ -393,6 +438,7 @@ pub struct Mirror {
     version: Option<i64>,
     sessions: BTreeMap<String, Value>,
     exported: Exports,
+    projections: projection::Cache,
 }
 
 impl Mirror {
@@ -406,6 +452,7 @@ impl Mirror {
             version: None,
             sessions: BTreeMap::new(),
             exported: BTreeMap::new(),
+            projections: projection::Cache::default(),
         }
     }
 
@@ -469,6 +516,7 @@ impl Mirror {
             self.identity = Some(current.identity);
             self.version = None;
             self.exported.clear();
+            self.projections = projection::Cache::default();
         }
         let connection = self.connection.as_mut().unwrap();
         // Sample before the snapshot, acknowledge only after every projection succeeds.
@@ -528,6 +576,7 @@ impl Mirror {
                     self.transcript_home.as_deref(),
                     &self.root,
                     &mut self.exported,
+                    &mut self.projections,
                     sid,
                     session,
                 )?;
@@ -554,6 +603,7 @@ impl Mirror {
                         {
                             fs::remove_dir_all(entry.path())?;
                             self.exported.remove(&sid);
+                            self.projections.remove(&sid);
                         }
                     }
                 }
@@ -566,19 +616,19 @@ impl Mirror {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn export(
         home: &Path,
         transcript_home: Option<&Path>,
         root: &Path,
         exported: &mut Exports,
+        projections: &mut projection::Cache,
         sid: &str,
         session: &Value,
     ) -> io::Result<()> {
         let database = home.join("conversations").join(format!("{sid}.db"));
-        let database_version = json!([
-            stamp(&database).ok(),
-            stamp(&database.with_extension("db-wal")).ok()
-        ]);
+        let database_stamps = projection::database_version(&database);
+        let database_version = json!(database_stamps);
         let mut cache_session = session.clone();
         cache_session["native_database_version"] = database_version.clone();
         // Recompute existing mirrors when the transcript projection changes.
@@ -705,24 +755,40 @@ impl Mirror {
                     || *last_path != native
             });
         if (current.is_some() && transcript_changed) || !messages.is_file() {
-            let bytes = if current.is_some() {
-                project_transcript(&database, &fs::read(&native)?, true)
+            let reused = if let Some(current) = current.as_ref() {
+                projections.refresh(projection::Request {
+                    sid,
+                    database: &database,
+                    database_stamps,
+                    native: &native,
+                    current,
+                    messages: &messages,
+                    session: &mut value,
+                })?
             } else {
-                Vec::new()
+                projections.remove(sid);
+                false
             };
-            // Never acknowledge a concurrently replaced or appended transcript as this version.
-            if current.is_some() && stamp(&native).ok() != current {
-                return Ok(());
+            if !reused {
+                let bytes = if current.is_some() {
+                    project_transcript(&database, &fs::read(&native)?, true)
+                } else {
+                    Vec::new()
+                };
+                // Never acknowledge a concurrently replaced or appended transcript as this version.
+                if current.is_some() && stamp(&native).ok() != current {
+                    return Ok(());
+                }
+                // created_at comes only from the first complete line. Empty, invalid
+                // and later lines do not supply it. The exported prefix stops at the
+                // last LF, so a trailing partial line stays out of the mirror.
+                let complete = bytes
+                    .iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |end| end + 1);
+                project_transcript_summary(&mut value, sid, &native, &bytes[..complete], true);
+                publish(&messages, &bytes[..complete], true)?;
             }
-            // created_at comes only from the first complete line. Empty, invalid
-            // and later lines do not supply it. The exported prefix stops at the
-            // last LF, so a trailing partial line stays out of the mirror.
-            let complete = bytes
-                .iter()
-                .rposition(|byte| *byte == b'\n')
-                .map_or(0, |end| end + 1);
-            project_transcript_summary(&mut value, sid, &native, &bytes[..complete], true);
-            publish(&messages, &bytes[..complete], true)?;
         }
         if (current.is_none() && projection_changed)
             || [
@@ -871,6 +937,7 @@ struct Existing {
     length: usize,
     /// Every byte of the previous file occurs at the start of `bytes`.
     prefix: bool,
+    version: Option<Stamp>,
 }
 
 /// Read `path` through a fixed buffer and compare it with `bytes` one chunk at a time.
@@ -878,6 +945,7 @@ struct Existing {
 /// still fails the publish. A missing file is not handled here.
 fn compare_existing(path: &Path, bytes: &[u8]) -> io::Result<Existing> {
     let mut file = fs::File::open(path)?;
+    let before = file.metadata().ok().as_ref().map(Stamp::of);
     let mut buffer = [0u8; COMPARE_CHUNK];
     let mut length = 0usize;
     let mut prefix = true;
@@ -897,10 +965,25 @@ fn compare_existing(path: &Path, bytes: &[u8]) -> io::Result<Existing> {
             prefix = false;
         }
     }
-    Ok(Existing { length, prefix })
+    let version =
+        before.filter(|before| checked_stamp(path, &file, length as u64).as_ref() == Some(before));
+    Ok(Existing {
+        length,
+        prefix,
+        version,
+    })
 }
 
 fn publish(path: &Path, bytes: &[u8], append: bool) -> io::Result<()> {
+    publish_version(path, bytes, append).map(drop)
+}
+
+fn checked_stamp(path: &Path, file: &fs::File, len: u64) -> Option<Stamp> {
+    let version = Stamp::of(&file.metadata().ok()?);
+    (version.size == len && stamp(path).ok().as_ref() == Some(&version)).then_some(version)
+}
+
+fn publish_version(path: &Path, bytes: &[u8], append: bool) -> io::Result<Option<Stamp>> {
     // Identical bytes keep the inode and mtime. Append mode writes only the
     // suffix when the old file is a byte-for-byte prefix. Same-length edits,
     // rollbacks and a missing file replace the path atomically.
@@ -909,23 +992,31 @@ fn publish(path: &Path, bytes: &[u8], append: bool) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Existing {
             length: 0,
             prefix: true,
+            version: None,
         },
         Err(error) => return Err(error),
     };
     if existing.prefix && existing.length == bytes.len() && path.is_file() {
-        return Ok(());
+        return Ok(existing.version);
     }
     if append && path.is_file() && existing.prefix {
-        fs::OpenOptions::new()
-            .append(true)
-            .open(path)?
-            .write_all(&bytes[existing.length..])?;
-        return Ok(());
+        let mut file = fs::OpenOptions::new().append(true).open(path)?;
+        let opened = file.metadata().ok().as_ref().map(Stamp::of);
+        file.write_all(&bytes[existing.length..])?;
+        return Ok(existing.version.and_then(|version| {
+            (opened.as_ref() == Some(&version))
+                .then(|| checked_stamp(path, &file, bytes.len() as u64))
+                .flatten()
+        }));
     }
-    write_atomic(path, bytes)
+    write_atomic_version(path, bytes)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_version(path, bytes).map(drop)
+}
+
+fn write_atomic_version(path: &Path, bytes: &[u8]) -> io::Result<Option<Stamp>> {
     let temporary = path.with_extension("tmp");
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -936,8 +1027,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let mut file = options.open(&temporary)?;
     file.write_all(bytes)?;
-    drop(file);
-    fs::rename(&temporary, path)
+    fs::rename(&temporary, path)?;
+    Ok(checked_stamp(path, &file, bytes.len() as u64))
 }
 
 pub(crate) fn file_uri(uri: &str) -> Option<String> {
