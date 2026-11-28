@@ -145,7 +145,7 @@ fn project_schedule(path: PathBuf) -> Option<Arc<ProjectSchedule>> {
     let FileBody::Reader(reader) = response.body else {
         return None;
     };
-    let version = reader.version();
+    let version = reader.checked_version().ok()?;
     let cacheable = reader.remaining() <= CRON_CACHE_FILE_BYTES;
     if cacheable {
         let mut cache = CRON_CACHE.lock().unwrap_or_else(|p| p.into_inner());
