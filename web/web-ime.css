@@ -534,6 +534,31 @@
   font-size: 12px;
   color: var(--wime-muted);
   white-space: nowrap;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.wime-key-space[data-voice-state="recording"] {
+  background: color-mix(in srgb, #10a37f 18%, var(--wime-key-bg));
+  border-color: #10a37f;
+  color: #0b7a5e;
+  font-weight: 600;
+}
+
+.wime-key-space[data-voice-state="cancel"] {
+  background: color-mix(in srgb, #e5484d 18%, var(--wime-key-bg));
+  border-color: #e5484d;
+  color: #e5484d;
+  font-weight: 600;
+}
+
+:root[data-theme="dark"] .wime-key-space[data-voice-state="recording"] {
+  color: #34d399;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .wime-key-space[data-voice-state="recording"] {
+    color: #34d399;
+  }
 }
 
 .wime-key-enter {

@@ -58,12 +58,14 @@ EXPECTED_OPENAI_MODELS = [
 ]
 EXPECTED_GOOGLE_MODELS = [
     "google:gemini-3.5-transcribe-live",
-    "google:gemini-3.8-flash",
+    "google:gemini-3.5-transcribe",
+    "google:gemini-4-hydrogen",
+    "google:gemini-4-neon",
     "google:gemini-4-carbon",
 ]
 EXPECTED_OPENROUTER_MODELS = [
     "openrouter:qwen/qwen3.8-omni-flash",
-    "openrouter:google/gemini-3.8-flash",
+    "openrouter:google/gemini-4-hydrogen",
     "openrouter:openai/gpt-audio",
     "openrouter:xiaomi/mimo-v2.6-flash",
 ]
@@ -1104,16 +1106,20 @@ def test_three_providers_realtime_and_http(
             assert g_ws[0]["stream_ended"] is True
             assert_context_clean(g_ws[0]["context_text"])
 
-            # Verify legacy 4o & mini aliases transparently upgrade to 2026 canonical IDs
+            # Verify legacy 4o, mini & 3.8-flash aliases transparently upgrade to current canonical IDs
             alias_map = page.evaluate("""() => ({
                 oa4o: VoiceInput.validModelId('openai:gpt-4o-transcribe'),
                 oaMini: VoiceInput.validModelId('openai:gpt-4o-mini-transcribe'),
+                gg38: VoiceInput.validModelId('google:gemini-3.8-flash'),
+                or38: VoiceInput.validModelId('openrouter:google/gemini-3.8-flash'),
                 orMini: VoiceInput.validModelId('openrouter:openai/gpt-audio-mini'),
                 orBare: VoiceInput.validModelId('openai/gpt-audio-mini'),
             })""")
             assert alias_map == {
                 "oa4o": "openai:gpt-transcribe",
                 "oaMini": "openai:gpt-audio-1.5",
+                "gg38": "google:gemini-4-hydrogen",
+                "or38": "openrouter:google/gemini-4-hydrogen",
                 "orMini": "openrouter:openai/gpt-audio",
                 "orBare": "openrouter:openai/gpt-audio",
             }, alias_map
@@ -1150,8 +1156,8 @@ def test_three_providers_realtime_and_http(
             assert_valid_16k_mono_wav(extract_or_audio_b64(h_reqs[0]))
             assert_context_clean(extract_or_prompt_text(h_reqs[0]))
 
-            # 6) Google AI Studio HTTP/SSE (`google:gemini-3.8-flash`)
-            select_provider_and_model(page, mic, "google", "google:gemini-3.8-flash")
+            # 6a) Google AI Studio dedicated batch STT (`google:gemini-3.5-transcribe`: omits systemInstruction)
+            select_provider_and_model(page, mic, "google", "google:gemini-3.5-transcribe")
             upstream.clear()
             cinput.fill("")
             long_press_mic(page, mic, hold_ms=360)
@@ -1160,7 +1166,24 @@ def test_three_providers_realtime_and_http(
             h_reqs = upstream.http_snapshot()
             assert len(h_reqs) == 1 and h_reqs[0]["provider"] == "google", h_reqs
             assert h_reqs[0]["api_key"] == "AQ.test-google-voice-key"
-            assert "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse" in h_reqs[0]["path"]
+            assert "/v1beta/models/gemini-3.5-transcribe:streamGenerateContent?alt=sse" in h_reqs[0]["path"]
+            assert "systemInstruction" not in h_reqs[0]["payload"], h_reqs[0]["payload"]
+            g_parts = h_reqs[0]["payload"]["contents"][0]["parts"]
+            assert_valid_16k_mono_wav(g_parts[0]["inlineData"]["data"])
+            assert_context_clean(g_parts[1]["text"])
+
+            # 6b) Google AI Studio Gemini 4 HTTP/SSE (`google:gemini-4-neon`: sets thinkingLevel=LOW)
+            select_provider_and_model(page, mic, "google", "google:gemini-4-neon")
+            upstream.clear()
+            cinput.fill("")
+            long_press_mic(page, mic, hold_ms=360)
+            expect(cinput).to_have_value("Google Gemini 3.8 Flash 转写成功", timeout=8000)
+            expect(mic).to_have_attribute("data-voice-state", "idle", timeout=5000)
+            h_reqs = upstream.http_snapshot()
+            assert len(h_reqs) == 1 and h_reqs[0]["provider"] == "google", h_reqs
+            assert h_reqs[0]["api_key"] == "AQ.test-google-voice-key"
+            assert "/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse" in h_reqs[0]["path"]
+            assert h_reqs[0]["payload"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"
             g_parts = h_reqs[0]["payload"]["contents"][0]["parts"]
             assert_context_clean(g_parts[0]["text"])
             assert_valid_16k_mono_wav(g_parts[1]["inlineData"]["data"])
@@ -1231,12 +1254,12 @@ def test_three_providers_realtime_and_http(
             assert model_fetches.count("google_models") == 2, model_fetches
             assert model_fetches.count("openrouter_models") == 1, model_fetches
 
-            # Verify OpenRouter tab discovered `google/gemini-4-hydrogen` & `meta/muse-ember`, excluding text-only/router/:free
+            # Verify OpenRouter tab discovered `google/gemini-3.8-flash` & `meta/muse-ember`, excluding text-only/router/:free
             menu.locator('.voice-provider-tab[data-provider-id="openrouter"]').click()
             or_ids = menu.locator(".voice-model-option").evaluate_all("els => els.map(e => e.dataset.modelId)")
             assert or_ids == EXPECTED_OPENROUTER_MODELS + [
-                "openrouter:google/gemini-4-hydrogen",
                 "openrouter:meta/muse-ember",
+                "openrouter:google/gemini-3.8-flash",
             ], or_ids
 
             # Verify OpenAI tab discovered `openai:gpt-audio-2`, excluding `4o`/tts/dated snapshots/voice-realtime
@@ -1244,15 +1267,17 @@ def test_three_providers_realtime_and_http(
             oa_ids = menu.locator(".voice-model-option").evaluate_all("els => els.map(e => e.dataset.modelId)")
             assert oa_ids == EXPECTED_OPENAI_MODELS + ["openai:gpt-audio-2"], oa_ids
 
-            # Verify Google tab discovered `google:gemini-4-hydrogen` & `google:gemini-4-argon` + page-2 `gemini-3.5-transcribe-live`,
-            # while excluding `gemini-omni-1.2-flash`, `gemini-3.5-transcribe`, `-tts`, and `-001`!
+            # Verify Google tab discovered `google:gemini-4-hydrogen`, `google:gemini-4-argon`, `google:gemini-3.5-transcribe`,
+            # and page-2 `gemini-3.5-transcribe-live`, while excluding `gemini-omni-1.2-flash`, `-tts`, and `-001`!
             menu.locator('.voice-provider-tab[data-provider-id="google"]').click()
             gg_ids = menu.locator(".voice-model-option").evaluate_all("els => els.map(e => e.dataset.modelId)")
             assert "google:gemini-3.5-transcribe-live" in gg_ids, gg_ids
+            assert "google:gemini-3.5-transcribe" in gg_ids, gg_ids
             assert "google:gemini-4-hydrogen" in gg_ids, gg_ids
             assert "google:gemini-4-argon" in gg_ids, gg_ids
             assert "google:gemini-omni-1.2-flash" not in gg_ids, gg_ids
-            assert "google:gemini-3.5-transcribe" not in gg_ids, gg_ids
+            assert gg_ids.index("google:gemini-3.5-transcribe-live") == 0, gg_ids
+            assert gg_ids.index("google:gemini-3.5-transcribe") == 1, gg_ids
 
             if output:
                 page.screenshot(path=str(output / "node-1280-light-refreshed-google-tab.png"), full_page=True)

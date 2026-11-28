@@ -1061,7 +1061,7 @@ const CodexSdkView = {
     if (this.reconnecting) { this.setNotice('重连中', 'connecting'); return; }
     const send = this.pane.querySelector('#sdk-send');
     sdkSyncSettings(this);
-    send.textContent = active ? '排队' : '发送';
+    SdkUI.setSendButtonMode(send, active ? 'queue' : 'send');
     send.title = active ? '当前回合结束后发送；排队消息可撤销或立即引导；Ctrl+Enter 直接引导' : '开始新回合';
     SdkUI.paintSend(this);
     this.paintQueue();

@@ -49,7 +49,7 @@ from hub_fixtures import Hub
 from node_auth_fixtures import TOKEN
 from private_hosts import private_hosts
 from sdk_start_stop_fixtures import provider
-from voice_input_browser import MockVoiceUpstream, prepare_conversation_dirs
+from voice_input_browser import MockVoiceUpstream, prepare_conversation_dirs, write_wav_fixture
 
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -402,8 +402,15 @@ class FakeImeUpstream:
             })
 
 
-def launch_browser(pw):
-    launch = {"headless": True}
+def launch_browser(pw, wav_path: Path | None = None):
+    launch: dict = {"headless": True}
+    if wav_path is not None:
+        launch["args"] = [
+            "--use-fake-device-for-media-stream",
+            "--use-fake-ui-for-media-stream",
+            f"--use-file-for-fake-audio-capture={wav_path}",
+            "--autoplay-policy=no-user-gesture-required",
+        ]
     if os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE"):
         launch["executable_path"] = os.environ["PLAYWRIGHT_CHROMIUM_EXECUTABLE"]
     return pw.chromium.launch(**launch)
@@ -496,7 +503,9 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
             status_resp = json.loads(opener.open(f"{base}/api/ime/status", timeout=5).read())
             assert status_resp["status"] == "ok", status_resp
 
-            browser = launch_browser(pw)
+            wav_path = corpus.root / "voice-fixture.wav"
+            write_wav_fixture(wav_path)
+            browser = launch_browser(pw, wav_path=wav_path)
             try:
                 # 1. Desktop light & dark
                 for theme in ("light", "dark"):
@@ -643,8 +652,13 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
 
                     ime_btn = page.locator("#composer .sd-ime-toggle")
                     expect(ime_btn).to_be_visible()
+                    assert ime_btn.locator("svg").count() == 1
+                    assert ime_btn.inner_text().strip() == ""
+                    assert page.locator("#csend svg use").get_attribute("href") == "#i-send"
+                    expect(page.locator("#csend")).to_have_text("发送")
                     expect(page.locator("#composer .sd-ime-menu-btn")).to_be_hidden()
                     expect(page.locator("#cinput")).to_be_enabled()
+                    page.locator("#cinput").fill("")
                     ime_btn.click()
                     expect(page.locator(".wime-kb")).to_be_visible()
                     page.wait_for_timeout(120)
@@ -684,9 +698,51 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
                     page.locator(".wime-kb-cand").first.dispatch_event("pointerdown", {"pointerId": 1})
                     expect(page.locator("#cinput")).to_have_value("拼音")
 
+                    # Tapping elsewhere on screen (messages area) MUST NOT dismiss the virtual keyboard!
+                    msgs_box = page.locator("#msgs").bounding_box()
+                    assert msgs_box
+                    page.mouse.click(msgs_box["x"] + msgs_box["width"] / 2, msgs_box["y"] + 30)
+                    page.wait_for_timeout(160)
+                    expect(page.locator(".wime-kb")).to_be_visible()
+                    # Continuing to tap virtual keys after tapping outside still types into #cinput
+                    page.locator('.wime-kb [data-fn="comma"]').dispatch_event("pointerdown", {"pointerId": 1})
+                    expect(page.locator("#cinput")).to_have_value("拼音，")
+
+                    # Long-pressing spacebar triggers VoiceInput (live streaming + release commits; slide-up cancels!)
+                    if theme == "light" and scale == 100:
+                        space_btn = page.locator('.wime-kb .wime-key-space')
+                        expect(space_btn).to_contain_text("长按语音")
+                        sbox = space_btn.bounding_box()
+                        assert sbox
+                        sx, sy = sbox["x"] + sbox["width"] / 2, sbox["y"] + sbox["height"] / 2
+                        voice_up.clear()
+                        page.mouse.move(sx, sy)
+                        page.mouse.down()
+                        expect(space_btn).to_have_attribute("data-voice-state", "recording", timeout=4000)
+                        expect(page.locator("#cinput")).to_have_value("拼音，边说话边出字", timeout=6000)
+                        page.screenshot(path=str(screenshots / f"{tag}-space-voice-recording.png"))
+                        page.mouse.up()
+                        expect(page.locator("#cinput")).to_have_value("拼音，边说话边出字，实时完成！", timeout=6000)
+                        expect(page.locator("#composer .voice-mic-btn")).to_have_attribute("data-voice-state", "idle", timeout=5000)
+                        expect(page.locator(".wime-kb")).to_be_visible()
+
+                        # Slide-up cancel on spacebar long-press rolls back cleanly
+                        page.mouse.move(sx, sy)
+                        page.mouse.down()
+                        expect(space_btn).to_have_attribute("data-voice-state", "recording", timeout=4000)
+                        expect(page.locator("#cinput")).to_have_value("拼音，边说话边出字，实时完成！边说话边出字", timeout=6000)
+                        page.mouse.move(sx, sy - 70, steps=6)
+                        expect(space_btn).to_have_attribute("data-voice-state", "cancel", timeout=2000)
+                        page.mouse.up()
+                        expect(page.locator("#cinput")).to_have_value("拼音，边说话边出字，实时完成！", timeout=5000)
+
+                        # Explicit hide button dismisses the keyboard cleanly
+                        page.locator('.wime-kb [data-kb-act="hide"]').dispatch_event("pointerdown", {"pointerId": 1})
+                        expect(page.locator(".wime-kb")).to_be_hidden()
+
                     assert not errors, (tag, errors)
                     ctx.close()
-                    print(f"PASS {tag}: mobile docked keyboard, composer above kb, 0px height jump", flush=True)
+                    print(f"PASS {tag}: keyboard icon, outside-tap persistence, spacebar voice hold, 0px height jump", flush=True)
             finally:
                 browser.close()
     finally:
@@ -735,11 +791,26 @@ def test_sdk_composer_and_hub(pw, binary: Path, root: Path, ime_up: FakeImeUpstr
                     page.locator("#side .item[data-uid]").first.click()
                     expect(page.locator("#sdk-composer")).to_be_visible(timeout=15000)
 
-                    # Verify 拼 mounts in dynamic SDK composer beside voice mic
+                    # Verify keyboard SVG icon mounts in dynamic SDK composer beside voice mic
                     sdk_ime_btn = page.locator("#sdk-composer .sd-ime-toggle")
                     expect(sdk_ime_btn).to_be_visible()
+                    assert sdk_ime_btn.locator("svg").count() == 1
+                    assert sdk_ime_btn.inner_text().strip() == ""
                     sdk_input = page.locator("#sdk-input")
                     expect(sdk_input).to_be_enabled(timeout=10000)
+
+                    # Verify composer icon buttons & exact order: [IME] [Mic] [Stop] [Send/Queue/Steer]
+                    sdk_send = page.locator("#sdk-send")
+                    sdk_stop = page.locator("#sdk-stop")
+                    expect(sdk_send).to_have_text("发送")
+                    assert sdk_send.locator("svg use").get_attribute("href") == "#i-send"
+                    assert sdk_stop.locator("svg use").get_attribute("href") == "#i-stop"
+                    send_idle_w = sdk_send.bounding_box()["width"]
+                    order_ids = page.evaluate("""() => [...document.querySelectorAll('#sdk-composer .cbtns > *')].map(el => el.id || el.className)""")
+                    assert order_ids[-2:] == ["sdk-stop", "sdk-send"], order_ids
+                    assert "sd-ime-group" in order_ids[0], order_ids
+                    assert "voice-mic-btn" in order_ids[1], order_ids
+
                     sdk_ime_btn.click()
                     expect(sdk_ime_btn).to_have_attribute("aria-pressed", "true")
                     # Verify Hub storage namespace (`sessiondock.hub.*`)
@@ -754,7 +825,63 @@ def test_sdk_composer_and_hub(pw, binary: Path, root: Path, ime_up: FakeImeUpstr
                     page.keyboard.press(" ")
                     expect(sdk_input).to_have_value("拼音加加")
 
-                    # Verify bug-report dialog composer also shows 拼 beside mic on Hub
+                    # Exercise running SDK composer state (stop visible left of queue/steer icons, 0px width jump)
+                    page.evaluate("""() => {
+                      const stop = document.getElementById('sdk-stop');
+                      const send = document.getElementById('sdk-send');
+                      stop.hidden = false;
+                      stop.disabled = false;
+                      SdkUI.setSendButtonMode(send, 'queue');
+                    }""")
+                    expect(sdk_stop).to_be_visible()
+                    expect(sdk_send).to_have_text("排队")
+                    assert sdk_send.locator("svg use").get_attribute("href") == "#i-queue"
+                    assert abs(sdk_send.bounding_box()["width"] - send_idle_w) <= 1.0
+                    ime_x = sdk_ime_btn.bounding_box()["x"]
+                    mic_x = page.locator("#sdk-composer .voice-mic-btn").bounding_box()["x"]
+                    stop_x = sdk_stop.bounding_box()["x"]
+                    send_x = sdk_send.bounding_box()["x"]
+                    assert ime_x < mic_x < stop_x < send_x, (ime_x, mic_x, stop_x, send_x)
+                    page.screenshot(path=str(screenshots / "hub-sdk-1280-light-running-queue.png"))
+
+                    page.evaluate("""() => SdkUI.setSendButtonMode(document.getElementById('sdk-send'), 'steer')""")
+                    expect(sdk_send).to_have_text("引导")
+                    assert sdk_send.locator("svg use").get_attribute("href") == "#i-steer"
+                    assert abs(sdk_send.bounding_box()["width"] - send_idle_w) <= 1.0
+                    page.screenshot(path=str(screenshots / "hub-sdk-1280-light-running-steer.png"))
+
+                    # Dark theme screenshot of running SDK composer icons
+                    page.evaluate("""() => {
+                      document.documentElement.dataset.theme = 'dark';
+                      SdkUI.setSendButtonMode(document.getElementById('sdk-send'), 'queue');
+                    }""")
+                    page.screenshot(path=str(screenshots / "hub-sdk-1280-dark-running-queue.png"))
+                    page.evaluate("""() => { document.documentElement.dataset.theme = 'light'; }""")
+
+                    # Mobile 390px SDK composer screenshot with Stop + Queue icons + docked keyboard
+                    mctx = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, service_workers="block")
+                    mpage = mctx.new_page()
+                    mpage.goto(hub_url, wait_until="networkidle")
+                    mpage.locator("#side .item[data-uid]").first.click()
+                    expect(mpage.locator("#sdk-composer")).to_be_visible(timeout=15000)
+                    expect(mpage.locator("#sdk-input")).to_be_enabled(timeout=10000)
+                    mpage.evaluate("""() => {
+                      const stop = document.getElementById('sdk-stop');
+                      const send = document.getElementById('sdk-send');
+                      stop.hidden = false;
+                      stop.disabled = false;
+                      SdkUI.setSendButtonMode(send, 'queue');
+                    }""")
+                    m_ime_x = mpage.locator("#sdk-composer .sd-ime-toggle").bounding_box()["x"]
+                    m_mic_x = mpage.locator("#sdk-composer .voice-mic-btn").bounding_box()["x"]
+                    m_stop_x = mpage.locator("#sdk-stop").bounding_box()["x"]
+                    m_send_x = mpage.locator("#sdk-send").bounding_box()["x"]
+                    assert m_ime_x < m_mic_x < m_stop_x < m_send_x, (m_ime_x, m_mic_x, m_stop_x, m_send_x)
+                    assert mpage.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+                    mpage.screenshot(path=str(screenshots / "hub-sdk-mobile-390-light-running-queue.png"))
+                    mctx.close()
+
+                    # Verify bug-report dialog composer also shows keyboard icon beside mic on Hub
                     open_report(page)
                     expect(page.locator("#bug-report-form .sd-ime-toggle")).to_be_visible()
                     page.keyboard.press("Escape")
@@ -764,7 +891,7 @@ def test_sdk_composer_and_hub(pw, binary: Path, root: Path, ime_up: FakeImeUpstr
                     browser.close()
             finally:
                 hub.stop()
-            print("PASS Hub + SDK composer: capabilities.web_ime=true, Hub WS/HTTP proxy, hub storage namespace", flush=True)
+            print("PASS Hub + SDK composer: icons, Stop left of Queue/Steer, Hub WS/HTTP proxy", flush=True)
     finally:
         voice_up.close()
 

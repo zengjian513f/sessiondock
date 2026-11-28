@@ -229,14 +229,34 @@ const MODEL_CATALOG: &[ModelSpec] = &[
         hint: "边说边出字 · Gemini Live 双向流",
     },
     ModelSpec {
-        canonical_id: "google:gemini-3.8-flash",
+        canonical_id: "google:gemini-3.5-transcribe",
         aliases: &[],
         provider: VoiceProvider::Google,
-        upstream_model: "gemini-3.8-flash",
+        upstream_model: "gemini-3.5-transcribe",
         transport: ModelTransport::GoogleGenerateContent,
-        label: "Gemini 3.8 Flash",
-        short: "Gemini 3.8 Flash",
-        hint: "上下文热词与代码术语校准",
+        label: "Gemini 3.5 Transcribe",
+        short: "Gemini Transcribe",
+        hint: "Google 专用高速语音识别 · 智能去口癖",
+    },
+    ModelSpec {
+        canonical_id: "google:gemini-4-hydrogen",
+        aliases: &["google:gemini-3.8-flash"],
+        provider: VoiceProvider::Google,
+        upstream_model: "gemini-4-hydrogen",
+        transport: ModelTransport::GoogleGenerateContent,
+        label: "Gemini 4 Hydrogen",
+        short: "Gemini 4 Hydrogen",
+        hint: "Gemini 4 高速多模态 · 上下文热词校准",
+    },
+    ModelSpec {
+        canonical_id: "google:gemini-4-neon",
+        aliases: &[],
+        provider: VoiceProvider::Google,
+        upstream_model: "gemini-4-neon",
+        transport: ModelTransport::GoogleGenerateContent,
+        label: "Gemini 4 Neon",
+        short: "Gemini 4 Neon",
+        hint: "Gemini 4 均衡旗舰 · 复杂语境精准纠错",
     },
     ModelSpec {
         canonical_id: "google:gemini-4-carbon",
@@ -246,7 +266,7 @@ const MODEL_CATALOG: &[ModelSpec] = &[
         transport: ModelTransport::GoogleGenerateContent,
         label: "Gemini 4 Carbon",
         short: "Gemini 4 Carbon",
-        hint: "旗舰多模态复杂语境理解",
+        hint: "Gemini 4 深度旗舰多模态理解",
     },
     // OpenRouter (with backward-compatible bare & legacy aliases)
     ModelSpec {
@@ -260,14 +280,18 @@ const MODEL_CATALOG: &[ModelSpec] = &[
         hint: "中文与中英混输推荐",
     },
     ModelSpec {
-        canonical_id: "openrouter:google/gemini-3.8-flash",
-        aliases: &["google/gemini-3.8-flash"],
+        canonical_id: "openrouter:google/gemini-4-hydrogen",
+        aliases: &[
+            "google/gemini-4-hydrogen",
+            "openrouter:google/gemini-3.8-flash",
+            "google/gemini-3.8-flash",
+        ],
         provider: VoiceProvider::OpenRouter,
-        upstream_model: "google/gemini-3.8-flash",
+        upstream_model: "google/gemini-4-hydrogen",
         transport: ModelTransport::OpenRouterChatAudio,
-        label: "Gemini 3.8 Flash (OR)",
-        short: "Gemini 3.8 OR",
-        hint: "OpenRouter 聚合多模态转写",
+        label: "Gemini 4 Hydrogen (OR)",
+        short: "Gemini 4 Hydrogen OR",
+        hint: "OpenRouter 聚合 Gemini 4 高速转写",
     },
     ModelSpec {
         canonical_id: "openrouter:openai/gpt-audio",
@@ -1449,7 +1473,7 @@ impl VoiceService {
         let id = if self.openrouter.is_some() {
             "openrouter:qwen/qwen3.8-omni-flash"
         } else if self.google.is_some() {
-            "google:gemini-3.8-flash"
+            "google:gemini-4-hydrogen"
         } else if self.openai.is_some() {
             "openai:gpt-transcribe"
         } else {
@@ -1853,7 +1877,6 @@ impl VoiceService {
                     {
                         (ModelTransport::RealtimeWs, format!("models/{short_id}"))
                     } else if methods.contains(&"generateContent")
-                        && !lower.ends_with("-transcribe")
                         && !lower.contains("-live")
                     {
                         (ModelTransport::GoogleGenerateContent, short_id.to_string())
@@ -1867,6 +1890,8 @@ impl VoiceService {
                     }
 
                     let tier = if lower.contains("hydrogen") || lower.contains("flash") {
+                        4
+                    } else if lower.contains("neon") {
                         3
                     } else if lower.contains("carbon") || lower.contains("pro") {
                         2
@@ -1929,7 +1954,10 @@ impl VoiceService {
         found.sort_by(|a, b| {
             let a_rt = matches!(a.model.transport, ModelTransport::RealtimeWs);
             let b_rt = matches!(b.model.transport, ModelTransport::RealtimeWs);
+            let a_stt = a.model.id.ends_with("-transcribe");
+            let b_stt = b.model.id.ends_with("-transcribe");
             b_rt.cmp(&a_rt)
+                .then_with(|| b_stt.cmp(&a_stt))
                 .then_with(|| b.ver.cmp(&a.ver))
                 .then_with(|| a.curated_rank.cmp(&b.curated_rank))
                 .then_with(|| b.tier.cmp(&a.tier))
@@ -2411,26 +2439,62 @@ impl VoiceService {
             cfg.api_base, spec.upstream_model
         );
         let user_prompt = build_user_prompt(context);
-        let payload = json!({
-            "systemInstruction": {
-                "parts": [{"text": SYSTEM_PROMPT}]
-            },
-            "contents": [{
-                "role": "user",
-                "parts": [
-                    {"text": user_prompt},
-                    {
-                        "inlineData": {
-                            "mimeType": mime_for_format(format),
-                            "data": raw_b64,
-                        }
-                    }
-                ]
-            }],
-            "generationConfig": {
-                "temperature": 0.0
-            }
+        let model_low = spec.upstream_model.to_ascii_lowercase();
+        let dedicated_transcribe = model_low.ends_with("-transcribe");
+        let mut gen_cfg = json!({
+            "temperature": 0.0
         });
+        if model_low.starts_with("gemini-4-") {
+            gen_cfg["thinkingConfig"] = json!({
+                "thinkingLevel": "LOW"
+            });
+        }
+        let payload = if dedicated_transcribe {
+            // Dedicated `gemini-*-transcribe` models reject `systemInstruction` (HTTP 400);
+            // pass a compact instruction alongside the inline audio part instead.
+            let compact = build_compact_stt_prompt(context);
+            let prompt_text = if compact.is_empty() {
+                "Transcribe the attached audio accurately in its original language. Output only the transcribed text.".to_string()
+            } else {
+                format!(
+                    "Transcribe the attached audio accurately in its original language. Output only the transcribed text.\nContext terms: {compact}"
+                )
+            };
+            json!({
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        {
+                            "inlineData": {
+                                "mimeType": mime_for_format(format),
+                                "data": raw_b64,
+                            }
+                        },
+                        {"text": prompt_text}
+                    ]
+                }],
+                "generationConfig": gen_cfg
+            })
+        } else {
+            json!({
+                "systemInstruction": {
+                    "parts": [{"text": SYSTEM_PROMPT}]
+                },
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        {"text": user_prompt},
+                        {
+                            "inlineData": {
+                                "mimeType": mime_for_format(format),
+                                "data": raw_b64,
+                            }
+                        }
+                    ]
+                }],
+                "generationConfig": gen_cfg
+            })
+        };
 
         let req = self
             .client_for(&url)

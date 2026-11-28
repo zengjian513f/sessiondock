@@ -105,7 +105,7 @@ const SdkUI = {
         <div class="sdk-input-feedback" role="status" hidden></div>
         <div class="composer-row">
           <div class="composer-input-wrap"><textarea id="sdk-input" rows="1" enterkeyhint="enter" aria-label="消息" placeholder="通过 ${esc(name)} SDK 发送"></textarea></div>
-          <div class="cbtns"><button class="btn" id="sdk-stop" type="button" hidden title="中断当前回合">停止</button><button class="btn go" id="sdk-send" type="button">发送</button></div>
+          <div class="cbtns"><button class="btn composer-icon-btn" id="sdk-stop" type="button" hidden title="中断当前回合">${uiIcon('stop')}<span class="visually-hidden">停止</span></button><button class="btn go composer-icon-btn" id="sdk-send" type="button" data-send-mode="send" title="发送消息">${uiIcon('send')}<span class="visually-hidden">发送</span></button></div>
         </div>
       </div></div>`;
     view.box = pane.querySelector('.sdk-msgs');
@@ -164,7 +164,7 @@ const SdkUI = {
     pane.querySelector('#sdk-send').onmousedown = event => event.preventDefault();
     view.voiceInput?.destroy();
     view.voiceInput = ConversationUI.mountVoiceInput(view.input, pane.querySelector('.cbtns'), {
-      beforeElement: pane.querySelector('#sdk-send'),
+      beforeElement: pane.querySelector('#sdk-stop') || pane.querySelector('#sdk-send'),
       getUid: () => view.uid || '',
     });
     this.bindSteerSend(view);
@@ -247,6 +247,25 @@ const SdkUI = {
         !view.settingChoices?.has(field) && launch.defaults[field] === launch.active[field]);
   },
 
+  setSendButtonMode(button, mode) {
+    if (!button) return;
+    const nextMode = mode === 'steer' ? 'steer' : mode === 'queue' ? 'queue' : 'send';
+    const label = nextMode === 'steer' ? '引导' : nextMode === 'queue' ? '排队' : '发送';
+    const iconHref = `#i-${nextMode}`;
+    if (button.dataset.sendMode === nextMode && button.textContent === label && button.querySelector('use')?.getAttribute('href') === iconHref) {
+      return;
+    }
+    button.dataset.sendMode = nextMode;
+    const use = button.querySelector('use');
+    const sr = button.querySelector('.visually-hidden');
+    if (use && sr) {
+      if (use.getAttribute('href') !== iconHref) use.setAttribute('href', iconHref);
+      if (sr.textContent !== label) sr.textContent = label;
+    } else {
+      button.innerHTML = `${uiIcon(nextMode)}<span class="visually-hidden">${label}</span>`;
+    }
+  },
+
   paintSend(view) {
     const button = view.pane?.querySelector('#sdk-send');
     if (!button || !view.steerSend) return;
@@ -255,13 +274,13 @@ const SdkUI = {
     const canSteer = supported && active && !this.agySteerBlocked(view);
     const steer = canSteer && (view.steerSend.ctrl || view.steerSend.held);
     const queued = active && !this.agyCanSend(view);
-    const label = steer ? '引导' : queued ? '排队' : '发送';
-    let title = queued ? '等当前任务腾出发送位置；尚未投递的消息可撤销' : '发送消息';
+    const mode = steer ? 'steer' : queued ? 'queue' : 'send';
+    let title = queued ? '排队：等当前任务腾出发送位置；尚未投递的消息可撤销' : '发送消息';
     if (steer) title = '引导当前任务';
     else if (canSteer) title += '；按住 Ctrl 点击或手机长按可引导当前任务';
-    // Keyboard events also arrive for ordinary typing. Replacing unchanged text
+    // Keyboard events also arrive for ordinary typing. Replacing unchanged DOM
     // invalidates ancestor :has() rules and needlessly restyles long histories.
-    if (button.textContent !== label) button.textContent = label;
+    this.setSendButtonMode(button, mode);
     if (button.title !== title) button.title = title;
   },
 

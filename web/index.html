@@ -200,6 +200,18 @@
     <rect x="1.5" y="2" width="13" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.35"/>
     <path d="M5.4 2.5v11" fill="none" stroke="currentColor" stroke-width="1.35"/>
   </symbol>
+  <symbol id="i-stop" viewBox="0 0 16 16">
+    <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" fill="currentColor"/>
+  </symbol>
+  <symbol id="i-send" viewBox="0 0 16 16">
+    <path d="M2 2.5L14 8 2 13.5 4.1 8 2 2.5zM4.1 8H14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="i-queue" viewBox="0 0 16 16">
+    <path d="M2.2 4h9.6M2.2 8h6.4M2.2 12h4.4M12 8.2v5.2M9.4 10.8h5.2" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+  <symbol id="i-steer" viewBox="0 0 16 16">
+    <path d="M9.4 1.8L3.4 9h4.4l-.9 5.2L12.8 7H8.4l1-5.2z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
 </svg>
 
 <div id="app">
@@ -347,7 +359,7 @@
             <button class="btn" id="cesc"
               title="单击向 CLI 发送 Esc；Claude 中双击进入原生回滚选择"
               aria-label="单击发送 Esc；Claude 中双击进入回滚选择">Esc</button>
-            <button class="btn go" id="csend">发送</button>
+            <button class="btn go composer-icon-btn" id="csend" title="发送"><svg class="ui-icon" aria-hidden="true"><use href="#i-send"/></svg><span class="visually-hidden">发送</span></button>
           </div>
         </div>
       </div>

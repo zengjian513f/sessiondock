@@ -24,6 +24,7 @@
   const LONG_PRESS_MS = 360;
   const BASE = new URL('.', location.href).pathname.replace(/\/+$/, '');
   const API_BASE = `${BASE}/api/ime`;
+  const KEYBOARD_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="5" width="19.5" height="14" rx="2.5"/><rect x="5.95" y="8.2" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="9.35" y="8.2" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="12.75" y="8.2" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="16.15" y="8.2" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="5.95" y="11.3" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="9.35" y="11.3" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="12.75" y="11.3" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="16.15" y="11.3" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="7.2" y="14.4" width="9.6" height="1.8" rx="0.9" fill="currentColor" stroke="none"/></svg>`;
 
   function storagePrefix() {
     if (typeof ConversationUI === 'object' && typeof ConversationUI?.voiceStoragePrefix === 'function') {
@@ -167,6 +168,26 @@
       if (popoverOpen) closePopover();
       else void openPopover(anchor);
     },
+    voiceHold: (() => {
+      let activeVoice = null;
+      return {
+        canStart: el => Boolean(globalThis.VoiceInput?.forInput?.(el)?.canStartExternalHold?.()),
+        start: el => {
+          const v = globalThis.VoiceInput?.forInput?.(el);
+          if (!v || !v.startExternalHold?.()) return false;
+          activeVoice = v;
+          return true;
+        },
+        setCancel: flag => {
+          activeVoice?.setExternalHoldCancel?.(flag);
+        },
+        end: cancelled => {
+          const v = activeVoice;
+          activeVoice = null;
+          v?.endExternalHold?.(cancelled);
+        },
+      };
+    })(),
   });
 
   globalThis.SessionDockIme = Object.freeze({
@@ -486,7 +507,7 @@
     group.className = 'sd-ime-group';
     group.dataset.imeControls = 'true';
     group.innerHTML = `
-      <button class="btn sd-ime-toggle" type="button" aria-pressed="false" title="拼音加加双拼（单击开关，右键或长按打开设置与热词）" aria-label="拼音加加双拼">拼</button>
+      <button class="btn sd-ime-toggle" type="button" aria-pressed="false" title="拼音加加双拼（单击开关，右键或长按打开设置与热词）" aria-label="拼音加加双拼">${KEYBOARD_SVG}</button>
       <button class="btn sd-ime-menu-btn" type="button" hidden aria-haspopup="dialog" aria-expanded="false" title="双拼设置与热词" aria-label="双拼设置">▾</button>
     `;
     const toggleBtn = group.querySelector('.sd-ime-toggle');
@@ -562,7 +583,7 @@
     }
     const anchorBefore =
       host.querySelector('[data-voice-input]')
-      || host.querySelector('#csend, #sdk-send, #continue-session-go, #bug-report-go, .btn.go');
+      || host.querySelector('#sdk-stop, #csend, #sdk-send, #continue-session-go, #bug-report-go, .btn.go');
     if (group.parentElement !== host) {
       if (anchorBefore && anchorBefore.parentElement === host) {
         host.insertBefore(group, anchorBefore);
