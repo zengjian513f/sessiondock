@@ -77,13 +77,16 @@ def main():
                     page.on('pageerror', lambda error: errors.append(str(error)))
                     page.on('request', lambda request: requests.append((request.method, unquote(urlsplit(request.url).path))))
                     # Record wire notifications without changing the page's subscription.
-                    page.add_init_script('''window.uiEventPackets=[];
+                    page.add_init_script("""window.uiEventPackets=[]; window.uiEventErrors=0;
                         const NativeEventSource=window.EventSource;
                         window.EventSource=class extends NativeEventSource {
                           constructor(url,options){super(url,options);
-                            if(String(url).includes('api/events')) this.addEventListener('change',
-                              e=>window.uiEventPackets.push(JSON.parse(e.data)));}
-                        };''')
+                            if(String(url).includes('api/events')) {
+                              this.addEventListener('change', e=>window.uiEventPackets.push(JSON.parse(e.data)));
+                              this.addEventListener('error', ()=>window.uiEventErrors++);
+                            }
+                          }
+                        };""")
                     page.goto(base, wait_until='domcontentloaded')
                     page.wait_for_function('uiEventsReady && S.sessions.length===2 && T.listLoaded && !uiEventApplying', timeout=30000)
                     def uid_for(sid):
@@ -205,23 +208,34 @@ def main():
                     # A finite SSE response closes the transport. Chromium's
                     # offline emulation leaves existing SSE sockets alive, so use
                     # an actual EOF and let EventSource.onerror trigger recovery.
-                    disconnected = []
+                    disconnected = False
+                    reconnect_allowed = False
+                    held_reconnects = []
+
                     def eof_once(route):
-                        if not disconnected:
-                            disconnected.append(True)
+                        nonlocal disconnected
+                        if urlsplit(route.request.url).path != '/api/events' or reconnect_allowed:
+                            route.continue_()
+                        elif not disconnected:
+                            disconnected = True
                             route.fulfill(status=200, content_type='text/event-stream', body=': test disconnect\n\n')
                         else:
-                            route.continue_()
-                    page.route('**/api/events', eof_once)
+                            # Hold recovery until the new record is on disk.
+                            held_reconnects.append(route)
+
+                    page.route('**/api/events*', eof_once)
                     requests.clear()
                     page.reload(wait_until='domcontentloaded')
-                    page.wait_for_function('S.sessions.length===3 && !uiEventsReady && uiEventsRetry!==0')
+                    page.wait_for_function('S.sessions.length===3 && uiEventErrors===1 && !uiEventsReady')
                     assert disconnected
                     data.put('events-reconnect', 'claude', [claude_row('events-reconnect', 'user', 'reconnect-u', None, 'Created while disconnected')], [])
+                    reconnect_allowed = True
+                    for route in held_reconnects:
+                        route.continue_()
                     page.wait_for_function('uiEventsReady && !uiEventApplying', timeout=30000)
                     page.wait_for_function('uid=>S.sessions.some(s=>s.uid===uid)', arg=uid_for('events-reconnect'), timeout=30000)
                     assert sum(path == '/api/events' for _, path in requests) >= 2, requests
-                    page.unroute('**/api/events', eof_once)
+                    page.unroute('**/api/events*', eof_once)
                     # Keep this page's subscription alive while another page
                     # connects and reloads. The shared observer's old baseline
                     # cannot stand in for an observation after each subscriber.

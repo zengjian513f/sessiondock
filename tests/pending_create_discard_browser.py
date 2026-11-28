@@ -368,7 +368,15 @@ def run_saved_transition(page, context, base, corpus, work):
     row = page.locator(f'#side .item[data-uid="{uid}"]')
     expect(row).to_be_visible(timeout=15000)
     row.click()
-    action = page.locator("#a-session-toggle")
+    # A catalog row can arrive before the header and the observed terminal
+    # have both followed the same assigned native session.
+    page.wait_for_function(
+        """([uid, name, instance]) => S.sel === uid && T.list.some(
+            host => host.uid === uid && host.name === name && host.instance_id === instance && !host.stale
+        )""",
+        arg=[uid, receipt["name"], receipt["instance_id"]],
+    )
+    action = page.locator(f'.dhead[data-uid="{uid}"] #a-session-toggle')
     if not action.is_visible():
         page.locator("#a-more").click()
     expect(action).to_have_attribute("aria-label", "停止会话")
@@ -376,11 +384,14 @@ def run_saved_transition(page, context, base, corpus, work):
     with page.expect_response(lambda response: urlsplit(response.url).path == "/api/session/stop") as stopped:
         action.click()
     assert stopped.value.status == 200, stopped.value.text()
+    assert stopped.value.request.post_data_json["uid"] == uid
+    assert stopped.value.json()["stopped"] is True, stopped.value.text()
     expect(action).to_have_attribute("aria-label", "启动会话")
     expect(action).not_to_have_attribute("aria-disabled", "true")
     with page.expect_response(lambda response: urlsplit(response.url).path == "/api/term/takeover") as started:
         action.click()
     assert started.value.status == 200, started.value.text()
+    assert started.value.request.post_data_json["uid"] == uid
     assert started.value.json()["instance_id"] != receipt["instance_id"]
     expect(action).to_have_attribute("aria-label", "停止会话")
     passed("saved native record enables stop and resume of the same session")
