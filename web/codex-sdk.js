@@ -4,6 +4,7 @@
 // 已落盘的历史仍由普通读模型给出，气泡与消息模式完全相同；进行中的回合、
 // 审批和提问来自节点与共享 Codex app-server 的连接（/api/codex-sdk/*）。
 // 这里只负责呈现与交互，不解析终端画面，也不另存历史。
+const CODEX_SDK_STREAM_STALL_MS = 30000;
 const CodexSdkView = {
   ...SdkUI.methods,
   uid: '', agent: null, pane: null, es: null, generation: 0,
@@ -97,6 +98,7 @@ const CodexSdkView = {
     clearTimeout(this.historyTimer);
     clearTimeout(this.openRetryTimer);
     clearTimeout(this.reconnectTimer);
+    clearTimeout(this.streamWatchdog);
     this.cancelStreamPaint();
     this.openRead?.abort();
     this.openRead = null; this.openFailed = false; this.openRetryTimer = 0; this.openRetryDelay = 1000;
@@ -185,8 +187,18 @@ const CodexSdkView = {
     const es = new EventSource(appUrl(`api/codex-sdk/events?${query}`));
     this.es = es;
     let received = false;
+    const activity = () => {
+      if (!this.current(generation) || this.es !== es) return;
+      clearTimeout(this.streamWatchdog);
+      this.streamWatchdog = setTimeout(() => {
+        if (!this.current(generation) || this.es !== es) return;
+        browserAuditEvent('sdk.stream.reconnect', {reason: 'heartbeat_timeout'}, {uid});
+        disconnected(true);
+      }, CODEX_SDK_STREAM_STALL_MS);
+    };
     es.addEventListener('resumed', () => {
       if (!this.current(generation) || this.es !== es) return;
+      activity();
       received = true;
       this.setConnected(true);
       this.paintStatus();
@@ -195,6 +207,7 @@ const CodexSdkView = {
       if (!this.current(generation) || this.es !== es) return;
       let packet;
       try { packet = JSON.parse(event.data); } catch { return; }
+      activity();
       received = true;
       if (packet.type === 'snapshot') {
         measureBrowserWork('codex.snapshot', () => this.applySnapshot(packet.raw),
@@ -206,14 +219,14 @@ const CodexSdkView = {
         {method: packet.method, items: this.items.size});
       if (this.es === es && packet.method !== 'bridge/reset') this.sdkCursor = event.lastEventId || null;
     });
-    es.onerror = () => {
+    const disconnected = (stalled = false) => {
       if (!this.current(generation) || this.es !== es) return;
       if (this.snapshotBuild) this.sdkCursor = null;
       this.cancelSnapshotBuild();
       this.reconnecting ||= this.connected;
       this.setConnected(false);
       this.setNotice(this.reconnecting ? '重连中' : '载入中', 'connecting');
-      if ((this.sdkCursor || query.has('cursor')) && (received || es.readyState !== EventSource.CLOSED)) {
+      if (stalled || ((this.sdkCursor || query.has('cursor')) && (received || es.readyState !== EventSource.CLOSED))) {
         es.close();
         this.scheduleReconnect();
       } else if (es.readyState === EventSource.CLOSED) {
@@ -225,9 +238,13 @@ const CodexSdkView = {
         } else this.scheduleReconnect();
       }
     };
+    es.onerror = () => disconnected();
+    es.addEventListener('heartbeat', activity);
+    activity();
   },
 
   reconnect() {
+    clearTimeout(this.streamWatchdog);
     this.cancelSnapshotBuild();
     if (!this.pane) return;
     this.es?.close();

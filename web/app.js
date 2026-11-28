@@ -2116,6 +2116,11 @@ function syncSession(uid, agent = S.agent) {
         signal: ac.signal, onActivity: keepAlive });
       return await applyDiff(uid, data, bytes, agent);
     } catch (error) {
+      // A silent connection can strand SSE as well as history. Replace the
+      // subscriptions through the same recovery used by the reload button.
+      if (error.name === 'TimeoutError' && S.sel === uid && S.agent === agent && !document.hidden) {
+        void recoverNetworkConnection();
+      }
       // 瞬时失败不登记：tickSync 会按自适应间隔再来，SSE 也照常重连。
       reportReadFailure(uid, agent, error);
       return 0;
