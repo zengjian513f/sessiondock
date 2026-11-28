@@ -45,8 +45,17 @@ function installTermMenu(view) {
     if (!rebuild && !searching && !unchanged(matchesRevision)) rebuild = true;
     if (rebuild) {
       const epoch = ++searchEpoch;
+      searching = true;
+      matchesRevision = null;
+      matches = []; current = -1;
       // 宽度变化后的后台重排做完再查，行号在查找期间不再移动。
-      term.flushReflow?.();
+      if (term.model.reflowPending) {
+        status.textContent = '正在查找…';
+        if (!await term.waitForReflow(() => epoch === searchEpoch && active())) {
+          if (epoch === searchEpoch) searching = false;
+          return;
+        }
+      }
       const before = revision();
       const valid = () => epoch === searchEpoch && active() && unchanged(before);
       const interrupted = async () => {
@@ -63,9 +72,6 @@ function installTermMenu(view) {
           if (epoch === searchEpoch && active()) return find(direction, true, retries + 1);
         }
       };
-      searching = true;
-      matchesRevision = null;
-      matches = []; current = -1;
       const found = [];
       const needle = query.value;
       if (needle) {

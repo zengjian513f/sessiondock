@@ -418,11 +418,7 @@ export class GridModel {
     let end = Math.min(sb.length, hi | 0);
     if (lo >= end) return;
     while (end < sb.length && sb[end - 1].wrapped) end++;
-    while (end > lo) {
-      const start = this._groupStart(end);
-      this._reflowGroup(start, end);
-      end = start;
-    }
+    this._reflowBatch(end, lo);
   }
 
   /// 从最新一端往前重排一批，到 deadline（performance.now() 毫秒）为止；
@@ -430,15 +426,11 @@ export class GridModel {
   reflowStep(deadline = null) {
     if (!this.reflowPending) return false;
     const sb = this.scrollback;
-    this._reflowCursor = Math.min(this._reflowCursor, sb.length);
-    while (this._reflowCursor > 0) {
-      let end = this._reflowCursor;
+    let end = Math.min(this._reflowCursor, sb.length);
+    if (end > 0) {
       while (end < sb.length && sb[end - 1].wrapped) end++;
-      const start = this._groupStart(end);
-      // 组在游标以下的部分已是新宽度；_reflowGroup 会按增减移动游标。
-      this._reflowGroup(start, end);
-      this._reflowCursor = start;
-      if (deadline != null && now() >= deadline) return true;
+      this._reflowCursor = this._reflowBatch(end, 0, deadline);
+      if (this._reflowCursor > 0) return true;
     }
     for (const row of sb) {
       if (this.rowCols(row) !== this.cols) {
@@ -683,6 +675,34 @@ export class GridModel {
     return Math.max(0, start);
   }
 
+  _reflowBatch(end, lower, deadline = null) {
+    const changes = [];
+    let start = end;
+    while (start > lower) {
+      const limit = start;
+      start = this._groupStart(limit);
+      const change = this._reflowGroup(start, limit);
+      if (change) changes.push(change);
+      if (deadline != null && now() >= deadline) break;
+    }
+    if (!changes.length) return start;
+    const sb = this.scrollback;
+    const first = changes.at(-1).start, last = changes[0].end;
+    const replacement = [];
+    let next = first;
+    for (let i = changes.length - 1; i >= 0; i--) {
+      const {start, end, rows} = changes[i];
+      while (next < start) replacement.push(sb[next++]);
+      for (const row of rows) replacement.push(row);
+      next = end;
+    }
+    this._writeRows(first, last, replacement);
+    // Map each logical line in the original newest-to-oldest order so the
+    // viewport and selection see precisely the same coordinate transforms.
+    for (const {start, end, rows, map} of changes) this._linesReplaced(start, end, rows.length, map);
+    return start;
+  }
+
   /// 把回滚区 [start, end)（一个逻辑行；最后一行可能接着折进屏幕）按当前宽度
   /// 重排。已经是当前宽度时不动。
   _reflowGroup(start, end) {
@@ -722,16 +742,29 @@ export class GridModel {
       while (r + 1 < starts.length && starts[r + 1] <= g) r++;
       return {line: start + r, col: g - starts[r]};
     };
-    this._replaceRows(start, end, rows, map);
+    return {start, end, rows, map};
+  }
+
+  _writeRows(start, end, rows) {
+    for (const row of rows) row.wcols = this.cols;
+    const sb = this.scrollback, oldLength = sb.length, next = start + rows.length;
+    const delta = next - end;
+    if (delta > 0) sb.length = oldLength + delta;
+    if (delta) sb.copyWithin(next, end, oldLength);
+    if (delta < 0) sb.length = oldLength + delta;
+    for (let i = 0; i < rows.length; i++) sb[start + i] = rows[i];
+  }
+
+  _linesReplaced(start, end, count, map) {
+    const delta = count - (end - start);
+    if (this.reflowPending && end <= this._reflowCursor) this._reflowCursor += delta;
+    this.version++;
+    this.onLinesReplaced?.(start, end, count, map);
   }
 
   _replaceRows(start, end, rows, map) {
-    for (const row of rows) row.wcols = this.cols;
-    this.scrollback.splice(start, end - start, ...rows);
-    const delta = rows.length - (end - start);
-    if (this.reflowPending && end <= this._reflowCursor) this._reflowCursor += delta;
-    this.version++;
-    if (typeof this.onLinesReplaced === 'function') this.onLinesReplaced(start, end, rows.length, map);
+    this._writeRows(start, end, rows);
+    this._linesReplaced(start, end, rows.length, map);
   }
 
   /// 折行结果和每行在逻辑行里的起始列。

@@ -28,7 +28,7 @@ import tempfile
 import time
 import uuid
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 from history_fixtures import BINARY, Corpus, codex_message, codex_row, isolated_server
 import terminal_input_browser as fixture
@@ -251,6 +251,17 @@ def run(pw, root, corpus, uid):
                 assert not failures, failures
                 print('PASS width changes stay within the long-task budget; rows contiguous, selection '
                       'text and viewport anchor kept; release copies the same text', flush=True)
+
+            page.locator('#termpane canvas').click(button='right')
+            page.get_by_role('menuitem', name='查找').click()
+            search = page.get_by_role('searchbox', name='查找终端输出')
+            page.set_viewport_size({'width': 1040, 'height': 900})
+            needle = 'REFLOW_ROW_00450'
+            search.fill(needle)
+            expect(page.locator('.term-find [role="status"]')).to_have_text('1/1')
+            assert page.evaluate(f'{TERM}.getSelection()') == needle
+            search.press('Escape')
+            print('PASS terminal find after a width change selects the matching scrollback cells', flush=True)
 
             # 3. The seam between host history and the screen across resizes.
             bar = page.get_by_role('scrollbar', name='终端历史')
