@@ -104,6 +104,7 @@ struct LiveEntry {
 }
 
 struct TermEntry {
+    sdk_sessions: Vec<Value>,
     built: Instant,
     generation: Generation,
     bytes: Bytes,
@@ -198,25 +199,19 @@ impl PollCache {
     }
 
     /// The `/api/term/list` bytes assembled under `generation`, younger than [`TERM_LIST_TTL`].
-    pub fn term_list(&self, generation: Generation) -> Option<Bytes> {
-        self.term_list_at(generation, Instant::now())
-    }
-
-    fn term_list_at(&self, generation: Generation, now: Instant) -> Option<Bytes> {
+    pub fn term_list(&self, generation: Generation, sdk_sessions: &[Value]) -> Option<Bytes> {
         let cache = lock(&self.term_list);
         let entry = cache.as_ref()?;
         (entry.generation == generation
-            && now.saturating_duration_since(entry.built) < TERM_LIST_TTL)
+            && entry.built.elapsed() < TERM_LIST_TTL
+            && entry.sdk_sessions == sdk_sessions)
             .then(|| entry.bytes.clone())
     }
 
-    pub fn store_term_list(&self, generation: Generation, bytes: Bytes) {
-        self.store_term_list_at(generation, bytes, Instant::now());
-    }
-
-    fn store_term_list_at(&self, generation: Generation, bytes: Bytes, built: Instant) {
+    pub fn store_term_list(&self, generation: Generation, sdk_sessions: Vec<Value>, bytes: Bytes) {
         *lock(&self.term_list) = Some(TermEntry {
-            built,
+            built: Instant::now(),
+            sdk_sessions,
             generation,
             bytes,
         });

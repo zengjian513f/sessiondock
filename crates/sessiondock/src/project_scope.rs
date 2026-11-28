@@ -33,6 +33,33 @@ impl ProjectScope {
                 .is_some_and(|tail| tail.starts_with('/'))
     }
 
+    /// Preserve the shared full reply and copy only rows belonging to
+    /// this project when the upstream returned a broader collection.
+    pub(crate) fn filtered_reply(&self, data: &Value, fields: &[&str]) -> Option<Value> {
+        let object = data.as_object()?;
+        let matches = |row: &Value| row["cwd"].as_str().is_some_and(|path| self.contains(path));
+        if fields
+            .iter()
+            .filter_map(|key| object.get(*key)?.as_array())
+            .all(|rows| rows.iter().all(&matches))
+        {
+            return None;
+        }
+        let object = object
+            .iter()
+            .map(|(key, value)| {
+                let projected = if fields.contains(&key.as_str())
+                    && let Some(rows) = value.as_array()
+                {
+                    Value::Array(rows.iter().filter(|row| matches(row)).cloned().collect())
+                } else {
+                    value.clone()
+                };
+                (key.clone(), projected)
+            })
+            .collect();
+        Some(Value::Object(object))
+    }
     pub(crate) fn retain_rows(&self, data: &mut Value, fields: &[&str]) {
         for field in fields {
             if let Some(rows) = data.get_mut(field).and_then(Value::as_array_mut) {

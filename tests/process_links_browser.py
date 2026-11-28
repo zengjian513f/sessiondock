@@ -71,6 +71,11 @@ def gpu_collector(root, receives_links=False):
                         if set(response['result']) != {'version', 'node_id', 'boot_id',
                                 'supported', 'sampled_at', 'bindings'}:
                             projection_errors.append(decoded['op'])
+                    if decoded['op'] == 'session_resources' and response['ok']:
+                        # This wrapper injects per-process GPU samples into the full
+                        # legacy response. The real compact projection is checked below.
+                        assert 'metrics' in response['result'] and 'samples' not in response['result']
+                        response = {'ok':False,'error':'invalid request'}
                     if decoded['op'] == 'resources' and response['ok']:
                         rows = [line.split(', ') for line in (root / 'gpu.csv').read_text().splitlines()]
                         data = response['result']
@@ -95,13 +100,33 @@ def gpu_collector(root, receives_links=False):
         listener.close()
 
 
-def collector_result(corpus, op):
+def collector_request(corpus, op, **fields):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(5)
         sock.connect(str(corpus.root / 'agent.sock'))
-        sock.sendall(json.dumps({'op': op}).encode() + b'\n')
+        sock.sendall(json.dumps({'op': op, **fields}).encode() + b'\n')
         with sock.makefile('rb') as response:
-            return json.loads(response.readline())['result']
+            line = response.readline()
+            return json.loads(line), len(line)
+
+
+def collector_result(corpus, op):
+    return collector_request(corpus, op)[0]['result']
+
+
+def check_retained_wire(corpus, node):
+    full, full_bytes = collector_request(corpus, 'report', connection_cursor='')
+    records = full['result']['connections']
+    assert len(records) >= 1000
+    delta, delta_bytes = collector_request(corpus, 'report', connection_cursor=full['connection_revision'])
+    assert delta['connection_revision'] == full['connection_revision']
+    assert not delta['result'].get('connections') and delta_bytes < full_bytes // 10
+    plain = collector_result(corpus, 'report')
+    assert plain['connections'] == records
+    compact, compact_bytes = collector_request(corpus, 'session_resources',
+        data={'session':{'node_id':node, 'source':'codex','sid':'parent'}, 'inclusive':True})
+    assert compact['ok'] and 'samples' not in compact['result'] and 'process_count' in compact['result']['metrics']
+    print(f'PASS real collector retained rows {len(records)}, first {full_bytes} B, same cursor {delta_bytes} B; session projection {compact_bytes} B', flush=True)
 
 
 def thread_write_counter_browser(page, corpus, proc):
@@ -360,6 +385,13 @@ def main():
                     ledger.with_suffix('.tmp').chmod(0o644)
                 legacy={'node_id':nodes[index].nid,'boot_id':'test-boot-'+('a' if index==0 else 'b'),'catalog':{'node_id':nodes[index].nid,'boot_id':'test-boot-'+('a' if index==0 else 'b'),'owners':[],'sessions':[]},'links':[],'bindings':[],'forked_from':[],
                     'connections':{'records':[], 'parents':[[{'pid':800000+i,'start':i},{'pid':799999,'start':1}] for i in range(2000)],'origins':[],'shared':[]}}
+                if index == 0:
+                    now = time.time()
+                    legacy['connections']['records'] = [
+                        {'process':{'pid':900000+i,'start':i+1},
+                         'connection':{'client_ip':'10.0.0.3','client_port':30000+i,'server_ip':'10.0.0.4','server_port':22},
+                         'opened_at':now-10,'closed_at':now-5,'ssh':True,'shared':False,
+                         'session':None,'launch_chain':[]} for i in range(1000)]
                 old_state=corpus.root/'agent-state.json'
                 old_state.write_text(json.dumps(legacy))
                 old_mtime=old_state.stat().st_mtime_ns
@@ -385,6 +417,7 @@ def main():
                     with sqlite3.connect(database) as db:
                         return db.execute("SELECT count(*) FROM snapshots").fetchone()[0] == 1 and db.execute("SELECT count(*) FROM evidence WHERE section='parents' AND json_extract(key,'$.pid')>=800000").fetchone()[0] == 0
                 wait_for(migrated)
+                if index == 0: check_retained_wire(corpus, nodes[index].nid)
                 if index == 1:
                     wait_for(lambda: ledger.stat().st_mode & 0o777 == 0o600)
                     usage_db=ledger.with_suffix('.sqlite3')
