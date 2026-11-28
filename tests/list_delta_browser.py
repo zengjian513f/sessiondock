@@ -250,7 +250,15 @@ def main():
                 # Cursor growth moves a row without re-sending the other 1199 rows.
                 with corpus.paths['bulk-0001'].open('ab') as stream:
                     stream.write(encoded(claude_row('bulk-0001', 'assistant', 'a1', 'a0', 'Appended reply',
-                        timestamp='2026-09-12T12:00:00Z')))
+                        timestamp='2026-09-14T12:00:00Z')))
+                changed = corpus.uid('bulk-0001')
+                if hub_mode:
+                    changed = changed.replace(':', f':{nid}~', 1)
+                page.wait_for_function(
+                    'expected => S.sessions.find(row => row.uid === expected.uid)?.cursor?.end === expected.end',
+                    arg={'uid': changed, 'end': corpus.paths['bulk-0001'].stat().st_size},
+                    timeout=30000,
+                )
                 corpus.paths['bulk-0002'].unlink()
                 corpus.put('bulk-new', 'claude', [claude_row('bulk-new', 'user', 'u0', None, 'Newly discovered bulk row')], [])
                 page.wait_for_function('S.sessions.some(s=>s.title.includes("Newly discovered bulk row"))', timeout=30000)
