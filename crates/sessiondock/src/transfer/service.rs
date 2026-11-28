@@ -8,6 +8,8 @@ mod frozen;
 mod journal;
 #[path = "names.rs"]
 mod names;
+#[path = "phase_journal.rs"]
+mod phase_journal;
 #[path = "prefix.rs"]
 pub(super) mod prefix;
 #[path = "tool_requirements.rs"]
@@ -45,14 +47,12 @@ pub struct Operation<N = Native> {
     pub compacted: bool,
     #[serde(default)]
     pub created_ms: u64,
-    pub phase: String,
     pub uid: String,
     pub target_uid: Option<String>,
     pub plan: ClonePlan,
     pub native: N,
     pub rewritten: Option<N>,
     pub staged: Option<StagedClone>,
-    pub error: Option<String>,
     pub metadata_before: BTreeMap<String, Value>,
     pub metadata_after: BTreeMap<String, Value>,
     #[serde(default)]
@@ -85,6 +85,10 @@ pub struct Operation<N = Native> {
     pub storage_probes: BTreeMap<String, super::environment::StorageProbe>,
     #[serde(default)]
     pub reclaimed_by: BTreeMap<String, String>,
+    // These three fields form the last serialized fragment of a publish
+    // journal. phase_journal checks that fragment before reusing the prefix.
+    pub phase: String,
+    pub error: Option<String>,
     #[serde(default)]
     pub ownership_sequence: u64,
 }
@@ -173,24 +177,37 @@ pub fn uid(path: &Path) -> String {
     )
 }
 pub(super) fn persist(path: &Path, value: &impl Serialize) -> Result<(), TransferError> {
+    persist_record(path, value, false).map(drop)
+}
+
+fn persist_record(
+    path: &Path,
+    value: &impl Serialize,
+    retain_readable: bool,
+) -> Result<Option<fs::File>, TransferError> {
     let temp = path.with_extension("tmp");
     let label = match path.file_name().and_then(|name| name.to_str()) {
         Some("export-manifest.json") => "保存传输清单",
         Some("relationships-v1.json") => "保存关联清单",
         _ => "保存迁移记录",
     };
+    let readable = retain_readable.then(|| {
+        fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&temp).ok()
+    }).flatten();
+    let (file, readable) = match readable {
+        Some(file) => (file, true),
+        None => (fs::File::create(&temp)?, false),
+    };
     let counter = super::progress::Task::new(label, "bytes", None);
-    let mut file = std::io::BufWriter::with_capacity(
-        65536,
-        super::progress::Io(fs::File::create(&temp)?, counter),
-    );
+    let mut file = std::io::BufWriter::with_capacity(65536, super::progress::Io(file, counter));
     serde_json::to_writer(&mut file, value)?;
     file.write_all(b"\n")?;
     file.flush()?;
     file.get_ref().0.sync_all()?;
     fs::rename(temp, path)?;
     fs::File::open(path.parent().unwrap())?.sync_all()?;
-    Ok(())
+    let file = file.into_inner().map_err(|error| error.into_error())?.0;
+    Ok(readable.then_some(file))
 }
 impl TransferService {
     pub fn operation_keys<N>(&self, op: &Operation<N>) -> Vec<String> {
@@ -1151,7 +1168,7 @@ impl TransferService {
             .map(|names| names.prepare(&self.names_path))
             .transpose()?;
         op.phase = "publishing".into();
-        self.save(&op)?;
+        let mut phase_journal = phase_journal::PhaseJournal::start(self, &op)?;
         let result = (|| {
             let publications = self.publications(&op);
             let progress =
@@ -1236,7 +1253,7 @@ impl TransferService {
                     .map_err(|e| TransferError::new(e.code, e.message))?;
             }
             op.phase = "verifying".into();
-            self.save(&op)?;
+            phase_journal.save(self, &op)?;
             // Incoming source snapshots are rechecked on the source node by
             // the Hub. The receiver need not contain any original identities.
             if op.incoming_digest.is_none() {
@@ -1292,22 +1309,22 @@ impl TransferService {
             if op.phase == "complete" {
                 op.ownership_sequence = self.next_ownership_sequence()?;
             }
-            self.save(&op)?;
+            phase_journal.save(self, &op)?;
             Ok(())
         })();
         if let Err(error) = result {
             op.error = Some(error.message.clone());
             op.phase = "rollback_required".into();
-            self.save(&op)?;
+            phase_journal.save(self, &op)?;
             // Compensation must not inherit the interrupted worker's flag.
             drop(_scope);
             if let Err(recovery) = self.rollback(&op) {
                 op.error = Some(format!("{}；回滚：{}", error.message, recovery.message));
-                self.save(&op)?;
+                phase_journal.save(self, &op)?;
                 return Err(recovery);
             }
             op.phase = "failed".into();
-            self.save(&op)?;
+            phase_journal.save(self, &op)?;
             return Err(error);
         }
         if op.phase == "complete" {

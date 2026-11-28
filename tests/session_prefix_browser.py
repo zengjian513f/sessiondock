@@ -73,6 +73,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--peer',required=True)
     parser.add_argument('--binary',type=Path,default=BINARY)
+    parser.add_argument('--restart-binary',type=Path,help='Read the ready journal and recover using an older binary on the peer')
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='sessiondock-prefix-browser-') as tmp, sync_playwright() as pw:
         browser=pw.chromium.launch(headless=True)
@@ -194,6 +195,14 @@ def main():
                             assert not primary.exists()
                             print('PASS '+provider+' Chromium whole-group move extends target prefixes and retires source',flush=True)
                             continue
+                        old_binary = ({'binary': str(args.restart_binary.resolve(strict=True))}
+                                      if args.restart_binary else {})
+                        if old_binary:
+                            peer.call('stop')
+                            peer.call('start', **old_binary)
+                            status, raw = node_call(b, '/api/session/transfer/status', result)
+                            assert status == 200 and json.loads(raw)['phase'] == 'ready', raw
+                            print('PASS '+provider+' older binary reads the untouched ready journal',flush=True)
                         # Recreate a receiver crash after verification but before durable
                         # completion. Startup must compensate file and native-row changes.
                         peer.call('stop')
@@ -209,7 +218,7 @@ def main():
                         peer.write(journal,json.dumps(operation).encode())
                         # A target writer after publication must prevent compensation.
                         changed=after+json.dumps({'type':'user','content':'TARGET_LATER'}).encode()+b'\n'
-                        peer.write(primary,changed);peer.call('start')
+                        peer.write(primary,changed);peer.call('start', **old_binary)
                         held=json.loads(peer.read(journal))
                         assert held['phase']=='rollback_required' and peer.read(primary)==changed,held
                         peer.call('stop');peer.write(primary,after)
@@ -218,19 +227,22 @@ def main():
                         changed_doc=json.loads(peer.read(target_metadata))
                         changed_doc['sessions'][selected]={**published_metadata,'starred':True,'starred_at':987}
                         changed_doc['sessions'][unrelated]={'starred':True,'group':'concurrent-unrelated'}
-                        peer.write(target_metadata,json.dumps(changed_doc).encode());peer.call('start')
+                        peer.write(target_metadata,json.dumps(changed_doc).encode());peer.call('start', **old_binary)
                         held=json.loads(peer.read(journal))
                         assert held['phase']=='rollback_required' and peer.read(primary)==after,held
                         assert json.loads(peer.read(target_metadata))['sessions']==changed_doc['sessions']
                         peer.call('stop')
                         changed_doc=json.loads(peer.read(target_metadata));changed_doc['sessions'][selected]=published_metadata
-                        peer.write(target_metadata,json.dumps(changed_doc).encode());peer.call('start')
+                        peer.write(target_metadata,json.dumps(changed_doc).encode());peer.call('start', **old_binary)
                         assert peer.read(primary)==before
                         restored=json.loads(peer.read(target_metadata))['sessions']
                         assert restored[selected]==target_before
                         assert restored[unrelated]=={'starred':True,'group':'concurrent-unrelated'}
                         if summary:assert peer.read(summary)==old_summary
                         recovered=json.loads(peer.read(journal));assert recovered['phase']=='failed',recovered
+                        if old_binary:
+                            peer.call('stop')
+                            peer.call('start')
                         for target in operation['replaced_files']:
                             # Recovery retains the exact original for later inspection.
                             assert peer.read(operation['replaced_files'][target]['backup'])==old_files[target]

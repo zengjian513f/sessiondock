@@ -87,7 +87,7 @@ def serve(config,root):
             try:
                 if op=='start':
                     assert process is None
-                    process=subprocess.Popen([config['binary']],env=env,stdout=log,stderr=log)
+                    process=subprocess.Popen([request.get('binary', config['binary'])],env=env,stdout=log,stderr=log)
                     for _ in range(200):
                         if process.poll() is not None:raise RuntimeError('private node exited')
                         try:
