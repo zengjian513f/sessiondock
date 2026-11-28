@@ -706,18 +706,22 @@ const SdkUI = {
     const equalItems = (a, b) => a?.length === b?.length && a.every((item, i) => equalContent(item, b[i]));
     // A joined tool run can move under a newly completed turn. Keep a group
     // the user opened, including the controls of its unchanged tool rows.
-    const openedToolGroups = keepToolGroups
-      ? [...view.history.querySelectorAll('.grp')].filter(group => group._userOpened) : [];
-    const openedGroupIndex = items => openedToolGroups.findIndex(group =>
-      equalContent(group._toolItems?.[0], items[0]));
+    const agyCall = row => row?.native_type === 'PLANNER_RESPONSE' && row.call_id;
+    const retainedToolGroups = keepToolGroups
+      ? [...view.history.querySelectorAll('.grp')].filter(group =>
+        group._userOpened || agyCall(group._toolItems?.[0])) : [];
+    const retainedGroupIndex = items => retainedToolGroups.findIndex(group => {
+      const first = group._toolItems?.[0];
+      return equalContent(first, items[0]) || (agyCall(first) && agyCall(first) === agyCall(items[0]));
+    });
     const buildGroup = (items, open) => {
-      const index = openedGroupIndex(items);
+      const index = retainedGroupIndex(items);
       if (index < 0) return groupNode(items, open);
-      const [previousGroup] = openedToolGroups.splice(index, 1);
+      const [previousGroup] = retainedToolGroups.splice(index, 1);
       const group = previousGroup._toolsBuilding ? groupNode(items, open) : previousGroup;
       if (group === previousGroup) syncGroupNode(group, items, equalContent);
-      group._userOpened = true;
-      group._open();
+      group._userOpened = previousGroup._userOpened;
+      if (group._userOpened ?? open) group._open(); else group._fold();
       return group;
     };
     const key = p => p.m || p.g?.[0] || p.turn?.items[0] || 'gap';
@@ -740,10 +744,10 @@ const SdkUI = {
       const choice = choices ? this.processChoice(view, choices) : undefined;
       if (!node || kept.has(node) || node.parentNode !== view.history || !unchanged(prior.plan, item)) {
         // An open turn can adopt the group currently at the insertion point.
-        const anchor = item.turn && openedToolGroups.length && before
+        const anchor = item.turn && retainedToolGroups.length && before
           ? view.history.insertBefore(document.createComment(''), before) : null;
-        const keepOpen = item.turn && openedToolGroups.length
-          && item.turn.plan.some(part => part.g && openedGroupIndex(part.g) >= 0);
+        const keepOpen = item.turn && retainedToolGroups.length
+          && item.turn.plan.some(part => part.g && retainedToolGroups[retainedGroupIndex(part.g)]?._userOpened);
         const open = choice ?? (keepOpen || item.open);
         [node] = buildPlan(view.history, [item.turn ? {...item, open} : item],
           anchor || before, keepToolGroups ? buildGroup : groupNode);

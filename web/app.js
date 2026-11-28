@@ -9281,6 +9281,17 @@ function toolEntry(m) {
   const headCode = head.querySelector(':scope > code');
   const toggle = el('button', 'tool-toggle');
   toggle.type = 'button';
+  if (m.native_type === 'PLANNER_RESPONSE' && m.call_id) {
+    const native = m.result?.ts || m.tool_ts;
+    const stamp = native || m.tool_received_at;
+    const date = new Date(stamp);
+    if (Number.isFinite(date.getTime())) {
+      const time = el('time', 'tool-meta message-time', ConversationUI.messageTimeFormatter.format(date));
+      time.dateTime = date.toISOString();
+      time.title = `${native ? '原生步骤创建时间' : '后台接收时间'} · 本地时间 · ${stamp}`;
+      head.appendChild(time);
+    }
+  }
   head.appendChild(toggle);
   if (/^\s*(?:\$|❯)\s+/.test(m.summary || '')) headCode.classList.add('tool-command');
   paintSyntax(head);
@@ -9319,7 +9330,8 @@ function toolEntry(m) {
   entry.insertAdjacentHTML('beforeend', nativeFileLinks(m.native_files));
   appendToolResult(entry, m.result, m);
   // A live Agy step joined to history can arrive before it has any output.
-  if (!m.result && String(m.id || '').startsWith('agy:') && m.status === 'in_progress')
+  if (!m.result && (m.native_type === 'PLANNER_RESPONSE' || String(m.id || '').startsWith('agy:'))
+      && m.status === 'in_progress')
     entry.appendChild(el('div', 'tool-status', '运行中…'));
   return entry;
 }
@@ -9375,10 +9387,12 @@ function appendToolResult(entry, r, m) {
   if (!entry || !r || entry.dataset.result === '1') return;
   entry._toolComplete = ConversationUI.toolComplete({...m, result: r});
   if (r.counted !== false) entry.dataset.result = '1'; // 吸收的结果单独补入计数
-  entry.appendChild(el('div', 'tool-status' + (r.error ? ' err' : ''), toolResultLabel(r, entry._toolComplete, outputStats(r.text || ''))));
-  if (String(r.text || '').trim()) {
-    const pre = addClippedPre(entry, 'tool-out' + (r.error ? ' err' : ''), r.text, toolOutputPath(m), m.streamOutput);
-    if (m.name === 'shell') pre._outputCommand = m.text;
+  if (!appendAgyOutputPreview(entry, r)) {
+    entry.appendChild(el('div', 'tool-status' + (r.error ? ' err' : ''), toolResultLabel(r, entry._toolComplete, outputStats(r.text || ''))));
+    if (String(r.text || '').trim()) {
+      const pre = addClippedPre(entry, 'tool-out' + (r.error ? ' err' : ''), r.text, toolOutputPath(m), m.streamOutput);
+      if (m.name === 'shell') pre._outputCommand = m.text;
+    }
   }
   if (r.media?.length) entry.insertAdjacentHTML('beforeend', mediaGallery(r.media, r.media_more));
   entry.insertAdjacentHTML('beforeend', nativeFileLinks(r.native_files));
@@ -9832,7 +9846,10 @@ function syncGroupNode(n, items, equalContent = null) {
       reused.add(prev.entry);
       next.push(prev.entry);
     } else {
-      next.push(toolEntry(m));
+      const entry = toolEntry(m);
+      if (m.native_type === 'PLANNER_RESPONSE' && m.call_id && prev?.m.call_id === m.call_id)
+        ConversationUI.restoreToolState(entry, ConversationUI.toolState(prev.entry));
+      next.push(entry);
     }
   });
   entries.forEach(entry => { if (!reused.has(entry)) entry.remove(); });
@@ -9923,8 +9940,10 @@ function groupNode(items, initiallyOpen = false, externalNodes = null) {
   };
   n._refreshToolTail = () => {
     const all = n._toolItems;
-    const last = all.at(-1);
-    const active = !!last && n._tailAtEnd !== false;
+    const observed = all.findLast(item => item.native_type === 'PLANNER_RESPONSE' && item.call_id
+      && item.status === 'in_progress');
+    const last = observed || all.at(-1);
+    const active = !!last && (!!observed || n._tailAtEnd !== false);
     if (!n._toolsMaterialized) {
       if (!active || n._activeItem !== last) {
         n._activeEntry?.remove();
@@ -9949,14 +9968,15 @@ function groupNode(items, initiallyOpen = false, externalNodes = null) {
       if (!n.classList.contains('folded')) paintExternalTools();
     } else {
       const children = [...n.children].filter(child => child.matches('.tool-entry, [data-sdk-item]'));
-      children.forEach((child, index) => {
-        const tail = !!active && index === children.length - 1;
+      const activeEntry = n._toolsMaterialized ? children[all.indexOf(last)] : n._activeEntry;
+      children.forEach(child => {
+        const tail = !!active && child === activeEntry;
         child.classList.toggle('tool-active-tail', tail);
         if (tail || !n.classList.contains('folded')) resumeToolSyntax(child);
       });
     }
     n.classList.toggle('has-active-tool', !!active);
-    paintGroupPreview(peek, active ? all.slice(0, -1) : all);
+    paintGroupPreview(peek, active ? all.filter(item => item !== last) : all);
     preview.hidden = active && all.length === 1;
   };
   n._syncExternalTools = (items, nodes) => {

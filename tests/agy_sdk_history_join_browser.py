@@ -2,12 +2,13 @@
 """Agy persisted history survives delayed SDK replay, pagination and live writes."""
 import argparse
 from pathlib import Path
+import re
 import tempfile
 from types import SimpleNamespace
 
 from playwright.sync_api import expect, sync_playwright
 from agy_history_browser import record, write_transcript
-from agy_sdk_browser import send as send_agy
+from agy_sdk_browser import resize_sdk, send as send_agy
 from agy_sdk_fixtures import SID
 from claude_sdk_browser import open_sdk, send, snapshot, wait_snapshot
 from history_fixtures import BINARY, encoded
@@ -321,6 +322,70 @@ def exercise(browser, base, peer, label, screenshots):
             print(f'PASS {label} {width} {theme}: delayed connect, sparse replay, stable first input, native tools, gap fill, live append, history catchup, reload', flush=True)
 
 
+def exercise_native_tool_batch(page, peer, uid, label, screenshots):
+    if label == 'hub':
+        resize_sdk(page, uid, 390)
+        page.emulate_media(color_scheme='dark')
+    send(page, '__TOOL_BATCH__ ' + label)
+    box = page.locator('.sdk-msgs')
+    group = box.locator('.grp').filter(has_text='verify.txt').last
+    expect(group).to_be_visible(timeout=12000)
+    toggle = group.get_by_role('button', name='展开工具调用组')
+    if toggle.is_visible():
+        toggle.click()
+    rows = group.locator(':scope > .tool-entry')
+    expect(rows).to_have_count(2)
+    rows.first.get_by_role('button', name='展开原始参数').click()
+    for index in (1, 2):
+        row = rows.nth(index - 1)
+        uid_call = f'fixture-{label}-{index}'
+        stamp = f'2026-10-18T00:00:0{4 + index}.000Z'
+        peer.release(f'tool-batch-{label}-active-{index}')
+        expect(row.get_by_text('运行中…', exact=True)).to_be_visible()
+        raw = wait_snapshot(page, uid, lambda raw: any(
+            item.get('call_id') == uid_call and item.get('status') == 'ACTIVE' for item in raw['items']))
+        live = next(item for item in raw['raw']['items'] if item.get('call_id') == uid_call)
+        assert live['ts'] == stamp and live['received_at'] != stamp, live
+        expect(row.locator('time')).to_have_attribute('datetime', stamp)
+        expect(row.locator('time')).to_have_attribute('title', re.compile('^原生步骤创建时间'))
+        expect(box.get_by_text('运行中…', exact=True)).to_have_count(1)
+        expect(rows).to_have_count(2)
+        if screenshots:
+            page.screenshot(path=str(screenshots / f'{label}-native-call-{index}-active.png'))
+        peer.release(f'tool-batch-{label}-done-{index}')
+        expect(row.get_by_text(f'暂存结果 {index}', exact=True)).to_be_visible()
+        peer.release(f'tool-batch-{label}-persist-{index}')
+        expect(row.get_by_text(f'完整原生结果 {index}', exact=True)).to_be_visible(timeout=12000)
+        expect(row.locator('time')).to_have_attribute('datetime', stamp)
+        expect(rows).to_have_count(2)
+        expect(box.get_by_text(f'完整原生结果 {index}', exact=True)).to_have_count(1)
+        expect(box.get_by_text(f'暂存结果 {index}', exact=True)).to_have_count(0)
+        expect(rows.first.get_by_role('button', name='收起原始参数')).to_be_visible()
+    wait_snapshot(page, uid, lambda raw: not raw['running'])
+    if screenshots:
+        page.screenshot(path=str(screenshots / f'{label}-native-calls-done.png'))
+    resize_sdk(page, uid, 1280)
+    page.emulate_media(color_scheme='light')
+    page.locator('#a-chat').click()
+    conversation = page.locator('#msgs')
+    if conversation.locator('.turn-process.folded > .turn-toolbar .fold-toggle').count():
+        conversation.locator('.turn-process.folded > .turn-toolbar .fold-toggle').last.click()
+    tool_group = conversation.locator('.grp').filter(has_text='verify.txt').last
+    expect(tool_group).to_be_visible()
+    collapsed = tool_group.get_by_role('button', name='展开工具调用组')
+    if collapsed.is_visible():
+        collapsed.click()
+    for index in (1, 2):
+        row = tool_group.locator(':scope > .tool-entry').nth(index - 1)
+        expect(row.get_by_text(f'完整原生结果 {index}', exact=True)).to_be_visible()
+        expect(row.locator('time')).to_have_attribute('datetime', f'2026-10-18T00:00:0{4 + index}.000Z')
+    if screenshots:
+        tool_group.scroll_into_view_if_needed()
+        page.screenshot(path=str(screenshots / f'{label}-native-calls-chat.png'))
+    open_sdk(page, peer, expect, uid=uid)
+    print(f'PASS {label}: two native calls with identical arguments retain position and native timestamps', flush=True)
+
+
 def exercise_transport(browser, base, peer, screenshots):
     (peer.root / 'native-echo-store').touch()
     context = browser.new_context(viewport={'width': 1280, 'height': 900})
@@ -351,6 +416,7 @@ def exercise_transport(browser, base, peer, screenshots):
     expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: ' + text)
     assert not opens, ('re-entry must subscribe without reopening', opens)
     assert len(peer.inputs(text)) == 1
+    exercise_native_tool_batch(page, peer, uid, text.split()[-1], screenshots)
     # Reproduce the report through the real bridge: cancel a turn, then send
     # new work and let native history advance past the bridge-only notice.
     expand_turns(page)

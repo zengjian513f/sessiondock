@@ -1605,6 +1605,7 @@ pre.event-detail-body { white-space: pre-wrap; overflow-wrap: anywhere; font-fam
 }
 .tool-head > .tool-toggle { margin-left: auto; }
 .tool-head > .tool-meta + .tool-toggle { margin-left: 0; }
+.tool-head > .tool-meta + .message-time { margin-left: 0; }
 .tool-entry:is([data-role="tool"], .tool-result-card) > :is(.tool-head, .tool-text-frame) {
   border: 0; border-radius: 0; background: transparent; box-shadow: none;
 }

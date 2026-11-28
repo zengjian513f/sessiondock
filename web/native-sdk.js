@@ -57,9 +57,19 @@ function nativeSdkAgyStep(item) {
 
 function nativeSdkAgyJoinNotices(view, raw, step, cut) {
   const messages = view.historyData.messages, notices = new Map();
+  const calls = new Map();
   const head = view.historyData.partial?.head;
+  const planned = new Set(), recorded = new Set();
+  for (let i = head || 0; i < cut; i++) {
+    const message = messages[i];
+    if (!message.call_id) continue;
+    if (message.role === 'tool') planned.add(message.call_id);
+    else if (message.role === 'tool_result') recorded.add(message.call_id);
+  }
   let anchor = null, addedHead = 0;
   for (const item of raw?.items || []) {
+    if (item.role === 'tool' && planned.has(item.call_id) && !recorded.has(item.call_id))
+      calls.set(item.call_id, item);
     const index = nativeSdkAgyStep(item);
     if (index !== null) {
       anchor = Math.max(anchor ?? index, index);
@@ -77,7 +87,7 @@ function nativeSdkAgyJoinNotices(view, raw, step, cut) {
       if (head && (at < head || (at === head && anchor <= messages[head - 1]?.native_step_index))) addedHead++;
     }
   }
-  return {step, cut, notices,
+  return {step, cut, notices, calls,
     partial: head ? {...view.historyData.partial, head: head + addedHead} : view.historyData.partial};
 }
 
@@ -699,6 +709,7 @@ const NativeSdkView = {
     const live = rawItems.filter(item => {
       if (item?.role === 'system' && item.native_type === 'checkpoint') return false;
       if (join?.notices.has(item)) return false;
+      if (item.role === 'tool' && join?.calls.get(item.call_id) === item) return false;
       const step = nativeSdkAgyStep(item);
       return !join || step === null || step > join.step;
     });
@@ -1167,7 +1178,8 @@ const NativeSdkView = {
         && !(join && this.agyReplayTailComplete === false) : !livePending);
     const actions=JSON.stringify([this.capabilities.fork,this.capabilities.fork_before,this.capabilities.fork_at_message,this.capabilities.revert,this.capabilities.rewind]);
     const notices = JSON.stringify(join ? [...join.notices.values()] : []);
-    const tools = join ? this.agyHistoryTools.filter(tool => nativeSdkAgyStep(tool) > join.step) : [];
+    const joinedCalls = join ? [...join.calls.values()].map(item => this.mapSnapshotItem(item, 'agy')) : [];
+    const tools = join ? [...joinedCalls, ...this.agyHistoryTools.filter(tool => nativeSdkAgyStep(tool) > join.step)] : [];
     if (this.historyRenderedData === this.historyData && this.historyCut === cut
         && this.historyNotices === notices
         && this.historyRenderedTools.length === tools.length
@@ -1178,7 +1190,15 @@ const NativeSdkView = {
     this.historyRenderedData = this.historyData; this.historyCut = cut;
     this.historyRenderedTools = tools;
     this.historyTailComplete = tailComplete;
-    if (tools.length) messages = messages.concat(tools);
+    if (joinedCalls.length) {
+      const liveCalls = new Map(joinedCalls.map(tool => [tool.call_id, tool]));
+      messages = messages.map(message => {
+        const tool = message.role === 'tool' && liveCalls.get(message.call_id);
+        return tool ? {...message, status: tool.status, result: tool.result,
+          tool_ts: tool.ts, tool_received_at: tool.received_at} : message;
+      });
+    }
+    if (tools.length > joinedCalls.length) messages = messages.concat(tools.slice(joinedCalls.length));
     SdkUI.paintHistory(this, messages, {tailComplete, actions, keepToolGroups: !!join,
       partial: join ? join.partial : this.historyData.partial,
       decorate:(node, message) => NativeSdkControls.decorate(this,node,message)});

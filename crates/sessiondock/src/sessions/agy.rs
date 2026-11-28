@@ -3,6 +3,7 @@
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Write},
@@ -558,7 +559,7 @@ impl Mirror {
         let mut cache_session = session.clone();
         cache_session["native_database_version"] = database_version.clone();
         // Recompute existing mirrors when the transcript projection changes.
-        cache_session["activity_projection"] = json!(8);
+        cache_session["activity_projection"] = json!(9);
         let directory = root.join("cli").join(sid);
         let mut native = home
             .join("brain")
@@ -682,7 +683,7 @@ impl Mirror {
             });
         if (current.is_some() && transcript_changed) || !messages.is_file() {
             let bytes = if current.is_some() {
-                active_transcript(&database, &fs::read(&native)?)
+                project_transcript(&database, &fs::read(&native)?, true)
             } else {
                 Vec::new()
             };
@@ -760,6 +761,10 @@ impl Mirror {
 /// Keep the latest complete record belonging to each current native step.
 /// A reused index can exist in SQLite before its replacement JSONL line.
 pub(crate) fn active_transcript(database: &Path, bytes: &[u8]) -> Vec<u8> {
+    project_transcript(database, bytes, false)
+}
+
+fn project_transcript(database: &Path, bytes: &[u8], annotate_tools: bool) -> Vec<u8> {
     let Ok(current) = steps::current(database) else {
         return bytes.to_vec();
     };
@@ -769,11 +774,14 @@ pub(crate) fn active_transcript(database: &Path, bytes: &[u8]) -> Vec<u8> {
     let mut steps = BTreeMap::new();
     let mut other = Vec::new();
     let mut inputs = steps::InputRevisions::default();
+    let tools = annotate_tools
+        .then(|| steps::ToolRows::open(database).ok())
+        .flatten();
     for line in bytes
         .split_inclusive(|byte| *byte == b'\n')
         .filter(|line| line.ends_with(b"\n"))
     {
-        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+        let Ok(mut record) = serde_json::from_slice::<Value>(line) else {
             other.push(line);
             continue;
         };
@@ -794,25 +802,32 @@ pub(crate) fn active_transcript(database: &Path, bytes: &[u8]) -> Vec<u8> {
             .zip(logged)
             .is_none_or(|(native, logged)| native == logged)
         {
+            let mut line = Cow::Borrowed(line);
+            if let Some(tools) = &tools
+                && tools.annotate(index, logged, &mut record)
+            {
+                let mut annotated = serde_json::to_vec(&record).expect("JSON value");
+                annotated.push(b'\n');
+                line = Cow::Owned(annotated);
+            }
             steps.insert(index, (line, logged));
         }
     }
     // Replacing a user step establishes a new turn even when SQLite still
     // contains old later rows. Their timestamps belong to the abandoned turn.
     let rewinds = inputs.rewinds(|index, created| current.get(&index) == Some(&Some(created)));
-    steps
-        .into_iter()
-        .filter_map(|(index, (line, created))| {
-            let boundary = rewinds.range(..=index).next_back().map(|(_, &time)| time);
-            created
-                .zip(boundary)
-                .is_none_or(|(created, boundary)| created >= boundary)
-                .then_some(line)
-        })
-        .chain(other)
-        .flatten()
-        .copied()
-        .collect()
+    let mut active = Vec::new();
+    for (index, (line, created)) in steps {
+        let boundary = rewinds.range(..=index).next_back().map(|(_, &time)| time);
+        if created
+            .zip(boundary)
+            .is_none_or(|(created, boundary)| created >= boundary)
+        {
+            active.extend_from_slice(&line);
+        }
+    }
+    active.extend(other.into_iter().flatten());
+    active
 }
 
 fn db_error(error: rusqlite::Error) -> io::Error {

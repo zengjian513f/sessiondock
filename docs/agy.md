@@ -81,8 +81,8 @@ agy 默认数据目录为 `~/.gemini/antigravity-cli/`，SessionDock 不自动�
   URI、更新时间、status、parent conversation ID、step count、agent name。
 - `brain/<sid>/.system_generated/logs/transcript_full.jsonl`：完整文本记录。
   同目录 `transcript.jsonl` 可能带 `truncated_fields`，不作为正文来源。
-- `conversations/<sid>.db`：agy 的原生二进制会话库；用于 CLI 恢复与 fd 身份证据，
-  SessionDock 不解码或修改其中步骤；显式删除空会话时只读核对步骤及父引用是否为空。
+- `conversations/<sid>.db`：agy 的原生二进制会话库；用于 CLI 恢复、fd 身份证明，
+  以及只读核对步骤创建时间、回退边界和工具调用身份。显式删除空会话时核对步骤及父引用是否为空。
 
 DELTA（导入索引的正文来源）：可选 `SESSIONDOCK_AGY_TRANSCRIPT_HOME` 显式指定第二个
 只读原生数据目录。当 CLI 目录中的完整 transcript 不存在时，只读取该目录下同 SID 的
@@ -204,7 +204,8 @@ dev/ino、size、mtime stamp，目录未提交也能发现正文追加或改写�
 - 所有投影消息携带 `native_type`。`GENERIC` 沿用独立工具结果；未知原生步骤仍
   保留类型名称与原始内容，不猜工具配对或丢弃内容。未知 tag 保留原文，不按未验证的结构剥离内容。
 - `tool_calls` 和 `media` 已取得真实 CLI 样本：`view_file` 调用包含 `name` 与 `args`，
-  后续 GENERIC 步骤提供文本或图片结果。调用保留 native JSON，结果独立显示；
+  后续 GENERIC 步骤提供文本或图片结果。调用保留 native JSON；可确认同一原生调用 ID
+  时在调用内展示结果，缺少身份的结果独立显示。
   **DELTA（BUG-20261016-084905-94b5af）**：按原生 `args` 字段生成
   `run_command`、`view_file`、`search_web`、`read_url_content` 摘要，其他调用优先使用
   原生 `toolSummary`，复用现有参数展开控件。读取摘要保留 `StartLine` 及
