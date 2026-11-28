@@ -43,21 +43,16 @@ impl TrashService {
             .collect())
     }
 
-    pub fn pending_deletions(&self) -> Result<BTreeSet<(String, String)>, TrashError> {
+    pub fn pending_deletions(&self) -> Result<cache::PendingIds, TrashError> {
         let _guard = self.guard();
         self.pending_deletions_inner()
     }
 
-    pub(super) fn pending_deletions_inner(&self) -> Result<BTreeSet<(String, String)>, TrashError> {
-        let mut pending = BTreeSet::new();
-        self.visit_manifests(|_, manifest| {
-            if let Ok(m) = manifest
-                && m.deferred
-            {
-                pending.insert((m.source.clone(), m.sid.clone()));
-            }
-        })?;
-        Ok(pending)
+    pub(super) fn pending_deletions_inner(&self) -> Result<cache::PendingIds, TrashError> {
+        self.manifests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending(&self.directory)
     }
 
     pub(super) fn dependency_rows(&self, rows: &[Value]) -> Result<Vec<Value>, TrashError> {
