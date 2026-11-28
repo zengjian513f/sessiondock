@@ -272,7 +272,8 @@ def main():
         state.mkdir(mode=0o700)
         (state / 'session-metadata.json').write_text(json.dumps({
             'schema_version': 1, 'revision': 1,
-            'sessions': {corpus.uid(f'shown-fork-{i}'): {'fork_parent_visible': True} for i in range(4)},
+            'sessions': {**{f'codex:{i:016x}': {'starred': True} for i in range(10000)},
+                         **{corpus.uid(f'shown-fork-{i}'): {'fork_parent_visible': True} for i in range(4)}},
         }))
         with sync_playwright() as playwright:
             launch = {"headless": True}

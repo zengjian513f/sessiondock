@@ -27,7 +27,7 @@ impl MetadataStore {
                     })
                     .collect();
                 for uid in affected {
-                    let row = rows.get_mut(&uid).expect("selected row");
+                    let row = Arc::make_mut(rows.get_mut(&uid).expect("selected row"));
                     let parent = row.nest_parent.as_mut().expect("selected parent");
                     parent.node_id = (target != local_node).then(|| target.to_owned());
                     parent.binding = Some(ParentBinding::Move {
@@ -71,10 +71,10 @@ impl MetadataStore {
                         (&before, &after)
                     };
                     // A crash can occur before publication or after compensation.
-                    if &current == replacement {
+                    if current.as_ref() == replacement {
                         continue;
                     }
-                    if &current != expected {
+                    if current.as_ref() != expected {
                         return Err(MetadataError::new(
                             409,
                             if restore {
@@ -88,7 +88,7 @@ impl MetadataStore {
                     if replacement == &Row::default() {
                         rows.remove(uid);
                     } else {
-                        rows.insert(uid.clone(), replacement.clone());
+                        rows.insert(uid.clone(), Arc::new(replacement.clone()));
                     }
                 }
                 Ok(())

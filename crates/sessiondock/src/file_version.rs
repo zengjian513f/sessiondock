@@ -25,8 +25,21 @@ impl FileVersion {
             self.created == other.created
         }
     }
+    /// Linux rename updates an inode's ctime. When the source was in an
+    /// exclusive staging directory its new directory mtime identifies our
+    /// rename. A filesystem using different timestamps simply misses the
+    /// next exact version check. Never take this value from the public path.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn after_private_rename(mut self, source_directory: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        self.identity.2 = source_directory.mtime();
+        self.identity.3 = source_directory.mtime_nsec();
+        self
+    }
     pub fn read(path: &Path) -> Option<Self> {
-        let metadata = fs::metadata(path).ok()?;
+        Self::from_metadata(&fs::metadata(path).ok()?)
+    }
+    pub fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
         if !metadata.is_file() {
             return None;
         }

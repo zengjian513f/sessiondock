@@ -1,6 +1,7 @@
 //! Metadata reads and atomic replacement in the configured directory.
 
 use super::{METADATA_FILENAME, MetadataError, MetadataSnapshot, SCHEMA_VERSION, model::Document};
+use crate::file_version::FileVersion;
 use sha1::{Digest, Sha1};
 use std::{
     fs,
@@ -52,6 +53,10 @@ impl Write for HashedFile {
 }
 
 pub(super) struct Staged {
+    #[cfg(target_os = "linux")]
+    staging_directory: Option<tempfile::TempDir>,
+    #[cfg(target_os = "linux")]
+    file_version: Option<FileVersion>,
     path: PathBuf,
     fingerprint: String,
 }
@@ -132,6 +137,16 @@ impl Disk {
             .map_err(|_| MetadataError::new(503, "metadata_entropy", "无法创建元数据暂存文件"))?;
         let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let path = self.directory.join(format!(".metadata-tmp-{name}"));
+        #[cfg(target_os = "linux")]
+        let staging_directory = tempfile::Builder::new()
+            .prefix(".metadata-stage-")
+            .tempdir_in(&self.directory)
+            .ok();
+        #[cfg(target_os = "linux")]
+        let path = staging_directory
+            .as_ref()
+            .map(|dir| dir.path().join("metadata"))
+            .unwrap_or(path);
         let result = (|| {
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
@@ -156,11 +171,22 @@ impl Disk {
                 .into_inner()
                 .map_err(|error| io_error(error.into_error()))?;
             stored.file.sync_all().map_err(io_error)?;
-            drop(stored.file);
-            Ok(format!("{:x}", stored.digest.finalize()))
+            let version = stored
+                .file
+                .metadata()
+                .ok()
+                .and_then(|m| FileVersion::from_metadata(&m));
+            Ok((format!("{:x}", stored.digest.finalize()), version))
         })();
         match result {
-            Ok(fingerprint) => Ok(Staged { path, fingerprint }),
+            Ok((fingerprint, _version)) => Ok(Staged {
+                path,
+                fingerprint,
+                #[cfg(target_os = "linux")]
+                staging_directory,
+                #[cfg(target_os = "linux")]
+                file_version: _version,
+            }),
             Err(error) => {
                 let _ = fs::remove_file(&path);
                 Err(error)
@@ -168,12 +194,22 @@ impl Disk {
         }
     }
 
-    pub(super) fn publish(&self, mut staged: Staged) -> Result<String, MetadataError> {
+    pub(super) fn publish(
+        &self,
+        mut staged: Staged,
+    ) -> Result<(String, Option<FileVersion>), MetadataError> {
         fs::rename(&staged.path, self.directory.join(METADATA_FILENAME)).map_err(io_error)?;
         #[cfg(unix)]
         fs::File::open(&self.directory)
             .and_then(|dir| dir.sync_all())
             .map_err(|_| MetadataError::uncertain())?;
-        Ok(std::mem::take(&mut staged.fingerprint))
+        #[cfg(target_os = "linux")]
+        let version = staged.file_version.take().and_then(|version| {
+            let dir = staged.staging_directory.as_ref()?.path().metadata().ok()?;
+            Some(version.after_private_rename(&dir))
+        });
+        #[cfg(not(target_os = "linux"))]
+        let version = None;
+        Ok((std::mem::take(&mut staged.fingerprint), version))
     }
 }
