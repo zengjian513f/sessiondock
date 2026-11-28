@@ -235,8 +235,15 @@ def main():
                 page.wait_for_function('uid=>S.sessions.find(s=>s.uid===uid)?.agent_items?.length===200', arg=uid)
                 (agents / 'agent-worker-000.meta.json').write_text(json.dumps({'description':'Changed worker title', 'agentType':'reviewer'}))
                 page.wait_for_function('uid=>S.sessions.find(s=>s.uid===uid)?.agent_items.some(a=>a.title==="Changed worker title")', arg=uid, timeout=30000)
-                child_changes = [(size, item['agents']) for path, size, data in records if path == '/api/sessions'
-                    for item in data.get('list_delta', {}).get('collections', {}).get('sessions', {}).get('upsert', []) if 'agents' in item]
+                # The parsed list can reach the DOM before Playwright dispatches
+                # requestfinished and records the corresponding wire body.
+                child_changes = []
+                deadline = time.monotonic() + 5
+                while not child_changes and time.monotonic() < deadline:
+                    child_changes = [(size, item['agents']) for path, size, data in records if path == '/api/sessions'
+                        for item in data.get('list_delta', {}).get('collections', {}).get('sessions', {}).get('upsert', []) if 'agents' in item]
+                    if not child_changes:
+                        page.wait_for_timeout(50)
                 assert child_changes and child_changes[-1][0] < initial / 50, child_changes[-1:]
                 assert len(child_changes[-1][1]['upsert']) == 1
                 print(f'PASS 200 subagents: one changed child={child_changes[-1][0]} B', flush=True)
