@@ -695,7 +695,7 @@ impl TransferService {
             if entries.next().is_some() {
                 return Err(invalid("迁移包包含未声明的成员"));
             }
-            let mut op = manifest.operation.clone();
+            let mut op = manifest.operation;
             op.incoming_digest = Some(digest);
             op.metadata_before.clear();
             for publication in &mut op.file_publications {
@@ -745,6 +745,7 @@ impl TransferService {
                 }
             }
             fs::write(scratch.join("bundle-manifest.json"), &raw)?;
+            drop(raw);
             for snapshot in &target_environment {
                 snapshot.recheck()?;
             }
@@ -752,7 +753,11 @@ impl TransferService {
                 scratch.join("incoming-environment.json"),
                 serde_json::to_vec(&target_environment)?,
             )?;
-            fs::write(scratch.join("operation.json"), serde_json::to_vec(&op)?)?;
+            let mut journal =
+                std::io::BufWriter::new(fs::File::create(scratch.join("operation.json"))?);
+            serde_json::to_writer(&mut journal, &op)?;
+            journal.flush()?;
+            drop(journal);
             sync_tree(&scratch)?;
             publish_noreplace(&scratch, &directory)?;
             fs::File::open(&self.directory)?.sync_all()?;
