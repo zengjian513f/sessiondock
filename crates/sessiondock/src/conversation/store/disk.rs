@@ -1,5 +1,5 @@
 //! Durable per-record updates. The legacy JSON is imported once, never rewritten.
-use super::{Document, Failure, Result, io};
+use super::{Document, Draft, Failure, Result, io};
 use rusqlite::{Connection, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::BTreeMap, fs, path::Path, time::Duration};
@@ -85,13 +85,27 @@ pub(super) fn open(directory: &Path) -> Result<(Connection, Document)> {
     };
     Ok((db, state))
 }
+const UPSERT: &str = "INSERT INTO records VALUES(?1,?2,?3) ON CONFLICT(section,key) DO UPDATE SET data=excluded.data";
+
+pub(super) fn save_draft(db: &Connection, key: &str, draft: &Draft) -> Result<()> {
+    db.prepare_cached(UPSERT)
+        .map_err(failure)?
+        .execute(params![
+            "drafts",
+            key,
+            serde_json::to_string(draft).map_err(failure)?
+        ])
+        .map_err(failure)?;
+    Ok(())
+}
+
 fn changes<T: PartialEq + Serialize>(
     tx: &Transaction<'_>,
     section: &str,
     before: &BTreeMap<String, T>,
     after: &BTreeMap<String, T>,
 ) -> Result<()> {
-    let mut put=tx.prepare_cached("INSERT INTO records VALUES(?1,?2,?3) ON CONFLICT(section,key) DO UPDATE SET data=excluded.data").map_err(failure)?;
+    let mut put = tx.prepare_cached(UPSERT).map_err(failure)?;
     for (key, value) in after {
         if before.get(key) == Some(value) {
             continue;
