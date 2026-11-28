@@ -48,7 +48,7 @@ struct Live {
 
 struct Data {
     seq: u64,
-    items: Vec<Value>,
+    items: crate::sdk_frames::Rows,
     receipts: HashMap<String, Value>,
     steers: Vec<Steer>,
     steer_outcomes: HashMap<String, Result<Value, String>>,
@@ -653,7 +653,7 @@ impl Bridge {
             events,
             data: Mutex::new(Data {
                 seq: 0,
-                items: vec![],
+                items: Default::default(),
                 receipts: HashMap::new(),
                 steers: vec![],
                 steer_outcomes: HashMap::new(),
@@ -776,22 +776,19 @@ impl Live {
         }
     }
 
-    fn items<'a>(&self, data: &'a Data) -> Vec<&'a Value> {
+    fn items<'a>(&self, data: &'a Data) -> impl Iterator<Item = (usize, &'a Value)> {
         // Keep leading whitespace in the step accumulator for later deltas,
         // but publish a reply only once the accumulated body has text.
-        data.items
-            .iter()
-            .filter(|item| {
-                item["native_type"] != "agent_response"
-                    || item["content"]
-                        .as_str()
-                        .is_some_and(|text| !text.trim().is_empty())
-            })
-            .collect()
+        data.items.iter().enumerate().filter(|(_, item)| {
+            item["native_type"] != "agent_response"
+                || item["content"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+        })
     }
     fn raw(&self, data: &Data) -> Value {
         let mut raw = self.raw_header(data);
-        raw["items"] = json!(self.items(data));
+        raw["items"] = json!(self.items(data).map(|(_, item)| item).collect::<Vec<_>>());
         raw
     }
     fn raw_header(&self, data: &Data) -> Value {
@@ -837,10 +834,11 @@ impl Live {
     }
     fn publish(&self, data: &mut Data) {
         data.seq += 1;
-        self.events.publish("agy", || {
+        let edits = data.items.take_edits();
+        self.events.publish("agy", edits, || {
             (
                 json!({"seq":data.seq,"type":"snapshot","raw":self.raw_header(data)}),
-                self.items(data),
+                self.items(data).collect(),
             )
         });
     }
@@ -931,7 +929,7 @@ async fn admit_turn(
         &carryover,
     )?;
     if turn.runtime_id.is_empty() {
-        for item in &mut data.items {
+        for item in data.items.iter_mut() {
             if item["role"] == "user" && is_control_input(item) && item["native_id"].is_null() {
                 item["status"] = json!("unknown");
             }
@@ -1154,8 +1152,7 @@ async fn actor(
                     data.effort = turn.effort.clone();
                     if let Some(item) = data
                         .items
-                        .iter_mut()
-                        .find(|item| item["request_id"] == turn.id && item["role"] == "user")
+                        .find_mut(|item| item["request_id"] == turn.id && item["role"] == "user")
                     {
                         item["status"] = json!("running");
                     }
@@ -1217,7 +1214,7 @@ async fn actor(
                     });
                 }
                 if !retained || runtime.native.is_none() {
-                    for item in &mut data.items {
+                    for item in data.items.iter_mut() {
                         if item["role"] == "user"
                             && is_control_input(item)
                             && item["native_id"].is_null()
@@ -1654,7 +1651,7 @@ async fn execute(
     outcome
 }
 
-fn insert_before_pending_users(items: &mut Vec<Value>, item: Value) -> usize {
+fn insert_before_pending_users(items: &mut crate::sdk_frames::Rows, item: Value) -> usize {
     let mut index = items.len();
     while index > 0
         && items[index - 1]["role"] == "user"
@@ -1764,12 +1761,17 @@ fn project(live: &Live, turn: &Turn, step: &Value, received: Option<String>) -> 
     let thinking = step["transcript"]["thinking"]
         .as_str()
         .filter(|text| !text.trim().is_empty());
-    if let Some(item) = data.items.iter_mut().find(|item| item["id"] == thinking_id) {
-        if let Some(state) = step["state"].as_str() {
-            item["sdk_streaming"] = json!(state == "ACTIVE");
-        }
-        if let Some(thinking) = thinking {
-            item["content"] = json!(thinking);
+    if let Some(index) = data.items.iter().position(|item| item["id"] == thinking_id) {
+        let item = &data.items[index];
+        let streaming = step["state"].as_str().map(|state| state == "ACTIVE");
+        if thinking.is_some() || streaming.is_some_and(|active| item["sdk_streaming"] != active) {
+            let item = &mut data.items[index];
+            if let Some(active) = streaming {
+                item["sdk_streaming"] = json!(active);
+            }
+            if let Some(thinking) = thinking {
+                item["content"] = json!(thinking);
+            }
         }
     } else if let Some(thinking) = thinking {
         let mut item = json!({"id":thinking_id,"role":"thinking","content":thinking,"request_id":turn.id,
@@ -1811,11 +1813,21 @@ fn project(live: &Live, turn: &Turn, step: &Value, received: Option<String>) -> 
                 json!({"id":native_id,"role":role,"content":"","native_type":kind,"request_id":turn.id}),
             )
         };
-        let item = &mut data.items[index];
+        let append = kind == "agent_response"
+            && !step["text"].is_string()
+            && data.items[index]["content"].is_string();
+        if append && let Some(delta) = step["text_delta"].as_str() {
+            data.items.append(index, &["content"], delta);
+        }
+        let item = if append {
+            data.items.edit_metadata(index)
+        } else {
+            &mut data.items[index]
+        };
         time.stamp(item);
         if let Some(text) = step["text"].as_str() {
             item["content"] = json!(text);
-        } else if let Some(delta) = step["text_delta"].as_str() {
+        } else if !append && let Some(delta) = step["text_delta"].as_str() {
             if let Some(Value::String(s)) = item.get_mut("content") {
                 s.push_str(delta);
             } else {

@@ -72,7 +72,7 @@ struct Live {
     #[serde(default)]
     host_key: Option<String>,
     seq: u64,
-    items: Vec<Value>,
+    items: crate::sdk_frames::Rows,
     #[serde(skip)]
     message_time: crate::sdk_message_time::MessageTime,
     requests: BTreeMap<String, Value>,
@@ -244,7 +244,7 @@ impl Session {
                 stdout_offset: 0,
                 host_key: None,
                 seq: 0,
-                items: vec![],
+                items: Default::default(),
                 message_time: Default::default(),
                 requests: BTreeMap::new(),
                 controls: BTreeMap::new(),
@@ -334,8 +334,12 @@ impl Session {
         } else {
             live.last_checkpoint_error = None;
         }
-        live.events.publish("droid", || {
-            (self.snapshot_header(live), live.items.iter().collect())
+        let edits = live.items.take_edits();
+        live.events.publish("droid", edits, || {
+            (
+                self.snapshot_header(live),
+                live.items.iter().enumerate().collect(),
+            )
         });
     }
 

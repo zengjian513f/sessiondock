@@ -188,6 +188,7 @@ impl Bridge {
                 live.background_level_seen = false;
                 live.background_starts.clear();
                 live.streaming_blocks.clear();
+                live.streaming_rows.clear();
                 live.control_requests.clear();
                 live.save_checkpoint().map_err(error)?;
             }

@@ -52,6 +52,7 @@ impl Bridge {
             Ok(receipt) => {
                 live.items.clear();
                 live.streaming_blocks.clear();
+                live.streaming_rows.clear();
                 live.streaming_message.clear();
                 live.error = None;
                 live.error_kind = None;

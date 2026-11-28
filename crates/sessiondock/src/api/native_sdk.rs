@@ -623,7 +623,7 @@ pub async fn events(
                     }
                     Ok(Frame::Update(update)) => {
                         if let Some(packet) = encoder.update(&update, sdks.input_snapshot(&target)) {
-                            yield Ok(Event::default().event("sdk").data(packet.to_string()));
+                            yield Ok(Event::default().event("sdk").data(packet));
                         } else {
                             yield Ok(Event::default().event("sdk").data(json!({"method":"bridge/reset","raw":{}}).to_string()));
                             break;
