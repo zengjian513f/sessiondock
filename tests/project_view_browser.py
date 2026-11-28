@@ -8,7 +8,7 @@ from html import escape
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -101,6 +101,15 @@ def exercise(browser, base, project, width, theme, screenshots):
         }));
     })()""")
     project_url = base + '/?' + urlencode({'embedded_project': str(project)})
+    scoped_requests = set()
+
+    def track_scope(request):
+        url = urlsplit(request.url)
+        if url.path in ('/api/sessions', '/api/term/list', '/api/events'):
+            if parse_qs(url.query).get('project') == [str(project)]:
+                scoped_requests.add(url.path)
+
+    page.on('request', track_scope)
     frame = open_project_frame(page, base, project_url)
     expect(frame.locator('html')).to_have_class('project-view')
     assert frame.locator('html').evaluate('() => window.removedWorkerScopes') == ['/']
@@ -113,6 +122,13 @@ def exercise(browser, base, project, width, theme, screenshots):
         expect(toggle).to_be_hidden()
     expect(frame.locator('#side .item[data-uid^="claude:"]').first).to_be_visible()
     expect(frame.locator('#side .item').filter(has_text='Not this project')).to_have_count(0)
+    rows = frame.locator('html').evaluate('''async () => {
+      const url = appUrl('api/sessions?' + PROJECT_VIEW.scope(new URLSearchParams()));
+      const {data} = await SessionDockNetwork.readList(url);
+      return data.sessions.map(({cwd, title}) => ({cwd, title}));
+    }''')
+    assert scoped_requests == {'/api/sessions', '/api/term/list', '/api/events'}, scoped_requests
+    assert rows and all(row['cwd'] == str(project) or row['cwd'].startswith(f'{project}/') for row in rows), rows
     expect(frame.locator('#side .cwd-path').first).not_to_be_visible()
     expect(frame.locator('#project-view-tools #new-session')).to_be_visible()
     if screenshots:
@@ -188,6 +204,49 @@ def exercise(browser, base, project, width, theme, screenshots):
     assert not errors, errors
     page.close()
 
+def exercise_scope_notifications(browser, base, project, outside):
+    ordinary = browser.new_page()
+    embedded = browser.new_page()
+    scoped_reads = []
+    embedded.on('request', lambda r: scoped_reads.append(r.url)
+                if urlsplit(r.url).path == '/api/sessions' else None)
+    embedded.add_init_script('''
+      window.projectInitials = 0;
+      const NativeEvents = window.EventSource;
+      window.EventSource = class extends NativeEvents {
+        constructor(url, options) {
+          super(url, options);
+          if (new URL(url, location.href).pathname === '/api/events') {
+            this.addEventListener('change', event => {
+              if (JSON.parse(event.data).initial) window.projectInitials++;
+            });
+          }
+        }
+      };
+    ''')
+    ordinary.goto(base)
+    embedded_url = base + '/?' + urlencode({'embedded_project': str(project)})
+    frame = open_project_frame(embedded, base, embedded_url)
+    expect(frame.locator('#side .item').first).to_be_visible()
+    ordinary.wait_for_function('uiEventsReady && !uiEventApplying')
+    frame.locator('html').evaluate('''async () => {
+      const deadline = performance.now() + 10000;
+      while (window.projectInitials < 2 || !uiEventsReady || uiEventApplying) {
+        if (performance.now() >= deadline) throw Error('Project notifications did not connect');
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    }''')
+    before = len(scoped_reads)
+    row = outside.state()['row']
+    outside.set(row={**row, 'title': 'Outside changed through notification'})
+    expect(ordinary.locator('#side')).to_contain_text('Outside changed through notification', timeout=12000)
+    assert len(scoped_reads) == before, scoped_reads[before:]
+    expect(frame.locator('#side')).not_to_contain_text('Outside changed through notification')
+    outside.set(row=row)
+    print('PASS project SSE: outside title invalidates the ordinary catalog only', flush=True)
+    ordinary.close()
+    embedded.close()
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -213,6 +272,7 @@ def main():
         stack.callback(hub.stop)
         with sync_playwright() as p:
             browser = p.chromium.launch()
+            exercise_scope_notifications(browser, f'http://127.0.0.1:{hub.port}', fixture.cwd, other)
             for theme in ('dark', 'light'):
                 exercise_link_recovery(browser, f'http://127.0.0.1:{hub.port}', fixture.cwd, theme, args.screenshots)
             for width, theme in ((1100,'light'), (390,'dark'), (1100,'dark'), (390,'light')):

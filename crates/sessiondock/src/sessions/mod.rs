@@ -510,7 +510,7 @@ pub struct SessionStore {
     /// Serialized list body; its lock also makes
     /// concurrent renders of one view single-flight (the second waits and
     /// then hits). Never held while waiting for the list or view lock.
-    serialized: Mutex<[Option<SerializedList>; 2]>,
+    serialized: Mutex<[Option<SerializedList>; 4]>,
     ui_sessions: Mutex<Option<UiSessionsCache>>,
 }
 
@@ -547,7 +547,7 @@ impl SessionStore {
             }),
             views: Mutex::new(views),
             views_revision,
-            serialized: Mutex::new([None, None]),
+            serialized: Mutex::new([None, None, None, None]),
             ui_sessions: Mutex::new(None),
         }
     }
@@ -841,10 +841,11 @@ impl SessionStore {
         force: bool,
         sig: &str,
         projection: Option<(&[sidebar::ExpandedParent], &str)>,
+        project: Option<&crate::project_scope::ProjectScope>,
         prepare: impl Fn(&[Value]) -> Result<(), SessionError>,
     ) -> Result<Bytes, SessionError> {
         let published = self.publish_prepared(force, index::CHECK_TTL, Some(&prepare))?;
-        self.published_view_bytes(published, force, sig, projection)
+        self.published_view_bytes(published, force, sig, projection, project)
     }
 
     fn published_view_bytes(
@@ -853,14 +854,19 @@ impl SessionStore {
         force: bool,
         sig: &str,
         projection: Option<(&[sidebar::ExpandedParent], &str)>,
+        project: Option<&crate::project_scope::ProjectScope>,
     ) -> Result<Bytes, SessionError> {
         let document = published.document.clone();
-        let projection_key = projection.map_or_else(String::new, |(expanded, _)| {
+        let mut projection_key = projection.map_or_else(String::new, |(expanded, _)| {
             format!(
                 ":main:{}",
                 serde_json::to_string(expanded).expect("expanded parents serialize")
             )
         });
+        if let Some(project) = project {
+            projection_key.push_str(":project:");
+            projection_key.push_str(project.path());
+        }
         let view_sig = format!(
             "{}{}",
             document["sig"].as_str().unwrap_or_default(),
@@ -876,7 +882,8 @@ impl SessionStore {
             .serialized
             .lock()
             .map_err(|_| SessionError::new(500, "会话列表缓存锁不可用"))?;
-        let cache = &mut caches[usize::from(projection.is_some())];
+        let cache =
+            &mut caches[usize::from(projection.is_some()) + 2 * usize::from(project.is_some())];
         if !force
             && let Some(entry) = cache.as_ref()
             && entry.projection == projection_key
@@ -886,9 +893,14 @@ impl SessionStore {
             return Ok(entry.bytes.clone());
         }
         let (mut value, revision) = self.render_view(&published, &document);
+        if let Some(project) = project {
+            project.retain_rows(&mut value, &["sessions"]);
+        }
         if let Some((expanded, node_id)) = projection {
-            value["sig"] = Value::String(view_sig);
             sidebar::project(&mut value, expanded, node_id);
+        }
+        if projection.is_some() || project.is_some() {
+            value["sig"] = Value::String(view_sig);
         }
         let bytes = Bytes::from(serde_json::to_vec(&value).expect("serde_json::Value serializes"));
         if let Some(revision) = revision {

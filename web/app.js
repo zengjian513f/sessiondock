@@ -3100,7 +3100,7 @@ function sessionListUrl(params = {}) {
     params.children = 'hidden';
     if (S.lazyOpen.size) params.expanded = JSON.stringify([...S.lazyOpen.values()]);
   }
-  const query = new URLSearchParams(params).toString();
+  const query = PROJECT_VIEW.scope(new URLSearchParams(params)).toString();
   return appUrl('api/sessions' + (query ? '?' + query : ''));
 }
 
@@ -3370,7 +3370,8 @@ function startUiEvents() {
   if (SessionDockNetwork.paused) return;
   if (!SessionDockCapabilities.config.ui_events || !window.EventSource || document.hidden || !navigator.onLine || uiEvents) return;
   clearTimeout(uiEventsRetry);
-  const stream = new EventSource(appUrl('api/events'));
+  const scope = PROJECT_VIEW.scope(new URLSearchParams());
+  const stream = new EventSource(appUrl('api/events' + (scope.size ? '?' + scope : '')));
   uiEvents = stream;
   const disconnected = () => {
     if (uiEvents !== stream) return;
@@ -13487,9 +13488,10 @@ async function openExternalSession(spec, historyMode = 'replace') {
     try {
       // The compact list deliberately omits this target/its ancestors. Resolve
       // against the complete inventory before treating it as a missing link.
-      const response = await fetch(appUrl('api/sessions?force=1'), {signal: AbortSignal.timeout(15000)});
+      const scope = PROJECT_VIEW.scope(new URLSearchParams({force: '1'}));
+      const {response, data} = await SessionDockNetwork.readList(appUrl('api/sessions?' + scope),
+        {signal: AbortSignal.timeout(15000)});
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const data = await response.json();
       if (!Array.isArray(data.sessions)) throw new Error('会话列表格式错误');
       sidebarCatalog = PROJECT_VIEW.rows(data.sessions);
       route = routeSession(spec, sidebarCatalog);

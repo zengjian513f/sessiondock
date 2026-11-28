@@ -886,10 +886,18 @@ pub async fn list(
     State(state): State<AppState>,
     RawQuery(query): RawQuery,
 ) -> Result<Response, ApiError> {
-    let permit = super::lifecycle::admit(&state).await?;
     let force = query
         .as_deref()
         .is_some_and(|query| query.split('&').any(|pair| pair == "force=1"));
+    if let Some(project) = query
+        .as_deref()
+        .and_then(crate::project_scope::ProjectScope::from_query)
+    {
+        let mut response = list_value(&state, force).await?;
+        project.retain_rows(&mut response, &["sessions", "pending", "sdk_sessions"]);
+        return Ok(axum::Json(response).into_response());
+    }
+    let permit = super::lifecycle::admit(&state).await?;
     let generation = super::runtime::lifecycle_generation(&state);
     let sdk_sessions = collect_sdk_sessions(&state)?;
     let has_sdk_receipts = !sdk_sessions.is_empty();
