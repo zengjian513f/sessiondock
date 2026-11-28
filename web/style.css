@@ -890,6 +890,8 @@ main { display: flex; flex: 1; min-height: 0; }
   .ctx-menu { min-width: 168px; }
   .ctx-menu button { padding: 11px 12px; font-size: 14px; }
 }
+/* Chromium needs explicit text selection on draggable=false title links. */
+@media (hover: hover) { #side .item a.t { user-select: text; } }
 /* 长按要出自己的菜单，不能让系统选词/回调菜单抢先 */
 @media (hover: none) { .item { -webkit-user-select: none; user-select: none; } }
 #side.attaching .item[data-uid] { cursor: pointer; }
