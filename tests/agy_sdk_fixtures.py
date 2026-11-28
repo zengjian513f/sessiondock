@@ -159,6 +159,9 @@ class ControlHandler(BaseHTTPRequestHandler):
             global index,rewound_index
             assert self.headers.get('x-codeium-csrf-token')==option('--csrf_token')
             assert payload['cascadeId']==sid and payload['conversationOnly'] is True
+            if (root/'reject-rewind').exists():
+                self.send_response(409);self.end_headers()
+                self.wfile.write(json.dumps({'message':'原生拒绝回退测试'}).encode());return
             index=rewound_index=payload['stepIndex']+1
             connection.execute('DELETE FROM steps WHERE idx>=?',(index,))
             connection.execute('UPDATE fixture_steps SET next_index=?',(index,));connection.commit()

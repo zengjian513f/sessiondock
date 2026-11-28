@@ -661,9 +661,28 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
         expect(old).to_be_visible(timeout=20000)
         if screenshots and width == 1280:
             page.screenshot(path=str(screenshots / 'agy-rewind-before.png'), full_page=True)
-        old.get_by_role('button', name='回退到此处之前', exact=True).click()
+        revert = old.get_by_role('button', name='回退到此处之前', exact=True)
+        confirm = page.locator('dialog.app-popup[open][data-popup-type="confirm"]')
+        rejection = fixture.root / 'reject-rewind'
+        rejection.touch()
+        revert.click()
+        with page.expect_response('**/api/native-sdk/revert') as rejected:
+            confirm.get_by_role('button', name='回退', exact=True).click()
+        assert not rejected.value.ok, rejected.value.text()
+        alert = page.get_by_role('dialog', name='回退失败')
+        expect(alert).to_contain_text('原生拒绝回退测试')
+        expect(old).to_be_visible()
+        expect(composer).to_have_value('')
+        expect(page.locator('.sdk-operation-records li').filter(has_text='回退完成')).to_have_count(0)
+        assert not any(row['kind'] == 'revert' and row['sid'] == sid for row in fixture.events())
+        if screenshots:
+            page.screenshot(path=str(screenshots / f'agy-rewind-failed-{width}-{theme}.png'), full_page=True)
+        alert.get_by_role('button', name='知道了').click()
+        expect(alert).to_be_hidden()
+        rejection.unlink()
+        revert.click()
         with page.expect_response('**/api/native-sdk/revert') as reverted:
-            page.locator('dialog.app-popup[open]').get_by_role('button', name='回退', exact=True).click()
+            confirm.get_by_role('button', name='回退', exact=True).click()
         assert reverted.value.ok, reverted.value.text()
         expect(composer).to_have_value(abandoned)
         expect(old).to_have_count(0)

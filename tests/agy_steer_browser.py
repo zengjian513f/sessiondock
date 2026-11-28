@@ -75,14 +75,30 @@ def check_pending_cancel(page, base, fixture, uid, shots, label, restart_server)
     expect(notice).to_have_text('停止已受理')
     expect(stop).to_be_disabled()
 
-    # An explicit rewind during the accepted cancellation is a conflict.
+    # Clicking rewind before the final receipt explains the conflict right away.
     message = page.locator('.sdk-msgs .msg[data-role="user"]').filter(has_text='hold:uncertain')
     revert = message.locator('.sdk-bubble-menu').get_by_role('button', name='回退到此处之前', exact=True)
-    expect(revert).to_have_attribute('aria-disabled', 'true')
-    expect(revert).to_have_attribute('title', re.compile('等待回合结束回执'))
-    revert.press('Enter')
-    expect(page.locator('.sdk-input-feedback')).to_contain_text('收到后可以回退或分支')
-    expect(page.locator('dialog.app-popup[open]')).to_have_count(0)
+    alert = page.get_by_role('dialog', name='暂时无法回退')
+    draft = page.locator('#sdk-input')
+    expect(revert).to_have_attribute('aria-description', re.compile('等待回合结束回执'))
+    for width, theme in ((1280, 'light'), (390, 'dark')):
+        page.emulate_media(color_scheme=theme)
+        resize_sdk(page, uid, width)
+        if width == 1280:
+            revert.click()
+        else:
+            revert.press('Enter')
+        expect(alert).to_contain_text('收到后可以回退或分支')
+        capture(page, shots, f'{label}-revert-blocked-{width}-{theme}')
+        alert.get_by_role('button', name='知道了').click()
+        expect(alert).to_be_hidden()
+        expect(draft).to_have_value('unknown steer')
+
+    draft.fill('/revert')
+    page.locator('#sdk-send').click()
+    expect(alert).to_be_visible()
+    alert.get_by_role('button', name='知道了').click()
+    expect(draft).to_have_value('/revert')
     message_id = message.evaluate('node => NativeSdkControls.messageIdentity(NativeSdkView, node._messageData)')
     reverted = page.request.post(base + '/api/native-sdk/revert', data={'uid': uid, 'message_id': message_id,
                                  'request_id': 'guarded-revert-check'})
@@ -90,6 +106,7 @@ def check_pending_cancel(page, base, fixture, uid, shots, label, restart_server)
     error = reverted.json()
     assert error['code'] == 'agy_sdk_history_busy' and '结束回执' in error['error'], error
     expect(message).to_have_count(1)
+    assert not any(event['kind']=='revert' for event in fixture.events())
 
     fixture.release('uncertain')
     raw = wait_snapshot(page, uid, lambda raw: not raw['running'])['raw']
@@ -98,6 +115,7 @@ def check_pending_cancel(page, base, fixture, uid, shots, label, restart_server)
     expect(notice).to_have_text('就绪')
     expect(notice).to_have_attribute('data-state', 'ready')
     expect(page.locator('#sdk-composer .sdk-background-status')).to_have_text('已停止')
+    expect(revert).not_to_have_attribute('aria-description', re.compile('等待回合结束回执'))
     mode.unlink()
     assert len(fixture.inputs('hold:uncertain')) == 1
     cancels = [event for event in fixture.events()[earlier_events:]
@@ -448,6 +466,15 @@ def check_cancelled_fifo(page, base, fixture, uid, shots, label, restart_server)
     expect(background).to_have_text('等待回执')
     expect(page.locator('#sdk-send')).to_have_text('发送')
     expect(stop).to_be_hidden()
+    stopped_input = page.locator('.sdk-msgs .msg[data-role="user"]').filter(has_text=follow_up)
+    expect(stopped_input).to_have_count(1)
+    stopped_input.get_by_role('button', name='回退到此处之前', exact=True).click()
+    alert = page.get_by_role('dialog', name='暂时无法回退')
+    expect(alert).to_contain_text('正在等待回合结束回执')
+    expect(stopped_input).to_be_visible()
+    capture(page, shots, f'{label}-fifo-cancel-revert-blocked')
+    alert.get_by_role('button', name='知道了').click()
+    expect(stopped_input).to_have_count(1)
     duplicate = page.request.post(base + '/api/native-sdk/interrupt', data={'uid': uid})
     assert duplicate.status == 409 and duplicate.json()['code'] == 'agy_sdk_idle', duplicate.text()
     assert sum(event['kind'] == 'cancel' for event in fixture.events()) == cancels_before + 2
@@ -484,7 +511,7 @@ def check_cancelled_fifo(page, base, fixture, uid, shots, label, restart_server)
 
 
 def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
-          restart_server=None, stream_recovery_only=False):
+          restart_server=None, stream_recovery_only=False, cancel_rewind_only=False):
     errors = []
     page.set_default_timeout(15000)
     page.on('pageerror', lambda error: (print('PAGEERROR', error, flush=True), errors.append(error.stack or str(error))))
@@ -500,6 +527,14 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
     button = page.locator('#sdk-send')
     messages = page.locator('.sdk-msgs')
     expect(button).to_have_text('发送')
+
+    if cancel_rewind_only:
+        base = check_cancelled_fifo(page, base, fixture, uid, shots, label, restart_server)
+        send(page, 'hold:uncertain')
+        box.fill('unknown steer')
+        check_pending_cancel(page, base, fixture, uid, shots, label, restart_server)
+        assert not errors, errors
+        return
 
     def idle_done(text: str):
         expect(messages).to_contain_text('Synthetic Agy reply: ' + text)
@@ -800,8 +835,11 @@ def main():
     parser.add_argument('--ptyhost', type=Path, default=REPO / 'target/debug/ptyhost')
     parser.add_argument('--frontend', type=Path)
     parser.add_argument('--screenshots', type=Path, default=Path('/tmp/sessiondock-agy-steer-browser'))
-    parser.add_argument('--stream-recovery-only', action='store_true',
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument('--stream-recovery-only', action='store_true',
                         help='Exercise a silent browser SDK stream during ordinary FIFO submission')
+    scope.add_argument('--cancel-rewind-only', action='store_true',
+                       help='Exercise FIFO cancellation and rewind while awaiting a native receipt')
     args = parser.parse_args()
     os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', str(Path.home() / '.cache/ms-playwright'))
     if args.frontend:
@@ -872,12 +910,13 @@ def main():
                         if shots:
                             shots.mkdir(parents=True, exist_ok=True)
                         check(context.new_page(), base, fixture, shots, label, restart_server=restart_cb,
-                              stream_recovery_only=args.stream_recovery_only)
+                              stream_recovery_only=args.stream_recovery_only, cancel_rewind_only=args.cancel_rewind_only)
                     finally:
                         context.close()
         finally:
             browser.close()
-    print(f"PASS Agy {'stalled SDK stream' if args.stream_recovery_only else 'steer'} Chromium Node + Hub", flush=True)
+    scope_name = 'cancel and rewind' if args.cancel_rewind_only else 'stalled SDK stream' if args.stream_recovery_only else 'steer'
+    print(f"PASS Agy {scope_name} Chromium Node + Hub", flush=True)
 
 
 if __name__ == '__main__':

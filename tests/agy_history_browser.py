@@ -548,6 +548,41 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128):
                         assert_native(native, expected_native, 'append/rewrite/rewind')
                         progress('live native append, same-size old-row rewrite and truncation reset')
 
+                        # Agy can publish an old catalog row after cancelling an input
+                        # which remains in the active transcript.
+                        newest = '2026-10-04T00:09:00Z'
+                        old_catalog_time = '2026-10-04T00:02:00Z'
+                        recent = '输入仍留在原生历史'
+                        update_time = 'UPDATE conversation_summaries SET last_modified_time=? WHERE conversation_id=?'
+                        write_transcript(native, SEEDED, [
+                            *seed_records, with_created(2, 'USER_INPUT', recent, newest),
+                        ])
+                        execute(db, update_time, (newest, SEEDED))
+                        expect(page.locator('#msgs')).to_contain_text(recent)
+                        wait_for(lambda: summary_value(directory)['session']['time_updated'] == newest,
+                                 'new catalog time')
+                        execute(db, update_time, (old_catalog_time, SEEDED))
+                        expected_native = native_snapshot(native)
+                        wait_for(lambda: summary_value(directory)['session']['time_updated'] == old_catalog_time,
+                                 'old catalog row published')
+                        page.reload(wait_until='domcontentloaded')
+                        _, current_item = row(SEEDED)
+                        _, decoy_item = row(DECOY)
+                        assert current_item.evaluate('(current, other) => !!(current.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING)',
+                                                     decoy_item.element_handle())
+                        open_row(SEEDED, recent)
+                        assert messages(opener, base, uid)['meta']['updated'] == millis(newest)
+                        assert_native(native, expected_native, 'stale catalog keeps active transcript ranking')
+
+                        write_transcript(native, SEEDED, seed_records)
+                        expected_native = native_snapshot(native)
+                        expect(page.locator('#msgs')).not_to_contain_text(recent)
+                        assert messages(opener, base, uid)['meta']['updated'] == millis(old_catalog_time)
+                        assert_native(native, expected_native, 'truncated history drops the removed step time')
+                        execute(db, update_time, (CATALOG_UPDATED, SEEDED))
+                        expected_native = native_snapshot(native)
+                        progress('catalog rollback keeps the active session ordered; transcript truncation removes the abandoned timestamp')
+
                         # Open the multi-chunk transcript and read it on the page.
                         # created_at is the first line only; the long invalid line stays
                         # in the mirror and is counted, not shown as a message.

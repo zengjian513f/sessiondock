@@ -2730,7 +2730,7 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 .sdk-operation-records .blocked, .sdk-input-feedback.blocked { color: var(--danger); }
 .sdk-input-feedback { margin: 0 8px 4px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere;
   max-height: 5em; overflow-y: auto; }
-.sdk-bubble-menu [aria-disabled="true"] { opacity: .58; }
+.sdk-bubble-menu [data-sdk-history-action][aria-description] { opacity: .58; }
 .sdk-status-row { container: sdk-footer / inline-size; font: 12px/20px var(--sans); display: flex; flex-wrap: nowrap; align-items: center; gap: 4px 8px; min-width: 0;
   /* One fixed height before and after the controls arrive: no reflow on ready. */
   height: var(--sdk-status-row-height); --sdk-status-row-height: 24px; }

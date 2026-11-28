@@ -69,7 +69,10 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
         .or(summary_stamp.map(|stamp| stamp.mtime_ns))
         .unwrap_or(0);
     let created = norm_ts(&session["time_created"]).unwrap_or_else(|| iso_seconds(fallback_mtime));
-    let updated = norm_ts(&session["time_updated"]).unwrap_or_else(|| iso_seconds(fallback_mtime));
+    // The native catalog can regress while its conversation still has newer steps.
+    let updated = norm_ts(&session["time_updated"])
+        .max(norm_ts(&session["transcript_updated"]))
+        .unwrap_or_else(|| iso_seconds(fallback_mtime));
     let mut warnings = if hard_error.is_some() {
         Vec::new()
     } else {

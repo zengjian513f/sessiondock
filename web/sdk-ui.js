@@ -374,18 +374,21 @@ const SdkUI = {
     const menu = el('div', 'sdk-bubble-menu');
     menu.setAttribute('role', 'group');
     menu.setAttribute('aria-label', '消息操作');
-    for (const [label, handler, tooltip, guarded] of items) {
+    for (const [label, handler, tooltip, onUnavailable] of items) {
       const button = el('button', 'message-action');
       button.innerHTML = uiIcon(label.includes('回退') ? 'undo' : 'fork');
       button.type = 'button';
       button.title = tooltip || label;
       button.setAttribute('aria-label', label);
-      if (guarded) {
+      if (onUnavailable) {
         button.dataset.sdkHistoryAction = tooltip || label;
         this.paintHistoryAction(button, view.historyActionReason);
       }
       button.onclick = async () => {
-        if (guarded && view.historyActionReason) { view.setFeedback(view.historyActionReason); return; }
+        if (onUnavailable && view.historyActionReason) {
+          await onUnavailable(view.historyActionReason);
+          return;
+        }
         button.disabled = true;
         try { await handler(); } finally { button.disabled = false; }
       };
@@ -396,7 +399,8 @@ const SdkUI = {
 
   paintHistoryAction(button, reason) {
     button.title = reason || button.dataset.sdkHistoryAction;
-    button.setAttribute('aria-disabled', String(!!reason));
+    if (reason) button.setAttribute('aria-description', reason);
+    else button.removeAttribute('aria-description');
   },
 
   nextUserBubble(view, node) {
