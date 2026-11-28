@@ -38,7 +38,7 @@ struct Live {
     sid: String,
     cwd: String,
     data: Mutex<Data>,
-    events: broadcast::Sender<Arc<str>>,
+    events: crate::sdk_frames::Frames,
     commands: mpsc::UnboundedSender<Command>,
     stop: CancellationToken,
     done: CancellationToken,
@@ -641,7 +641,7 @@ impl Bridge {
             return Ok(live);
         }
         let (commands, receiver) = mpsc::unbounded_channel();
-        let (events, _) = broadcast::channel(256);
+        let events = crate::sdk_frames::Frames::new(256);
         let live = Arc::new(Live {
             sid: sid.clone(),
             cwd,
@@ -754,7 +754,10 @@ impl Bridge {
 
     /// The caller must open the exact selected target first. agent keys are uid:agent.
     /// Both snapshot and receiver are captured under the publication lock.
-    pub fn subscribe(&self, key: &str) -> Result<(Value, broadcast::Receiver<Arc<str>>), String> {
+    pub fn subscribe(
+        &self,
+        key: &str,
+    ) -> Result<(Value, broadcast::Receiver<crate::sdk_frames::Frame>), String> {
         let live = self.lookup(key)?;
         let data = live.data.lock().unwrap();
         let receiver = live.events.subscribe();
@@ -773,7 +776,25 @@ impl Live {
         }
     }
 
+    fn items<'a>(&self, data: &'a Data) -> Vec<&'a Value> {
+        // Keep leading whitespace in the step accumulator for later deltas,
+        // but publish a reply only once the accumulated body has text.
+        data.items
+            .iter()
+            .filter(|item| {
+                item["native_type"] != "agent_response"
+                    || item["content"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty())
+            })
+            .collect()
+    }
     fn raw(&self, data: &Data) -> Value {
+        let mut raw = self.raw_header(data);
+        raw["items"] = json!(self.items(data));
+        raw
+    }
+    fn raw_header(&self, data: &Data) -> Value {
         let steers: Vec<Value> = if data.outstanding > 0 || data.runtime.is_some() {
             data.items
                 .iter()
@@ -797,25 +818,13 @@ impl Live {
         let waiting = data.runtime.is_some()
             && !data.foreground_idle
             && data.steers.iter().any(|steer| steer.fifo);
-        // Keep leading whitespace in the step accumulator for later deltas,
-        // but publish a reply only once the accumulated body has text.
-        let items: Vec<_> = data
-            .items
-            .iter()
-            .filter(|item| {
-                item["native_type"] != "agent_response"
-                    || item["content"]
-                        .as_str()
-                        .is_some_and(|text| !text.trim().is_empty())
-            })
-            .collect();
         json!({"session_id":self.sid,"cwd":self.cwd,"running":data.outstanding>0 || waiting,
             "progress":data.active.as_ref().map(|id|json!({"request_id":id})),
             "foreground_idle":data.foreground_idle,"fifo_continuation":continuation,
             "compact_available":data.runtime.is_some(),
             "cancel_pending":data.cancel_pending,"cancel_requested":data.cancelling && !data.foreground_idle,
             "foreground_cancelled":data.cancelling && data.foreground_idle,"cancel_error":data.cancel_error,
-            "items":items,"steers":steers,"requests":[],"model":data.model.as_ref().or(data.observed_model.as_ref()),"effort":data.effort,
+            "steers":steers,"requests":[],"model":data.model.as_ref().or(data.observed_model.as_ref()),"effort":data.effort,
             "error":data.error,"error_kind":data.error_kind,"last_turn":data.last_turn,"diagnostics":data.diagnostics,"capabilities":capabilities(),
             "usage":data.usage,"step_usage":data.step_usage,"context_usage":data.context_usage,"compact":data.compact,"usage_errors":data.usage_errors,"settings":{"mode":data.mode,"applies":"next_turn"},
             "modes":[{"id":"accept-edits","name":"接受编辑"},{"id":"auto","name":"自动"},{"id":"plan","name":"计划"}]})
@@ -828,7 +837,12 @@ impl Live {
     }
     fn publish(&self, data: &mut Data) {
         data.seq += 1;
-        let _ = self.events.send(Arc::from(self.snapshot(data).to_string()));
+        self.events.publish("agy", || {
+            (
+                json!({"seq":data.seq,"type":"snapshot","raw":self.raw_header(data)}),
+                self.items(data),
+            )
+        });
     }
     fn diagnostic(&self, diagnostic: String) {
         if diagnostic.is_empty() {

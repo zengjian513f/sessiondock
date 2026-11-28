@@ -1064,18 +1064,22 @@ impl NativeSdks {
         Ok(result)
     }
 
-    pub fn subscribe(
+    pub(crate) fn subscribe(
         &self,
         source: &str,
         key: &str,
-    ) -> Result<(Value, broadcast::Receiver<Arc<str>>), String> {
+    ) -> Result<(Value, crate::sdk_frames::Receiver), String> {
         let canonical = self.canonical_target(&json!({"source":source,"uid":key}));
         let key = canonical["uid"].as_str().unwrap_or(key);
         let bridge = self
             .providers
             .get(source)
             .ok_or_else(|| format!("此机器未配置 {source} SDK 模式"))?;
-        dispatch!(bridge, bridge, bridge.subscribe(key))
+        dispatch!(
+            bridge,
+            bridge,
+            bridge.subscribe(key).map(|(value, rx)| (value, rx.into()))
+        )
     }
 }
 
@@ -1115,7 +1119,7 @@ impl NativeSdks {
         self.input_queue.subscribe(&input_queue::scope(target))
     }
 
-    fn add_input_capabilities(source: &str, capabilities: &mut Value) {
+    pub(crate) fn add_input_capabilities(source: &str, capabilities: &mut Value) {
         if !capabilities.is_object() {
             *capabilities = json!({});
         }
@@ -1485,7 +1489,11 @@ impl NativeSdks {
         let observing_host = matches!(source, "kiro" | "claude" | "codebuddy" | "droid")
             && !first.runtime_state.is_empty();
         if !observing_host {
-            let method = if source == "agy" { "observe_queue" } else { "open" };
+            let method = if source == "agy" {
+                "observe_queue"
+            } else {
+                "open"
+            };
             if let Err(error) = self
                 .provider_call(source, method, target.clone(), json!({}))
                 .await
@@ -1502,9 +1510,10 @@ impl NativeSdks {
         }
         // This receiver is also the provider's active-work lease. It is retained
         // while waiting behind another turn, sending and observing the result.
-        let Ok((mut snapshot, mut events)) = self.subscribe(source, &native_key) else {
+        let Ok((initial, mut events)) = self.subscribe(source, &native_key) else {
             return;
         };
+        let mut snapshot = Arc::new(initial);
         loop {
             if self.shutdown.is_cancelled() {
                 return;
@@ -1581,7 +1590,7 @@ impl NativeSdks {
                     }
                     match self.subscribe(source, &native_key) {
                         Ok((current, receiver)) => {
-                            snapshot = current;
+                            snapshot = Arc::new(current);
                             events = receiver;
                         }
                         Err(_) => return,
@@ -1656,8 +1665,14 @@ impl NativeSdks {
                 _=self.shutdown.cancelled()=>return,
                 _=tokio::time::sleep(std::time::Duration::from_millis(350))=>{},
                 event=events.recv()=>match event {
-                    Ok(event)=>{if let Ok(value)=serde_json::from_str::<Value>(&event) && value["type"]=="snapshot"{snapshot=value;}},
-                    Err(broadcast::error::RecvError::Lagged(_))=>{match self.subscribe(source,&native_key){Ok((current,receiver))=>{snapshot=current;events=receiver;},Err(_)=>return}},
+                    Ok(crate::sdk_frames::Frame::Snapshot(frame))=>snapshot=frame,
+                    Ok(crate::sdk_frames::Frame::Update(update))=>{
+                        if update.apply(Arc::make_mut(&mut snapshot)).is_none() {
+                            match self.subscribe(source,&native_key){Ok((current,receiver))=>{snapshot=Arc::new(current);events=receiver;},Err(_)=>return}
+                        }
+                    },
+                    Ok(crate::sdk_frames::Frame::Wire(event))=>{if let Ok(value)=serde_json::from_str::<Value>(&event) && value["type"]=="snapshot"{snapshot=Arc::new(value);}},
+                    Err(broadcast::error::RecvError::Lagged(_))=>{match self.subscribe(source,&native_key){Ok((current,receiver))=>{snapshot=Arc::new(current);events=receiver;},Err(_)=>return}},
                     Err(broadcast::error::RecvError::Closed)=>{
                         let _=self.input_queue.change(key,&row.id,|entry|{entry.runtime_state.clear();entry.runtime_error=Some("原生事件连接结束，运行状态未确认。".into());Ok(())});return;
                     }
