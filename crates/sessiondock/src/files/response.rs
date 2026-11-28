@@ -42,6 +42,9 @@ pub struct CheckedReader {
     remaining: u64,
 }
 impl CheckedReader {
+    pub(crate) fn version(&self) -> super::FileVersion {
+        self.target.version()
+    }
     pub fn remaining(&self) -> u64 {
         self.remaining
     }
