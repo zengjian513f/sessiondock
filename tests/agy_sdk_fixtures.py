@@ -75,6 +75,45 @@ def varint(value):
     out.append(value);return bytes(out)
 def proto_field(number,value):
     return varint(number*8+2)+varint(len(value))+value
+def record_tool_batch(label):
+    def gate(stage):
+        deadline=time.monotonic()+40
+        while not (root/'release'/f'tool-batch-{label}-{stage}').exists():
+            if time.monotonic()>deadline:raise RuntimeError('tool batch gate: '+stage)
+            threading.Event().wait(0.02)
+    def metadata(second,call=None):
+        value=proto_field(1,b'\x08'+varint(1792281600+second))
+        return value+proto_field(4,call) if call else value
+    def put(kind,status,stamp,payload=None):
+        connection.execute('INSERT INTO steps (idx,step_type,status,step_format,step_payload,metadata) VALUES (?,?,?,0,?,?)',
+            (index,kind,status,payload,stamp))
+        connection.commit()
+    def transcript_row(kind,second,content='',**fields):
+        with transcript.open('a') as output:
+            output.write(json.dumps(dict(type=kind, step_index=index, content=content, status='DONE',
+                created_at=f'2026-10-18T00:00:{second:02d}Z', **fields))+'\n')
+    if 'metadata' not in {row[1] for row in connection.execute('PRAGMA table_info(steps)')}:
+        connection.execute('ALTER TABLE steps ADD COLUMN metadata BLOB')
+    args={'AbsolutePath':'/synthetic/verify.txt'}
+    calls=[proto_field(1,f'fixture-{label}-{i}'.encode())+proto_field(2,b'view_file')
+           +proto_field(3,json.dumps(args).encode()) for i in (1,2)]
+    planner=proto_field(20,b''.join(proto_field(7,call) for call in calls))
+    put(15,3,metadata(3),planner)
+    transcript_row('PLANNER_RESPONSE',3,thinking='核对两次相同的工具参数。',
+                   tool_calls=[dict(name='view_file',args=args) for call in calls])
+    step('agent_response',state='DONE');advance()
+    for i,call in enumerate(calls,1):
+        gate(f'active-{i}')
+        second=4+i
+        put(132,2,metadata(second,call))
+        step('tool',state='ACTIVE',tool_name='view_file',tool_info={'parameters':{'Path':'/synthetic/verify.txt'}})
+        gate(f'done-{i}')
+        connection.execute('UPDATE steps SET status=3 WHERE idx=?',(index,));connection.commit()
+        step('tool',state='DONE',tool_name='view_file',tool_info={'output':f'暂存结果 {i}'})
+        gate(f'persist-{i}')
+        transcript_row('GENERIC',second,f'完整原生结果 {i}')
+        advance()
+    result('SUCCESS')
 def native_record(kind,content,*,defer_transcript=False,**fields):
     input_text=fields.pop('input_text',content)
     if (root/'native-echo-store').exists():
@@ -268,6 +307,9 @@ for line in sys.stdin:
         native_record('SYSTEM_MESSAGE','<SYSTEM_MESSAGE>\n[Message] timestamp=2026-10-20T06:32:23Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] Native runtime restarted; background tasks have stopped.\n</SYSTEM_MESSAGE>')
         step('system_message',state='DONE');advance()
     first_input=False
+    if text.startswith('__TOOL_BATCH__ '):
+        record_tool_batch(text.split()[-1])
+        continue
     if text=='__TASK_NOTICES__':
         for task,code in [('task-196',0),('task-197',2)]:
             sender=sid+'/'+task

@@ -21,25 +21,30 @@ fn varint(bytes: &mut &[u8]) -> Option<u64> {
 }
 
 pub(crate) fn bytes_field(mut bytes: &[u8], wanted: u64) -> Option<&[u8]> {
-    while !bytes.is_empty() {
-        let tag = varint(&mut bytes)?;
-        let length = match tag & 7 {
-            0 => {
-                varint(&mut bytes)?;
-                continue;
+    bytes_fields(&mut bytes).find_map(|(field, value)| (field == wanted).then_some(value))
+}
+
+fn bytes_fields<'a, 's>(bytes: &'s mut &'a [u8]) -> impl Iterator<Item = (u64, &'a [u8])> + 's {
+    std::iter::from_fn(move || {
+        loop {
+            let tag = varint(bytes)?;
+            let length = match tag & 7 {
+                0 => {
+                    varint(bytes)?;
+                    continue;
+                }
+                1 => 8,
+                2 => usize::try_from(varint(bytes)?).ok()?,
+                5 => 4,
+                _ => return None,
+            };
+            let (value, rest) = bytes.split_at_checked(length)?;
+            *bytes = rest;
+            if tag & 7 == 2 {
+                return Some((tag >> 3, value));
             }
-            1 => 8,
-            2 => usize::try_from(varint(&mut bytes)?).ok()?,
-            5 => 4,
-            _ => return None,
-        };
-        let value = bytes.get(..length)?;
-        bytes = bytes.get(length..)?;
-        if tag >> 3 == wanted && tag & 7 == 2 {
-            return Some(value);
         }
-    }
-    None
+    })
 }
 
 fn created_second(metadata: Option<&[u8]>) -> Option<i64> {
@@ -62,6 +67,99 @@ pub(crate) fn record_created_second(record: &Value) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(record["created_at"].as_str()?)
         .ok()
         .map(|time| time.timestamp())
+}
+
+pub(crate) struct ToolRows(Connection);
+
+impl ToolRows {
+    pub(crate) fn open(path: &Path) -> rusqlite::Result<Self> {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        Ok(Self(db))
+    }
+
+    /// CascadeStepMetadata.tool_call is field 4; its ToolCall ID is field 1.
+    pub(crate) fn execution(&self, index: i64) -> Option<(String, Option<i64>)> {
+        self.0
+            .prepare_cached("SELECT metadata FROM steps WHERE idx = ?1")
+            .ok()?
+            .query_row([index], |row| {
+                let metadata = row.get_ref(0)?.as_blob().ok();
+                Ok(metadata.and_then(|metadata| {
+                    let id = tool_call_id(bytes_field(metadata, 4)?)?;
+                    Some((id.to_owned(), created_second(Some(metadata))))
+                }))
+            })
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn annotate(&self, index: i64, created: Option<i64>, record: &mut Value) -> bool {
+        if record["type"] == "PLANNER_RESPONSE"
+            && let Some(calls) = record["tool_calls"].as_array_mut()
+            && !calls.is_empty()
+        {
+            let Ok(mut query) = self.0.prepare_cached(
+                "SELECT step_payload, metadata FROM steps WHERE idx = ?1 AND step_type = 15 AND step_format = 0",
+            ) else {
+                return false;
+            };
+            let Ok(Some(ids)) = query.query_row([index], |row| {
+                let native = created_second(row.get_ref(1)?.as_blob().ok());
+                if native.is_none() || native != created {
+                    return Ok(None);
+                }
+                Ok(row
+                    .get_ref(0)?
+                    .as_blob()
+                    .ok()
+                    .and_then(|payload| planner_call_ids(payload, calls)))
+            }) else {
+                return false;
+            };
+            for (call, id) in calls.iter_mut().zip(ids) {
+                call["sessiondock_call_id"] = id.into();
+            }
+            true
+        } else if record["type"] == "GENERIC"
+            && let Some((id, Some(native))) = self.execution(index)
+            && Some(native) == created
+        {
+            record["sessiondock_call_id"] = id.into();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn tool_call_id(call: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes_field(call, 1)?)
+        .ok()
+        .filter(|id| !id.is_empty())
+}
+
+fn planner_call_ids(payload: &[u8], calls: &[Value]) -> Option<Vec<String>> {
+    // PlannerResponse (20) carries repeated ToolCalls (7). Match the same
+    // planner's JSON name and arguments before exposing each native ID.
+    let mut planner = bytes_field(payload, 20)?;
+    let tools: Vec<_> = bytes_fields(&mut planner)
+        .filter_map(|(field, value)| (field == 7).then_some(value))
+        .collect();
+    if tools.len() != calls.len() {
+        return None;
+    }
+    tools
+        .into_iter()
+        .zip(calls)
+        .map(|(tool, call)| {
+            let name = std::str::from_utf8(bytes_field(tool, 2)?).ok()?;
+            let args = serde_json::from_slice::<Value>(bytes_field(tool, 3)?).ok()?;
+            (call["name"] == name && call["args"] == args)
+                .then(|| tool_call_id(tool).map(str::to_owned))
+                .flatten()
+        })
+        .collect()
 }
 
 #[derive(Default)]

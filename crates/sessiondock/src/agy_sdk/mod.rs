@@ -966,8 +966,9 @@ async fn actor(
                                 && runtime.native.as_ref().unwrap().check_event(&event).is_ok()
                             {
                                 if event["event"]=="step_update" {
-                                    log_step(&live,&turn,runtime.native.as_ref().unwrap(),&event["step_update"],true);
-                                    project(&live,&turn,&event["step_update"],runtime.native.as_ref().unwrap().received_at.clone());
+                                    let native=runtime.native.as_ref().unwrap();
+                                    log_step(&live,&turn,native,&event["step_update"],true);
+                                    project_frame(&process,&live,&turn,&event["step_update"],native.received_at.clone()).await;
                                     runtime.transcript.observe(&event["step_update"]);
                                     runtime.transcript.refresh(&process,&live,&turn).await;
                                 } else if event["event"]=="result" {
@@ -1532,7 +1533,7 @@ async fn execute(
                     Some("step_update")=>{
                         let step=&event["step_update"];
                         log_step(live,turn,native,step,false);
-                        saw_assistant |= project(live,turn,step,native.received_at.clone());
+                        saw_assistant |= project_frame(process,live,turn,step,native.received_at.clone()).await;
                         transcript.observe(step);
                         saw_assistant |= transcript.refresh(process,live,turn).await;
                     }
@@ -1693,6 +1694,47 @@ fn write_binding(
     result.map_err(|e| format!("agy_sdk_binding: {e}"))
 }
 
+async fn project_frame(
+    process: &ProcessConfig,
+    live: &Live,
+    turn: &Turn,
+    step: &Value,
+    received: Option<String>,
+) -> bool {
+    if step["step_type"] == "tool"
+        && let Some(index) = step["step_index"].as_i64()
+    {
+        let id = format!("agy:{}:step:{index}", live.sid);
+        let known =
+            live.data.lock().unwrap().items.iter().any(|item| {
+                item["id"] == id && item["call_id"].is_string() && item["ts"].is_string()
+            });
+        if !known {
+            let database = process.native_path(&live.sid);
+            let tool = tokio::task::spawn_blocking(move || {
+                crate::sessions::agy::steps::ToolRows::open(&database)
+                    .ok()?
+                    .execution(index)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((call_id, created)) = tool {
+                let mut step = step.clone();
+                step["call_id"] = call_id.into();
+                if step["created_at"].is_null()
+                    && let Some(time) =
+                        created.and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                {
+                    step["created_at"] = time.to_rfc3339().into();
+                }
+                return project(live, turn, &step, received);
+            }
+        }
+    }
+    project(live, turn, step, received)
+}
+
 fn project(live: &Live, turn: &Turn, step: &Value, received: Option<String>) -> bool {
     let time = crate::sdk_message_time::MessageTime::new(step, received);
     let mut data = live.data.lock().unwrap();
@@ -1781,6 +1823,9 @@ fn project(live: &Live, turn: &Turn, step: &Value, received: Option<String>) -> 
             });
         }
         if kind == "tool" {
+            if let Some(call_id) = step["call_id"].as_str() {
+                item["call_id"] = call_id.into();
+            }
             let tool = &step["tool_info"];
             if let Some(name) = tool["name"].as_str().or_else(|| step["tool_name"].as_str()) {
                 item["name"] = json!(name);

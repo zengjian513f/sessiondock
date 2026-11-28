@@ -197,6 +197,9 @@ fn tool_fields(call: &Value) -> Value {
     };
     let mut fields = json!({"native_type":"PLANNER_RESPONSE", "name":name,
         "summary":summary,"changes":null});
+    if let Some(id) = call["sessiondock_call_id"].as_str() {
+        fields["call_id"] = id.into();
+    }
     // Only observed replacement/write fields establish a diff. Missing
     // fields and unknown tools stay raw calls; writes never infer old content.
     if args["TargetFile"].is_string()
@@ -343,7 +346,12 @@ impl Parser<'_> {
                     )?;
                 }
                 for call in calls {
-                    self.emit(end, "tool", string(call), &ts, tool_fields(call));
+                    let fields = tool_fields(call);
+                    let mut raw = call.clone();
+                    if let Some(raw) = raw.as_object_mut() {
+                        raw.remove("sessiondock_call_id");
+                    }
+                    self.emit(end, "tool", string(&raw), &ts, fields);
                 }
             }
             "CHECKPOINT" => {
@@ -399,6 +407,7 @@ impl Parser<'_> {
                         .flatten();
                     self.emit_media(end, "tool_result", content, &ts,
                         json!({"native_type":other,"native_files":files,"name":if other == "GENERIC" { "工具结果" } else { other },
+                            "call_id":record["sessiondock_call_id"],
                             "exit_code":exit_code,
                             "error":exit_code.is_some_and(|code| code != 0) || record["status"]=="ERROR" || record["error"].as_str().is_some_and(|error| !error.trim().is_empty())}), media)?;
                 } else {
