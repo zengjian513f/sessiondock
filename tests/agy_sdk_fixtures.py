@@ -438,6 +438,30 @@ for line in sys.stdin:
             threading.Event().wait(0.02)
         result('SUCCESS',answer)
         continue
+    if text=='__LONG_APPEND__':
+        body='Agy e\u0301🙂 长正文 ' * 9000 + '长正文起点'
+        step('agent_response',state='ACTIVE',text_delta=body)
+        gate=root/'release/agy-append'
+        for part in range(5):
+            deadline=time.monotonic()+30
+            while time.monotonic()<deadline:
+                if gate.exists() and int(gate.read_text() or '-1') >= part:
+                    break
+                time.sleep(.02)
+            else:
+                result('ERROR',error='fixture append timeout');break
+            if part==2:
+                body=body.replace('🙂','🙃',1)
+                step('agent_response',state='ACTIVE',text=body,usage={'output_tokens':part})
+            elif part<4:
+                chunk=f' 增量{part:02d}界🙂'
+                body+=chunk
+                step('agent_response',state='ACTIVE',text_delta=chunk,usage={'output_tokens':part})
+            else:
+                native_record('PLANNER_RESPONSE',body)
+                step('agent_response',state='DONE');advance()
+                result('SUCCESS',body)
+        continue
     if text=='__WHITESPACE_REPLY__':
         streamed='分块回复保留 Markdown 缩进'
         native_record('PLANNER_RESPONSE','\n\n    '+streamed)

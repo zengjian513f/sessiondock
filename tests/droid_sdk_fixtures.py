@@ -170,7 +170,10 @@ def fake_cli():
                 for i in range(300):
                     thinking = i < 150
                     note({'type':'thinking_text_delta' if thinking else 'assistant_text_delta',
-                          'messageId':v['id'],'blockIndex':0 if thinking else 1,'textDelta':f'[{i:03}]'})
+                          'messageId':v['id'],'blockIndex':0 if thinking else 1,'textDelta':f"[{i:03}]" + ("界🙂" if i in (0, 149, 150, 299) else "")})
+                    if i in (74, 224):
+                        while log.with_name(f'delta-burst-{i}').exists():
+                            time.sleep(.02)
                 while log.with_name('delta-burst-hold').exists():
                     time.sleep(.02)
                 note({'type':'agent_turn_completed','reason':'completed'})

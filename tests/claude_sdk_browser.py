@@ -107,8 +107,9 @@ def send(page, text):
 
 
 def delta_burst(page, fixture, expect, *, thinking_frames=0):
-    thinking = "".join(f"[{i:03}]" for i in range(thinking_frames))
-    expected = "".join(f"[{i:03}]" for i in range(thinking_frames, 300))
+    parts = [f"[{i:03}]" + ("界🙂" if i in (0, 149, 150, 299) else "") for i in range(300)]
+    thinking = "".join(parts[:thinking_frames])
+    expected = "".join(parts[thinking_frames:])
     # Count on the actual page subscription, before the renderer can coalesce paints.
     probe = page.evaluate_handle("""() => {
       const es = NativeSdkView.es;
@@ -121,9 +122,17 @@ def delta_burst(page, fixture, expect, *, thinking_frames=0):
       return {es, counts, listen};
     }""")
     gate = fixture.root / 'delta-burst-hold'
+    checkpoints = [(i, fixture.root / f'delta-burst-{i}') for i in (74, 224)]
     try:
         gate.touch()
+        for _, checkpoint in checkpoints:
+            checkpoint.touch()
         send(page, 'delta burst')
+        for i, checkpoint in checkpoints:
+            first = thinking_frames if i >= thinking_frames else 0
+            page.wait_for_function('text => NativeSdkView.raw.items.some(item => item.text === text)',
+                                   arg=''.join(parts[first:i + 1]))
+            checkpoint.unlink()
         expect(page.locator('.sdk-live').get_by_text(expected, exact=True)).to_be_visible(timeout=15000)
         assert page.evaluate('NativeSdkView.running'), 'expected the quiet, live stdout edge'
         gate.unlink()
@@ -140,6 +149,8 @@ def delta_burst(page, fixture, expect, *, thinking_frames=0):
         assert sum(counts.values()) <= 100, counts
     finally:
         gate.unlink(missing_ok=True)
+        for _, checkpoint in checkpoints:
+            checkpoint.unlink(missing_ok=True)
         probe.evaluate("p => p.es.removeEventListener('sdk', p.listen)")
         probe.dispose()
 

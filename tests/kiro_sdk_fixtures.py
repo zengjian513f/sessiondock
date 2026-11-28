@@ -534,6 +534,15 @@ class FakeKiroAcp:
                         status="in_progress", rawInput={"command": "read synthetic log"})
             self.update("tool_call_update", toolCallId=call_id, status="completed",
                         rawOutput={"output": output, "exitCode": 0})
+            child = f"delta-child-{label}"
+            child_call = f"invoke_subagent_{child}"
+            self.update("tool_call", toolCallId=child_call, title="Delta fixture child",
+                        status="in_progress", _meta={"kiro": {
+                            "kind": "agent-subtask", "agentSubtaskId": child}})
+            self.update("agent_message_chunk", content={"type": "text", "text": f"子任务正文 {label}"},
+                        _meta={"kiro": {"agentSubtaskId": child}})
+            seed = (self.sessions_root / "delta-text-seed.txt").read_text()
+            self.update("agent_message_chunk", content={"type": "text", "text": seed})
             for step in range(28):
                 until = time.monotonic() + 90
                 while time.monotonic() < until and not self.cancel.is_set():
@@ -552,7 +561,8 @@ class FakeKiroAcp:
                     self.update("tool_call_update", toolCallId=call_id, status="completed",
                                 rawOutput={"output": output + tail, "exitCode": 0})
                 self.update("agent_message_chunk", content={"type": "text", "text": f" 增量{step:02d}界🙂"})
-            answer = "".join(f" 增量{step:02d}界🙂" for step in range(28))
+            answer = seed + "".join(f" 增量{step:02d}界🙂" for step in range(28))
+            self.update("tool_call_update", toolCallId=child_call, status="completed", rawOutput="child finished")
             self.append_v3_message("assistant", answer)
             self.reply(message, {"stopReason": "end_turn"})
             return
