@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
+from browser_runtime import wait_for_async
 from history_fixtures import BINARY
 from hub_fixtures import Hub
 from node_auth_fixtures import TOKEN
@@ -96,6 +97,12 @@ def exercise(browser, base, source, events, screenshots, label, baseline=False):
             content_type='text/event-stream', body=': synthetic history\n\n'))
         page.goto(base, wait_until='domcontentloaded')
         page.wait_for_function('T.listLoaded')
+        if source == 'kiro':
+            # Terminal discovery can finish before the ACP catalog is published.
+            wait_for_async(page, """async () => {
+                await loadSessions(true);
+                return S.sessions.some(row => row.source === 'kiro');
+            }""", polling=250)
         row = page.locator(f'#side .item[data-uid^="{source}:"]').first
         if not row.is_visible(): page.locator(f'#chips button[data-source="{source}"]').click()
         row.click()
