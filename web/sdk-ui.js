@@ -23,7 +23,10 @@ const SdkUI = {
     const key = viewKey(view.uid, view.agent), entry = cache.get(key);
     if (!entry) return;
     this.historyViews.delete(key);
-    this.historyViews.set(key, {entry, node: view.history});
+    const state = searchExpansionStates.get(view.box);
+    const searchExpansion = state && {key: state.key,
+      opened: new Set([...state.opened].filter(node => view.history.contains(node)))};
+    this.historyViews.set(key, {entry, node: view.history, searchExpansion});
     // Keep only a few recently viewed DOM trees; this is a rendering cache,
     // not a live SDK connection or a second history/read-model authority.
     while (this.historyViews.size > 4) this.historyViews.delete(this.historyViews.keys().next().value);
@@ -118,6 +121,13 @@ const SdkUI = {
     if (retained && cache.get(key) === retained.entry) {
       view.history.replaceWith(retained.node);
       view.history = retained.node;
+      const searchKey = searchHighlightKey();
+      if (view.history._searchHighlightKey !== searchKey) clearSearchAnnotations(view.history);
+      else {
+        hasActiveSearchMarks ||= Boolean(view.history.querySelector('mark'));
+        hasActiveSearchHashits ||= Boolean(view.history.querySelector('.hashit'));
+      }
+      if (retained.searchExpansion?.key === searchKey) searchExpansionStates.set(view.box, retained.searchExpansion);
       // Gap controls carry request/generation state. Recreate just that slot
       // so a cancelled page cannot leave the reentered view's button disabled.
       for (const entry of view.history._sdkPlan.entries) if (entry.plan.gap) entry.node.remove();
@@ -643,7 +653,8 @@ const SdkUI = {
       const shape = JSON.stringify([ids, summary, turn.hasConclusion, turn.inferred, turn.interrupted]);
       let node = previous.get(key);
       if (!node || node._sdkTurnShape !== shape) {
-        const expanded = this.processChoice(view, choices) ?? (node ? !node.classList.contains('folded') : open);
+        const choice = this.processChoice(view, choices);
+        const expanded = choice ?? (node ? !node.classList.contains('folded') : open);
         // Adapters own message identities. Materialize deferred nodes on first
         // expansion without creating a second copy from the nested plan.
         node = turnProcessNode({...turn, summary, plan: [], materialize: () => {
@@ -674,6 +685,7 @@ const SdkUI = {
           queueMicrotask(paint);
         }}, expanded);
         node._sdkTurnShape = shape;
+        node._searchManuallyCollapsed = choice === false;
       }
       this.rememberProcessChoice(view, node, choices);
       node._turnItems = turn.items;
@@ -711,7 +723,6 @@ const SdkUI = {
 
   paintHistory(view, messages, {tailComplete = true, decorate, actions = '', keepToolGroups = false,
     partial = view.historyData.partial} = {}) {
-    S.autoOpen = 0; S.markCapped = false;
     const split = partial ? Math.min(partial.head, messages.length) : 0;
     const visible = message => message.event_kind !== 'compact';
     const plan = partial
@@ -781,7 +792,7 @@ const SdkUI = {
         anchor?.remove();
         if (item.m) node._sdkMessage = item.m;
         if (decorate) decorate(node, item.m);
-        if (choice === false) node._fold?.();
+        if (choice === false) node._searchManuallyCollapsed = true;
       } else {
         if (item.m) node._sdkMessage = item.m;
         if (node !== before) view.history.insertBefore(node, before);

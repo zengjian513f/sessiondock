@@ -6,6 +6,7 @@ import tempfile
 from types import SimpleNamespace
 
 from playwright.sync_api import expect, sync_playwright
+from browser_runtime import wait_for_async
 from history_fixtures import BINARY
 from hub_fixtures import Hub
 from node_auth_fixtures import TOKEN
@@ -54,8 +55,14 @@ def exercise(browser, base, source, events, width, theme, screenshots):
         content_type='text/event-stream', body=': synthetic history\n\n'))
     page.goto(base, wait_until='domcontentloaded')
     page.wait_for_function('T.listLoaded')
+    # Kiro's official catalog populates asynchronously after the first list.
+    if source == 'kiro':
+        wait_for_async(page, "async () => { await loadSessions(true); return S.sessions.some(row => row.source === 'kiro'); }",
+                       polling=500, timeout=30000)
+    chip = page.locator(f'#chips button[data-source="{source}"]')
+    if chip.get_attribute('aria-pressed') == 'false':
+        chip.click()
     row = page.locator(f'#side .item[data-uid^="{source}:"]').first
-    if not row.is_visible(): page.locator(f'#chips button[data-source="{source}"]').click()
     uid = row.get_attribute('data-uid')
     row.click()
     page.locator('#a-sdk').click()
@@ -143,18 +150,24 @@ def exercise(browser, base, source, events, width, theme, screenshots):
 
     query('HiddenNeedle')
     process = page.locator('.sdk-history .turn-process[data-turn-id="fold"]')
-    if process.locator('.turn-process-body').is_hidden(): process.locator('.fold-toggle').first.click()
+    fold_toggle = process.locator('.fold-toggle').first
+    expect(fold_toggle).to_have_attribute('aria-expanded', 'true')
     expect(process.locator('mark')).to_have_text('HiddenNeedle')
+    if source == 'codex':
+        fold_toggle.click()
+        query('HiddenNeedl.')
+        expect(fold_toggle).to_have_attribute('aria-expanded', 'false')
+        fold_toggle.click()
+        expect(process.locator('mark')).to_have_text('HiddenNeedle')
     query('TailNeedle')
     long = page.locator('.sdk-history .msg[data-role="user"]').last
-    if long.get_by_role('button', name='展开全文', exact=False).is_visible(): long.get_by_role('button', name='展开全文', exact=False).click()
+    expect(long.locator('.more')).to_have_attribute('aria-expanded', 'true')
     expect(long.locator('mark')).to_have_text('TailNeedle')
 
     if source not in ('kiro', 'codebuddy'):
         page.locator('#a-chat').click()
         ordinary_long = page.locator('#msgs .msg[data-role="user"]').last
-        disclosure = ordinary_long.get_by_role('button', name='展开全文', exact=False)
-        if disclosure.is_visible(): disclosure.click()
+        expect(ordinary_long.locator('.more')).to_have_attribute('aria-expanded', 'true')
         expect(page.locator('#msgs mark')).to_have_text('TailNeedle')
         menu_click('#m-next')
         expect(page.locator('#msgs mark.cur')).to_have_text('TailNeedle')
@@ -171,18 +184,37 @@ def exercise(browser, base, source, events, width, theme, screenshots):
         # its own 40 long-message expansion slots, regardless of short hits.
         history.extend({'role': 'user', 'turn_id': f'budget-{i}',
                         'text': '预算检查。' * 900 + f' BudgetNeedle {i}'} for i in range(45))
-        page.reload(wait_until='domcontentloaded')
-        expect(page.locator('.sdk-history')).to_contain_text('预算检查')
-        page.locator('#opts button[data-o="regex"]').click()
-        query('BudgetNeedle')
-        page.locator(f'#side .item[data-uid="{uid}"]').click()
-        expect(page.locator('.sdk-history .hashit')).to_have_count(5)
-        expect(page.locator('.sdk-history mark')).to_have_count(40)
-        last = page.locator('.sdk-history .msg[data-role="user"]').last
-        last.get_by_role('button', name='展开全文', exact=False).click()
-        expect(last.locator('mark')).to_have_text('BudgetNeedle')
-        expect(page.locator('.sdk-history .hashit')).to_have_count(4)
-        capture('expansion-budget')
+        def budget_rows(pane):
+            return page.locator(f'{pane} .msg[data-role="user"]').filter(has_text='BudgetNeedle')
+
+        def check_budget(pane, opened, remaining):
+            rows = budget_rows(pane)
+            expect(rows).to_have_count(45)
+            expect(rows.locator('.more[aria-expanded="true"]')).to_have_count(opened)
+            expect(rows.locator('mark')).to_have_count(opened)
+            expect(page.locator(f'{pane} .hashit .more[aria-expanded="false"]')).to_have_count(remaining)
+
+        for regex in (False, True):
+            page.reload(wait_until='domcontentloaded')
+            expect(page.locator('.sdk-history')).to_contain_text('预算检查')
+            option = page.locator('#opts button[data-o="regex"]')
+            desired = str(regex).lower()
+            if option.get_attribute('aria-pressed') != desired:
+                option.click()
+            expect(option).to_have_attribute('aria-pressed', desired)
+            query('BudgetNeedle')
+            page.locator(f'#side .item[data-uid="{uid}"]').click()
+            check_budget('.sdk-history', 40, 5)
+            page.locator('#a-chat').click()
+            check_budget('#msgs', 40, 5)
+            page.locator('#a-sdk').click()
+            check_budget('.sdk-history', 40, 5)
+            last = budget_rows('.sdk-history').last
+            last.get_by_role('button', name='展开全文', exact=False).click()
+            expect(last.locator('mark')).to_have_text('BudgetNeedle')
+            check_budget('.sdk-history', 41, 4)
+            capture('expansion-budget-regex' if regex else 'expansion-budget')
+            page.locator('#q').press('Escape')
     assert not errors, errors
     context.unroute_all(behavior='wait')
     context.close()
