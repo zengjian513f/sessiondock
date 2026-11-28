@@ -34,8 +34,8 @@ CHECK = '/api/session/conversation/check'
 # slack for the 30 s build check, 20 s backup reconcile, 60 s shell-env check
 # and an audit flush landing in the same window.
 BUDGET = {
-    'node': {'/api/groups': 0, '/api/session/transfers': 0, 'total': 4},
-    'hub': {'/api/groups': 0, '/api/session/transfers': 1, 'total': 5},
+    'node': {'/api/groups': 0, '/api/session/transfers': 0, '/api/session/frozen': 0, 'total': 4},
+    'hub': {'/api/groups': 0, '/api/session/transfers': 1, '/api/session/frozen': 0, 'total': 5},
     'composer': {CHECK: 5},
 }
 

@@ -60,7 +60,8 @@ def run(binary, through_hub):
                 errors, requests, held, recovered = [], [], [], []
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.on("request", lambda request: requests.append(request.url))
-                mode = {"hold": True, "fresh": True, "warm": through_hub}
+                mode = {"hold": True, "fresh": True, "warm": through_hub, "hold_after": 0,
+                        "retry_cancelled": False}
 
                 def route(request):
                     if mode["warm"]:
@@ -75,10 +76,15 @@ def run(binary, through_hub):
                     # just issued by the other. Prove the ordinary lookup fails.
                     bare = {key: values[0] for key, values in query.items() if key not in ("resume", "next")}
                     missing = request.fetch(url=destination + path + "?" + urlencode(bare))
-                    assert missing.status == 404, missing.status
+                    statuses = (200, 404) if mode["retry_cancelled"] else (404,)
+                    mode["retry_cancelled"] = False
+                    assert missing.status in statuses, missing.status
                     response = request.fetch(url=destination + path + "?" + urlsplit(request.request.url).query)
                     assert response.status == 200, response.text()
                     recovered.append(response.json()["page"])
+                    if mode["hold_after"]:
+                        mode["hold_after"] -= 1
+                        mode["hold"] = mode["hold_after"] == 0
                     if mode["hold"]:
                         mode["hold"] = False
                         held.append((request, response))
@@ -143,6 +149,27 @@ def run(binary, through_hub):
                 at = first['partial']['head']
                 stop = first['partial']['resume']['stop']
                 assert back['text'] == first['text'][:at] + [f'PAGE ROW {i:04d}' for i in range(stop-200, stop)] + first['text'][at:]
+                # Cancel the chain with one accepted page and another request
+                # in flight. Publish the accepted page and keep the live tail.
+                mode["hold_after"] = 2
+                page.evaluate('HISTORY_PAGE_CHAIN=true')
+                previous_grants = len(recovered)
+                with page.expect_request(lambda request:
+                    '/page?' in request.url and len(recovered) > previous_grants):
+                    click()
+                page.wait_for_function('historyPageRequests.get(viewKey(S.sel, S.agent))?.loaded === 200')
+                click()
+                settled()
+                cancelled = snapshot()
+                assert cancelled['partial']['head'] == back['partial']['head'] + 200
+                assert cancelled['text'] == back['text'][:at] + [f'PAGE ROW {i:04d}' for i in range(at, at+200)] + back['text'][at:]
+                assert cancelled['cursor'] == live['cursor'] and cancelled['end'] == live['end']
+                if held:
+                    request, _ = held.pop()
+                    request.abort()
+                mode["retry_cancelled"] = True
+                page.evaluate('HISTORY_PAGE_CHAIN=false')
+                print("PASS cancelled chain publishes accepted pages and preserves the live checkpoint", flush=True)
                 while snapshot()["partial"]:
                     if snapshot()['partial']['omitted'] <= 200:
                         page.locator('.history-gap-backward').click()
