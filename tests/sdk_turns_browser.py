@@ -74,6 +74,8 @@ def exercise(browser, base, source, events, screenshots, label, baseline=False):
                    'turn': {'id': 'turn-3', 'status': 'inProgress'}, 'requests': [],
                    'summary': {'settings': {}, 'queue': [], 'status': {'type': 'active'}}}
         events.packet = {'type': 'snapshot', 'seq': 0, 'raw': raw}
+        if source == 'claude':
+            events.packet['snapshot_version'] = 1
         api = 'codex-sdk' if source == 'codex' else 'native-sdk'
         context.route(f'**/api/{api}/open', lambda r: r.fulfill(json={'ok': True, 'raw': {}}))
         context.route(f'**/api/{api}/events?*', lambda r: r.continue_(url=events.url))
@@ -156,6 +158,38 @@ def exercise(browser, base, source, events, screenshots, label, baseline=False):
         tail = page.locator('[data-sdk-item="live-answer"]' if source == 'codex'
                             else '[data-sdk-item="think-3-7"]')
         expect(tail).to_be_visible()
+        if source == 'claude':
+            index = next(i for i, item in enumerate(native) if item['id'] == 'think-3-7')
+            page.evaluate('''() => {
+              window.deltaWireItems = NativeSdkView.wireSnapshot.raw.items;
+              window.deltaUiItems = NativeSdkView.raw.items;
+              window.deltaNode = NativeSdkView.nodes.get('think-3-7');
+              window.fullDeltaPaints = 0;
+              const prepare = NativeSdkView.snapshotPresentation;
+              NativeSdkView.snapshotPresentation = function(raw) {
+                fullDeltaPaints++;
+                return prepare.call(this, raw);
+              };
+            }''')
+            for version in range(2, 12):
+                text = native[index]['text'] + ' 增量'
+                events.publish({
+                    'type': 'snapshot_delta', 'snapshot_base': version - 1, 'snapshot_version': version,
+                    'raw': {'kind': 'object', 'remove': [], 'fields': [['items', {'kind': 'array',
+                        'fields': [[index, {'kind': 'object', 'remove': [],
+                            'fields': [['text', {'kind': 'text', 'start': len(native[index]['text']),
+                                                'delete': 0, 'text': ' 增量'}]]}]]}]]}})
+                native[index]['text'] = text
+            events.packet['snapshot_version'] = 11
+            page.wait_for_function('NativeSdkView.raw.items.some(item => item.text?.endsWith(" 增量".repeat(10)))')
+            counts = page.evaluate('''() => ({
+              full: fullDeltaPaints,
+              wire: NativeSdkView.wireSnapshot.raw.items === deltaWireItems,
+              ui: NativeSdkView.raw.items === deltaUiItems && deltaUiItems !== deltaWireItems,
+              node: NativeSdkView.nodes.get('think-3-7') === deltaNode,
+            })''')
+            assert counts == {'full': 0, 'wire': True, 'ui': True, 'node': True}, counts
+            print(f'PASS {name}: 10 Native item deltas across {len(native)} items, 0 full paints or item-array replacements', flush=True)
         if source != 'codex':
             tool = page.locator('[data-sdk-item="tool-1-0"]')
             tool.locator('xpath=ancestor::div[contains(@class,"sdk-tool-group")]').locator(':scope > .group-preview .fold-toggle').click()

@@ -405,31 +405,29 @@ const SdkUI = {
 
   nextUserBubble(view, node) {
     if (!view?.history || !view?.live || !node?.isConnected) return {nextUser: null, hasGap: false};
-    const topNodes = [...view.history.children, ...view.live.children];
-    const start = topNodes.indexOf(node);
-    if (start < 0) return {nextUser: null, hasGap: false};
-    for (let i = start + 1; i < topNodes.length; i++) {
-      const candidate = topNodes[i];
+    if (node.parentElement !== view.history && node.parentElement !== view.live)
+      return {nextUser: null, hasGap: false};
+    const next = current => current.nextElementSibling
+      || (current.parentElement === view.history ? view.live.firstElementChild : null);
+    for (let candidate = next(node); candidate; candidate = next(candidate)) {
       if (candidate.classList?.contains('history-gap')) return {nextUser: null, hasGap: true};
       if (candidate.matches?.('.msg[data-role="user"]')) return {nextUser: candidate, hasGap: false};
     }
     return {nextUser: null, hasGap: false};
   },
 
-  syncAssistantBubbles(view) {
+  syncAssistantBubbles(view, full = false) {
     if (!view?.history || !view?.live) return;
     const codex = String(view.uid || '').startsWith('codex:');
     const supported = codex || Boolean(view.capabilities?.fork && !String(view.uid || '').startsWith('kiro:'));
+    const context = `${view.uid}:${view.agent || ''}:${supported}:${view.capabilities?.fork_before}`;
+    full ||= view.assistantActionContext !== context;
+    view.assistantActionContext = context;
     const clear = node => {
       node.querySelector(':scope > .message-header .sdk-bubble-menu')?.remove();
       node.classList.remove('sdk-user-actions');
     };
     for (const folded of view.live.querySelectorAll('.turn-process .msg[data-role="assistant"].sdk-user-actions')) clear(folded);
-    const topNodes = [...view.history.children, ...view.live.children];
-    if (!supported) {
-      for (const node of topNodes) if (node.matches?.('.msg[data-role="assistant"].sdk-user-actions')) clear(node);
-      return;
-    }
     const tailComplete = !codex && !view.connected
       ? view.historyTailComplete !== false : view.turnTailComplete();
     const canForkBefore = userNode => {
@@ -439,8 +437,11 @@ const SdkUI = {
       return Boolean(id) && (!String(view.uid || '').startsWith('droid:') || Boolean(view.capabilities?.fork_before));
     };
     let nextUser = null, blockedByGap = false, seenAssistantInTurn = false;
-    for (let i = topNodes.length - 1; i >= 0; i--) {
-      const node = topNodes[i];
+    const visit = node => {
+      if (!supported) {
+        if (node.matches('.msg[data-role="assistant"].sdk-user-actions')) clear(node);
+        return;
+      }
       if (node.classList?.contains('history-gap')) {
         nextUser = null; blockedByGap = true; seenAssistantInTurn = false;
       } else if (node.matches?.('.msg[data-role="user"]')) {
@@ -456,6 +457,11 @@ const SdkUI = {
           clear(node);
         }
       }
+    };
+    for (let node = view.live.lastElementChild; node; node = node.previousElementSibling) visit(node);
+    for (let node = view.history.lastElementChild; node; node = node.previousElementSibling) {
+      if (!full && node.matches('.history-gap, .msg[data-role="user"]')) break;
+      visit(node);
     }
   },
 
@@ -477,6 +483,27 @@ const SdkUI = {
       view.toolGroupChoices.set(group.dataset.toolGroupKey, !!group._userOpened);
       group.replaceWith(...group.querySelectorAll(':scope > [data-sdk-item]'));
     }
+  },
+
+  appendLiveTool(view, node) {
+    const groupable = item => item?._sdkToolMessage && isGroupableTool(item._sdkToolMessage);
+    if (!groupable(node)) return;
+    const previous = node.previousElementSibling;
+    if (previous?._appendExternalTool && previous.classList.contains('sdk-tool-group')) {
+      previous._appendExternalTool(node);
+      return;
+    }
+    const run = [node];
+    for (let item = previous; groupable(item); item = item.previousElementSibling) run.unshift(item);
+    if (run.length < GROUP_MIN) return;
+    this.initToolGroups(view);
+    const key = run[0].dataset.sdkItem, anchor = node.nextSibling;
+    const group = groupNode(run.map(item => item._sdkToolMessage), !!view.turn, run);
+    group.classList.add('sdk-tool-group');
+    group.dataset.toolGroupKey = key;
+    view.live.insertBefore(group, anchor);
+    view.toolGroupNodes.set(key, group);
+    if (view.toolGroupChoices.get(key)) { group._userOpened = true; group._open(); }
   },
 
   groupTools(view) {
@@ -771,7 +798,7 @@ const SdkUI = {
     }
     for (const node of [...view.history.childNodes]) if (!kept.has(node)) node.remove();
     view.history._sdkPlan = {entries, actions};
-    this.syncAssistantBubbles(view);
+    this.syncAssistantBubbles(view, true);
     if (keepToolGroups) ConversationUI.refreshToolTails(view.box);
     markMatches(view.history);
     updateMatchNav();

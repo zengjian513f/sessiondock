@@ -127,6 +127,25 @@ function nativeSdkSnapshotDelta(before, change) {
   throw Error('SDK delta baseline');
 }
 
+// The wire array belongs to the subscription. Publish only changed item
+// references to the independently owned UI array at the next paint.
+function nativeSdkItemDelta(raw, change) {
+  if (change?.kind !== 'object' || change.remove.length || change.fields.length !== 1
+      || change.fields[0][0] !== 'items' || change.fields[0][1].kind !== 'array'
+      || !Array.isArray(raw?.items)) return null;
+  const items = raw.items, changes = new Map();
+  for (const [index, patch] of change.fields[0][1].fields) {
+    if (!Number.isInteger(index) || index < 0 || index >= items.length) throw Error('SDK delta index');
+    changes.set(index, nativeSdkSnapshotDelta(changes.has(index) ? changes.get(index) : items[index], patch));
+  }
+  for (const [index, item] of changes) items[index] = item;
+  return changes;
+}
+
+function nativeSdkTurnMeta(item) {
+  return `${item.role || ''}\0${item.turn_id ?? ''}\0${item.phase || ''}\0${item.interrupted ? 1 : 0}\0${item.silent ? 1 : 0}\0${item.event_kind || ''}\0${item.subtask_outcome ? 1 : 0}`;
+}
+
 function nativeSdkTurnProgress(raw, source) {
   const {progress, items} = raw;
   if (!progress || !Array.isArray(items)) return null;
@@ -421,8 +440,14 @@ const NativeSdkView = {
     this.pendingSnapshot = null;
     if (!this.current(pending.generation)) return;
     this.seq = pending.seq ?? this.seq;
-    measureBrowserWork('native.snapshot', () => this.applySnapshot(pending.raw || {}),
-      {source: this.uid.split(':')[0], items: pending.raw?.items?.length || 0});
+    const base = pending.raw || this.snapshotBuild?.latest || this.snapshotBuild?.raw || this.raw;
+    measureBrowserWork('native.snapshot', () => {
+      if (!pending.raw && pending.itemChanges && this.applySnapshotItemChanges(pending.itemChanges)) return;
+      if (!pending.itemChanges) { this.applySnapshot(base || {}); return; }
+      const items = base.items.slice();
+      for (const [index, item] of pending.itemChanges) items[index] = item;
+      this.applySnapshot({...base, items});
+    }, {source: this.uid.split(':')[0], items: base?.items?.length || 0});
     // Time the gap from the end of the paint. An expensive paint must still
     // yield, even if an entire frame elapsed before the next SSE event.
     this.lastSnapshotAt = performance.now();
@@ -526,9 +551,10 @@ const NativeSdkView = {
       if (packet.type === 'snapshot_delta') {
         try {
           if (snapshotRaw === undefined || packet.snapshot_base !== snapshotVersion) throw Error('SDK delta version');
-          snapshotRaw = nativeSdkSnapshotDelta(snapshotRaw, packet.raw);
+          packet.itemChanges = nativeSdkItemDelta(snapshotRaw, packet.raw);
+          if (!packet.itemChanges) snapshotRaw = nativeSdkSnapshotDelta(snapshotRaw, packet.raw);
           snapshotVersion = packet.snapshot_version;
-          packet.raw = nativeSdkIsolateRaw(snapshotRaw);
+          packet.raw = packet.itemChanges ? null : nativeSdkIsolateRaw(snapshotRaw);
           packet.type = 'snapshot';
         } catch {
           this.sdkCursor = null;
@@ -544,32 +570,32 @@ const NativeSdkView = {
       if (packet.type === 'snapshot' || packet.method === 'snapshot') {
         this.wireSnapshot = {raw:snapshotRaw, version:snapshotVersion};
         this.sdkCursor = event.lastEventId || null;
-        const nextRaw = packet.raw || {};
-        this.observeInputReceipt(nextRaw);
-        const now = performance.now();
-        if (!nextRaw.running) {
-          this.clearPendingSnapshot();
-          this.seq = packet.seq ?? this.seq;
-          measureBrowserWork('native.snapshot', () => this.applySnapshot(nextRaw),
-            {source: this.uid.split(':')[0], items: nextRaw.items?.length || 0});
-          this.lastSnapshotAt = performance.now();
-        } else if (!this.snapshotTimer && now - (this.lastSnapshotAt || 0) >= 16) {
-          this.seq = packet.seq ?? this.seq;
-          measureBrowserWork('native.snapshot', () => this.applySnapshot(nextRaw),
-            {source: this.uid.split(':')[0], items: nextRaw.items?.length || 0});
-          this.lastSnapshotAt = performance.now();
+        const nextRaw = packet.raw || null;
+        if (packet.itemChanges) {
+          if (this.pendingInputReceipt) this.observeInputReceipt(snapshotRaw);
+          const pending = this.pendingSnapshot ||= {generation, raw: null, itemChanges: new Map()};
+          pending.itemChanges ||= new Map();
+          for (const [index, item] of packet.itemChanges) pending.itemChanges.set(index, item);
+          pending.seq = packet.seq;
         } else {
-          this.pendingSnapshot = {generation, seq: packet.seq, raw: nextRaw};
-          if (!this.snapshotTimer) {
-            const delay = Math.max(1, Math.ceil(16 - (now - (this.lastSnapshotAt || 0))));
-            this.snapshotTimer = setTimeout(() => this.flushPendingSnapshot(), delay);
-          }
+          this.observeInputReceipt(nextRaw);
+          this.pendingSnapshot = {generation, seq: packet.seq, raw: nextRaw || {}};
+        }
+        const now = performance.now();
+        if (!(nextRaw || snapshotRaw)?.running || (!this.snapshotTimer && now - (this.lastSnapshotAt || 0) >= 16)) {
+          this.flushPendingSnapshot();
+        } else if (!this.snapshotTimer) {
+          const delay = Math.max(1, Math.ceil(16 - (now - (this.lastSnapshotAt || 0))));
+          this.snapshotTimer = setTimeout(() => this.flushPendingSnapshot(), delay);
         }
       }
     });
     es.onerror = () => {
       if (!this.current(generation) || this.es !== es) return;
-      if (this.snapshotBuild) this.sdkCursor = null;
+      if (this.snapshotBuild) {
+        this.sdkCursor = null;
+        this.clearPendingSnapshot();
+      }
       this.cancelSnapshotBuild();
       this.reconnecting ||= this.connected;
       this.setConnected(false); this.setNotice(this.reconnecting ? '重连中' : '载入中', 'connecting');
@@ -814,12 +840,49 @@ const NativeSdkView = {
       this.snapshotBuild = null;
       measureBrowserWork('native.commit', () => this.applySnapshotNow(job.raw, job.nodes, display), {source});
       this.lastSnapshotAt = performance.now();
-      if (job.latest && !this.pendingSnapshot) {
-        this.pendingSnapshot = {generation:job.generation, raw:job.latest};
-        this.snapshotTimer = setTimeout(() => this.flushPendingSnapshot(), 16);
+      if (job.latest) {
+        if (this.pendingSnapshot) this.pendingSnapshot.raw ||= job.latest;
+        else {
+          this.pendingSnapshot = {generation:job.generation, raw:job.latest};
+          this.snapshotTimer = setTimeout(() => this.flushPendingSnapshot(), 16);
+        }
       }
     };
     job.timer = setTimeout(prepare, 0);
+  },
+
+  applySnapshotItemChanges(changes) {
+    const source = this.uid.split(':')[0];
+    if (this.snapshotBuild || !this.connected || !this.running
+        || this.renderedCompactTurns !== S.compactTurns || this.historyRenderedData !== this.historyData
+        || this.items.length !== this.raw.items?.length) return false;
+    const updates = [];
+    for (const [index, raw] of changes) {
+      const previous = this.items[index], id = String(raw?.id);
+      const node = this.nodes.get(id);
+      if (String(previous?.id) !== id || !node?._updateMessage || node.parentElement !== this.live
+          || !['assistant', 'thinking'].includes(previous.role)
+          || node._sdkRawItem !== this.raw.items[index]
+          || (source === 'agy' && nativeSdkAgyStep(raw) !== nativeSdkAgyStep(node._sdkRawItem))) return false;
+      const item = this.mapSnapshotItem(raw, source);
+      if (node._sdkTurnMeta !== nativeSdkTurnMeta(item)) return false;
+      updates.push({index, raw, item, node});
+    }
+    const stick = this.nearBottom();
+    for (const {index, raw, item, node} of updates) {
+      this.raw.items[index] = raw;
+      this.items[index] = item;
+      node._updateMessage(item);
+      node._sdkMessage = item;
+      node._sdkRawItem = raw;
+      node._sdkItemTs = item.ts;
+      node._sdkItemShape = null;
+      markMatches(node);
+    }
+    if (S.term) updateMatchNav();
+    this.paintStatus();
+    if (stick) this.scrollBottom();
+    return true;
   },
 
   applySnapshotNow(raw, prepared, display) {
@@ -869,7 +932,6 @@ const NativeSdkView = {
     }
     this.paintHistory(display.join);
     const requests = new Map((raw.requests || []).map(request => [request.key, request]));
-    const turnMetaKey = item => `${item.role || ''}\0${item.turn_id ?? ''}\0${item.phase || ''}\0${item.interrupted ? 1 : 0}\0${item.silent ? 1 : 0}\0${item.event_kind || ''}\0${item.subtask_outcome ? 1 : 0}`;
     let canPatchInPlace = Array.isArray(this.renderedItemIds)
       && this.renderedItemIds.length === mappedItems.length
       && this.nodes.size === mappedItems.length
@@ -885,7 +947,7 @@ const NativeSdkView = {
         }
         if (rawItem && typeof rawItem === 'object' && old._sdkRawItem === rawItem && old._sdkItemTs === item.ts) continue;
         if (!old._updateMessage || old.dataset.role !== item.role
-            || old.parentElement !== this.live || old._sdkTurnMeta !== turnMetaKey(item)
+            || old.parentElement !== this.live || old._sdkTurnMeta !== nativeSdkTurnMeta(item)
             || (i === 0 && !item.turn_id && this.liveTurns.size > 0)) {
           canPatchInPlace = false;
           break;
@@ -925,7 +987,7 @@ const NativeSdkView = {
           old._sdkMessage = item;
           old._sdkRawItem = rawItem;
           old._sdkItemTs = item.ts;
-          old._sdkTurnMeta = turnMetaKey(item);
+          old._sdkTurnMeta = nativeSdkTurnMeta(item);
           old._sdkItemShape = null;
           continue;
         }
@@ -940,7 +1002,7 @@ const NativeSdkView = {
             old._sdkToolMessage = item;
             old._sdkRawItem = rawItem;
             old._sdkItemTs = item.ts;
-            old._sdkTurnMeta = turnMetaKey(item);
+            old._sdkTurnMeta = nativeSdkTurnMeta(item);
             continue;
           }
         }
@@ -951,7 +1013,7 @@ const NativeSdkView = {
           node.dataset.sdkItem = id;
           node._sdkMessage = item;
           node._sdkToolMessage = item; node._sdkItemShape = null;
-          node._sdkRawItem = rawItem; node._sdkItemTs = item.ts; node._sdkTurnMeta = turnMetaKey(item);
+          node._sdkRawItem = rawItem; node._sdkItemTs = item.ts; node._sdkTurnMeta = nativeSdkTurnMeta(item);
           if (item.role === 'tool' && ['pending','in_progress'].includes(item.status)) {
             // Keep partial stdout rendered, but never label a partial rawOutput as
             // completed just because it already contains a default exit_code:0.
