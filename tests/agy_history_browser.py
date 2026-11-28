@@ -24,7 +24,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 # Running directly must not emit __pycache__ files into the shared checkout.
 sys.dont_write_bytecode = True
@@ -241,7 +241,7 @@ def progress(text):
     print('PASS ' + text, flush=True)
 
 
-def run(binary, ast_cache_mb=64, view_cache_mb=128):
+def run(binary, ast_cache_mb=64, view_cache_mb=128, screenshots=None):
     print('Frontend: ' + ('legacy')
           + ' (' + str(frontend_dir()) + ')', flush=True)
     with tempfile.TemporaryDirectory(prefix='sessiondock-agy-history-', dir='/tmp') as temporary:
@@ -1051,6 +1051,100 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128):
                         assert_native(native, expected_native, 'unsupported delete/clone/move')
                         progress('native delete guidance and gray Agy selection preserve all sources during independent migration')
 
+                        # Reopen the original deep link to an attached Agy session.
+                        # The first compact response omits it. Only the needed
+                        # ancestor should be expanded in subsequent catalog reads.
+                        clear_search()
+                        linked_uid = open_row(FALLBACK, 'AGY FALLBACK BODY')
+                        attached = page.request.post(base + '/api/session/nest',
+                            data={'uid': linked_uid, 'parent_uid': parent_uid})
+                        assert attached.status == 200, attached.text()
+                        streams, catalog_reads, cancelled = [], [], []
+                        pending = {}
+
+                        def track_request(request):
+                            if request.resource_type == 'eventsource' and urlsplit(request.url).path == '/api/events':
+                                streams.append(request.url)
+
+                        def track_catalog(response):
+                            url = urlsplit(response.url)
+                            if url.path == '/api/sessions' and response.ok:
+                                catalog_reads.append((parse_qs(url.query), response.request.headers.get('x-sessiondock-list')))
+
+                        def track_cancel(request):
+                            if urlsplit(request.url).path == '/api/sessions':
+                                cancelled.append(parse_qs(urlsplit(request.url).query))
+
+                        def overlap_compact_poll(route):
+                            query = parse_qs(urlsplit(route.request.url).query)
+                            if query.get('force') == ['1'] and 'children' not in query:
+                                pending['lookup'] = route
+                            elif query.get('children') == ['hidden'] and 'force' not in query and 'expanded' not in query:
+                                pending['poll'] = route
+                            else:
+                                route.continue_()
+                                return
+                            if len(pending) == 2:
+                                pending['lookup'].continue_()
+
+                        page.on('request', track_request)
+                        page.on('response', track_catalog)
+                        page.on('requestfailed', track_cancel)
+                        page.route('**/api/sessions?*', overlap_compact_poll)
+                        page.reload(wait_until='domcontentloaded')
+                        expect(page.locator('#msgs')).to_contain_text('AGY FALLBACK BODY')
+                        linked = page.locator(f'#side .item[data-uid="{linked_uid}"]')
+                        parent = page.locator(f'#side .item[data-uid="{parent_uid}"]')
+                        expect(linked).to_have_class(re.compile(r'\bsel\b'))
+                        page.wait_for_function('parent => !!S.sig && uiEventsReady && !uiEventApplying && '
+                            'uiEvents?.readyState === EventSource.OPEN && S.lazyOpen.has(parent)', arg=parent_uid)
+                        assert set(pending) == {'lookup', 'poll'}, pending
+                        assert any(query.get('children') == ['hidden'] and 'expanded' not in query
+                                   for query in cancelled), cancelled
+                        pending['poll'].abort()
+                        page.unroute('**/api/sessions?*', overlap_compact_poll)
+                        expect(linked).to_be_in_viewport()
+                        assert page.evaluate('[...S.lazyOpen.keys()]') == [parent_uid]
+                        if screenshots:
+                            page.screenshot(path=str(screenshots / 'agy-attached-link.png'))
+                        parent.click()
+                        expect(page.locator('#msgs')).to_contain_text('混合组父会话')
+                        expect(linked).to_be_visible()
+                        page.go_back(wait_until='domcontentloaded')
+                        expect(page.locator('#msgs')).to_contain_text('AGY FALLBACK BODY')
+                        expect(linked).to_be_in_viewport()
+                        parent.click()
+                        expect(page.locator('#msgs')).to_contain_text('混合组父会话')
+                        before = len(catalog_reads)
+                        execute(db, 'DELETE FROM conversation_summaries WHERE conversation_id=?', (FALLBACK,))
+                        expected_native = native_snapshot(native)
+                        page.wait_for_function('uid => !S.sessions.some(row => row.uid === uid)', arg=linked_uid)
+                        expect(linked).to_have_count(0)
+                        expect(parent).to_have_class(re.compile(r'\bsel\b'))
+                        expect(page.locator('#msgs')).to_contain_text('混合组父会话')
+                        wait_for(lambda: not (mirror / 'cli' / FALLBACK).exists(), 'attached Agy mirror cleanup')
+                        assert_native(native, expected_native, 'deep-link catalog deletion')
+                        # Wait across the former 3 s retry window and check the
+                        # actual connection and the scope of the server reads.
+                        page.wait_for_timeout(3500)
+                        assert len(streams) == 1, streams
+                        assert page.evaluate('uiEventsReady && uiEvents?.readyState === EventSource.OPEN')
+                        expanded = [(query, wire) for query, wire in catalog_reads if 'expanded' in query]
+                        assert expanded and all(query.get('children') == ['hidden'] for query, _ in expanded), catalog_reads
+                        assert all([parent['sid'] for parent in json.loads(query['expanded'][0])] == [mixed_sid]
+                                   for query, _ in expanded), expanded
+                        assert expanded[0][1] == 'new', expanded
+                        assert any('expanded' in query and wire and wire != 'new'
+                                   for query, wire in catalog_reads[before:]), catalog_reads
+                        assert sum('children' not in query for query, _ in catalog_reads) == 1, catalog_reads
+                        if screenshots:
+                            page.screenshot(path=str(screenshots / 'agy-attached-removed.png'))
+                        page.remove_listener('request', track_request)
+                        page.remove_listener('response', track_catalog)
+                        page.remove_listener('requestfailed', track_cancel)
+                        progress(f'attached Agy deep link and native deletion: {len(streams)} stream, '
+                                 f'{len(catalog_reads)} catalog replies, {len(expanded)} expanded compact replies, cancelled obsolete compact poll')
+
                         # Native deletion is performed by the fixture, never UI DELETE.
                         # Keep the transcript to prove the catalog is the authority.
                         clear_search()
@@ -1082,8 +1176,11 @@ def main():
                         help='Private server AST retention budget; use 0 to exercise full decode fallback')
     parser.add_argument('--view-cache-mb', type=int, default=128,
                         help='Private server view retention budget; use 0 to exercise full projection fallback')
+    parser.add_argument('--screenshots', type=Path)
     args = parser.parse_args()
-    run(args.binary, args.ast_cache_mb, args.view_cache_mb)
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
+    run(args.binary, args.ast_cache_mb, args.view_cache_mb, args.screenshots)
     progress('Agy native read-only history browser complete; no native writes and no CLI launches')
 
 

@@ -3179,22 +3179,35 @@ function pollSessions(observation) {
   // An invalidation during the full load (the stream baseline at page start)
   // reconciles once that load is done instead of counting as a failed read.
   if (sessionLoadActive) return sessionLoadDone.then(() => pollSessions(observation));
-  if (!S.sig) return Promise.resolve(false);
   if (sessionPollRequest) return sessionPollRequest;
   sessionPollRequest = runSessionPoll(observation).finally(() => { sessionPollRequest = null; });
   return sessionPollRequest;
 }
 async function runSessionPoll(observation) {
+  for (;;) {
+    while (sessionLoadActive) await sessionLoadDone;
+    if (SessionDockNetwork.paused || document.hidden || transferSidebarPaused()) return true;
+    const result = await readSessionPoll(observation);
+    // A newer load or deep-link scope superseded this read. Keep the same
+    // reconciliation in flight so an obsolete reply cannot restart the stream.
+    if (result !== null) return result;
+  }
+}
+
+async function readSessionPoll(observation) {
   const run = sessionLoadRun, sig = S.sig;
+  const superseded = () => run !== sessionLoadRun;
   const ac = new AbortController();
   sessionPollController = ac;
   const timeout = setTimeout(() => ac.abort(), 15000);
   try {
-    const {response, data: d} = await SessionDockNetwork.readList(sessionListUrl({sig}), {signal: ac.signal, headers:observationHeaders(observation)});
-    if (!response.ok) return false;
-    if (ac.signal.aborted || run !== sessionLoadRun || sig !== S.sig) return false;
+    const {response, data: d} = await SessionDockNetwork.readList(
+      sessionListUrl(sig ? {sig} : {}), {signal: ac.signal, headers:observationHeaders(observation)});
+    if (superseded()) return null;
+    if (!response.ok || ac.signal.aborted) return false;
     applyNodeState(d, 'sessions');
-    if (d.unchanged || !d.sessions) return true;
+    if (d.unchanged) return !!sig;
+    if (!Array.isArray(d.sessions) || (!sig && !d.sig)) return false;
     d.sessions = PROJECT_VIEW.rows(d.sessions);
     const wasListed = !hiddenForkParent(S.sessions.find(s => s.uid === S.sel));
     S.sig = d.sig;
@@ -3222,7 +3235,7 @@ async function runSessionPoll(observation) {
     showSessionCount(sidebarSessions().length);
     patchSide(visible());
     return true;
-  } catch { return false; }
+  } catch { return superseded() ? null : false; }
   finally {
     clearTimeout(timeout);
     if (sessionPollController === ac) sessionPollController = null;
@@ -6399,13 +6412,12 @@ function revealSessionInSidebar(uid, agent, catalog = null) {
     return;
   }
   const row = (catalog || S.sessions).find(s => s.uid === uid);
-  if (!row) return;
+  // Opening a conversation directly can still leave its directory hidden in the list.
+  if (!row || !directorySelected(row)) return;
   // Link lookup may need the full inventory; retain only the opened branches
   // afterwards so ordinary polling keeps the compact catalog contract.
-  let changed = !!catalog;
-  if (catalog) { S.sessions = catalog; S.sig = ''; }
-  // Opening a conversation directly can still leave its directory hidden in the list.
-  if (!directorySelected(row)) return;
+  let rebase = !!catalog, changed = rebase;
+  if (catalog) S.sessions = catalog;
   if (S.term || S.results) { cancelSearch(true); changed = true; }
   if (S.view === 'group' && !globalThis.SessionDockGroups?.matches(row)) {
     S.view = 'tree'; store.set('view', S.view); changed = true;
@@ -6427,12 +6439,20 @@ function revealSessionInSidebar(uid, agent, catalog = null) {
     if (current.uid !== uid || agent) {
       if (sidebarLazy() && !S.lazyOpen.has(current.uid)) {
         S.lazyOpen.set(current.uid, {source: current.source, sid: current.sid, node_id: current.node_id || ''});
-        changed = true;
+        rebase = changed = true;
       }
       if (sidebarNestFolds().delete(current.uid)) changed = true;
     }
   }
   if (sidebarLazy()) pruneLazyRows();
+  if (rebase) {
+    S.sig = '';
+    ++sessionLoadRun;
+    sessionPollController?.abort();
+    // The full lookup signature does not cover this compact expanded scope.
+    // Fetch its baseline even when the stream already delivered its initial event.
+    void pollSessions();
+  }
   if (changed && !S.term) store.set('nestClosed', [...S.nestClosed]);
   const groups = groupBy(visible(), {skipClosed: true});
   const contains = session => session.uid === uid
@@ -13781,6 +13801,8 @@ async function openExternalSession(spec, historyMode = 'replace') {
       sidebarCatalog = PROJECT_VIEW.rows(data.sessions);
       route = routeSession(spec, sidebarCatalog);
     } catch (error) { console.warn('链接会话列表读取失败', error); }
+    // Let an earlier compact load finish before installing this link's branches.
+    while (sessionLoadActive) await sessionLoadDone;
     if (sequence !== deepLinkSequence || href !== location.href || selected !== S.sel) return true;
   }
   if (route && !(sidebarCatalog || S.sessions).find(s => s.uid === route.uid)?.stale) {
