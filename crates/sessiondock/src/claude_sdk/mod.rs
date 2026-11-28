@@ -72,7 +72,7 @@ struct Live {
     #[serde(default)]
     host_key: Option<String>,
     seq: u64,
-    items: Vec<Value>,
+    items: crate::sdk_frames::Rows,
     #[serde(skip)]
     message_time: crate::sdk_message_time::MessageTime,
     requests: BTreeMap<String, Value>,
@@ -128,6 +128,8 @@ struct Live {
     stderr: VecDeque<String>,
     streaming_message: String,
     streaming_blocks: BTreeMap<u64, Value>,
+    #[serde(skip)]
+    streaming_rows: BTreeMap<u64, (usize, String, &'static str)>,
     #[serde(skip, default = "live_events")]
     events: crate::sdk_frames::Frames,
 }
@@ -252,7 +254,7 @@ impl Session {
                 stdout_offset: 0,
                 host_key: None,
                 seq: 0,
-                items: vec![],
+                items: Default::default(),
                 message_time: Default::default(),
                 requests: BTreeMap::new(),
                 controls: BTreeMap::new(),
@@ -293,6 +295,7 @@ impl Session {
                 stderr: VecDeque::new(),
                 streaming_message: String::new(),
                 streaming_blocks: BTreeMap::new(),
+                streaming_rows: BTreeMap::new(),
                 events,
             }),
         }
@@ -343,8 +346,12 @@ impl Session {
         } else {
             live.last_checkpoint_error = None;
         }
-        live.events.publish("claude", || {
-            (self.snapshot_header(live), live.items.iter().collect())
+        let edits = live.items.take_edits();
+        live.events.publish("claude", edits, || {
+            (
+                self.snapshot_header(live),
+                live.items.iter().enumerate().collect(),
+            )
         });
     }
 

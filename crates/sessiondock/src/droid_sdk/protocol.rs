@@ -38,7 +38,7 @@ fn text(v: &Value) -> String {
 }
 pub(super) fn upsert(live: &mut Live, mut row: Value) {
     live.message_time.stamp(&mut row);
-    if let Some(old) = live.items.iter_mut().find(|r| r["id"] == row["id"]) {
+    if let Some(old) = live.items.find_mut(|r| r["id"] == row["id"]) {
         crate::sdk_message_time::preserve(&mut row, old);
         for key in ["request_id", "result"] {
             if let Some(v) = old.get(key) {
@@ -50,6 +50,34 @@ pub(super) fn upsert(live: &mut Live, mut row: Value) {
         live.items.push(row);
     }
 }
+fn stream_delta(live: &mut Live, id: &str, n: &Value, thinking: bool) {
+    let part = n["textDelta"].as_str().unwrap_or("");
+    let mut row = json!({"id":id,"native_id":n["messageId"],
+        "role":if thinking {"thinking"} else {"assistant"},
+        "phase":"progress","sdk_streaming":true});
+    let index = live.items.iter().position(|r| r["id"] == id);
+    if let Some(index) = index.filter(|i| live.items[*i]["text"].is_string() && !part.is_empty()) {
+        live.items.append_mirrored(index, part);
+        live.message_time.stamp(&mut row);
+        let old = live.items.edit_metadata(index);
+        crate::sdk_message_time::preserve(&mut row, old);
+        for key in ["text", "content", "request_id", "result"] {
+            if let Some(value) = old.get_mut(key) {
+                row[key] = value.take();
+            }
+        }
+        *old = row;
+    } else {
+        let mut content = index
+            .map(|i| text(&live.items[i]["text"]))
+            .unwrap_or_default();
+        content.push_str(part);
+        row["content"] = json!(content);
+        row["text"] = row["content"].clone();
+        upsert(live, row);
+    }
+}
+
 fn message(live: &mut Live, n: &Value) {
     let m = &n["message"];
     if crate::sessions::droid_internal_reminder(&m["id"], m) {
@@ -96,7 +124,7 @@ fn message(live: &mut Live, n: &Value) {
                     .or_else(|| b["tool_use_id"].as_str())
                     .unwrap_or("")
             );
-            if let Some(row) = live.items.iter_mut().find(|r| r["id"] == tool) {
+            if let Some(row) = live.items.find_mut(|r| r["id"] == tool) {
                 row["result"] = json!({"text":text(&b["content"]),"error":b["isError"] == true || b["is_error"] == true});
             } else {
                 upsert(
@@ -254,17 +282,7 @@ pub(super) fn observe_at(
                     n["messageId"].as_str().unwrap_or(""),
                     n["blockIndex"].as_u64().unwrap_or(0)
                 );
-                let old = live
-                    .items
-                    .iter()
-                    .find(|r| r["id"] == id)
-                    .map(|r| text(&r["text"]))
-                    .unwrap_or_default();
-                let content = old + n["textDelta"].as_str().unwrap_or("");
-                upsert(
-                    &mut live,
-                    json!({"id":id,"native_id":n["messageId"],"role":if thinking {"thinking"} else {"assistant"},"text":content,"content":content,"phase":"progress","sdk_streaming":true}),
-                );
+                stream_delta(&mut live, &id, n, thinking);
                 return Observation::Delta;
             }
             "settings_updated" => settings(&mut live, &n["settings"]),
@@ -285,13 +303,8 @@ pub(super) fn observe_at(
                     _ => "failed",
                 };
                 live.last_turn = json!({"status":status,"reason":reason,"error":live.error});
-                if let Some(row) = live
-                    .items
-                    .iter_mut()
-                    .rev()
-                    .find(|r| r["role"] == "assistant")
-                {
-                    row["phase"] = json!("final");
+                if let Some(index) = live.items.iter().rposition(|r| r["role"] == "assistant") {
+                    live.items[index]["phase"] = json!("final");
                 }
                 if let Some(total) = n.get("cumulativeTokenUsage").filter(|v| v.is_object()) {
                     live.usage = usage(total);
@@ -314,7 +327,7 @@ pub(super) fn observe_at(
             }
             "tool_result" => {
                 let id = format!("tool:{}", n["toolUseId"].as_str().unwrap_or(""));
-                if let Some(row) = live.items.iter_mut().find(|r| r["id"] == id) {
+                if let Some(row) = live.items.find_mut(|r| r["id"] == id) {
                     row["result"] =
                         json!({"text":text(&n["content"]),"error":n["isError"] == true});
                 } else {

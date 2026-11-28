@@ -131,7 +131,7 @@ pub(super) fn hydrate(state: &mut super::live::LiveState) -> Result<(), String> 
     let repaired = restore_steers(state, &mut slots);
     let items: Option<Vec<Value>> = slots.into_iter().collect();
     let items = items.ok_or("Kiro history checkpoint incomplete")?;
-    state.items = items;
+    state.items.replace(items);
     state.history_loaded = true;
     if !repaired.is_empty() {
         state.history_dirty.extend(repaired);

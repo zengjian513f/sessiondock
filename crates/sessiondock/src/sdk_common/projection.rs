@@ -20,27 +20,33 @@ pub(crate) fn text(value: &Value) -> String {
     value.to_string()
 }
 
-pub(crate) fn upsert(items: &mut Vec<Value>, mut row: Value) {
+pub(crate) fn upsert(items: &mut Vec<Value>, row: Value) {
     if let Some(existing) = items.iter_mut().find(|item| item["id"] == row["id"]) {
-        // A late full assistant frame must not erase an observed tool result.
-        // Claude can emit that full frame before content_block_stop; a later
-        // stream bookkeeping event must not erase its native JSONL identity.
-        if existing["native_id"].is_string() && row["native_id"].is_null() {
-            return;
-        }
-        let result = existing.get("result").cloned();
-        let request_id = existing.get("request_id").cloned();
-        crate::sdk_message_time::preserve(&mut row, existing);
-        *existing = row;
-        if let Some(result) = result {
-            existing["result"] = result;
-        }
-        if let Some(request_id) = request_id {
-            existing["request_id"] = request_id;
-        }
+        replace_stream_row(existing, row);
     } else {
         items.push(row);
     }
+}
+
+/// Returns whether this projection displaced the earlier row.
+pub(crate) fn replace_stream_row(existing: &mut Value, mut row: Value) -> bool {
+    // A late full assistant frame must not erase an observed tool result.
+    // Claude can emit that full frame before content_block_stop; a later
+    // stream bookkeeping event must not erase its native JSONL identity.
+    if existing["native_id"].is_string() && row["native_id"].is_null() {
+        return false;
+    }
+    let result = existing.get_mut("result").map(Value::take);
+    let request_id = existing.get_mut("request_id").map(Value::take);
+    crate::sdk_message_time::preserve(&mut row, existing);
+    *existing = row;
+    if let Some(result) = result {
+        existing["result"] = result;
+    }
+    if let Some(request_id) = request_id {
+        existing["request_id"] = request_id;
+    }
+    true
 }
 
 pub(crate) fn block_row(

@@ -1,6 +1,10 @@
-//! Connection-local SDK transport. Persistent/native state stays complete.
+//! Shared native SDK publication and connection-local transport. Persistent/native state stays complete.
+mod rows;
+pub(crate) use rows::{Edits, Rows};
+
+use rows::Appends;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::broadcast;
 
@@ -187,7 +191,100 @@ fn collection(before: &[Value], rows: &[&Value]) -> Option<Change> {
     })
 }
 
-fn affects_plan(change: &Change, rows: &[&Value]) -> bool {
+// A hint describes an append performed by the source itself after the last
+// publication. Untyped edits and changes to the visible row order use diff.
+fn diff_appended(before: &Value, after: &Value, appends: &Appends, depth: usize) -> Option<Change> {
+    let (Some(old), Some(new)) = (before.as_object(), after.as_object()) else {
+        return diff(before, after);
+    };
+    let fields: Vec<_> = new
+        .iter()
+        .filter_map(|(key, value)| {
+            let Some(previous) = old.get(key) else {
+                return Some((
+                    key.clone(),
+                    Change::Value {
+                        value: value.clone(),
+                    },
+                ));
+            };
+            let mut paths = appends.iter().filter(|(path, _)| path[depth] == key);
+            let change = match paths.next() {
+                Some((path, start)) if path.len() == depth + 1 => {
+                    match (previous.as_str(), value.as_str()) {
+                        (Some(old), Some(new)) if old.len() == start.bytes => {
+                            new.get(start.bytes..).map(|tail| Change::Text {
+                                start: start.utf16,
+                                delete: 0,
+                                bytes: start.bytes..start.bytes,
+                                text: tail.to_owned(),
+                            })
+                        }
+                        _ => diff(previous, value),
+                    }
+                }
+                Some(first) => {
+                    let nested = std::iter::once(first)
+                        .chain(paths)
+                        .map(|(path, length)| (*path, *length))
+                        .collect();
+                    diff_appended(previous, value, &nested, depth + 1)
+                }
+                None => diff(previous, value),
+            }?;
+            Some((key.clone(), change))
+        })
+        .collect();
+    let remove: Vec<_> = old
+        .keys()
+        .filter(|key| !new.contains_key(*key))
+        .cloned()
+        .collect();
+    (!fields.is_empty() || !remove.is_empty()).then_some(Change::Object { fields, remove })
+}
+
+fn edited_rows(old: &Baseline, rows: &[(usize, &Value)], edits: &Edits) -> Option<Change> {
+    let before = old.items.as_array().unwrap();
+    if !edits.reordered
+        && old.indices.len() <= rows.len()
+        && old.indices.iter().zip(rows).all(|(a, (b, _))| a == b)
+    {
+        let fields: Vec<_> = edits
+            .rows
+            .iter()
+            .filter_map(|(index, appends)| {
+                let i = old.indices.binary_search(index).ok()?;
+                let after = rows[i].1;
+                let patch = match appends {
+                    Some(appends) if !appends.is_empty() => {
+                        diff_appended(&before[i], after, appends, 0)
+                    }
+                    _ => diff(&before[i], after),
+                }?;
+                Some((i, patch))
+            })
+            .collect();
+        if before.len() == rows.len() {
+            return (!fields.is_empty()).then_some(Change::Array { fields });
+        }
+        if fields.is_empty() {
+            return Some(Change::Splice {
+                start: before.len(),
+                delete: 0,
+                values: rows[before.len()..]
+                    .iter()
+                    .map(|(_, row)| (*row).clone())
+                    .collect(),
+            });
+        }
+    }
+    collection(
+        before,
+        &rows.iter().map(|(_, row)| *row).collect::<Vec<_>>(),
+    )
+}
+
+fn affects_plan(change: &Change, rows: &[(usize, &Value)]) -> bool {
     let Change::Array { fields } = change else {
         return true;
     };
@@ -199,7 +296,7 @@ fn affects_plan(change: &Change, rows: &[&Value]) -> bool {
             return true;
         }
         fields.iter().any(|(key, _)| match key.as_str() {
-            "text" | "content" => rows[*index]["role"] == "tool_result",
+            "text" | "content" => rows[*index].1["role"] == "tool_result",
             "native" | "native_block" => false,
             _ => true,
         })
@@ -209,7 +306,7 @@ fn affects_plan(change: &Change, rows: &[&Value]) -> bool {
 pub(crate) struct Update {
     header: Value,
     change: Option<Change>,
-    wire: OnceLock<Value>,
+    wire: OnceLock<Box<RawValue>>,
 }
 impl Update {
     pub fn apply(&self, packet: &mut Value) -> Option<()> {
@@ -232,6 +329,7 @@ pub(crate) enum Frame {
 struct Baseline {
     meta: Value,
     items: Value,
+    indices: Vec<usize>,
     plan: Value,
 }
 pub(crate) struct Frames {
@@ -257,7 +355,12 @@ impl Frames {
     pub fn send(&self, text: Arc<str>) -> Result<usize, broadcast::error::SendError<Frame>> {
         self.tx.send(Frame::Wire(text))
     }
-    pub fn publish<'a>(&self, source: &str, build: impl FnOnce() -> (Value, Vec<&'a Value>)) {
+    pub fn publish<'a>(
+        &self,
+        source: &str,
+        edits: Edits,
+        build: impl FnOnce() -> (Value, Vec<(usize, &'a Value)>),
+    ) {
         let mut baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
         if self.receiver_count() == 0 {
             *baseline = None;
@@ -267,11 +370,13 @@ impl Frames {
         let mut meta = header.as_object_mut().unwrap().remove("raw").unwrap();
         crate::native_sdk::NativeSdks::add_input_capabilities(source, &mut meta["capabilities"]);
         let Some(old) = baseline.as_mut() else {
-            let plan = crate::presentation::native_plan(source, &meta, &rows);
-            let items = json!(rows);
+            let values: Vec<_> = rows.iter().map(|(_, row)| *row).collect();
+            let plan = crate::presentation::native_plan(source, &meta, &values);
+            let items = json!(values);
             *baseline = Some(Baseline {
                 meta: meta.clone(),
                 items: items.clone(),
+                indices: rows.iter().map(|(index, _)| *index).collect(),
                 plan: plan.clone(),
             });
             meta["items"] = items;
@@ -280,13 +385,14 @@ impl Frames {
             let _ = self.tx.send(Frame::Snapshot(Arc::new(header)));
             return;
         };
-        let items = collection(old.items.as_array().unwrap(), &rows);
+        let items = edited_rows(old, &rows, &edits);
         let complete =
             |m: &Value| m["running"] != true && m["requests"].as_array().is_none_or(Vec::is_empty);
         let layout = if complete(&meta) != complete(&old.meta)
             || items.as_ref().is_some_and(|p| affects_plan(p, &rows))
         {
-            let next = crate::presentation::native_plan(source, &meta, &rows);
+            let values: Vec<_> = rows.iter().map(|(_, row)| *row).collect();
+            let next = crate::presentation::native_plan(source, &meta, &values);
             let change = diff(&old.plan, &next);
             old.plan = next;
             change
@@ -299,6 +405,8 @@ impl Frames {
             _ => unreachable!("native snapshot raw metadata is always an object"),
         };
         old.meta = meta;
+        old.indices.clear();
+        old.indices.extend(rows.iter().map(|(index, _)| *index));
         if let Some(change) = items {
             change.apply(&mut old.items).expect("source baseline");
             fields.push(("items".into(), change));
@@ -373,35 +481,52 @@ impl Encoder {
         snapshot["snapshot_version"] = json!(self.version);
         snapshot
     }
-    pub fn update(&mut self, update: &Update, inputs: Value) -> Option<Value> {
+    pub fn update(&mut self, update: &Update, inputs: Value) -> Option<String> {
         let raw = self.previous.as_mut()?;
         if let Some(change) = &update.change {
             change.apply(raw)?;
         }
         let input_changed = raw["input_queue"] != inputs;
         let mut packet = update.header.clone();
-        if self.enabled {
-            let mut wire = update.wire.get_or_init(|| json!(update.change)).clone();
-            if input_changed {
-                if wire.is_null() {
-                    wire = json!({"kind":"object","fields":[],"remove":[]});
-                }
-                wire["fields"]
-                    .as_array_mut()?
-                    .push(json!(["input_queue", {"kind":"value","value":inputs}]));
-            }
-            packet["type"] = json!("snapshot_delta");
-            packet["snapshot_base"] = json!(self.version);
-            self.version += 1;
-            packet["snapshot_version"] = json!(self.version);
-            packet["raw"] = wire;
-        }
-        if input_changed {
-            raw["input_queue"] = inputs;
-        }
         if !self.enabled {
+            if input_changed {
+                raw["input_queue"] = inputs;
+            }
             packet["raw"] = raw.clone();
+            return Some(packet.to_string());
         }
-        Some(packet)
+        packet["type"] = json!("snapshot_delta");
+        packet["snapshot_base"] = json!(self.version);
+        self.version += 1;
+        packet["snapshot_version"] = json!(self.version);
+        if input_changed {
+            let mut wire = match &update.change {
+                Some(change) => json!(change),
+                None => json!({"kind":"object","fields":[],"remove":[]}),
+            };
+            wire["fields"].as_array_mut()?.push(json!(["input_queue", {
+                "kind":"value", "value":inputs
+            }]));
+            packet["raw"] = wire;
+            raw["input_queue"] = inputs;
+            return Some(packet.to_string());
+        }
+
+        // Only the envelope version is connection-local during ordinary
+        // publication. Reuse the encoded provider patch across subscribers.
+        #[derive(Serialize)]
+        struct Packet<'a> {
+            #[serde(flatten)]
+            header: Value,
+            raw: &'a RawValue,
+        }
+        let wire = update.wire.get_or_init(|| {
+            serde_json::value::to_raw_value(&update.change).expect("serializable native delta")
+        });
+        serde_json::to_string(&Packet {
+            header: packet,
+            raw: wire,
+        })
+        .ok()
     }
 }

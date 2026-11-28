@@ -54,7 +54,7 @@ pub(super) struct LiveState {
     pub(super) loading: bool,
     pub(super) interrupted_turn: bool,
     #[serde(default, skip_serializing)]
-    pub(super) items: Vec<Value>,
+    pub(super) items: crate::sdk_frames::Rows,
     #[serde(skip)]
     message_time: crate::sdk_message_time::MessageTime,
     #[serde(default)]
@@ -154,7 +154,7 @@ impl LiveState {
             running: false,
             loading: false,
             interrupted_turn: false,
-            items: Vec::new(),
+            items: Default::default(),
             message_time: Default::default(),
             history_len: 0,
             history_store: None,
@@ -270,6 +270,7 @@ impl LiveState {
         // No native subtask evidence: retain the old projection instead of guessing.
         if !replay.subtasks.is_empty() {
             self.items = replay.items;
+            self.items.invalidate_order();
             self.history_dirty = (0..self.items.len()).collect();
             self.history_len = self.items.len();
             self.projection_dirty = true;
@@ -329,12 +330,18 @@ impl LiveState {
         self.broadcast();
     }
 
-    pub(super) fn broadcast(&self) {
+    pub(super) fn broadcast(&mut self) {
         // Public SSE frame: windowed items, no subtask transcripts.
-        self.events.publish("kiro", || {
+        let edits = self.items.take_edits();
+        self.events.publish("kiro", edits, || {
+            let start = self.window_start();
             (
                 self.snapshot_header(&self.uid, &self.cwd, true),
-                self.windowed_items().iter().collect(),
+                self.items[start..]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| (start + index, row))
+                    .collect(),
             )
         });
     }
@@ -1438,6 +1445,11 @@ impl LiveState {
     /// it is stale (after checkpoint load, a wholesale `items` replacement, or a
     /// new-turn user push that did not go through `push_item`), then looks up.
     fn item_mut(&mut self, id: &str) -> Option<&mut Value> {
+        let index = self.item_offset(id)?;
+        self.items.get_mut(index)
+    }
+
+    fn item_offset(&mut self, id: &str) -> Option<usize> {
         if self.item_index.len() != self.items.len() {
             self.item_index = self
                 .items
@@ -1451,7 +1463,7 @@ impl LiveState {
         self.projection_dirty = true;
         // Defend against any index drift: verify the row still matches.
         match self.items.get(idx) {
-            Some(item) if item["id"].as_str() == Some(id) => self.items.get_mut(idx),
+            Some(item) if item["id"].as_str() == Some(id) => Some(idx),
             _ => {
                 let found = self
                     .items
@@ -1459,7 +1471,7 @@ impl LiveState {
                     .position(|item| item["id"].as_str() == Some(id))?;
                 self.item_index.insert(id.to_owned(), found);
                 self.history_dirty.insert(found);
-                self.items.get_mut(found)
+                Some(found)
             }
         }
     }
@@ -1467,9 +1479,9 @@ impl LiveState {
     pub(super) fn append_chunk(&mut self, role: &str, chunk: &str, message_id: Option<&str>) {
         if let Some(mid) = message_id
             && let Some(existing_id) = self.message_item_ids.get(mid).cloned()
-            && let Some(item) = self.item_mut(&existing_id)
+            && let Some(index) = self.item_offset(&existing_id)
         {
-            append_text(item, chunk);
+            self.items.append_mirrored(index, chunk);
             if role != "user" {
                 self.progress_stream_item = Some(existing_id);
             }
@@ -1486,13 +1498,14 @@ impl LiveState {
             }
             let existing = if message_id.is_none() {
                 self.items
-                    .last_mut()
+                    .last()
                     .filter(|item| item["role"] == "user" && item.get("message_id").is_none())
+                    .map(|_| self.items.len() - 1)
             } else {
                 None
             };
-            if let Some(item) = existing {
-                append_text(item, chunk);
+            if let Some(index) = existing {
+                self.items.append_mirrored(index, chunk);
             } else {
                 let id = self.alloc_item_id("user");
                 let mut item = json!({"id":id,"role":"user","text":chunk,"content":chunk});
@@ -1551,8 +1564,8 @@ impl LiveState {
             id
         };
 
-        if let Some(item) = self.item_mut(&target_id) {
-            append_text(item, chunk);
+        if let Some(index) = self.item_offset(&target_id) {
+            self.items.append_mirrored(index, chunk);
             self.progress_stream_item = Some(target_id);
         }
     }
@@ -1699,7 +1712,7 @@ impl LiveState {
     /// frame carried all of them: the turn-end frame then queued behind stale
     /// frames on the Hub link and the stop button stayed up. The newest user
     /// turn is always sent whole; this bounds transfer, never content.
-    fn windowed_items(&self) -> &[Value] {
+    fn window_start(&self) -> usize {
         const MAX_TURNS: usize = 40;
         const WIRE_BYTES: usize = 256 * 1024;
         // Walk backward counting user-turn starts; stop once we've included
@@ -1717,7 +1730,7 @@ impl LiveState {
                 {
                     bytes = WIRE_BYTES + 1;
                 } else {
-                    bytes += serialized_len(item);
+                    bytes += self.items.serialized_len(i);
                 }
             }
             if item["role"].as_str() == Some("user") {
@@ -1732,10 +1745,7 @@ impl LiveState {
             }
         }
         // No user turn at all (or fewer than the cap): send everything.
-        if start == self.items.len() {
-            return &self.items;
-        }
-        &self.items[start..]
+        if start == self.items.len() { 0 } else { start }
     }
 
     /// `wire` selects the payload shape:
@@ -1749,7 +1759,7 @@ impl LiveState {
     pub(super) fn snapshot(&self, uid: &str, cwd: &str, wire: bool) -> Value {
         let mut value = self.snapshot_header(uid, cwd, wire);
         if wire {
-            value["raw"]["items"] = json!(self.windowed_items());
+            value["raw"]["items"] = json!(self.items[self.window_start()..]);
             crate::presentation::native_snapshot("kiro", value)
         } else {
             value["raw"]["items"] = if self.projection_dirty {
@@ -1866,23 +1876,6 @@ impl LiveState {
     }
 }
 
-/// JSON length of one wire item, counted without building the string.
-fn serialized_len(item: &Value) -> usize {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0 += buf.len();
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    let _ = serde_json::to_writer(&mut count, item);
-    count.0
-}
-
 fn extract_question_options(obj: &Value) -> Vec<Value> {
     let Some(arr) = obj
         .get("options")
@@ -1927,25 +1920,8 @@ fn extract_question_options(obj: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// Append streamed `chunk` to an item's `text`/`content` in place. The previous
-/// code rebuilt the whole accumulated string with `format!` on every chunk,
-/// which is O(text^2) across a streamed message; growing a `String` in place is
-/// amortized O(1) per chunk.
 pub(super) fn steer_item(id: &str, text: &str) -> Value {
     json!({"id":id,"role":"user","text":text,"content":text,"steered":true})
-}
-
-fn append_text(item: &mut Value, chunk: &str) {
-    if chunk.is_empty() {
-        return;
-    }
-    let mut text = match item["text"].take() {
-        Value::String(s) => s,
-        _ => String::new(),
-    };
-    text.push_str(chunk);
-    item["text"] = json!(text);
-    item["content"] = item["text"].clone();
 }
 
 fn extract_tool_output(u: &Value) -> Option<Value> {
