@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # run_validation: skip
-# Retired copy/new-ID UI acceptance; current coverage: session_selected_move_browser.py.
+# Requires a separate private filesystem for successful target navigation.
 """Complex-family transfer: CLI advice and persisted dynamic-tool dependencies."""
 
 import argparse
-from transfer_ui import select_target
+from transfer_ui import select_target, submit_transfer, wait_transfer
+from session_bundle_browser import open_move_dialog, Peer
 from contextlib import ExitStack
 import json
 import re
@@ -23,6 +24,7 @@ from node_auth_fixtures import node_env, TOKEN
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--binary',type=Path,default=BINARY)
+    parser.add_argument('--peer', required=True)
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='sessiondock-transfer-environment-') as tmp, sync_playwright() as pw, ExitStack() as stack:
         root=Path(tmp);source=prepare(root/'source')
@@ -48,6 +50,12 @@ def main():
             if letter!='a':
                 for directory in ('state','proc'):(corpus.root/directory).mkdir(parents=True)
             node=SimpleNamespace(name=letter,nid=letter*32,port=free_port(),token=TOKEN);nodes.append(node)
+            if letter=='c':
+                peer=Peer(args.peer,root,source,roots,node,args.binary)
+                stack.callback(peer.close)
+                peer.call('seed_cwd',path=str(root/'files'),entries=[{'relative':'cwd','kind':'directory','mode':0o700}])
+                peer.call('start')
+                continue
             (corpus.root/'ids').mkdir();(corpus.root/'ids/node-id').write_text(node.nid+'\n');(corpus.root/'trash').mkdir()
             env=node_env(corpus.root,node.port,'127.0.0.0/8');env.update({f'SESSIONDOCK_{k.upper()}_ROOT':v for k,v in roots.items()})
             env['SESSIONDOCK_PROC_ROOT']=str(corpus.root/'proc')
@@ -70,17 +78,17 @@ def main():
         base=f'http://127.0.0.1:{hub.port}'
         page.goto(base,wait_until='networkidle')
         selected=scoped(nodes[0].nid,source.uid('a'))
-        def open_dialog(known_tools=True):
-            page.locator(f'#side .item[data-uid="{selected}"]').click()
+        def open_dialog(target,known_tools=True):
+            dialog=open_move_dialog(page,selected)
             with page.expect_response(lambda r:r.url.endswith('/api/session/clone/plan')) as result:
-                page.locator('#a-clone-group').click()
+                select_target(dialog,target.nid)
             assert result.value.ok,result.value.text()
             if known_tools:assert result.value.json()['dynamic_tools']==['database.call','db_only','legacy.lookup','remote.search']
             else:assert 'dynamic_tools' not in result.value.json()
             assert 'PRIVATE_DESCRIPTION' not in result.value.text() and '"private"' not in result.value.text()
             dialog=page.locator('#clone-group-dialog');expect(dialog.locator('.clone-members tbody tr')).to_have_count(14)
             return dialog
-        dialog=open_dialog();note=dialog.locator('.transfer-environment')
+        dialog=open_dialog(nodes[2]);note=dialog.locator('.transfer-environment')
         expect(note).to_have_text('4 个动态工具执行器未核验')
         expect(note).to_have_attribute('title','database.call、db_only、legacy.lookup、remote.search')
         select_target(dialog, nodes[1].nid)
@@ -89,12 +97,12 @@ def main():
         expect(note).to_contain_text('未核验 Grok 版本差异')
         expect(dialog.locator('.clone-confirm')).to_be_enabled()
         dialog.locator('.clone-cancel').click()
-        mode['delay']=True;dialog=open_dialog();note=dialog.locator('.transfer-environment')
-        select_target(dialog, nodes[1].nid)
+        mode['delay']=True;dialog=open_dialog(nodes[1]);note=dialog.locator('.transfer-environment')
         expect(note).to_contain_text('正在核对目标 CLI');expect(note).to_contain_text('尚未核验');expect(dialog.locator('.clone-confirm')).to_be_enabled()
         page.wait_for_timeout(100);assert delayed
         select_target(dialog, nodes[2].nid)
         expect(note).to_have_text('4 个动态工具执行器未核验')
+        mode['delay']=False
         for request in delayed:request.fulfill(json={'clients':bad})
         page.wait_for_timeout(100)
         expect(note).to_have_text('4 个动态工具执行器未核验')
@@ -103,40 +111,15 @@ def main():
             response=route.fetch();data=response.json();data.pop('dynamic_tools')
             route.fulfill(response=response,json=data)
         page.route('**/api/session/clone/plan',old_plan,times=1)
-        mode['unknown']=True;dialog=open_dialog(False);note=dialog.locator('.transfer-environment')
+        mode['unknown']=True;dialog=open_dialog(nodes[1],False);note=dialog.locator('.transfer-environment')
         expect(note).to_contain_text('未核验目标 CLI');expect(dialog.locator('.clone-confirm')).to_be_enabled()
         expect(note).to_contain_text('未核验动态工具依赖')
-        # A stalled advisory lookup must not prevent an actual browser copy.
+        dialog.locator('.clone-cancel').click()
         mode['unknown']=False
-        pending_source=[]
-        page.route('**/api/clients',lambda route:pending_source.append(route))
-        select_target(dialog, nodes[2].nid)
-        expect(note).to_contain_text('尚未核验')
-        expect(dialog.locator('.clone-confirm')).to_be_enabled()
-        # Delay the fleet refresh independently of the selected target history.
-        delayed_lists=[]
-        list_url=re.compile(r'/api/sessions(?:\?|$)')
-        page.route(list_url,lambda route:delayed_lists.append(route))
-        with page.expect_response(lambda r:r.url.endswith('/api/session/transfer/clone')) as copied:
-            dialog.locator('.clone-confirm').click()
-        assert copied.value.ok,copied.value.text()
-        page.wait_for_function('(uid)=>S.sel===uid',arg=copied.value.json()['target_uid'])
-        expect(page.locator('#msgs')).to_contain_text('Branch A current')
-        page.wait_for_function('!transferNavigationPending')
-        page.wait_for_timeout(100)
-        assert pending_source and delayed_lists
-        assert len(delayed_lists)==1,'completion sent duplicate full-list refreshes'
-        assert 'force=1' not in delayed_lists[0].request.url
-        for request in pending_source:request.fulfill(json={'clients':good})
-        for request in delayed_lists:request.fulfill(response=request.fetch())
-        page.unroute(list_url)
-        page.unroute('**/api/clients')
-        mode['delay']=False
-        page.route('**/api/clients',clients)
         plans=[]
         page.on('response',lambda response:plans.append(response.json())
             if response.url.endswith('/api/session/clone/plan') and response.ok else None)
-        dialog=open_dialog()
+        dialog=open_dialog(nodes[1])
         preview=plans[-1]
         page.evaluate("""() => {
           window.transferSideChanges = 0;
@@ -144,19 +127,43 @@ def main():
           transferObserver.observe(document.querySelector('#side'), {subtree:true, childList:true, attributes:true});
           renderSide(); paintLive(); pollSessions();
         }""")
-        select_target(dialog, nodes[1].nid)
-        dialog.locator('input[name="transfer-mode"][value="move"]').check()
-        dialog.locator('#transfer-new-ids').check()
         assert page.evaluate('transferSideChanges')==0,'inert sidebar redrawn during transfer dialog'
         page.evaluate('transferObserver.disconnect()')
-        with page.expect_response(lambda r:r.url.endswith('/api/session/transfer/clone'),timeout=30000) as refused:
-            dialog.locator('.clone-confirm').click()
-        assert plans[-1]['operation_id']==preview['operation_id'],'mode change rebuilt the preview'
-        assert len(plans)==1,'mode-only confirmation made an unnecessary plan request'
-        assert refused.value.request.post_data_json['mode']=='move'
-        assert not refused.value.ok,'shared storage move must still be refused'
-        print('PASS Chromium nonblocking CLI advice and fleet refresh, stale replies, fourteen-session copy, and same-identity preview reuse with execution checks',flush=True)
+        refused=submit_transfer(page,dialog,base)
+        refused=wait_transfer(page,base,refused['request'],phases=('aborted',))
+        assert refused['phase']=='aborted' and refused['code']=='move_shared_storage',refused
+        assert refused['request']['mode']=='move' and refused['request']['new_ids'] is False
+        assert refused['request']['operation_id']==preview['operation_id']
+        assert [plan['operation_id'] for plan in plans].count(preview['operation_id'])==1
+        dialog.locator('.clone-cancel').click()
+        pending_source=[]
+        def hold_clients(route):
+            pending_source.append(route)
+        page.route('**/api/clients',hold_clients)
+        dialog=open_dialog(nodes[2])
+        note=dialog.locator('.transfer-environment')
+        expect(note).to_contain_text('尚未核验')
+        expect(dialog.locator('.clone-confirm')).to_be_enabled()
+        # Delay the fleet refresh independently of the selected target history.
+        delayed_lists=[]
+        list_url=re.compile(r'/api/sessions(?:\?|$)')
+        page.route(list_url,lambda route:delayed_lists.append(route))
+        status=submit_transfer(page,dialog,base)
+        assert status['phase']=='complete',status
+        page.wait_for_function('(uid)=>S.sel===uid',arg=status['result']['target_uid'])
+        expect(page.get_by_text('Branch A current',exact=True)).to_be_visible(timeout=30000)
+        page.wait_for_function('!transferNavigationPending')
+        page.wait_for_timeout(100)
+        assert pending_source and delayed_lists
+        assert len(delayed_lists)==1,'completion sent duplicate full-list refreshes'
+        assert 'force=1' not in delayed_lists[0].request.url
+        page.unroute(list_url)
+        page.unroute('**/api/clients',hold_clients)
+        for request in pending_source:request.fulfill(json={'clients':good})
+        for request in delayed_lists:request.fulfill(response=request.fetch())
+        page.unroute_all(behavior='ignoreErrors')
+        print('PASS Chromium nonblocking CLI advice and fleet refresh, stale replies, fourteen-session move, and same-identity preview reuse with execution checks',flush=True)
 
 
 if __name__ == "__main__":
-    raise SystemExit("Retired copy/new-ID UI suite; run tests/session_selected_move_browser.py")
+    main()

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # run_validation: skip
-# Retired copy/new-ID UI acceptance; current coverage: session_selected_move_browser.py.
+# Requires a separate private filesystem for concurrent moves.
 """A stalled transfer must not serialize other groups or its own cancellation."""
 import argparse
-from transfer_ui import select_target
+from transfer_ui import select_target, submit_transfer, wait_transfer
 from contextlib import ExitStack
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import io
 import tarfile
+import shlex
+import subprocess
 from pathlib import Path
 import tempfile
 import threading
@@ -21,13 +23,16 @@ from session_files_browser import fixture, uid
 from session_transfer_browser import ident
 from hub_fixtures import Hub, free_port, scoped
 from node_auth_fixtures import node_env, TOKEN
-from session_bundle_browser import node_call
+from session_bundle_browser import Peer, node_call, open_move_dialog
+from session_prefix_browser import seed
+from session_native_transfer import move_group
 from session_transfer_cache_fixtures import Opens
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--binary',type=Path,default=BINARY)
     parser.add_argument('--screenshots',type=Path)
+    parser.add_argument('--peer',required=True)
     args=parser.parse_args()
     if args.screenshots: args.screenshots.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sessiondock-transfer-isolation-') as tmp, sync_playwright() as pw, ExitStack() as stack:
@@ -41,6 +46,10 @@ def main():
         (unrelated/'chat_history.jsonl').write_text('{"type":"user","content":"Unrelated"}\n')
         checkpoint=unrelated/'compaction_checkpoints/unrelated.json'
         checkpoint.write_text(json.dumps({'compacted_history':[{'type':'user','content':'unrelated '*10000}]}))
+        other_grok=unrelated.parent/ident(901)
+        other_grok.mkdir()
+        (other_grok/'summary.json').write_text(json.dumps({'info':{'id':ident(901),'cwd':str(source.root/'cwd')},'generated_title':'Independent transfer'}))
+        (other_grok/'chat_history.jsonl').write_text('{"type":"assistant","content":"Independent Grok answer"}\n')
         # Neither unreadable/dangling project content nor a huge sparse build
         # output is part of a session migration.
         cwd=source.root/'cwd';(cwd/'dangling-project').symlink_to(root/'missing')
@@ -85,71 +94,79 @@ def main():
                         wire['relayed']+=1
                     else:
                         self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
-                except (BrokenPipeError,ConnectionResetError,http.client.RemoteDisconnected):pass
+                except (BrokenPipeError,ConnectionResetError,ConnectionRefusedError,http.client.RemoteDisconnected):pass
                 finally:remote.close()
         proxy=ThreadingHTTPServer(('127.0.0.1',0),Proxy);proxy.daemon_threads=True
         threading.Thread(target=proxy.serve_forever,daemon=True).start()
         stack.callback(proxy.server_close);stack.callback(proxy.shutdown);stack.callback(release.set)
         a=SimpleNamespace(name='source',nid='a'*32,port=proxy.server_port,token=TOKEN)
         b=SimpleNamespace(name='target',nid='b'*32,port=free_port(),token=TOKEN)
-        for node,corpus,port in ((a,source,real_port),(b,destination,b.port)):
-            (corpus.root/'ids/node-id').write_text(node.nid+'\n')
-            env=node_env(corpus.root,port,'127.0.0.0/8');env.update({f'SESSIONDOCK_{key.upper()}_ROOT':value for key,value in roots.items()})
-            env['SESSIONDOCK_PROC_ROOT']=str(corpus.root/'proc')
-            stack.enter_context(isolated_server(corpus,args.binary,state_dir=corpus.root/'state',trash_dir=corpus.root/'trash',extra_env=env))
+        # The receiver runs locally so its file opens and staging can be observed.
+        # Seed the SSH source with the synthetic provider roots, then leave only
+        # the unrelated checkpoint on the receiver.
+        upstream=SimpleNamespace(nid=a.nid,port=real_port)
+        peer=Peer(args.peer,root,source,roots,upstream,args.binary)
+        stack.callback(peer.close)
+        seed(peer,source)
+        seeded=root/'source-fixtures';seeded.mkdir()
+        for kind in ('claude','grok'):
+            native_root=Path(roots[kind])
+            native_root.rename(seeded/kind)
+            native_root.mkdir()
+        unrelated.parent.mkdir(parents=True)
+        (seeded/'grok'/unrelated.relative_to(roots['grok'])).rename(unrelated)
+        peer.call('start')
+        (destination.root/'ids/node-id').write_text(b.nid+'\n')
+        env=node_env(destination.root,b.port,'127.0.0.0/8')
+        env.update({f'SESSIONDOCK_{key.upper()}_ROOT':value for key,value in roots.items()})
+        env['SESSIONDOCK_PROC_ROOT']=str(destination.root/'proc')
+        stack.enter_context(isolated_server(destination,args.binary,state_dir=destination.root/'state',trash_dir=destination.root/'trash',extra_env=env))
         hubroot=root/'hub';hubroot.mkdir();hub=Hub(args.binary.resolve().with_name('sessiondock-hub'),hubroot,[a,b]);hub.start();stack.callback(hub.stop)
         browser=pw.chromium.launch(headless=True);stack.callback(browser.close)
         context=browser.new_context(service_workers='block');stack.callback(context.close)
-        def open_dialog(page,selected,moving):
-            page.goto(f'http://127.0.0.1:{hub.port}',wait_until='networkidle')
-            page.locator(f'#side .item[data-uid="{scoped(a.nid,selected)}"]').click()
-            page.locator('#a-clone-group').click()
-            dialog=page.locator('#clone-group-dialog');expect(dialog.locator('.clone-confirm')).to_be_enabled(timeout=15000)
-            select_target(dialog, b.nid)
-            if moving:
-                requests=[]
-                page.on('request',lambda request:requests.append(request.url))
-                for choice in ('move','clone','move'):
-                    dialog.locator(f'input[name="transfer-mode"][value="{choice}"]').check()
-                    expect(dialog.locator('.clone-confirm')).to_have_text('移动整组' if choice=='move' else '复制整组')
-                    expect(dialog.locator('.clone-confirm')).to_be_enabled()
-                page.wait_for_timeout(250)
-                assert not any('/clone/plan' in url for url in requests),requests
-                print('PASS mode switches stay enabled, display the action, and make no planning requests',flush=True)
-            expect(dialog.locator('.clone-confirm')).to_be_enabled(timeout=15000)
-            return dialog
-        compatibility=context.new_page();check=open_dialog(compatibility,uid('grok',source.root/'grok/project'/ident(10)),False)
-        check.locator('#transfer-new-ids').uncheck()
+        base=f'http://127.0.0.1:{hub.port}'
+        def choose(page,selected,origin=a,target=b):
+            page.goto(base,wait_until='networkidle')
+            dlg=open_move_dialog(page,scoped(origin.nid,selected))
+            select_target(dlg,target.nid)
+            return dlg
+        compatibility=context.new_page()
         def old_plan(route):
             response=route.fetch();data=response.json();data.pop('new_ids',None)
             route.fulfill(response=response,json=data)
         compatibility.route('**/api/session/clone/plan',old_plan,times=1)
-        check.locator('.clone-confirm').click()
+        grok=uid('grok',source.root/'grok/project'/ident(10))
+        check=choose(compatibility,grok)
         expect(check.locator('.transfer-error')).to_contain_text('源机器版本尚不支持保留 UID')
-        check.locator('#transfer-new-ids').check()
+        expect(check.locator('.clone-confirm')).to_be_disabled()
+        select_target(check,a.nid)
+        select_target(check,b.nid)
         expect(check.locator('.clone-confirm')).to_be_enabled()
         check.locator('.clone-cancel').click()
         compatibility.close()
-        print('PASS unsupported final options fail before execution; changing options allows retry',flush=True)
-        first=context.new_page();dialog=open_dialog(first,uid('claude',claude[2]),True)
-        with first.expect_response(lambda r:r.url.endswith('/api/session/clone/plan')) as planned:
+        print('PASS unsupported plan fails before execution; a supported preview permits retry',flush=True)
+        first=context.new_page()
+        dialog=choose(first,uid('claude',claude[2]))
+        with first.expect_response('**/api/session/transfer/start') as accepted:
             dialog.locator('.clone-confirm').click()
-        held['id']=planned.value.json()['operation_id']
+        assert accepted.value.status==202,accepted.value.text()
+        held['id']=accepted.value.json()['request']['operation_id']
         assert blocked.wait(5),'first transfer never reached preparation'
         expect(dialog.locator('.transfer-progress')).to_have_attribute('data-phase','preparing',timeout=10000)
         unrelated_watch=Opens([checkpoint]);stack.callback(unrelated_watch.close)
         for framing in ('length','chunked'):
             wire['framing']=framing
-            second=context.new_page();other=open_dialog(second,uid('grok',source.root/'grok/project'/ident(10)),False)
-            with second.expect_response(lambda r:r.url.endswith('/api/session/transfer/clone'),timeout=30000) as copied:
-                other.locator('.clone-confirm').click()
-            assert copied.value.ok,copied.value.text()
+            second=context.new_page()
+            group,answer=(grok,'Grok answer 10') if framing=='length' else (uid('grok',other_grok),'Independent Grok answer')
+            other=choose(second,group)
+            moved=submit_transfer(second,other,base)
+            assert moved['phase']=='complete',moved
             assert not release.is_set()
-            expect(second.locator('#msgs')).to_contain_text('Grok answer 10')
+            expect(second.get_by_text(answer,exact=True)).to_be_visible()
             memory=Path(f'/proc/{hub.process.pid}/status').read_text()
             high_kib=int(next(line.split()[1] for line in memory.splitlines() if line.startswith('VmHWM:')))
             assert high_kib<200*1024,(framing,high_kib)
-            print(f'PASS Chromium copy with 72 MiB numeric manifest, {framing} framing; Hub peak {high_kib} KiB',flush=True)
+            print(f'PASS Chromium move with 72 MiB numeric manifest, {framing} framing; Hub peak {high_kib} KiB',flush=True)
             second.close()
         assert wire['relayed']==2,wire
         wire['framing']=None
@@ -164,82 +181,83 @@ def main():
             dialog.locator('.transfer-abort').click()
         assert cancelled.value.ok,cancelled.value.text()
         assert time.monotonic()-started<10
-        operation=json.loads((source.root/'state/transfers'/held['id']/'operation.json').read_text())
+        operation=json.loads(peer.read(destination.root/'state/transfers'/held['id']/'operation.json'))
         assert operation['phase']=='aborted'
-        assert all(path.is_file() for path in claude.values())
+        assert all(peer.read(path) for path in claude.values())
         print('PASS in-flight Chromium cancellation bypasses execution lock and restores source before stalled request is released',flush=True)
         release.set()
         first.close()
-        for action in ('cancel-copy','close-copy','background-copy','crash-copy','restart-hub'):
+        claude_uid=uid('claude',claude[2])
+        for action in ('cancel','close','background','crash','restart-hub'):
             # Hold the source's final recheck after a complete bundle was received,
             # before publishing anything. Both nodes must reclaim their payloads.
             blocked.clear();release.clear();held.update(id=None,phase='received')
-            page=context.new_page();dialog=open_dialog(page,uid('claude',claude[2]),False)
+            page=context.new_page();dialog=choose(page,claude_uid)
             # The UI already owns its own preview; capture the request it submits.
-            submitted=[]
-            page.on('request',lambda request:submitted.append(request.post_data_json) if request.url.endswith('/api/session/transfer/clone') else None)
-            dialog.locator('.clone-confirm').click()
+            with page.expect_response('**/api/session/transfer/start') as accepted:
+                dialog.locator('.clone-confirm').click()
+            assert accepted.value.status==202,accepted.value.text()
+            request=accepted.value.json()['request']
+            operation=request['operation_id'];held['id']=operation
             assert blocked.wait(10),action
-            assert submitted,action
-            operation=submitted[-1]['operation_id'];held['id']=operation
             target_dir=destination.root/'state/transfers'/operation
             assert (target_dir/'operation.json').exists()
             assert any(path.name!='operation.json' for path in target_dir.iterdir())
             started=time.monotonic()
-            if action in ('cancel-copy','close-copy'):
-                with page.expect_response(lambda r:r.url.endswith('/api/session/transfer/cancel'),timeout=10000) as cancelled:
-                    dialog.locator('.transfer-abort' if action=='cancel-copy' else '.transfer-close').click()
+            if action=='cancel':
+                with page.expect_response('**/api/session/transfer/cancel',timeout=10000) as cancelled:
+                    dialog.locator('.transfer-abort').click()
                 assert cancelled.value.ok,cancelled.value.text()
                 assert time.monotonic()-started<10
-                if action=='close-copy':expect(dialog).to_have_count(0)
-            elif action in ('background-copy','crash-copy'):
-                # Model suspended background polling without weakening the old
-                # 30-second deadline: server work must own its own lifetime.
-                if action=='crash-copy':page.close()
-                else:page.route('**/api/session/transfer/progress',lambda route:route.abort())
-                time.sleep(36)
+            else:
+                if action=='close':
+                    dialog.locator('.transfer-close').click()
+                    expect(dialog).to_have_count(0)
+                elif action=='crash':
+                    page.close()
+                elif action=='background':
+                    page.route('**/api/session/transfer/progress',lambda route:route.abort())
+                else:
+                    hub.stop();hub.start()
+                if action in ('background','crash'):
+                    time.sleep(36)
                 journal=hubroot/'transfers'/f'{operation}.json'
                 assert json.loads(journal.read_text())['phase'] not in ('aborted','aborting'),action
                 release.set()
-                deadline=time.monotonic()+20
-                while json.loads(journal.read_text())['phase']!='complete':
-                    assert time.monotonic()<deadline,(action,json.loads(journal.read_text())['phase'])
-                    time.sleep(.1)
-                if action=='background-copy':
-                    page.unroute('**/api/session/transfer/progress')
+                if action=='crash':page=context.new_page();page.goto(base)
+                if action=='background':page.unroute('**/api/session/transfer/progress')
+                result=wait_transfer(page,base,request,phases=('complete','aborted'))
+                assert result['phase']=='complete',result
+                if action=='restart-hub' and args.screenshots:
+                    for width,theme in ((1440,'dark'),(390,'light')):
+                        page.set_viewport_size({'width':width,'height':900})
+                        page.emulate_media(color_scheme=theme)
+                        page.screenshot(path=str(args.screenshots/f'completed-{width}-{theme}.png'),full_page=True)
+                if action=='background':
                     expect(dialog).to_have_count(0,timeout=15000)
-                    result=json.loads(journal.read_text())['result']
-                    expect(page.locator('#side .item.sel')).to_have_attribute('data-uid',result['target_uid'])
-                    page.close()
-                assert all(path.is_file() for path in claude.values())
-                print('PASS '+action+' completes after 36 seconds without browser progress polling',flush=True)
+                    expect(page.locator('#side .item.sel')).to_have_attribute('data-uid',result['result']['target_uid'])
+                for path in claude.values():assert path.is_file(),path
+                page.goto(base,wait_until='networkidle')
+                back=move_group(page,hub,scoped(b.nid,claude_uid),a,len(claude)+1)
+                assert back['phase']=='complete',back
+                assert all(peer.read(path) for path in claude.values())
+                print('PASS '+action+' preserves the accepted move through completion',flush=True)
+                page.close()
                 continue
-            else:
-                if action=='restart-hub':hub.stop();hub.start()
-                else:page.close()
-                deadline=time.monotonic()+45
-                while json.loads((hubroot/'transfers'/f'{operation}.json').read_text())['phase']!='aborted':
-                    assert time.monotonic()<deadline,action
-                    if action=='restart-hub':page.wait_for_timeout(100)
-                    else:time.sleep(.1)
-                if action=='restart-hub':
-                    expect(dialog.locator('.transfer-error')).to_contain_text('本次操作已撤回，未完成迁移',timeout=15000)
-                    expect(dialog.locator('.clone-confirm')).to_be_enabled(timeout=15000)
-                    if args.screenshots:
-                        for width,theme in ((1440,'dark'),(390,'light')):
-                            page.set_viewport_size({'width':width,'height':900})
-                            page.evaluate("theme => {document.documentElement.dataset.theme=theme;}",theme)
-                            page.screenshot(path=str(args.screenshots/f'aborted-{width}-{theme}.png'),full_page=True)
-            for directory in (source.root/'state/transfers'/operation,target_dir):
-                assert json.loads((directory/'operation.json').read_text())['phase']=='aborted',action
-                assert {path.name for path in directory.iterdir()}=={'operation.json','startup-index-v1.json'},(action,list(directory.iterdir()))
-            assert all(path.is_file() for path in claude.values())
+            source_journal=json.loads(peer.read(destination.root/'state/transfers'/operation/'operation.json'))
+            assert source_journal['phase']=='aborted'
+            assert json.loads((target_dir/'operation.json').read_text())['phase']=='aborted'
+            entries=subprocess.check_output(['ssh','-o','BatchMode=yes',args.peer,
+                'ls -1A -- '+shlex.quote(str(target_dir))],text=True).splitlines()
+            assert set(entries)=={'operation.json','startup-index-v1.json'},entries
+            assert {path.name for path in target_dir.iterdir()}=={'operation.json','startup-index-v1.json'}
+            assert all(peer.read(path) for path in claude.values())
             assert not list((source.root/'claude').rglob('.sessiondock-*.pending'))
             print('PASS '+action+' reclaims both staged copies and preserves source; elapsed '+str(round(time.monotonic()-started,2))+'s',flush=True)
             release.set()
             if not page.is_closed():page.close()
         direct=SimpleNamespace(port=real_port)
-        status,raw=node_call(direct,'/api/session/clone/plan',{'uid':uid('grok',source.root/'grok/project'/ident(10))})
+        status,raw=node_call(direct,'/api/session/clone/plan',{'uid':claude_uid,'target_node':b.nid})
         assert status==200,raw
         operation=json.loads(raw)['operation_id']
         status,archive=node_call(direct,'/api/session/transfer/export',{'operation_id':operation})
@@ -269,4 +287,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit("Retired copy/new-ID UI suite; run tests/session_selected_move_browser.py")
+    main()
