@@ -322,6 +322,19 @@ pub async fn observed_sessions(
         observation,
     )
     .await;
+    // Older nodes can ignore the scoped parameter during a rolling upgrade.
+    if let Some(project) =
+        first(query, "project").and_then(crate::project_scope::ProjectScope::parse)
+    {
+        for answer in &mut answers {
+            if answer.data["sessions"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| !row["cwd"].as_str().is_some_and(|cwd| project.contains(cwd)))
+            }) {
+                project.retain_rows(Arc::make_mut(&mut answer.data), &["sessions"]);
+            }
+        }
+    }
     let (nesting_rev, move_records) = registry.nesting_snapshot();
     let nodes = registry.public();
     let known = first(query, "sig").unwrap_or("").to_owned();
@@ -662,8 +675,15 @@ pub async fn observed_term_list(
     )
     .await;
     let nodes = registry.public();
+    let project = first(query, "project").and_then(crate::project_scope::ProjectScope::parse);
     client
-        .work(move || term_list_body(nodes, &answers))
+        .work(move || {
+            let mut result = term_list_body(nodes, &answers);
+            if let Some(project) = project {
+                project.retain_rows(&mut result, &["sessions", "pending", "sdk_sessions"]);
+            }
+            result
+        })
         .await
         .map_err(|_| invalid("Hub 聚合任务失败"))
 }

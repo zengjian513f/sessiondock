@@ -35,6 +35,7 @@ pub struct ListQuery {
     sig: String,
     children: String,
     expanded: String,
+    project: String,
 }
 
 /// Responses above this many bytes schedule a coalesced `malloc_trim` once
@@ -65,6 +66,7 @@ pub async fn list(
     let scanner = state.proc_scan.clone();
     let metadata = state.metadata.clone();
     let native_sdks = state.native_sdks.clone();
+    let project = crate::project_scope::ProjectScope::parse(&query.project);
     state
         .reader
         .run(move |store| {
@@ -72,6 +74,7 @@ pub async fn list(
                 query.force == "1",
                 &query.sig,
                 (query.children == "hidden").then_some((expanded.as_slice(), node_id.as_str())),
+                project.as_ref(),
                 |rows| {
                     native_sdks
                         .observe_inventory(rows)

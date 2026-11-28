@@ -14,6 +14,7 @@ const PROJECT_VIEW = (() => {
     return path === cwd || path.startsWith(cwd + '/');
   };
   const rows = items => cwd ? items.filter(match) : items;
+  const scope = query => { if (cwd) query.set('project', cwd); return query; };
   const inheritPreference = key => /^(theme|font|newNode|newModel[\w]*\..+|agentStartMode\..+)$/.test(key);
   const error = text => cwd ? String(text).replaceAll(cwd, '当前项目') : text;
   const narrow = matchMedia('(max-width: 720px)');
@@ -68,5 +69,5 @@ const PROJECT_VIEW = (() => {
     });
   }
 
-  return {cwd, match, rows, inheritPreference, error, bindListButton, setListOpen};
+  return {cwd, match, rows, scope, inheritPreference, error, bindListButton, setListOpen};
 })();

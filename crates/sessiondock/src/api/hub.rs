@@ -828,6 +828,9 @@ async fn handle(
         );
     }
     if method == Method::GET && path == "/api/events" {
+        let project = uri
+            .query()
+            .and_then(crate::project_scope::ProjectScope::from_query);
         let registry = state.registry.clone();
         let client = state.client.clone();
         type CachedSessions = Option<(String, Arc<SessionsSnapshot>)>;
@@ -918,7 +921,12 @@ async fn handle(
                 Some(snapshot)
             }
         });
-        return Ok(crate::ui_events::stream(receiver, state.shutdown.clone()));
+        return Ok(crate::ui_events::stream(
+            state.ui_events.clone(),
+            receiver,
+            state.shutdown.clone(),
+            project,
+        ));
     }
     if method == Method::POST && path == "/api/nodes/order" {
         let body = read_body(request).await?;

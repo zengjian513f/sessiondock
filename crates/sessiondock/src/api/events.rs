@@ -1,10 +1,17 @@
 //! Node UI invalidations share one cached observer.
 use crate::{state::AppState, ui_events::Snapshot};
-use axum::{extract::State, response::Response};
+use axum::{
+    extract::{RawQuery, State},
+    response::Response,
+};
 
-pub async fn events(State(state): State<AppState>) -> Response {
+pub async fn events(State(state): State<AppState>, RawQuery(query): RawQuery) -> Response {
     let shutdown = state.shutdown.clone();
-    let receiver = state.ui_events.clone().subscribe(move || {
+    let bus = state.ui_events.clone();
+    let project = query
+        .as_deref()
+        .and_then(crate::project_scope::ProjectScope::from_query);
+    let receiver = bus.subscribe(move || {
         let state = state.clone();
         async move {
             let (sessions, live, term) = tokio::join!(
@@ -19,5 +26,5 @@ pub async fn events(State(state): State<AppState>) -> Response {
             ))
         }
     });
-    crate::ui_events::stream(receiver, shutdown)
+    crate::ui_events::stream(bus, receiver, shutdown, project)
 }

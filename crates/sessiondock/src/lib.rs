@@ -44,6 +44,7 @@ mod observe;
 pub(crate) mod opencode_sdk;
 pub(crate) mod polls;
 pub(crate) mod presentation;
+mod project_scope;
 pub mod quota_statusline;
 pub(crate) mod quotas;
 pub(crate) mod runtime;

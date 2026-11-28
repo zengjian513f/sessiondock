@@ -221,12 +221,14 @@ async function fetchTermList(node = '', force = false, observation) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
   try {
-    const query = new URLSearchParams();
+    const query = PROJECT_VIEW.scope(new URLSearchParams());
     if (node) query.set('nodes', node);
     if (force) query.set('force', '1');
-    const response = await fetch(appUrl('api/term/list' + (query.size ? '?' + query : '')), {signal:controller.signal, headers:observationHeaders(observation)});
+    const result = await SessionDockNetwork.readList(appUrl('api/term/list' + (query.size ? '?' + query : '')),
+      {signal:controller.signal, headers:observationHeaders(observation)});
+    const {response} = result;
     transient = response.status === 429 || response.status >= 500;
-    data = await response.json();
+    data = result.data ?? await response.json();
     if (!response.ok || data.error) throw new Error(
       `终端列表请求失败（HTTP ${response.status}）：${data.error || response.statusText}`);
     loaded = true;
@@ -252,7 +254,7 @@ async function fetchTermList(node = '', force = false, observation) {
     applyNodeState(data, 'term');
     T.enabled = !!data.enabled;
     T.unavailable_reason = data.unavailable_reason || '';
-    T.list = mergeUnavailableTermRows(data.sessions || [], T.list, data.errors);
+    T.list = mergeUnavailableTermRows(PROJECT_VIEW.rows(data.sessions || []), T.list, data.errors);
     T.sources = data.sources || {};
     T.sdkSessions = PROJECT_VIEW.rows(data.sdk_sessions || []);
     T.resume_sources = data.resume_sources || {};
