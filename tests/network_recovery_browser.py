@@ -48,8 +48,9 @@ def repeated_reconnect(browser, binary, screenshots=None):
                     page.locator('#a-chat').click()
                 else:
                     page.locator('#sdk-input').fill('keep this unsent draft through reconnect')
+                page.wait_for_function('uiEventsReady')
                 selector = '.sdk-history' if sdk else '#msgs'
-                blocked, reads, connections = [True], [], []
+                blocked, reads, connections, sdk_connections = [True], [], [], []
 
                 def stall_read(route):
                     reads.append(route.request.url)
@@ -62,24 +63,37 @@ def repeated_reconnect(browser, binary, screenshots=None):
                     connections.append(route.request.url)
                     route.continue_()
 
+                def track_sdk_events(route):
+                    sdk_connections.append(route.request.url)
+                    route.continue_()
+
                 page.route('**/api/messages/*?*', stall_read)
                 page.route('**/api/events', track_events)
-                # Real periodic history reads reach their production deadline.
+                page.route('**/api/codex-sdk/events?*', track_sdk_events)
+                # The history timeout must replace the streams without a click.
                 expect(page.locator('#network-status')).to_contain_text('会话同步暂时中断', timeout=35000)
                 expect(page.locator(selector)).to_contain_text(retained)
                 if screenshots:
                     page.screenshot(path=str(screenshots / f'{"sdk" if sdk else "chat"}-stalled.png'), full_page=True)
+                expect(page.get_by_role('button', name='载入中…', exact=True)).to_be_visible()
                 page.wait_for_function('syncingViews.has(viewKey(S.sel, S.agent))')
+                for _ in range(60):
+                    if len(faults.entries) >= 2 and connections and (not sdk or sdk_connections):
+                        break
+                    page.wait_for_timeout(50)
+                assert len(reads) >= 2, 'no fresh history read before the first click'
+                assert len(connections) == 1, connections
+                assert len(sdk_connections) == int(sdk), sdk_connections
                 reads_before = len(reads)
-                before = len(connections)
                 for _ in range(6):
                     page.get_by_role('button', name=re.compile('^(重新载入|载入中…)$')).click()
                 expect(page.get_by_role('button', name='载入中…', exact=True)).to_be_visible()
                 if screenshots:
                     page.screenshot(path=str(screenshots / f'{"sdk" if sdk else "chat"}-reconnecting.png'), full_page=True)
                 page.wait_for_timeout(300)
-                assert len(reads) > reads_before, 'manual retry waited for the stalled history deadline'
-                assert len(connections) == before + 1, ('reconnect restarted an in-flight stream', len(connections) - before)
+                assert len(reads) == reads_before, 'click restarted the in-flight history read'
+                assert len(connections) == 1, connections
+                assert len(sdk_connections) == int(sdk), sdk_connections
                 blocked[0] = False
                 with data.paths['sdk'].open('ab') as stream:
                     stream.write(encoded(codex_message('assistant', f'Recovered {sdk} history sentinel')))
@@ -101,7 +115,7 @@ def repeated_reconnect(browser, binary, screenshots=None):
                     page.screenshot(path=str(screenshots / f'{"sdk" if sdk else "chat"}-recovered.png'), full_page=True)
                 page.unroute_all(behavior='ignoreErrors')
                 context.close()
-                print(f'PASS repeated reconnect coalesced, history/draft retained and later recovery ({"SDK/mobile" if sdk else "chat/desktop"})', flush=True)
+                print(f'PASS automatic history recovery, repeated clicks coalesced, history/draft retained ({"SDK/mobile" if sdk else "chat/desktop"})', flush=True)
 
 
 def sdk_reconnect(browser, binary, screenshots=None, sources=('codex', 'claude', 'grok', 'agy', 'opencode', 'kiro', 'codebuddy')):
@@ -179,6 +193,16 @@ def sdk_reconnect(browser, binary, screenshots=None, sources=('codex', 'claude',
                             assert not errors, errors
                             if screenshots:
                                 page.screenshot(path=str(screenshots / f'{source}-{label}-manual-recovered.png'), full_page=True)
+                            if source == 'codex':
+                                raw['items'][0]['text'] = 'Live output recovered after heartbeats stopped'
+                                expect(page.locator('.sdk-live')).to_contain_text(raw['items'][0]['text'], timeout=36000)
+                                assert len(subscriptions) == before_events + 2, subscriptions
+                                assert len(writes) == before_opens, 'heartbeat recovery reopened the native session'
+                                expect(page.locator('#sdk-input')).to_have_value('unsent reconnect draft')
+                                assert not errors, errors
+                                if screenshots:
+                                    page.screenshot(path=str(screenshots / f'{source}-{label}-heartbeat-recovered.png'), full_page=True)
+                                print(f'PASS {source}/{label}: silent SDK stream recovers at the heartbeat deadline without an open request', flush=True)
                             page.unroute_all(behavior='ignoreErrors'); context.close()
                             print(f'PASS {source}/{label}: manual reconnect replaces stalled history and SDK stream without another open request', flush=True)
                 finally: hub.stop()

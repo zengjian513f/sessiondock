@@ -156,9 +156,10 @@ browser ─HTTP/SSE─▶ SessionDock adapter ─local IPC─▶ sdkhost channel
   begin retaining threads when they next successfully open/create them; old create
   receipts are not ownership evidence and are not bulk-resumed on upgrade.
   When a connection closes its attached pages get `bridge/reset` and reconnects.
-  A permanently closed browser EventSource also schedules a reconnect; closing
-  or switching the view cancels that timer. Reconnection retains the unsent draft
-  and recovers the server snapshot without submitting another turn.
+  The browser reconnects a permanently closed EventSource or a stream that
+  delivers no heartbeat or SDK event for 30 seconds. Closing or switching the
+  view cancels the watchdog. Reconnection retains the unsent draft and restores
+  the live stream from its accepted cursor or a fresh snapshot.
   A native RPC that reaches its 120-second deadline retires the whole bridge
   connection, fails its pending calls and triggers the same retained-subscription
   recovery even when the socket remains open. Waiting for that deadline outlives
