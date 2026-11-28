@@ -28,6 +28,7 @@ pub(crate) mod fingerprint;
 pub(crate) mod grok_sdk;
 pub mod hub;
 pub mod hub_config;
+pub mod ime;
 pub(crate) mod integrations;
 pub(crate) mod json_compat;
 pub(crate) mod kiro_sdk;
@@ -472,6 +473,8 @@ fn build_app(
             .map(|service| service.configured_providers())
             .unwrap_or_default()
     );
+    let ime = ime::ImeService::from_env();
+    capabilities["web_ime"] = serde_json::json!(ime.is_some());
     let capabilities = Arc::new(capabilities);
     let assets = Arc::new(assets::Assets::load(
         &config.web_dir,
@@ -668,6 +671,7 @@ fn build_app(
         transfer,
         shell_env,
         voice,
+        ime,
         opencode_root,
         agy_home: config.agy_home.clone(),
         agy_root: config.roots.agy.clone(),
