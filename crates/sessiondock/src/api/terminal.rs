@@ -900,18 +900,14 @@ pub async fn list(
     let permit = super::lifecycle::admit(&state).await?;
     let generation = super::runtime::lifecycle_generation(&state);
     let sdk_sessions = collect_sdk_sessions(&state)?;
-    let has_sdk_receipts = !sdk_sessions.is_empty();
-    if !force
-        && !has_sdk_receipts
-        && let Some(bytes) = state.polls.term_list(generation)
-    {
+    if !force && let Some(bytes) = state.polls.term_list(generation, &sdk_sessions) {
         return Ok(super::lifecycle::response_bytes(bytes, permit));
     }
-    let response = build_list_value(&state, force, sdk_sessions).await?;
+    let response = build_list_value(&state, force, &sdk_sessions).await?;
     let (bytes, permit) = super::lifecycle::serialize(response, permit).await?;
-    if !has_sdk_receipts {
-        state.polls.store_term_list(generation, bytes.clone());
-    }
+    state
+        .polls
+        .store_term_list(generation, sdk_sessions, bytes.clone());
     Ok(super::lifecycle::response_bytes(bytes, permit))
 }
 
@@ -919,19 +915,15 @@ pub(super) async fn list_value(state: &AppState, force: bool) -> Result<Value, A
     let permit = super::lifecycle::admit(state).await?;
     let generation = super::runtime::lifecycle_generation(state);
     let sdk_sessions = collect_sdk_sessions(state)?;
-    let has_sdk_receipts = !sdk_sessions.is_empty();
     if !force
-        && !has_sdk_receipts
-        && let Some(bytes) = state.polls.term_list(generation)
+        && let Some(bytes) = state.polls.term_list(generation, &sdk_sessions)
         && let Ok(value) = serde_json::from_slice(&bytes)
     {
         return Ok(value);
     }
-    let response = build_list_value(state, force, sdk_sessions).await?;
-    if !has_sdk_receipts
-        && let Ok((bytes, _)) = super::lifecycle::serialize(response.clone(), permit).await
-    {
-        state.polls.store_term_list(generation, bytes);
+    let response = build_list_value(state, force, &sdk_sessions).await?;
+    if let Ok((bytes, _)) = super::lifecycle::serialize(response.clone(), permit).await {
+        state.polls.store_term_list(generation, sdk_sessions, bytes);
     }
     Ok(response)
 }
@@ -954,7 +946,7 @@ pub(super) fn collect_sdk_sessions(state: &AppState) -> Result<Vec<Value>, ApiEr
 async fn build_list_value(
     state: &AppState,
     force: bool,
-    sdk_sessions: Vec<Value>,
+    sdk_sessions: &[Value],
 ) -> Result<Value, ApiError> {
     // The frontend abbreviates cwd with it.
     let home = std::env::var_os("HOME")

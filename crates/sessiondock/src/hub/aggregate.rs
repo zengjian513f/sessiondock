@@ -198,7 +198,13 @@ async fn observed_gather(
     query: &Params,
     observation: Option<&Observation>,
 ) -> Vec<Answer> {
-    if query.is_empty()
+    // Both endpoints apply project scope using the rows' cwd alone. The Hub
+    // can project its observed full reply exactly as a node would. Other
+    // upstream parameters (including force and lazy children) require a read.
+    let project_only = matches!(path, "/api/sessions" | "/api/term/list")
+        && matches!(query, [(key, value)] if key == "project"
+            && crate::project_scope::ProjectScope::parse(value).is_some());
+    if (query.is_empty() || project_only)
         && let Some(observed) = observation
         && let Some(replies) = observed.replies.get(path)
     {
@@ -327,11 +333,8 @@ pub async fn observed_sessions(
         first(query, "project").and_then(crate::project_scope::ProjectScope::parse)
     {
         for answer in &mut answers {
-            if answer.data["sessions"].as_array().is_some_and(|rows| {
-                rows.iter()
-                    .any(|row| !row["cwd"].as_str().is_some_and(|cwd| project.contains(cwd)))
-            }) {
-                project.retain_rows(Arc::make_mut(&mut answer.data), &["sessions"]);
+            if let Some(filtered) = project.filtered_reply(&answer.data, &["sessions"]) {
+                answer.data = Arc::new(filtered);
             }
         }
     }
@@ -678,11 +681,17 @@ pub async fn observed_term_list(
     let project = first(query, "project").and_then(crate::project_scope::ProjectScope::parse);
     client
         .work(move || {
-            let mut result = term_list_body(nodes, &answers);
+            let mut answers = answers;
             if let Some(project) = project {
-                project.retain_rows(&mut result, &["sessions", "pending", "sdk_sessions"]);
+                for answer in &mut answers {
+                    if let Some(filtered) = project
+                        .filtered_reply(&answer.data, &["sessions", "pending", "sdk_sessions"])
+                    {
+                        answer.data = Arc::new(filtered);
+                    }
+                }
             }
-            result
+            term_list_body(nodes, &answers)
         })
         .await
         .map_err(|_| invalid("Hub 聚合任务失败"))
