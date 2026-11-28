@@ -24,7 +24,7 @@
 
 - 五个在线节点和 Hub 的前端均为 `9c84c179`（`20261128T121843428892Z`），服务版本均为
   `20261128T122338644831Z`（`59770b00`）。三个资源代理的版本均为 `20261121T044547546279Z`（`caca8dbb`）。
-- Orion 两轮正式尝试均在 SSH 探测阶段超时，前端和节点服务待补发。恢复连接后核对 ptyhost
+- Orion 发布 `a6e52feb` 时仍在 SSH 探测阶段超时，前端和节点服务待补发。恢复连接后核对 ptyhost
   是否包含 Droid 接入 `b9159b17`，并核对 Orion 与 Cetus 的 sdkhost 版本。`39616151` 的
   sdkhost 发布记录显示这两台曾连接超时。见[宿主发布记录](docs/history-incidents.md#2026-11-15清理遗留测试宿主并按组件降低常驻开销)和[部署合同](docs/deployment.md)。
 
@@ -143,6 +143,9 @@
   `claude_sdk_browser.py` 的旧 Token footer 文案、`sdk_generalization_ui_browser.py` 的
   Codex 更多按钮断言，在历史操作修复版和修复前发布二进制均失败；新增原生历史操作
   与 SDK 加载专项通过，未改写上述旧断言。
+
+- [ ] 核对 `history_pages_browser.py` 的失败状态显示及 `sdk_message_times_browser.py`
+  的 Agy 停机回放显示。两处断言在 `16589acc` 和工具调用身份修复版均失败。
 
 - [ ] Codex 活跃回合的重复渲染：先验证只变物理游标时跳过实时区重组、SDK 可见时延迟隐藏普通气泡，再验证工具完成与累计输出的局部更新。下次整页卡住时按页 ID 关联 watchdog 与浏览器线程栈；原现场尚未定因。见[活跃回合审查](docs/history-incidents.md#2026-11-23codex-活跃回合整页卡住)。
 
