@@ -200,8 +200,14 @@ def idle_checks(browser,base,fixture,marker,screenshots):
     if screenshots:
         page.screenshot(path=str(screenshots / "background-conversation.png"))
     page.keyboard.press("Escape")
+    # Growth may rewrite earlier complete frames. The reducer must drop
+    # the superseded timer even though the native file became larger.
+    changed = active.replace("Read-only timer", "Corrected reminder").replace("persisted-timer", "updated-timer")
+    updates.write_text(changed + done.rstrip("\n"))
+    corrected = api(page, "background_tasks", {"uid":uid})["raw"]
+    assert [(t["task"], t["prompt"]) for t in corrected["background_timers"]] == [("updated-timer", "Corrected reminder")]
     with updates.open("a") as handle:
-        handle.write("\n" + durable("scheduled_task_deleted",task_id="persisted-timer"))
+        handle.write("\n" + durable("scheduled_task_deleted",task_id="updated-timer"))
     assert api(page, "background_tasks", {"uid":uid})["raw"] == {
         "background_commands":[], "background_timers":[]
     }

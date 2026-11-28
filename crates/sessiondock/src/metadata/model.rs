@@ -111,7 +111,7 @@ impl GroupCatalog {
 pub(super) struct Document {
     pub schema_version: u32,
     pub revision: u64,
-    pub sessions: BTreeMap<String, Row>,
+    pub sessions: im::OrdMap<String, Row>,
     #[serde(
         default,
         alias = "label_catalog",
@@ -214,6 +214,8 @@ pub struct TimelinePin {
 #[derive(Clone, Debug)]
 pub struct MetadataSnapshot {
     pub(super) document: Document,
+    // Historic/external JSON may contain default rows; the first write cleans them.
+    empty_rows: std::sync::Arc<[String]>,
 }
 
 pub(super) fn validate_uid(uid: &str) -> Result<(), MetadataError> {
@@ -266,14 +268,27 @@ fn validate_attachment(attachment: &Attachment) -> Result<(), MetadataError> {
 }
 
 impl MetadataSnapshot {
+    pub(super) fn from_document(document: Document) -> Self {
+        let empty_rows = document
+            .sessions
+            .iter()
+            .filter(|(_, row)| *row == &Row::default())
+            .map(|(uid, _)| uid.clone())
+            .collect();
+        Self {
+            document,
+            empty_rows,
+        }
+    }
     pub fn empty() -> Self {
         Self {
             document: Document {
                 schema_version: SCHEMA_VERSION,
                 revision: 0,
-                sessions: BTreeMap::new(),
+                sessions: Default::default(),
                 group_catalog: GroupCatalog::default(),
             },
+            empty_rows: Default::default(),
         }
     }
 
@@ -298,19 +313,50 @@ impl MetadataSnapshot {
         )
     }
 
+    fn finish_change(&self, mut next: Self) -> Result<Self, MetadataError> {
+        use im::ordmap::DiffItem;
+        let empty = Row::default();
+        let mut remove: Vec<_> = self
+            .document
+            .sessions
+            .diff(&next.document.sessions)
+            .filter_map(|change| match change {
+                DiffItem::Add(uid, row)
+                | DiffItem::Update {
+                    new: (uid, row), ..
+                } if row == &empty => Some(uid.clone()),
+                _ => None,
+            })
+            .collect();
+        remove.extend(
+            self.empty_rows
+                .iter()
+                .filter(|uid| next.document.sessions.get(*uid) == Some(&empty))
+                .cloned(),
+        );
+        for uid in remove {
+            next.document.sessions.remove(&uid);
+        }
+        next.empty_rows = Default::default();
+        if self.document.group_catalog != next.document.group_catalog
+            || self
+                .document
+                .sessions
+                .diff(&next.document.sessions)
+                .next()
+                .is_some()
+        {
+            next.document.revision = increment(self.revision())?;
+        }
+        Ok(next)
+    }
     fn change(
         &self,
-        update: impl FnOnce(&mut BTreeMap<String, Row>) -> Result<(), MetadataError>,
+        update: impl FnOnce(&mut im::OrdMap<String, Row>) -> Result<(), MetadataError>,
     ) -> Result<Self, MetadataError> {
         let mut next = self.clone();
         update(&mut next.document.sessions)?;
-        next.document
-            .sessions
-            .retain(|_, row| row != &Row::default());
-        if next.document.sessions != self.document.sessions {
-            next.document.revision = increment(self.revision())?
-        }
-        Ok(next)
+        self.finish_change(next)
     }
 
     /// Compare-and-insert/remove exact clone rows; concurrent unrelated metadata
@@ -377,23 +423,17 @@ impl MetadataSnapshot {
         let mut next = self.clone();
         let mut catalog = self.group_catalog();
         catalog.apply(update)?;
-        for row in next.document.sessions.values_mut() {
+        for (uid, row) in &self.document.sessions {
             if row
                 .group
                 .as_deref()
                 .is_some_and(|name| catalog.deleted(name))
             {
-                row.group = None;
+                next.document.sessions.get_mut(uid).unwrap().group = None;
             }
         }
         next.document.group_catalog = catalog;
-        next.document
-            .sessions
-            .retain(|_, row| row != &Row::default());
-        if next.document != self.document {
-            next.document.revision = increment(self.revision())?;
-        }
-        Ok(next)
+        self.finish_change(next)
     }
 
     pub fn with_group(
@@ -420,13 +460,7 @@ impl MetadataSnapshot {
         if let Some(group) = group {
             row.group = group;
         }
-        next.document
-            .sessions
-            .retain(|_, row| row != &Row::default());
-        if next.document != self.document {
-            next.document.revision = increment(self.revision())?;
-        }
-        Ok(next)
+        self.finish_change(next)
     }
 
     pub fn with_starred(&self, uid: &str, starred: bool, at: f64) -> Result<Self, MetadataError> {

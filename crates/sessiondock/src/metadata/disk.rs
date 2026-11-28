@@ -51,6 +51,17 @@ impl Write for HashedFile {
     }
 }
 
+pub(super) struct Staged {
+    path: PathBuf,
+    fingerprint: String,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 impl Disk {
     pub(super) fn open(directory: &Path) -> Result<Self, MetadataError> {
         fs::create_dir_all(directory).map_err(io_error)?;
@@ -105,7 +116,7 @@ impl Disk {
             })
             .filter(|document| document.schema_version == SCHEMA_VERSION);
         document
-            .map(|document| MetadataSnapshot { document })
+            .map(MetadataSnapshot::from_document)
             .unwrap_or_else(MetadataSnapshot::empty)
     }
 
@@ -115,7 +126,7 @@ impl Disk {
             None => (MetadataSnapshot::empty(), None),
         }
     }
-    pub(super) fn persist(&self, snapshot: &MetadataSnapshot) -> Result<String, MetadataError> {
+    pub(super) fn stage(&self, snapshot: &MetadataSnapshot) -> Result<Staged, MetadataError> {
         let mut random = [0u8; 16];
         getrandom::fill(&mut random)
             .map_err(|_| MetadataError::new(503, "metadata_entropy", "无法创建元数据暂存文件"))?;
@@ -146,14 +157,23 @@ impl Disk {
                 .map_err(|error| io_error(error.into_error()))?;
             stored.file.sync_all().map_err(io_error)?;
             drop(stored.file);
-            fs::rename(&path, self.directory.join(METADATA_FILENAME)).map_err(io_error)?;
-            #[cfg(unix)]
-            fs::File::open(&self.directory)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|_| MetadataError::uncertain())?;
             Ok(format!("{:x}", stored.digest.finalize()))
         })();
-        let _ = fs::remove_file(&path);
-        result
+        match result {
+            Ok(fingerprint) => Ok(Staged { path, fingerprint }),
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn publish(&self, mut staged: Staged) -> Result<String, MetadataError> {
+        fs::rename(&staged.path, self.directory.join(METADATA_FILENAME)).map_err(io_error)?;
+        #[cfg(unix)]
+        fs::File::open(&self.directory)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| MetadataError::uncertain())?;
+        Ok(std::mem::take(&mut staged.fingerprint))
     }
 }

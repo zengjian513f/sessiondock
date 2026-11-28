@@ -83,55 +83,54 @@ impl TrashService {
         all
     }
 
-    /// A logical thread owns every immutable rollout generation. A branch may
-    /// name either the stable thread ID or a physical rollout ID as its base.
-    pub(super) fn depends_on(child: &Value, parent: &Value) -> bool {
-        if identity(child) == identity(parent) || text(child, "source") != text(parent, "source") {
-            return false;
-        }
-        let sid = text(parent, "sid");
-        if sid.is_empty() {
-            return false;
-        }
-        let base = text(&child["history_base"], "thread_id");
-        let fork = text(child, "forked_from_id");
-        if (child["supported"] != false || child["history_base"].is_object()) && fork == sid {
-            return true;
-        }
-        if base.is_empty() {
-            return false;
-        }
-        base == sid
-            || (text(parent, "source") == "codex"
-                && crate::sessions::codex_rollout_id(Path::new(text(parent, "path")), sid)
-                    == Some(base))
-    }
-
+    /// Expand each logical identity, base and physical Codex rollout alias once.
+    /// Each breadth level retains catalog order, including same-UID rows in it.
     pub(super) fn descendants(rows: &[Value], roots: &[Value]) -> Vec<Value> {
-        let mut scope = roots.to_vec();
-        let mut seen = uids(roots);
-        loop {
-            let found = rows
-                .iter()
-                .filter(|row| {
-                    !seen.contains(text(row, "uid"))
-                        && scope.iter().any(|parent| {
-                            identity(parent) == identity(row) || Self::depends_on(row, parent)
-                        })
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            if found.is_empty() {
-                break;
+        let mut family = BTreeMap::<_, Vec<usize>>::new();
+        let mut bases = BTreeMap::<_, Vec<usize>>::new();
+        for (i, row) in rows.iter().enumerate() {
+            let (source, sid) = identity(row);
+            family.entry((source, sid)).or_default().push(i);
+            let base = text(&row["history_base"], "thread_id");
+            let fork = text(row, "forked_from_id");
+            if !base.is_empty() {
+                bases.entry((source, base)).or_default().push(i);
             }
-            seen.extend(uids(&found));
-            scope.extend(found);
+            if !fork.is_empty() && (row["supported"] != false || row["history_base"].is_object()) {
+                // Forks match stable SIDs only, never a rollout alias.
+                family.entry((source, fork)).or_default().push(i);
+            }
         }
-        let roots = uids(roots);
-        scope
-            .into_iter()
-            .filter(|row| !roots.contains(text(row, "uid")))
-            .collect()
+        let mut level: Vec<_> = roots.iter().collect();
+        let mut result = Vec::new();
+        let mut seen = uids(roots);
+        while !level.is_empty() {
+            let mut candidates = BTreeSet::new();
+            for parent in level.drain(..) {
+                let (source, sid) = identity(parent);
+                candidates.extend(family.remove(&(source, sid)).into_iter().flatten());
+                if !sid.is_empty() {
+                    candidates.extend(bases.remove(&(source, sid)).into_iter().flatten());
+                    if source == "codex"
+                        && let Some(alias) =
+                            crate::sessions::codex_rollout_id(Path::new(text(parent, "path")), sid)
+                    {
+                        candidates.extend(bases.remove(&(source, alias)).into_iter().flatten());
+                    }
+                }
+            }
+            level.extend(
+                candidates
+                    .into_iter()
+                    .map(|i| &rows[i])
+                    .filter(|r| !seen.contains(text(r, "uid"))),
+            );
+            for row in &level {
+                seen.insert(text(row, "uid").to_owned());
+                result.push((*row).clone());
+            }
+        }
+        result
     }
 
     pub(super) fn logical_plan(&self, row: &Value, rows: &[Value]) -> Result<Plan, TrashError> {
@@ -166,8 +165,8 @@ impl TrashService {
     }
 
     fn cascade_scope(&self, manifest: &Manifest, rows: &[Value]) -> Result<Vec<Value>, TrashError> {
-        let universe = self.dependency_rows(rows)?;
         let entries = self.scan()?.0;
+        let universe = Self::dependency_rows_from(rows, &entries);
         Ok(Self::cascade_scope_from(manifest, &universe, &entries))
     }
 
@@ -324,11 +323,16 @@ impl TrashService {
         };
         let mut scopes = BTreeMap::new();
         let mut expected = BTreeSet::new();
+        let universe = std::cell::OnceCell::new();
         for id in &candidates {
             if let Some((_, Ok(m))) = entries.iter().find(|(entry, _)| entry == id)
                 && m.deferred
             {
-                let scope = self.cascade_scope(m, rows)?;
+                let scope = Self::cascade_scope_from(
+                    m,
+                    universe.get_or_init(|| Self::dependency_rows_from(rows, &entries)),
+                    &entries,
+                );
                 expected.extend(uids(&scope));
                 scopes.insert(id.clone(), scope);
             }
