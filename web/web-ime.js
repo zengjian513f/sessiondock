@@ -57,6 +57,18 @@ globalThis.WebIme = (() => {
     return m;
   })();
 
+  // Canonical 10-9-7 QWERTY key centers matching ime-scheme::KEYCAP_HINTS.
+  const KEY_CENTERS = (() => {
+    const m = Object.create(null);
+    const rowOffsets = [0.5, 1.0, 2.0];
+    KEYCAP_ROWS.forEach((row, rIdx) => {
+      row.forEach((item, cIdx) => {
+        m[item.k] = { x: rowOffsets[rIdx] + cIdx, y: rIdx + 0.5 };
+      });
+    });
+    return m;
+  })();
+
   const CN_PUNCT = Object.freeze({
     ',': '，',
     '.': '。',
@@ -1405,7 +1417,7 @@ globalThis.WebIme = (() => {
         const key = info.key;
         if (!key) return;
         this.ensureActiveInputFocus();
-        const touch = this.computeNormalizedTouch(finalClientX, finalClientY);
+        const touch = this.computeNormalizedTouch(finalClientX, finalClientY, info.el);
         if (!this.cnMode) {
           const out = this.kbShifted ? key.toUpperCase() : key;
           insertTextIntoElement(this.activeEl, out);
@@ -1638,7 +1650,19 @@ globalThis.WebIme = (() => {
       });
     }
 
-    computeNormalizedTouch(clientX, clientY) {
+    computeNormalizedTouch(clientX, clientY, keyEl = null) {
+      const key = keyEl?.dataset?.key;
+      const center = key ? KEY_CENTERS[key] : null;
+      if (keyEl && center) {
+        const kr = keyEl.getBoundingClientRect();
+        if (kr.width > 0 && kr.height > 0) {
+          const dx = Math.max(-0.55, Math.min(0.55, (clientX - kr.left) / kr.width - 0.5));
+          const dy = Math.max(-0.55, Math.min(0.55, (clientY - kr.top) / kr.height - 0.5));
+          const x = Math.max(0, Math.min(10, center.x + dx));
+          const y = Math.max(0, Math.min(3, center.y + dy));
+          return { x: Number(x.toFixed(3)), y: Number(y.toFixed(3)) };
+        }
+      }
       const rect = this.kbLetterAreaEl.getBoundingClientRect();
       if (!rect.width || !rect.height) return null;
       const x = Math.max(0, Math.min(10, ((clientX - rect.left) / rect.width) * 10.0));

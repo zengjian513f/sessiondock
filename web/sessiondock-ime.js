@@ -140,11 +140,21 @@
     keycapHints: prefs.keycapHints,
     forceVirtualKeyboard: prefs.vkbMode,
     selector: 'textarea:not([data-ime-ignore]):not(.xterm-helper-textarea):not(#termpane textarea), input[type="text"]:not([data-ime-ignore]):not(#termpane input), input[type="search"]:not([data-ime-ignore]):not(#termpane input)',
-    getContext: () => ({
-      scope: activeSessionUid ? `sessiondock:session:${activeSessionUid}` : 'sessiondock:global',
-      domain: 'dev',
-      managedRemotely: true,
-    }),
+    getContext: () => {
+      const uid = detectSessionUid();
+      if (uid && uid !== activeSessionUid) {
+        activeSessionUid = uid;
+        lastSyncSummary = { ...lastSyncSummary, message_count: 0 };
+        scheduleSync(60);
+      } else if (prefs.enabled && lastSyncSummary.message_count === 0) {
+        scheduleSync(120);
+      }
+      return {
+        scope: activeSessionUid ? `sessiondock:session:${activeSessionUid}` : 'sessiondock:global',
+        domain: 'dev',
+        managedRemotely: true,
+      };
+    },
     onKeyboardHeightChange: px => {
       if (px > 0) {
         const active = document.activeElement;
@@ -227,7 +237,6 @@
     const scope = uid ? `sessiondock:session:${uid}` : 'sessiondock:global';
     const syncKey = `${scope}|${title}|${recentMessages.length}|${recentMessages[recentMessages.length - 1]?.text?.slice(-40) || ''}|${prefs.customHotwords}`;
     if (!force && syncKey === lastSyncKey) return lastSyncSummary;
-    lastSyncKey = syncKey;
 
     try {
       const res = await fetch(`${API_BASE}/context`, {
@@ -242,6 +251,7 @@
         }),
       });
       if (res.ok) {
+        lastSyncKey = syncKey;
         const data = await res.json();
         lastSyncSummary = {
           scope: data.scope || scope,
@@ -663,6 +673,7 @@
       const uid = detectSessionUid();
       if (uid !== activeSessionUid) {
         activeSessionUid = uid;
+        lastSyncSummary = { ...lastSyncSummary, message_count: 0 };
         scheduleSync(120);
       } else if (prefs.enabled) {
         scheduleSync(600);

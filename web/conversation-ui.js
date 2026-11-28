@@ -264,8 +264,19 @@ const ConversationUI = {
       && typeof SdkView === 'object'
       && SdkView?.box?.isConnected;
     const box = sdkActive ? SdkView.box : document.querySelector('#msgs');
+    const boxVisible = Boolean(box && box.isConnected && !box.hidden && !box.classList.contains('hidden'));
     const messages = [];
-    if (box && box.isConnected && !box.hidden && !box.classList.contains('hidden')) {
+    const pushMessage = (role, rawText) => {
+      const normRole = role === 'user' ? 'user' : 'assistant';
+      const trimmed = String(rawText || '').trim();
+      if (!trimmed) return;
+      if (normRole === 'user' && trimmed.startsWith('<user_shell_command>')) return;
+      const clipped = trimmed.length > 600 ? trimmed.slice(-600) : trimmed;
+      const prev = messages[messages.length - 1];
+      if (prev && prev.role === normRole && prev.text === clipped) return;
+      messages.push({ role: normRole, text: clipped });
+    };
+    if (boxVisible) {
       const nodes = box.querySelectorAll('.msg');
       for (const node of nodes) {
         const role = node.dataset.role || '';
@@ -274,13 +285,47 @@ const ConversationUI = {
         if (node.closest('.turn-process, .turn-process-body, .grp, .tool-group, .sdk-tool-group, .silent-tool-result, [hidden], .hidden')) continue;
         const raw = typeof node._messageData?.text === 'string'
           ? node._messageData.text
-          : (node.querySelector('.mb')?.innerText || '');
-        const trimmed = String(raw || '').trim();
-        if (!trimmed) continue;
-        messages.push({
-          role: role === 'user' ? 'user' : 'assistant',
-          text: trimmed.length > 600 ? trimmed.slice(-600) : trimmed,
-        });
+          : (typeof node._sdkMessage?.text === 'string'
+            ? node._sdkMessage.text
+            : (node.querySelector('.mb')?.innerText || ''));
+        pushMessage(role, raw);
+      }
+    }
+    if (messages.length === 0 && boxVisible) {
+      const appendStructured = list => {
+        if (!Array.isArray(list)) return;
+        for (const item of list) {
+          if (!item || typeof item !== 'object' || item.silent || item.error) continue;
+          const role = item.role || '';
+          if (role !== 'user' && role !== 'assistant' && role !== 'assistant·subagent') continue;
+          if (item.phase === 'commentary') continue;
+          const raw = typeof item.text === 'string'
+            ? item.text
+            : (typeof item.content === 'string' ? item.content : '');
+          pushMessage(role, raw);
+        }
+      };
+      if (sdkActive) {
+        appendStructured(SdkView.historyData?.messages);
+        if (SdkView.items instanceof Map) {
+          for (const item of SdkView.items.values()) {
+            if (!item || typeof item !== 'object') continue;
+            if (item.type === 'userMessage') {
+              const raw = typeof item.text === 'string'
+                ? item.text
+                : (Array.isArray(item.content)
+                  ? item.content.filter(c => c?.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n')
+                  : '');
+              pushMessage('user', raw);
+            } else if (item.type === 'agentMessage') {
+              pushMessage('assistant', item.text);
+            }
+          }
+        } else {
+          appendStructured(SdkView.items);
+        }
+      } else if (typeof cache === 'object' && cache && typeof viewKey === 'function' && typeof S === 'object' && S?.sel) {
+        appendStructured(cache.get(viewKey(S.sel, S.agent))?.msgs);
       }
     }
     const continueRef = document.querySelector('#new-session-dialog[open] #continue-session-reference:not([hidden])')?.textContent?.trim() || '';
