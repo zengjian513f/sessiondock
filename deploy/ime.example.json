@@ -1,0 +1,4 @@
+{
+  "_comment": "Optional local config: copy to <prefix>/etc/ime.json (or set SESSIONDOCK_IME_URL) to enable Pinyin Jiajia Web IME proxying on a node or Hub. Never commit private addresses.",
+  "url": "http://127.0.0.1:8792"
+}

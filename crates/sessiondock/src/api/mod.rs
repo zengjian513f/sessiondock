@@ -18,6 +18,7 @@ mod files;
 mod final_screen;
 mod health;
 pub mod hub;
+mod ime;
 pub(crate) mod lifecycle;
 mod media;
 mod metadata;
@@ -55,6 +56,9 @@ pub(crate) fn request_body_limit(path: &str) -> usize {
         "/api/session/attachment" => bug_report::ATTACHMENT_BODY_LIMIT,
         "/api/bug-report" => bug_report::REPORT_BODY_LIMIT,
         "/api/voice/transcribe" => voice::VOICE_BODY_LIMIT,
+        "/api/ime/compose" | "/api/ime/commit" | "/api/ime/user-words" | "/api/ime/context" => {
+            ime::IME_BODY_LIMIT
+        }
         "/api/session/star"
         | "/api/session/group"
         | "/api/groups"
@@ -319,7 +323,39 @@ pub fn router() -> Router<AppState> {
             )),
         )
         .route("/voice/models", get(voice::models))
-        .route("/voice/realtime", get(voice::realtime));
+        .route("/voice/realtime", get(voice::realtime))
+        .route("/ime/status", get(ime::proxy_http))
+        .route("/ime/scheme", get(ime::proxy_http))
+        .route(
+            "/ime/compose",
+            post(ime::proxy_http).layer(axum::extract::DefaultBodyLimit::max(
+                request_body_limit("/api/ime/compose"),
+            )),
+        )
+        .route(
+            "/ime/commit",
+            post(ime::proxy_http).layer(axum::extract::DefaultBodyLimit::max(
+                request_body_limit("/api/ime/commit"),
+            )),
+        )
+        .route(
+            "/ime/user-words",
+            get(ime::proxy_http)
+                .delete(ime::proxy_http)
+                .layer(axum::extract::DefaultBodyLimit::max(request_body_limit(
+                    "/api/ime/user-words",
+                ))),
+        )
+        .route(
+            "/ime/context",
+            get(ime::proxy_http)
+                .put(ime::proxy_http)
+                .layer(axum::extract::DefaultBodyLimit::max(request_body_limit(
+                    "/api/ime/context",
+                ))),
+        )
+        .route("/ime/context/{scope}", delete(ime::proxy_http))
+        .route("/ime/ws", get(ime::ws));
     router
         .fallback(not_found)
         .layer(axum::middleware::from_fn_with_state(

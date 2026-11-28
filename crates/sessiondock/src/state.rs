@@ -97,6 +97,9 @@ pub struct AppState {
     /// OpenRouter multimodal voice transcription (`OPENROUTER_API_KEY` /
     /// `SESSIONDOCK_VOICE_API_KEY`); `None` keeps `/api/voice/transcribe` 501.
     pub voice: Option<Arc<crate::voice::VoiceService>>,
+    /// Upstream Pinyin Jiajia Web IME proxy (`SESSIONDOCK_IME_URL` / `etc/ime.json`);
+    /// `None` keeps `/api/ime/*` 501 and `capabilities.web_ime` false.
+    pub ime: Option<Arc<crate::ime::ImeService>>,
 }
 
 impl AppState {
@@ -229,6 +232,7 @@ pub fn capabilities() -> Value {
         "hub": false, "trash": false,
         "session_delete_tree": false, "bug_report": false, "session_clone_local_codex": false,
         "voice_input": false,
+        "web_ime": false,
         "media": true, "media_remote": true, "media_lazy": true, "history_pages": true, "unread_batch": true, "ui_events": true, "list_delta": true,
         "media_continuation": true,
         "history_semantics": "limited_native"

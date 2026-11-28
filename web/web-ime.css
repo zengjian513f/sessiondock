@@ -1,0 +1,661 @@
+/* WebIme SDK — Pinyin Jiajia Double-Pinyin IME (Desktop Floating + Android Touch Keyboard)
+ * Adapts automatically to SessionDock / MyTavern light & dark theme CSS custom properties.
+ * Uses popover="manual" top-layer rendering so candidate bars and soft keyboard stay above <dialog> modals.
+ */
+
+:root {
+  --wime-font: var(--sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif);
+  --wime-mono: var(--mono, ui-monospace, "SFMono-Regular", "Cascadia Mono", Consolas, monospace);
+  --wime-bg: var(--panel, #ffffff);
+  --wime-bg-2: var(--panel-2, #f6f7f9);
+  --wime-kb-bg: var(--bg, #eef0f4);
+  --wime-key-bg: var(--panel, #ffffff);
+  --wime-key-fn-bg: #e2e6ee;
+  --wime-key-active: var(--sel, var(--selected, #dbe8ff));
+  --wime-border: var(--border, #dce1ea);
+  --wime-text: var(--text, #1c2024);
+  --wime-muted: var(--muted, #6b7280);
+  --wime-accent: var(--accent, #3b6ef6);
+  --wime-accent-soft: var(--sel, var(--selected, #e3ecff));
+  --wime-shadow: 0 8px 28px rgba(16, 24, 40, 0.14), 0 1px 3px rgba(16, 24, 40, 0.08);
+  --wime-key-shadow: 0 1px 0 rgba(16, 24, 40, 0.14);
+}
+
+:root[data-theme="dark"] {
+  --wime-kb-bg: #121419;
+  --wime-key-bg: #232731;
+  --wime-key-fn-bg: #1a1d24;
+  --wime-key-active: #324163;
+  --wime-shadow: 0 10px 32px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.32);
+  --wime-key-shadow: 0 1px 0 rgba(0, 0, 0, 0.45);
+}
+
+.wime-float, .wime-float *, .wime-pill, .wime-pill *, .wime-kb, .wime-kb *, .wime-key-pop, .wime-key-pop * {
+  box-sizing: border-box;
+}
+
+.wime-kb [hidden], .wime-float [hidden], .wime-pill [hidden] {
+  display: none !important;
+}
+
+/* Reset UA popover centering/margins when popover="manual" is used */
+.wime-float[popover], .wime-pill[popover], .wime-kb[popover], .wime-key-pop[popover] {
+  margin: 0;
+  inset: auto;
+  overflow: visible;
+}
+
+.wime-kb[popover] {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  overflow: hidden;
+}
+
+.wime-pill[popover] {
+  inset: auto 16px 64px auto;
+}
+
+/* ---------- Desktop Floating Candidate Bar ---------- */
+
+.wime-float {
+  position: fixed;
+  z-index: 2147483000;
+  min-width: 240px;
+  max-width: min(680px, calc(100vw - 16px));
+  background: var(--wime-bg);
+  color: var(--wime-text);
+  border: 1px solid var(--wime-border);
+  border-radius: 10px;
+  box-shadow: var(--wime-shadow);
+  font-family: var(--wime-font);
+  font-size: 14px;
+  line-height: 1.35;
+  padding: 6px 8px 7px;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: auto;
+}
+
+.wime-float[hidden] {
+  display: none !important;
+}
+
+.wime-float-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 5px;
+  margin-bottom: 5px;
+  border-bottom: 1px solid var(--wime-border);
+  font-size: 12px;
+}
+
+.wime-preedit {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wime-preedit-py {
+  font-weight: 600;
+  color: var(--wime-accent);
+  letter-spacing: 0.01em;
+}
+
+.wime-preedit-raw {
+  font-family: var(--wime-mono);
+  font-size: 11px;
+  color: var(--wime-muted);
+}
+
+.wime-head-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--wime-muted);
+  font-size: 11px;
+}
+
+.wime-stage-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--wime-bg-2);
+  border: 1px solid var(--wime-border);
+  font-size: 10px;
+  color: var(--wime-muted);
+}
+
+.wime-stage-dot[data-stage="refined"] {
+  color: var(--wime-accent);
+  border-color: var(--wime-accent);
+  background: var(--wime-accent-soft);
+}
+
+.wime-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.wime-pager-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--wime-muted);
+  border-radius: 5px;
+  padding: 0 5px;
+  height: 20px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.wime-pager-btn:hover:not(:disabled) {
+  background: var(--wime-bg-2);
+  color: var(--wime-text);
+  border-color: var(--wime-border);
+}
+
+.wime-pager-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.wime-cands {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.wime-cand {
+  appearance: none;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--wime-text);
+  font-family: var(--wime-font);
+  font-size: 15px;
+  cursor: pointer;
+  transition: background-color 60ms ease;
+}
+
+.wime-cand:hover {
+  background: var(--wime-bg-2);
+}
+
+.wime-cand[data-active="true"] {
+  background: var(--wime-accent-soft);
+  border-color: var(--wime-accent);
+  color: var(--wime-text);
+}
+
+.wime-cand-idx {
+  font-size: 11px;
+  font-family: var(--wime-mono);
+  color: var(--wime-muted);
+}
+
+.wime-cand[data-active="true"] .wime-cand-idx {
+  color: var(--wime-accent);
+  font-weight: 600;
+}
+
+.wime-cand-tag {
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--wime-bg-2);
+  color: var(--wime-muted);
+  border: 1px solid var(--wime-border);
+}
+
+.wime-cand-tag[data-kind="hotword"] {
+  color: var(--wime-accent);
+  border-color: var(--wime-accent);
+}
+
+/* ---------- Compact Floating Status Pill (Desktop / Physical Keyboard) ---------- */
+
+.wime-pill {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  z-index: 2147482990;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--wime-bg);
+  color: var(--wime-text);
+  border: 1px solid var(--wime-border);
+  box-shadow: var(--wime-shadow);
+  font-family: var(--wime-font);
+  font-size: 12px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.wime-pill[hidden] {
+  display: none !important;
+}
+
+.wime-pill-btn {
+  appearance: none;
+  border: 1px solid var(--wime-border);
+  background: var(--wime-bg-2);
+  color: var(--wime-text);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.wime-pill-btn[data-on="true"] {
+  background: var(--wime-accent-soft);
+  border-color: var(--wime-accent);
+  color: var(--wime-accent);
+}
+
+.wime-pill-note {
+  color: var(--wime-muted);
+  font-size: 11px;
+}
+
+/* ---------- Android Docked Soft Keyboard ---------- */
+
+.wime-kb {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  max-width: 100vw;
+  overflow: hidden;
+  z-index: 2147483005;
+  background: var(--wime-kb-bg);
+  color: var(--wime-text);
+  border-top: 1px solid var(--wime-border);
+  border-left: none;
+  border-right: none;
+  border-bottom: none;
+  font-family: var(--wime-font);
+  padding: 0 0 env(safe-area-inset-bottom, 0px) 0;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: none;
+  box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.14);
+}
+
+.wime-kb[hidden] {
+  display: none !important;
+}
+
+.wime-kb-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 38px;
+  padding: 2px 6px;
+  background: var(--wime-bg);
+  border-bottom: 1px solid var(--wime-border);
+  box-sizing: border-box;
+}
+
+.wime-kb-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  touch-action: pan-x;
+}
+
+.wime-kb-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.wime-kb-cand {
+  appearance: none;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--wime-text);
+  font-size: 15.5px;
+  font-family: var(--wime-font);
+  cursor: pointer;
+}
+
+.wime-kb-cand[data-first="true"] {
+  background: var(--wime-accent-soft);
+  color: var(--wime-accent);
+  font-weight: 600;
+}
+
+.wime-kb-cand:active {
+  background: var(--wime-key-active);
+}
+
+.wime-kb-tool {
+  appearance: none;
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--wime-border);
+  background: var(--wime-bg-2);
+  color: var(--wime-text);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.wime-kb-tool.wime-kb-icon {
+  width: 32px;
+  padding: 0;
+  color: var(--wime-muted);
+}
+
+.wime-kb-tool.wime-kb-icon:hover,
+.wime-kb-tool.wime-kb-icon:active {
+  color: var(--wime-text);
+}
+
+.wime-kb-tool.wime-kb-icon svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+  transition: transform 0.14s ease;
+}
+
+.wime-kb-tool[data-kb-act="drawer"][data-active="true"] svg {
+  transform: rotate(180deg);
+}
+
+.wime-kb-tool[data-active="true"] {
+  background: var(--wime-accent-soft);
+  border-color: var(--wime-accent);
+  color: var(--wime-accent);
+}
+
+.wime-kb-preedit {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 20px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  line-height: 20px;
+  background: var(--wime-bg-2);
+  border-bottom: 1px solid var(--wime-border);
+  color: var(--wime-muted);
+  box-sizing: border-box;
+}
+
+.wime-kb-preedit[data-empty="true"] .wime-kb-preedit-text {
+  color: var(--wime-muted);
+  font-weight: 400;
+}
+
+.wime-kb-preedit-text {
+  color: var(--wime-accent);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wime-kb-preedit-meta {
+  flex: none;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.wime-kb-body {
+  position: relative;
+  padding: 5px 4px 6px;
+}
+
+.wime-kb-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wime-kb-row {
+  display: flex;
+  justify-content: center;
+  gap: 3px;
+  width: 100%;
+}
+
+.wime-kb-row[data-row="1"] {
+  padding: 0 4.5%;
+  box-sizing: border-box;
+}
+
+.wime-key {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 44px;
+  border-radius: 7px;
+  border: 1px solid var(--wime-border);
+  background: var(--wime-key-bg);
+  color: var(--wime-text);
+  box-shadow: var(--wime-key-shadow);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 0;
+  overflow: hidden;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.wime-key[data-pressed="true"] {
+  background: var(--wime-key-active);
+  transform: translateY(1px);
+}
+
+.wime-key-main {
+  font-size: 19px;
+  font-weight: 500;
+  line-height: 1.05;
+}
+
+.wime-key-hint {
+  font-size: 9px;
+  line-height: 1;
+  color: var(--wime-muted);
+  margin-top: 2px;
+  letter-spacing: -0.02em;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wime-key-hint[data-init="true"] {
+  color: var(--wime-accent);
+  font-weight: 600;
+}
+
+.wime-kb[data-hints="subtle"] .wime-key-hint {
+  opacity: 0.48;
+}
+
+.wime-kb[data-hints="hide"] .wime-key-hint {
+  display: none;
+}
+
+.wime-key-fn {
+  background: var(--wime-key-fn-bg);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.wime-key-wide {
+  flex: 1.35 1 0;
+}
+
+.wime-key-space {
+  flex: 4.3 1 0;
+  font-size: 12px;
+  color: var(--wime-muted);
+  white-space: nowrap;
+}
+
+.wime-key-enter {
+  flex: 1.65 1 0;
+  background: var(--wime-accent);
+  color: #ffffff;
+  border-color: var(--wime-accent);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Key Press Floating Preview Bubble */
+.wime-key-pop {
+  position: fixed;
+  z-index: 2147483020;
+  min-width: 44px;
+  height: 54px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--wime-bg);
+  color: var(--wime-text);
+  border: 1px solid var(--wime-accent);
+  box-shadow: var(--wime-shadow);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  transform: translate(-50%, -100%);
+}
+
+.wime-key-pop[hidden] {
+  display: none !important;
+}
+
+.wime-key-pop-main {
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.wime-key-pop-hint {
+  font-size: 10px;
+  color: var(--wime-accent);
+  margin-top: 2px;
+}
+
+/* Expanded Candidate Drawer (over keys) */
+.wime-kb-drawer {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  background: var(--wime-bg);
+  padding: 8px;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(74px, 1fr));
+  align-content: start;
+  gap: 6px;
+  touch-action: pan-y;
+}
+
+.wime-kb-drawer[hidden] {
+  display: none !important;
+}
+
+.wime-drawer-cand {
+  appearance: none;
+  min-height: 40px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--wime-border);
+  background: var(--wime-bg-2);
+  color: var(--wime-text);
+  font-size: 16px;
+  font-family: var(--wime-font);
+  cursor: pointer;
+}
+
+.wime-drawer-cand:active {
+  background: var(--wime-accent-soft);
+  border-color: var(--wime-accent);
+}
+
+/* Symbol / Code Panel (locked to same height as 4-row letter grid to prevent jump) */
+.wime-sym-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  height: 194px;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+.wime-sym-panel[hidden] {
+  display: none !important;
+}
+
+.wime-sym-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 0 2px;
+}
+
+.wime-sym-grid {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.wime-sym-key {
+  height: 40px;
+  border-radius: 7px;
+  border: 1px solid var(--wime-border);
+  background: var(--wime-key-bg);
+  color: var(--wime-text);
+  font-size: 16px;
+  font-family: var(--wime-mono);
+  cursor: pointer;
+}
+
+.wime-sym-key:active {
+  background: var(--wime-key-active);
+}

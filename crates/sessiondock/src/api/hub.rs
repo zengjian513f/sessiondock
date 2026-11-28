@@ -79,6 +79,14 @@ pub const HUB_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/voice/models"),
     ("POST", "/api/voice/transcribe"),
     ("GET", "/api/voice/realtime"),
+    ("GET", "/api/ime/status"),
+    ("GET", "/api/ime/scheme"),
+    ("POST", "/api/ime/compose"),
+    ("POST", "/api/ime/commit"),
+    ("ANY", "/api/ime/user-words"),
+    ("ANY", "/api/ime/context"),
+    ("DELETE", "/api/ime/context/{scope}"),
+    ("GET", "/api/ime/ws"),
 ];
 /// Reads merged across the selected machines.
 const AGGREGATED: [&str; 5] = [
@@ -244,6 +252,7 @@ pub struct HubState {
     pub groups: Arc<crate::hub::groups::Groups>,
     pub resource_nodes: Arc<crate::hub::resources::RelatedNodes>,
     pub voice: Option<Arc<crate::voice::VoiceService>>,
+    pub ime: Option<Arc<crate::ime::ImeService>>,
 }
 
 /// The hub router: one gate, one dispatcher.
@@ -293,12 +302,14 @@ pub fn hub_app(config: &HubConfig, shutdown: CancellationToken) -> std::io::Resu
     let registry = Arc::new(open_registry(config)?);
     let client = Arc::new(Client::default());
     let voice = crate::voice::VoiceService::from_env_mode(true);
+    let ime = crate::ime::ImeService::from_env();
     let mut capabilities = hub_capabilities();
     if let Some(voice) = &voice {
         capabilities["voice_providers"] = json!(voice.configured_providers());
     } else {
         capabilities["voice_providers"] = json!(["openai", "google", "openrouter"]);
     }
+    capabilities["web_ime"] = json!(ime.is_some());
     config.integrations.apply(&mut capabilities);
     let capabilities = Arc::new(capabilities);
     let assets = Arc::new(Assets::load_mode(
@@ -331,6 +342,7 @@ pub fn hub_app(config: &HubConfig, shutdown: CancellationToken) -> std::io::Resu
         cleanup_counts: Arc::new(crate::cleanup::Counts::default()),
         resource_nodes: Arc::new(crate::hub::resources::RelatedNodes::default()),
         voice,
+        ime,
         groups,
         registry: registry.clone(),
         client: client.clone(),
@@ -626,6 +638,30 @@ async fn upgrade_local_realtime_ws(
         Err(_) => status(
             StatusCode::BAD_REQUEST,
             json!({"error": "实时语音连接需使用 WebSocket 升级", "code": "invalid_voice_ws"}),
+        ),
+    }
+}
+
+async fn upgrade_local_ime_ws(
+    ime: Arc<crate::ime::ImeService>,
+    shutdown: CancellationToken,
+    mut request: Request,
+    upgrade: Option<hyper::upgrade::OnUpgrade>,
+) -> Result<Response, Reply> {
+    if let Some(up) = upgrade {
+        request.extensions_mut().insert(up);
+    }
+    let (mut parts, _) = request.into_parts();
+    match <axum::extract::ws::WebSocketUpgrade as axum::extract::FromRequestParts<()>>::from_request_parts(
+        &mut parts,
+        &(),
+    )
+    .await
+    {
+        Ok(ws) => Ok(ws.on_upgrade(move |socket| ime.handle_ws(socket, shutdown))),
+        Err(_) => status(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "输入法实时连接需使用 WebSocket 升级", "code": "invalid_ime_ws"}),
         ),
     }
 }
@@ -1028,6 +1064,106 @@ async fn handle(
         return status(
             StatusCode::NOT_IMPLEMENTED,
             json!({"error": "未配置语音输入 API Key，且当前无可用语音识别节点", "code": "voice_input_unconfigured"}),
+        );
+    }
+    if method == Method::GET && path == "/api/ime/ws" {
+        if let Some(ime) = state.ime.clone() {
+            return upgrade_local_ime_ws(ime, state.shutdown.clone(), request, upgrade).await;
+        }
+        if let Some(nid) = select_voice_node(registry, explicit.as_deref(), None, None) {
+            let node = registry
+                .find(&nid)
+                .ok_or_else(|| Reply::Invalid(NOT_REGISTERED.into()))?;
+            let target = registry
+                .target(&node)
+                .map_err(|_| Reply::Invalid(NOT_REGISTERED.into()))?;
+            let display_ip = proxy::display_ip(&headers, peer.map(|address| address.ip()));
+            return Ok(proxy::proxy(
+                client,
+                &target,
+                &node,
+                state.shutdown.clone(),
+                Forward {
+                    nest_registry: state.registry.clone(),
+                    method: method.as_str(),
+                    path: "/api/ime/ws",
+                    query: &query,
+                    body: None,
+                    upload: None,
+                    browser: &headers,
+                    display_ip: &display_ip,
+                    upgrade,
+                    terminal_observer: None,
+                },
+            )
+            .await?);
+        }
+        return status(
+            StatusCode::NOT_IMPLEMENTED,
+            json!({"error": "未配置拼音加加输入法服务", "code": "web_ime_unconfigured"}),
+        );
+    }
+    if let Some(upstream_path) = crate::ime::map_upstream_path(&path) {
+        if let Some(ime) = &state.ime {
+            let bytes = axum::body::to_bytes(request.into_body(), crate::ime::IME_BODY_LIMIT)
+                .await
+                .map_err(|_| Reply::Invalid("输入法请求体过大".into()))?;
+            let payload = if bytes.is_empty() { None } else { Some(bytes) };
+            let content_type = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok());
+            return match ime
+                .forward_http(
+                    method,
+                    &upstream_path,
+                    uri.query(),
+                    payload,
+                    content_type,
+                    state.shutdown.clone(),
+                )
+                .await
+            {
+                Ok(resp) => Ok(resp),
+                Err(err) => Ok(err.into_response()),
+            };
+        }
+        if let Some(nid) = select_voice_node(registry, explicit.as_deref(), None, None) {
+            let body_obj = if matches!(method, Method::POST | Method::PUT | Method::DELETE) {
+                let map = read_body(request).await?;
+                if map.is_empty() { None } else { Some(map) }
+            } else {
+                None
+            };
+            let node = registry
+                .find(&nid)
+                .ok_or_else(|| Reply::Invalid(NOT_REGISTERED.into()))?;
+            let target = registry
+                .target(&node)
+                .map_err(|_| Reply::Invalid(NOT_REGISTERED.into()))?;
+            let display_ip = proxy::display_ip(&headers, peer.map(|address| address.ip()));
+            return Ok(proxy::proxy(
+                client,
+                &target,
+                &node,
+                state.shutdown.clone(),
+                Forward {
+                    nest_registry: state.registry.clone(),
+                    method: method.as_str(),
+                    path: &path,
+                    query: &query,
+                    body: body_obj.as_ref(),
+                    upload: None,
+                    browser: &headers,
+                    display_ip: &display_ip,
+                    upgrade: None,
+                    terminal_observer: None,
+                },
+            )
+            .await?);
+        }
+        return status(
+            StatusCode::NOT_IMPLEMENTED,
+            json!({"error": "未配置拼音加加输入法服务", "code": "web_ime_unconfigured"}),
         );
     }
     if method == Method::GET && path == "/api/session/file" {
