@@ -126,9 +126,10 @@
 
 ## Runtime and platform coverage
 
-- [ ] BUG-20261126-233720-9d13db：公网 HTTPS 连接发生 TCP 重传，历史和草稿响应
-  换连接后恢复。下次复发时对齐公网入口和客户端两端的 TCP 时间，定位丢失发生在哪一段。
-  见[事故证据](docs/history-incidents.md#bug-20261126-233720-9d13db公网响应中断)。
+- [ ] 公网 HTTPS 连接两次出现 TCP 重传，浏览器切换连接后恢复。复发时同时采集公网入口
+  和客户端的 TCP 记录，确定数据或 ACK 的丢失点。
+  见 [11 月 27 日](docs/history-incidents.md#bug-20261126-233720-9d13db公网响应中断)和
+  [11 月 28 日](docs/history-incidents.md#bug-20261128-142447-10e243-公网响应再次中断)事故证据。
 
 - [ ] `agy_history_browser.py` 最后的目录行删除检查超时：2026-11-11 在平台补齐基线
   与备用正文修复版均复现于等待 `S.sessions` 移除 SID；此前正文、搜索、分页、
