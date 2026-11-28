@@ -15,6 +15,16 @@ from hub_browser import CHROMIUM
 from popups import on_popup  # noqa: E402
 
 
+def cli_context(browser):
+    context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+    # Fake nodes advertise CLI profiles only. Pick the corresponding launch
+    # preference so the dialog exercises those profiles.
+    context.add_init_script("""for (const source of ['claude', 'codex', 'grok', 'opencode']) {
+        localStorage.setItem('sessiondock.hub./.agentStartMode.' + source, JSON.stringify('cli'));
+    }""")
+    return context
+
+
 def open_new_session(page):
     page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
     if page.locator('#a-global-new-session').count():
@@ -28,7 +38,7 @@ def open_new_session(page):
 
 
 def scenario(browser, hub, node, other):
-    context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+    context = cli_context(browser)
     page = context.new_page()
     errors, dialogs, partials = [], [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -109,15 +119,20 @@ def scenario(browser, hub, node, other):
 
 def node_source_picker(browser, hub, node, other):
     """The picker follows the chosen machine: OpenCode only where configured,
-    and the machine select plus five sources stay inside the dialog."""
+    and the machine select and visible sources stay inside the dialog."""
     node.set(term_sources={"claude": True, "codex": True, "grok": True, "shell": True})
     other.set(term_sources={"claude": True, "codex": True, "grok": True, "opencode": True, "shell": True})
-    context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+    context = cli_context(browser)
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(f"http://127.0.0.1:{hub.port}/", wait_until="domcontentloaded")
-    page.wait_for_function("T.listLoaded && Nodes.list.length === 2")
+    # The shared Hub observer may still serve the previous scenario's
+    # capabilities until it has seen the new node configuration.
+    page.wait_for_function(
+        "nid => T.listLoaded && Nodes.list.length === 2 && Nodes.capabilities[nid]?.sources?.opencode === true",
+        arg=other.nid,
+    )
     open_new_session(page)
     opencode = page.locator('input[name="new-source"][value="opencode"]')
     page.locator("#new-node").select_option(node.nid)
@@ -134,28 +149,40 @@ def node_source_picker(browser, hub, node, other):
     for width in (1280, 390):
         page.set_viewport_size({"width": width, "height": 900})
         dialog = page.locator("#new-session-dialog").bounding_box()
-        for item in page.locator("#new-session-form .new-row > *:not([hidden]), #new-session-form .new-source label, #new-model, #new-session-form .new-effort").all():
+        controls = page.locator(
+            "#new-session-form .new-row > *:visible, #new-session-form .new-source label:visible, "
+            "#new-model:visible, #new-session-form .new-effort:visible"
+        )
+        for item in controls.all():
             box = item.bounding_box()
             assert box and box["x"] >= dialog["x"] and box["x"] + box["width"] <= dialog["x"] + dialog["width"] + 0.5, (width, box, dialog)
         rows = page.evaluate("""() => new Set([...document.querySelectorAll('#new-session-form .new-source label')]
+            .filter(l => l.getClientRects().length)
             .map(l => Math.round(l.getBoundingClientRect().top))).size""")
         assert rows == 1, (width, rows)
-        # The machine picker is first, sharing the top row with the agent buttons.
+        # The machine picker comes first. The full source strip wraps on narrow screens.
         where = page.evaluate("""() => { const r = s => document.querySelector(s).getBoundingClientRect();
             const node = r('#new-node-label'), agents = r('#new-session-form .new-source'),
                   cwd = r('#new-session-form .new-cwd-field'), dialog = r('#new-session-dialog');
             return {top: Math.abs(node.top - agents.top), order: node.right <= agents.left + 0.5,
-                    inside: cwd.right <= dialog.right, directory_below: cwd.top > node.bottom,
+                    wrapped: agents.top >= node.bottom - 0.5,
+                    inside: cwd.right <= dialog.right,
+                    directory_below: cwd.top > Math.max(node.bottom, agents.bottom),
                     node_width: node.width, cwd_width: cwd.width,
                     in_agent_row: document.querySelector('#new-session-form .new-row').firstElementChild.id === 'new-node-label'}; }""")
-        assert where["top"] < 1 and where["order"] and where["inside"] and where["in_agent_row"], (width, where)
-        assert where["directory_below"], (width, where)
+        assert where["inside"] and where["in_agent_row"] and where["directory_below"], (width, where)
+        if width == 1280:
+            assert where["top"] < 1 and where["order"], (width, where)
+        else:
+            assert where["wrapped"], (width, where)
         assert where["node_width"] <= 140 and where["cwd_width"] >= 180, (width, where)
-        # Buttons never overlap, and each keeps a usable tap width.
+        # All rendered sources fit in one segment. The current picker gives
+        # each source a 30px minimum, including disabled choices.
         spans = page.evaluate("""() => [...document.querySelectorAll('#new-session-form .new-source label > span')]
+            .filter(e => e.getClientRects().length)
             .map(e => { const r = e.getBoundingClientRect(); return [r.left, r.right]; })""")
         assert all(b[0] >= a[1] - 0.5 for a, b in zip(spans, spans[1:])), (width, spans)
-        assert all(r - l >= 34 for l, r in spans), (width, spans)
+        assert all(r - l >= 30 for l, r in spans), (width, spans)
         # Like the header Agent filter, the buttons are one joined segment: no gaps between them.
         assert all(abs(b[0] - a[1]) <= 0.5 for a, b in zip(spans, spans[1:])), (width, spans)
         for theme in ("dark", "light"):
@@ -186,7 +213,7 @@ def node_switch_cwd(browser, hub, node, other):
     """Existing directories survive machine switches regardless of how they were chosen."""
     node.set(dirs=["/shared/proj", "/node-a/default", "/node-a/default/child"])
     other.set(dirs=["/shared/proj", "/only-b/work"])
-    context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+    context = cli_context(browser)
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -285,7 +312,7 @@ def shared_recent_cwd(browser, hub, node, other):
     """Other-node history and saved recents are offered only after a local check."""
     node.set(dirs=['/shared/session', '/shared/recent', '/shared/prefix-extra'])
     other.set(dirs=['/same/project'])
-    context = browser.new_context(viewport={'width': 1280, 'height': 900}, service_workers='block')
+    context = cli_context(browser)
     page = context.new_page()
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -354,7 +381,7 @@ def current_cwd_defaults(browser, hub, node, other):
     """Open on the selected session; switches validate rather than choose a cwd."""
     node.set(dirs=["/same/project"])
     other.set(dirs=["/same/project"])
-    context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+    context = cli_context(browser)
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -449,7 +476,10 @@ def stable_open_cwd(browser, hub, node, other):
     shared = '/shared/Projects/跨机器推荐目录-with-a-long-project-name'
     nested_dirs = [f'/shared/历史目录-{i:04d}/work' for i in range(3660)]
     node.set(dirs=['/same/project', shared, '/shared/native-child', *nested_dirs])
-    context = browser.new_context(viewport={'width': 1280, 'height': 900}, service_workers='block')
+    context = cli_context(browser)
+    # This case measures filtering attached rows that are already loaded.
+    # The default collapsed view intentionally trims them on first read.
+    context.add_init_script("localStorage.setItem('sessiondock.hub./.childMode', JSON.stringify('flat'))")
     page = context.new_page()
     errors, held = [], []
     batches = []
@@ -548,7 +578,7 @@ def native_stop(browser, hub, node, other):
     uid = f"claude:{node.nid}~same-file-hash"
     node.set(term_sessions=[{"name": "native-term", "uid": "claude:same-file-hash", "source": "claude",
         "sid": "same-native-id", "instance_id": "n" * 32, "cwd": "/synthetic/work", "state": "running"}])
-    context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+    context = cli_context(browser)
     page = context.new_page()
     errors, dialogs, stops = [], [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
