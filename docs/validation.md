@@ -31,6 +31,8 @@ alone after both pools (timing assertions). Summary and JSON keep the plan
 order; `--jobs 1` runs everything serially in that order.
 
 [quota_sync_browser.py](../tests/quota_sync_browser.py) covers quota updates across open SDK views, dialogs and tabs on node/Hub.
+The Agy long-output suite exercises Unicode appends, same-length replacements and process identity through the native event stream. [agy_sdk_append_browser.py](../tests/agy_sdk_append_browser.py)
+
 [agy_sdk_history_join_browser.py](../tests/agy_sdk_history_join_browser.py) covers delayed connection, sparse replay behind persisted answers, native step identity, pagination, history catchup, reload and actual fake-CLI transport on node/Hub.
 [agy_task_notice_browser.py](../tests/agy_task_notice_browser.py) covers compact background-command completion notices in Agy history and live SDK views on node/Hub, success/failure, full output disclosure, literal fallbacks, subsequent turns, wide/narrow and light/dark layouts.
 [agy_task_output_browser.py](../tests/agy_task_output_browser.py) opens running command logs from the Agy conversation and SDK footers on node and Hub, checks parent and subagent lists and access during a foreground turn, follows new output, and recovers from missing, empty and replaced logs.
