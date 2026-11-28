@@ -198,8 +198,7 @@ pub async fn session_group(
     let Json(body) = body.map_err(invalid)?;
     body.diagnostics.validate(&state, hub.is_some())?;
     write(state, move |store, events| {
-        let list = store.list(true)?;
-        if !list["sessions"].as_array().is_some_and(|rows| rows.iter().any(|row| row["uid"] == body.uid)) {
+        if !store.has_listed_session(&body.uid)? {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "session_missing", "会话不存在"));
         }
         let snapshot = update(&metadata, events, |metadata| {
@@ -226,11 +225,7 @@ pub async fn star(
         ));
     }
     write(state, move |store, events| {
-        let list = store.list(true)?;
-        if !list["sessions"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row["uid"] == body.uid))
-        {
+        if !store.has_listed_session(&body.uid)? {
             return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
                 "session_missing",

@@ -743,6 +743,12 @@ impl SessionStore {
         Ok(document)
     }
 
+    /// The same membership as the forced session list, without cloning or
+    /// decorating the list response just to look up one UID.
+    pub(crate) fn has_listed_session(&self, uid: &str) -> Result<bool, SessionError> {
+        Ok(self.publish(true)?.row(uid).is_some())
+    }
+
     /// Reuse parsed headers for the transfer's separate inventory; directory
     /// discovery and stamp validation still happen on its first read.
     pub fn seed_inventory(&self, reader: &Self) {
@@ -1047,6 +1053,32 @@ impl SessionStore {
     /// its files and extends or rebuilds. Run on the bounded blocking reader.
     pub fn snapshot(&self, uid: &str, agent: &str) -> Result<Arc<ViewSnapshot>, SessionError> {
         self.open(uid, agent, false)
+    }
+
+    pub(crate) fn watch_snapshot(
+        &self,
+        uid: &str,
+        agent: &str,
+        held: Option<&Arc<ViewSnapshot>>,
+    ) -> Result<Arc<ViewSnapshot>, SessionError> {
+        if let Some(held) = held {
+            let prepared = self.prepare_within(uid, agent, false, OPEN_TTL)?;
+            if leaf_is_published(&prepared, held) {
+                let deps = IndexDeps {
+                    index: &prepared.published.index,
+                };
+                if let Ok(Some(snapshot)) = held.recheck(&prepared.request, &deps)
+                    && self
+                        .list_state()?
+                        .published
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &prepared.published))
+                {
+                    return Ok(snapshot);
+                }
+            }
+        }
+        self.snapshot(uid, agent)
     }
 
     fn open(&self, uid: &str, agent: &str, force: bool) -> Result<Arc<ViewSnapshot>, SessionError> {

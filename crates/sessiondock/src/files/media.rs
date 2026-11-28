@@ -21,21 +21,16 @@ impl FileService {
     /// `revision` is the immutable identity of that view (uid, agent, cursor,
     /// file stamp); when given, the reference index is reused for the same
     /// revision instead of rescanning the branch.
-    pub(crate) fn scoped_media_iter<'a, 'm>(
+    pub(crate) fn scoped_media_iter<'a, 'm, 'r>(
         &'a self,
         uid: &'a str,
         agent: Option<&'a str>,
         cwd: &'a str,
         messages: impl IntoIterator<Item = &'m Value>,
-        native_refs: &[&str],
+        native_refs: impl IntoIterator<Item = &'r str>,
         revision: Option<&str>,
     ) -> Result<ScopedFiles<'a>, FileError> {
-        let scope = FileScope {
-            uid,
-            agent,
-            cwd,
-            messages: &[],
-        };
+        let scope = FileScope { uid, agent, cwd };
         references::validate_scope(&scope)?;
         let index = match revision.and_then(|revision| self.cached_media_index(revision)) {
             Some(index) => index,

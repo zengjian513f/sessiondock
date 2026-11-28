@@ -418,29 +418,11 @@ pub async fn input_history(
     query: Result<Query<ViewQuery>, QueryRejection>,
 ) -> Result<JsonBytes, ApiError> {
     let Query(query) = query.map_err(query_error)?;
-    let cursor = MessageQuery {
-        agent: query.agent,
-        ..Default::default()
-    };
     state
         .reader
         .run(move |store| {
-            let value = store.messages(&query.uid, &cursor)?;
-            let history: Vec<Value> = value["messages"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|m| {
-                    matches!(m["role"].as_str(), Some("user" | "command"))
-                        && m["counted"] != false
-                        && !m["text"].as_str().unwrap_or("").trim().is_empty()
-                })
-                .map(|m| json!({"text": m["text"], "ts": m["ts"]}))
-                .collect();
-            Ok(JsonBytes::new(
-                &json!({"history": history, "end": value["end"],
-            "version": value["version"], "anchor": value["anchor"]}),
-            ))
+            let snapshot = store.snapshot(&query.uid, &query.agent)?;
+            Ok(JsonBytes::new(&snapshot.input_history()))
         })
         .await
 }

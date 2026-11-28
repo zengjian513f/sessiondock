@@ -107,27 +107,37 @@ impl WatchHub {
         sender: watch::Sender<Published>,
         cancel: CancellationToken,
     ) {
-        let mut revision = String::new();
         loop {
             let admission = tokio::select! {
                 _ = cancel.cancelled() => break,
                 permit = self.workers.acquire() => match permit {Ok(permit) => permit, Err(_) => break},
             };
             let (uid, agent) = key.clone();
+            let held = match &*sender.borrow() {
+                Published::Ready(snapshot) => Some(snapshot.clone()),
+                _ => None,
+            };
             let result = self
                 .reader
-                .run_wait(&cancel, move |store| store.snapshot(&uid, &agent))
+                .run_wait(&cancel, move |store| {
+                    store.watch_snapshot(&uid, &agent, held.as_ref())
+                })
                 .await;
             drop(admission);
             if cancel.is_cancelled() {
                 break;
             }
             match result {
-                Ok(snapshot) if snapshot.revision() != revision => {
-                    revision = snapshot.revision().to_owned();
-                    sender.send_replace(Published::Ready(snapshot));
+                Ok(snapshot) => {
+                    sender.send_if_modified(|published| {
+                        let changed = match published {
+                            Published::Ready(old) => old.revision() != snapshot.revision(),
+                            _ => true,
+                        };
+                        *published = Published::Ready(snapshot);
+                        changed
+                    });
                 }
-                Ok(_) => {}
                 Err(error) => {
                     sender.send_replace(Published::Failed(error));
                     break;

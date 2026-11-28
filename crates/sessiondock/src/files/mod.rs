@@ -10,6 +10,7 @@ mod write;
 
 use serde_json::{Value, json};
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -18,6 +19,7 @@ use std::{
 pub(crate) use boundary::FileVersion;
 pub use boundary::ResolvedTarget;
 pub(crate) use media::ScopedFiles;
+pub(crate) use references::ReferenceIndex;
 pub use references::clean_ref;
 pub(crate) use references::normalize_media_ref;
 pub(crate) use response::{CheckedImage, disposition};
@@ -96,7 +98,6 @@ pub struct FileScope<'a> {
     pub uid: &'a str,
     pub agent: Option<&'a str>,
     pub cwd: &'a str,
-    pub messages: &'a [Value],
 }
 
 #[derive(Default)]
@@ -117,20 +118,13 @@ impl FileService {
         boundary::open_target(boundary::volume_root(&path)?, path)
     }
 
-    fn directories(
-        &self,
-        scope: &FileScope<'_>,
-        index: &references::ReferenceIndex,
-        needed: bool,
-    ) -> Vec<PathBuf> {
+    fn directories(&self, scope: &FileScope<'_>, indexes: &[&ReferenceIndex]) -> Vec<PathBuf> {
         let mut directories = BTreeSet::new();
-        if needed {
-            for raw in &index.directories {
-                if let Ok(target) = self.candidate(scope, raw)
-                    && target.kind() == "directory"
-                {
-                    directories.insert(target.path().to_path_buf());
-                }
+        for raw in indexes.iter().flat_map(|index| &index.directories) {
+            if let Ok(target) = self.candidate(scope, raw)
+                && target.kind() == "directory"
+            {
+                directories.insert(target.path().to_path_buf());
             }
         }
         directories.into_iter().collect()
@@ -139,11 +133,11 @@ impl FileService {
     fn resolve_reference(
         &self,
         scope: &FileScope<'_>,
-        index: &references::ReferenceIndex,
+        indexes: &[&ReferenceIndex],
         reference: &str,
-        directories: &[PathBuf],
+        directories: &OnceCell<Vec<PathBuf>>,
     ) -> Result<ResolvedTarget, FileError> {
-        if !index.refs.contains(reference) {
+        if !indexes.iter().any(|index| index.refs.contains(reference)) {
             return Err(FileError::new(
                 404,
                 "file_not_referenced",
@@ -163,7 +157,10 @@ impl FileService {
         }
         let mut candidates: BTreeMap<PathBuf, ResolvedTarget> = BTreeMap::new();
         // Without a cwd match, consider all branch references, not the first one.
-        for other in index.basenames.get(reference).into_iter().flatten() {
+        for other in indexes
+            .iter()
+            .flat_map(|index| index.basenames.get(reference).into_iter().flatten())
+        {
             if let Ok(target) = self.candidate(scope, other) {
                 candidates.insert(target.path().to_path_buf(), target);
                 if candidates.len() > 1 {
@@ -175,7 +172,7 @@ impl FileService {
                 }
             }
         }
-        for directory in directories {
+        for directory in directories.get_or_init(|| self.directories(scope, indexes)) {
             let child = directory.join(reference);
             if let Some(child) = child.to_str()
                 && let Ok(target) = self.candidate(scope, child)
@@ -196,17 +193,16 @@ impl FileService {
     }
 
     /// Direct file references are resolved against the current selected view.
-    pub fn target(
+    pub(crate) fn target(
         &self,
         scope: &FileScope<'_>,
+        indexes: &[&ReferenceIndex],
         reference: &str,
         navigation: Option<&str>,
     ) -> Result<ResolvedTarget, FileError> {
         references::validate_scope(scope)?;
-        let index = references::ReferenceIndex::new(scope.messages);
         let reference = clean_ref(reference)?;
-        let directories = self.directories(scope, &index, !reference.contains(['/', '\\']));
-        let anchor = self.resolve_reference(scope, &index, &reference, &directories)?;
+        let anchor = self.resolve_reference(scope, indexes, &reference, &OnceCell::new())?;
         let Some(raw) = navigation.filter(|value| !value.is_empty()) else {
             return Ok(anchor);
         };
@@ -221,9 +217,10 @@ impl FileService {
         self.navigation(raw)
     }
 
-    pub fn resolve_many(
+    pub(crate) fn resolve_many(
         &self,
         scope: &FileScope<'_>,
+        indexes: &[&ReferenceIndex],
         requested: &[String],
     ) -> Result<Value, FileError> {
         references::validate_scope(scope)?;
@@ -243,14 +240,7 @@ impl FileService {
                 json!({"resolved":{},"targets":[],"file_browser":true,"errors":[],"incomplete":false,"writable":false}),
             );
         }
-        let index = references::ReferenceIndex::new(scope.messages);
-        let directories = self.directories(
-            scope,
-            &index,
-            references
-                .iter()
-                .any(|reference| !reference.contains(['/', '\\'])),
-        );
+        let directories = OnceCell::new();
         let mut resolved = serde_json::Map::new();
         let mut targets = Vec::new();
         let mut errors = Vec::new();
@@ -259,7 +249,7 @@ impl FileService {
             if !seen.insert(reference) {
                 continue;
             }
-            match self.resolve_reference(scope, &index, normalized, &directories) {
+            match self.resolve_reference(scope, indexes, normalized, &directories) {
                 Ok(target) => {
                     let path = boundary::wire_path(target.path())?;
                     resolved.insert(reference.clone(), json!(path));
