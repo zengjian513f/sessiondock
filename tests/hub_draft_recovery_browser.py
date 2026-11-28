@@ -21,6 +21,7 @@ def main():
         nodes=[]
         for key in 'abcdef':
             node=FakeNode(key*32,'Node'+key.upper());nodes.append(node);stack.callback(node.stop)
+            node.set(conversation_send=True)
         local_uid=nodes[0].state()['row']['uid']
         nodes[0].set(drafts={local_uid:{'revision':1,'value':{'text':'Restored draft','attachments':[],'quotes':[]}}})
         hub=Hub(args.binary.resolve().with_name('sessiondock-hub'),Path(tmp),nodes)
@@ -87,6 +88,7 @@ def main():
             assert requests[nodes[5].nid]==3
             # A newly discovered node is not hidden by an all-nodes done flag.
             extra=FakeNode('1'*32,'NodeNew');stack.callback(extra.stop)
+            extra.set(conversation_send=True)
             token=Path(tmp)/'NodeNew.token';token.write_text(extra.token+'\n');token.chmod(0o600)
             hub.command('register','--name',extra.name,'--url',f'http://127.0.0.1:{extra.port}',
                         '--token-file',str(token))

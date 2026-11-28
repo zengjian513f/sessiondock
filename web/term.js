@@ -4134,6 +4134,10 @@ let lastMessageSelectionUid = null;
 
 // Input content is owned by the server. Only unsent File objects live in RAM.
 const conversationSendEnabled = () => SessionDockCapabilities.config.conversation_send === true;
+// Only a successful node observation can rule out draft reads.
+const nodeConversationDraftEnabled = node => !HUB_MODE
+  || observedNodeCapabilities.get(node)?.conversation_send !== false;
+const conversationDraftEnabled = uid => conversationSendEnabled() && nodeConversationDraftEnabled(nodeOf(uid));
 const newComposerDraft = () => ({text:'', attachments:[], quotes:[], nextAttachmentNumber:1,
   revision:0, editVersion:0, savedVersion:0});
 const composerHydrations = new Map();
@@ -4433,7 +4437,7 @@ function hydrateComposerDraft(uid, retry = false) {
       return composerHydrations.get(uid);
     composerHydrations.delete(uid);
   }
-  if (!conversationSendEnabled()) return Promise.resolve();
+  if (!conversationDraftEnabled(uid)) return Promise.resolve();
   const task = (async () => {
     const draft = composerDrafts.get(uid);
     if (!draft) return;
@@ -4528,7 +4532,7 @@ async function followServerDraft(uid, revision = null) {
   if (SessionDockNetwork.paused) return false;
   const owner = composerDraftOwner(uid), draft = composerDrafts.get(owner);
   const awaitingSdkReply = () => draft.sdkSubmission && !String(draft.sdkSubmission.id).startsWith('report-send:');
-  if (!draft || !conversationSendEnabled() || draft.loading || draft.loadFailed || draft.handedOffSession
+  if (!draft || !conversationDraftEnabled(uid) || draft.loading || draft.loadFailed || draft.handedOffSession
       || awaitingSdkReply() || composerSending || composerFollowBusy || composerSaving.has(draft) || composerPendingSaves.has(draft)
       || draft.editVersion !== draft.savedVersion) return false;
   if (revision !== null && revision <= draft.revision) return false;
@@ -4644,7 +4648,7 @@ async function recoverComposerDrafts() {
           void stageComposerAttachment(attachment, uid, options);
         }
       }
-      if (!draft.storageError || draft.loading || composerSaving.has(draft)
+      if (!conversationDraftEnabled(uid) || !draft.storageError || draft.loading || composerSaving.has(draft)
           || draft.handedOffSession) continue;
       if (draft.loadFailed) await hydrateComposerDraft(uid, true);
       if (!draft.loadFailed && draft.editVersion > draft.savedVersion) await persistComposerDraft(uid);
@@ -4686,6 +4690,7 @@ function recoverServerComposerDrafts() {
   const nodes = HUB_MODE ? Nodes.list : [{id: '', online: true}];
   const tasks = [];
   for (const node of nodes) {
+    if (!nodeConversationDraftEnabled(node.id)) continue;
     let state = composerServerRecoveries.get(node.id);
     if (!state) {
       state = {done: false, request: null, failures: 0, retryAt: 0, online: node.online};
