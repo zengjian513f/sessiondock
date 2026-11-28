@@ -1868,6 +1868,7 @@ dependencies = [
  "html-escape",
  "hyper",
  "hyper-util",
+ "im",
  "indexmap",
  "libc",
  "memchr",

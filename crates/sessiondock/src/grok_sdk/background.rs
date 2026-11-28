@@ -3,14 +3,14 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Background {
     commands: BTreeMap<String, Command>,
     finished: BTreeSet<String>,
     timers: BTreeMap<String, Value>,
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Command {
     tool: Option<String>,
     command: Option<String>,
@@ -290,38 +290,45 @@ impl Command {
     }
 }
 
-/// The caller supplies the selected session's already resolved native update file.
-pub(crate) fn read_background_updates(
-    mut reader: impl BufRead,
-    sid: &str,
-) -> std::io::Result<Value> {
-    use serde_json::value::RawValue;
+/// State at the last complete native line. Incomplete tails are read again.
+#[derive(Clone, Default)]
+pub(crate) struct BackgroundLog {
+    background: Background,
+    pub committed: u64,
+    pub fingerprint: crate::fingerprint::Fingerprint,
+}
+impl BackgroundLog {
+    pub(crate) fn append(&mut self, mut reader: impl BufRead, sid: &str) -> std::io::Result<()> {
+        use serde_json::value::RawValue;
 
-    #[derive(serde::Deserialize)]
-    struct Envelope<'a> {
-        method: &'a str,
-        #[serde(borrow)]
-        params: &'a RawValue,
-    }
+        #[derive(serde::Deserialize)]
+        struct Envelope<'a> {
+            method: &'a str,
+            #[serde(borrow)]
+            params: &'a RawValue,
+        }
 
-    let mut background = Background::default();
-    let mut line = Vec::new();
-    while reader.read_until(b'\n', &mut line)? != 0 {
-        if !line.ends_with(b"\n") {
-            break;
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line)? != 0 {
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            self.committed += line.len() as u64;
+            self.fingerprint.update(&line);
+            if let Ok(frame) = serde_json::from_slice::<Envelope<'_>>(&line)
+                && frame.method == "_x.ai/session/update"
+                && let Ok(params) = serde_json::from_str::<Value>(frame.params.get())
+                && params["sessionId"] == sid
+            {
+                // Grok timestamps the persistence envelope, including timer
+                // reannouncements. Only the advertised next fire is a task time.
+                self.background.update(&params["update"], sid);
+            }
+            line.clear();
         }
-        if let Ok(frame) = serde_json::from_slice::<Envelope<'_>>(&line)
-            && frame.method == "_x.ai/session/update"
-            && let Ok(params) = serde_json::from_str::<Value>(frame.params.get())
-            && params["sessionId"] == sid
-        {
-            // Grok timestamps the persistence envelope, including timer
-            // reannouncements. Only the advertised next fire is a task time.
-            background.update(&params["update"], sid);
-        }
-        line.clear();
+        Ok(())
     }
-    Ok(
-        json!({"background_commands":background.commands(false),"background_timers":background.timers()}),
-    )
+    pub(crate) fn result(&self) -> Value {
+        json!({"background_commands":self.background.commands(false),"background_timers":self.background.timers()})
+    }
 }

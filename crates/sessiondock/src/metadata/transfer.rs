@@ -16,20 +16,24 @@ impl MetadataStore {
     ) -> Result<(), MetadataError> {
         self.update(|snapshot| {
             snapshot.change(|rows| {
-                for (uid, row) in rows {
-                    if excluded.contains(uid) {
-                        continue;
-                    }
-                    if let Some(parent) = &mut row.nest_parent
-                        && parent.node_id.as_deref().unwrap_or(local_node) == source
-                        && moved.contains(&(parent.source.clone(), parent.sid.clone()))
-                    {
-                        parent.node_id = (target != local_node).then(|| target.to_owned());
-                        parent.binding = Some(ParentBinding::Move {
-                            operation: operation.to_owned(),
-                        });
-                        row.nest_initialized = Some(true);
-                    }
+                let affected: Vec<_> = rows
+                    .iter()
+                    .filter_map(|(uid, row)| {
+                        let parent = row.nest_parent.as_ref()?;
+                        (!excluded.contains(uid)
+                            && parent.node_id.as_deref().unwrap_or(local_node) == source
+                            && moved.contains(&(parent.source.clone(), parent.sid.clone())))
+                        .then(|| uid.clone())
+                    })
+                    .collect();
+                for uid in affected {
+                    let row = rows.get_mut(&uid).expect("selected row");
+                    let parent = row.nest_parent.as_mut().expect("selected parent");
+                    parent.node_id = (target != local_node).then(|| target.to_owned());
+                    parent.binding = Some(ParentBinding::Move {
+                        operation: operation.to_owned(),
+                    });
+                    row.nest_initialized = Some(true);
                 }
                 Ok(())
             })

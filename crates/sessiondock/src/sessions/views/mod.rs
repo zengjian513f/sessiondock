@@ -473,42 +473,74 @@ impl ViewSnapshot {
             _ => return Err(SessionError::new(503, "原生后台任务记录暂时不可读取")),
         }
         let stamp = super::stamp(&path)?;
-        // Reuse reducer output only for an exact checked file version. A
-        // growth can also overwrite earlier frames, so replay changed files.
-        use std::collections::VecDeque;
+        use crate::grok_sdk::BackgroundLog;
+        use std::{collections::VecDeque, io::Read};
         type Key = (std::path::PathBuf, String);
-        type Entry = (Key, super::FileStamp, Arc<Value>);
+        type Entry = (Key, super::FileStamp, Arc<(BackgroundLog, Value)>);
         static CACHE: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
         const CACHE_ENTRIES: usize = 16;
         let key = (path.clone(), scope.session_id);
         let cached = {
             let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
-            let index = cache
+            cache
                 .iter()
-                .position(|(entry, version, _)| entry == &key && version == &stamp);
-            index.map(|index| {
-                let entry = cache.remove(index).expect("cached background tasks");
-                let result = entry.2.clone();
-                cache.push_back(entry);
-                result
-            })
+                .position(|(entry, _, _)| entry == &key)
+                .map(|index| {
+                    let entry = cache.remove(index).expect("cached background tasks");
+                    let cached = (entry.1.clone(), entry.2.clone());
+                    cache.push_back(entry);
+                    cached
+                })
         };
-        if let Some(result) = cached {
-            native_input::CheckedNative::open_prefix(&candidate.root, &path, &stamp, 0)?
-                .finish()?;
-            return Ok((*result).clone());
+        let read_error = || SessionError::new(503, "原生后台任务记录在读取期间变化");
+        let mut log = BackgroundLog::default();
+        if let Some((version, previous)) = cached {
+            if version == stamp {
+                native_input::CheckedNative::open_prefix(&candidate.root, &path, &stamp, 0)?
+                    .finish()?;
+                return Ok(previous.1.clone());
+            }
+            // Native writers can append and rewrite old frames in one update.
+            // Reuse decoded state only after verifying every committed byte.
+            if previous.0.committed <= stamp.size {
+                let mut prefix = native_input::CheckedNative::open_prefix(
+                    &candidate.root,
+                    &path,
+                    &stamp,
+                    previous.0.committed,
+                )?;
+                let mut fingerprint = crate::fingerprint::Fingerprint::new();
+                let mut chunk = [0; 32 * 1024];
+                loop {
+                    let n = prefix.read(&mut chunk).map_err(|_| read_error())?;
+                    if n == 0 {
+                        break;
+                    }
+                    fingerprint.update(&chunk[..n]);
+                }
+                prefix.finish()?;
+                if fingerprint.finalize() == previous.0.fingerprint.finalize() {
+                    log = previous.0.clone();
+                }
+            }
         }
-        let mut input = native_input::CheckedNative::open(&candidate.root, &path, &stamp)?;
-        let result =
-            crate::grok_sdk::read_background_updates(std::io::BufReader::new(&mut input), &key.1)
-                .map_err(|_| SessionError::new(503, "原生后台任务记录在读取期间变化"))?;
+        let mut input = native_input::CheckedNative::open_range(
+            &candidate.root,
+            &path,
+            &stamp,
+            log.committed,
+            stamp.size,
+        )?;
+        log.append(std::io::BufReader::new(&mut input), &key.1)
+            .map_err(|_| read_error())?;
         input.finish()?;
+        let result = log.result();
         let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
         cache.retain(|(entry, _, _)| entry != &key);
         if cache.len() == CACHE_ENTRIES {
             cache.pop_front();
         }
-        cache.push_back((key, stamp, Arc::new(result.clone())));
+        cache.push_back((key, stamp, Arc::new((log, result.clone()))));
         Ok(result)
     }
 

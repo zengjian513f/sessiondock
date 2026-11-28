@@ -59,6 +59,7 @@ struct State {
 }
 
 pub struct MetadataStore {
+    writers: Mutex<()>,
     disk: disk::Disk,
     state: Mutex<State>,
 }
@@ -71,6 +72,7 @@ impl MetadataStore {
             crate::file_version::FileVersion::read(&disk.directory().join(METADATA_FILENAME));
         let (snapshot, fingerprint) = disk.load();
         Ok(Self {
+            writers: Default::default(),
             disk,
             state: Mutex::new(State {
                 snapshot: Arc::new(snapshot),
@@ -126,16 +128,15 @@ impl MetadataStore {
         &self,
         transform: impl FnOnce(&MetadataSnapshot) -> Result<MetadataSnapshot, MetadataError>,
     ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.reload(&mut state);
-        let next = transform(&state.snapshot)?;
-        if next.revision() == state.snapshot.revision() {
-            return Ok(state.snapshot.clone());
+        let _writer = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        let base = self.snapshot();
+        let next = transform(&base)?;
+        if next.revision() == base.revision() {
+            return Ok(base);
         }
-        match self.disk.persist(&next) {
+        let staged = self.disk.stage(&next)?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match self.disk.publish(staged) {
             Ok(fingerprint) => {
                 // Publish only after every durability step has succeeded.
                 state.snapshot = Arc::new(next);

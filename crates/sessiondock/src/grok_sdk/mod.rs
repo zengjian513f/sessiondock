@@ -6,7 +6,7 @@ mod live;
 mod steering;
 mod transport;
 
-pub(crate) use background::read_background_updates;
+pub(crate) use background::BackgroundLog;
 
 use crate::{
     config::Config,
