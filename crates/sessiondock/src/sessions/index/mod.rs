@@ -390,7 +390,15 @@ pub(super) fn signed_document(rows: Vec<Value>) -> Value {
     serde_json::to_writer(&mut bytes, &rows).expect("rows serialize");
     let digest = bytes.into_inner().expect("digest writer is infallible");
     let sig = format!("{:x}", digest.finalize());
-    json!({"sessions": rows, "sig": sig, "built_at": epoch_now()})
+    list_document(rows, sig)
+}
+
+fn list_document(rows: Vec<Value>, sig: String) -> Value {
+    Value::Object(serde_json::Map::from_iter([
+        ("sessions".into(), Value::Array(rows)),
+        ("sig".into(), Value::String(sig)),
+        ("built_at".into(), Value::from(epoch_now())),
+    ]))
 }
 
 fn epoch_now() -> f64 {
@@ -587,7 +595,7 @@ impl State {
         catalog.insert(updated.uid.clone(), Arc::new(seed));
         candidates.insert(updated.uid.clone(), Arc::new(updated));
         let snapshot = Arc::new(IndexSnapshot {
-            document: json!({"sessions": rows, "sig": sig, "built_at": epoch_now()}),
+            document: list_document(rows, sig),
             candidates,
             catalog,
             aliases: previous.aliases.clone(),
@@ -959,7 +967,7 @@ impl Index {
         }
         hasher.update(b"]");
         let sig = format!("{:x}", hasher.finalize());
-        let document = json!({"sessions": rows, "sig": sig, "built_at": epoch_now()});
+        let document = list_document(rows, sig);
         let snapshot = Arc::new(IndexSnapshot {
             document,
             rollouts: Arc::new(built.rollouts),
