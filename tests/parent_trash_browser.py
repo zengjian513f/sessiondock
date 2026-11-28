@@ -95,6 +95,23 @@ def run(browser, binary, root, screenshots, mode):
                 expect(card('parent')).to_have_count(1)
                 delete('parent')
                 assert entry('parent')['deferred'] is True
+                if mode == 'node':
+                    marker = next(trash.glob('*/manifest.json'))
+                    original = marker.read_bytes()
+                    def is_pending():
+                        data = page.request.get(base + '/api/sessions?force=1').json()
+                        return any(row['uid'] == uid('parent') and row.get('pending_delete')
+                                   for row in data['sessions'])
+                    assert is_pending() and is_pending()
+                    # Normal readers must notice an external in-place edit on the
+                    # very next read, even while directory membership is stable.
+                    updated = json.loads(original)
+                    updated['deferred'] = False
+                    marker.write_text(json.dumps(updated))
+                    assert not is_pending()
+                    marker.write_bytes(original)
+                    assert is_pending()
+                    print('PASS warm pending projection followed external manifest edits', flush=True)
             else:
                 expect(card('parent')).to_have_count(0)
                 select('b');expect(page.locator('#msgs')).to_contain_text('Parent inherited answer')

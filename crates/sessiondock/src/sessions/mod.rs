@@ -330,7 +330,7 @@ impl Candidate {
 struct Published {
     index: Arc<IndexSnapshot>,
     metadata: Option<Arc<MetadataSnapshot>>,
-    pending_deletions: BTreeSet<(String, String)>,
+    pending_deletions: Arc<BTreeSet<(String, String)>>,
     document: Arc<Value>,
     /// uid → position in `document["sessions"]`.
     positions: BTreeMap<String, usize>,

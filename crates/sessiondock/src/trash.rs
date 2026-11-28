@@ -268,7 +268,7 @@ impl TrashService {
             }
         };
         // One pending set for the batch; successful deferred moves extend it.
-        let mut pending = self.pending_deletions_inner().unwrap_or_default();
+        let mut pending = (*self.pending_deletions_inner().unwrap_or_default()).clone();
         let mut outcome = DeleteOutcome::default();
         let mut seen = BTreeSet::new();
         for uid in uids {
@@ -542,41 +542,15 @@ impl TrashService {
         ))
     }
 
-    /// Check each manifest's filesystem version, preserving external edits.
-    fn visit_manifests(
-        &self,
-        mut visit: impl FnMut(&str, Result<Arc<Manifest>, TrashError>),
-    ) -> Result<(), TrashError> {
-        let mut cache = self.manifests.lock().unwrap_or_else(|e| e.into_inner());
-        let mut present = BTreeSet::new();
-        let directory = fs::read_dir(&self.directory)
-            .map_err(|_| TrashError::new(503, "trash_unreadable", "回收站目录暂时不可枚举"))?;
-        for entry in directory {
-            let entry = entry.map_err(|_| {
-                TrashError::new(503, "trash_unreadable", "回收站目录条目暂时不可读取")
-            })?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !entry_id_is_valid(name) {
-                continue;
-            }
-            let kind = entry
-                .file_type()
-                .map_err(|_| TrashError::new(503, "trash_unreadable", "无法检查回收站条目类型"))?;
-            if !kind.is_dir() || kind.is_symlink() {
-                continue;
-            }
-            present.insert(name.to_owned());
-            visit(name, cache.read(name, &entry.path()));
-        }
-        cache.retain(&present);
-        Ok(())
-    }
-
     /// Read every manifest, newest first.
     fn scan(&self) -> Result<(Vec<ScannedEntry>, bool), TrashError> {
         let mut entries = Vec::new();
-        self.visit_manifests(|name, manifest| entries.push((name.to_owned(), manifest)))?;
+        self.manifests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .visit(&self.directory, |name, manifest| {
+                entries.push((name.to_owned(), manifest))
+            })?;
         entries.sort_by(|(left_id, left), (right_id, right)| {
             let key = |manifest: &Result<Arc<Manifest>, TrashError>| {
                 manifest.as_ref().map(|m| m.deleted_at_unix).unwrap_or(0)
