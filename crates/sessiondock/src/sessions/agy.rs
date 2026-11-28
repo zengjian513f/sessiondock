@@ -167,15 +167,35 @@ pub(super) fn record_command_log(record: &Value, summary: &Value) -> Option<Valu
 /// The catalog can be IDLE while a background command or schedule still owns
 /// work. Native task steps remain RUNNING even after their completion notice;
 /// reconcile by task identity, including timers whose notice is just a prompt.
-fn project_transcript_summary(session: &mut Value, sid: &str, transcript: &Path, bytes: &[u8]) {
+fn project_transcript_summary(
+    session: &mut Value,
+    sid: &str,
+    transcript: &Path,
+    bytes: &[u8],
+    refresh_model: bool,
+) {
     let mut tasks = BTreeMap::new();
     let mut cancellations = BTreeSet::new();
     let mut latest = None;
-    for record in bytes
+    let mut model = None;
+    for (index, line) in bytes
         .split_inclusive(|byte| *byte == b'\n')
         .filter(|line| line.ends_with(b"\n"))
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .enumerate()
     {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if refresh_model {
+            if index == 0
+                && let Some(created) = record.get("created_at")
+            {
+                session["time_created"] = created.clone();
+            }
+            if let Some(name) = record_model(&record) {
+                model = Some(name);
+            }
+        }
         if record["step_index"].is_i64() && !zero_time(&record["created_at"]) {
             let created = record["created_at"]
                 .as_str()
@@ -287,6 +307,9 @@ fn project_transcript_summary(session: &mut Value, sid: &str, transcript: &Path,
                 }
             }
         }
+    }
+    if refresh_model {
+        session["model"] = model.map(|name| json!({"id":name})).unwrap_or(Value::Null);
     }
     session["transcript_updated"] = json!(latest.map(|value| value.to_rfc3339()));
     session["background_tasks"] = json!(tasks.len());
@@ -694,22 +717,11 @@ impl Mirror {
             // created_at comes only from the first complete line. Empty, invalid
             // and later lines do not supply it. The exported prefix stops at the
             // last LF, so a trailing partial line stays out of the mirror.
-            let mut complete = 0;
-            if let Some(end) = bytes.iter().position(|byte| *byte == b'\n') {
-                let line = &bytes[..=end];
-                let row = serde_json::from_slice::<Value>(line).ok();
-                if let Some(created) = row.as_ref().and_then(|v| v.get("created_at")) {
-                    value["time_created"] = created.clone();
-                }
-                complete = end + 1;
-                if let Some(last) = bytes[complete..].iter().rposition(|byte| *byte == b'\n') {
-                    complete += last + 1;
-                }
-            }
-            value["model"] = transcript_model(&bytes[..complete])
-                .map(|name| json!({"id":name}))
-                .unwrap_or(Value::Null);
-            project_transcript_summary(&mut value, sid, &native, &bytes[..complete]);
+            let complete = bytes
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |end| end + 1);
+            project_transcript_summary(&mut value, sid, &native, &bytes[..complete], true);
             publish(&messages, &bytes[..complete], true)?;
         }
         if (current.is_none() && projection_changed)
@@ -731,6 +743,7 @@ impl Mirror {
                 sid,
                 recorded_path.unwrap_or(&native),
                 &fs::read(&messages)?,
+                false,
             );
         }
         if value["time_created"].is_null() || zero_time(&value["time_created"]) {
