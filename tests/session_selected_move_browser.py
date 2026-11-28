@@ -275,10 +275,14 @@ def main():
                     if held: break
                     page.wait_for_timeout(25)
                 assert held, 'plan response was not captured'
-                select_target(dialog, nodes[2].nid)
+                held_route, held_response = held[0]
+                assert held_route.request.post_data_json['target_node'] == destination.nid
+                assert held_response.ok, held_response.text()
                 with page.expect_response(lambda response: response.url.endswith('/api/session/clone/plan')
-                        and response.request.post_data_json['target_node'] == nodes[2].nid):
-                    held[0][0].fulfill(response=held[0][1])
+                        and response.request.post_data_json['target_node'] == nodes[2].nid) as replanned:
+                    select_target(dialog, nodes[2].nid)
+                    held_route.fulfill(response=held_response)
+                assert replanned.value.ok, replanned.value.text()
                 expect(dialog.locator('.clone-confirm')).to_be_enabled()
                 print('PASS late preview cannot replace a newer destination; current target is replanned', flush=True)
             select_target(dialog, destination.nid)
@@ -429,6 +433,8 @@ def main():
             expect(checked('8')).to_be_checked()
             checked('7').uncheck()
             select_target(dialog, nodes[1].nid)
+            # The finished plan redraws the directory result rows.
+            expect(dialog.locator('.clone-confirm')).to_be_enabled()
             expect(checked('9')).to_be_disabled()
             expect(checked('9')).not_to_be_checked()
             expect(checked('9').locator('xpath=ancestor::tr')).to_contain_text('目标机器缺少工作目录')
