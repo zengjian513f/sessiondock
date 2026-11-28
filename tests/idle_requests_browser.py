@@ -35,7 +35,7 @@ CHECK = '/api/session/conversation/check'
 # and an audit flush landing in the same window.
 BUDGET = {
     'node': {'/api/groups': 0, '/api/session/transfers': 0, '/api/session/frozen': 0, 'total': 4},
-    'hub': {'/api/groups': 0, '/api/session/transfers': 1, '/api/session/frozen': 0, 'total': 5},
+    'hub': {'/api/groups': 0, '/api/session/conversation': 0, '/api/session/transfers': 1, '/api/session/frozen': 0, 'total': 5},
     'composer': {CHECK: 5},
 }
 
@@ -101,6 +101,7 @@ def list_page(browser, tmp, args, hub_mode, report_only):
         page.wait_for_function('SessionDockGroups.available', timeout=15000)
         uid = data.uid('idle-1')
         if hub_mode:
+            page.wait_for_function('node => observedNodeCapabilities.get(node)?.conversation_send === false', arg=nid)
             uid = uid.replace(':', f':{nid}~', 1)
         page.locator(f'#side .item[data-uid="{uid}"] .t').click()
         page.wait_for_function('uid=>S.sel===uid && cache.has(uid)', arg=uid)
@@ -139,6 +140,7 @@ def composer_page(browser, tmp, binary, report_only):
             launcher_config=launcher, state_dir=root / 'state',
             file_roots=(root / 'work',), file_write_roots=(root / 'work',)) as (base, _):
         context = browser.new_context(service_workers='block')
+        context.add_init_script("localStorage.setItem('sessiondock.agentStartMode.grok', JSON.stringify('cli'))")
         try:
             page = context.new_page(); errors = []
             page.on('pageerror', lambda error: errors.append(str(error)))
