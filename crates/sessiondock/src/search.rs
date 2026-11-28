@@ -50,8 +50,8 @@ pub mod service;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
-    OnceLock,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
     mpsc,
 };
 
@@ -770,21 +770,20 @@ pub fn execute(
     let mut truncated = false;
     let mut last_progress = std::time::Instant::now();
     let stop = AtomicBool::new(false);
-    let next = AtomicUsize::new(0);
     let workers = workers.clamp(1, pool.len().max(1));
+    let (jobs, queued) = mpsc::sync_channel::<usize>(workers);
+    let queued = Mutex::new(queued);
     let outcome = std::thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel::<(usize, Scanned)>();
         for _ in 0..workers {
             let sender = sender.clone();
-            let (pool, next, stop, scan) = (&pool, &next, &stop, &scan);
+            let (pool, queued, stop, scan) = (&pool, &queued, &stop, &scan);
             scope.spawn(move || {
                 let mut buffer = Vec::new();
                 loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= pool.len() || stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if cancelled.load(Ordering::Relaxed) {
+                    let job = queued.lock().unwrap().recv();
+                    let Ok(index) = job else { break };
+                    if stop.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
                         break;
                     }
                     let uid = pool[index]["uid"].as_str().unwrap_or("");
@@ -799,6 +798,11 @@ pub fn execute(
         let mut buffered = BTreeMap::new();
         let mut wanted = 0;
         let result = (|| {
+            if query.limit > 0 {
+                for index in 0..workers.min(pool.len()) {
+                    jobs.send(index).map_err(|_| SearchError::cancelled())?;
+                }
+            }
             while wanted < pool.len() {
                 check_cancel(cancelled)?;
                 if hits.len() >= query.limit {
@@ -863,10 +867,17 @@ pub fn execute(
                     emit(json!({"type": "progress", "done": scanned, "total": pool.len()}))?;
                     last_progress = std::time::Instant::now();
                 }
+                // Submit another candidate only after a result has been
+                // consumed in order, including any downstream backpressure.
+                let next = wanted + workers - 1;
+                if hits.len() < query.limit && next < pool.len() {
+                    jobs.send(next).map_err(|_| SearchError::cancelled())?;
+                }
             }
             Ok(())
         })();
         stop.store(true, Ordering::Relaxed);
+        drop(jobs);
         drop(receiver);
         result
     });
