@@ -210,7 +210,8 @@ def main():
 
                 def status(state,failed=False):
                     path=corpus.paths["codex-pages"]
-                    event=codex_row("event_msg",{"type":state,"turn_id":"pages-status-turn","error":failed})
+                    event=codex_row("event_msg",{"type":state,"turn_id":"pages-status-turn",
+                        "error":{"message":"Synthetic history page turn failure"} if failed else None})
                     event["timestamp"]=datetime.now(timezone.utc).isoformat()
                     with path.open("ab") as stream:
                         stream.write(encoded(event))
@@ -337,7 +338,11 @@ def main():
                 # publication must nevertheless retain the newer idle state.
                 status("task_complete",failed=True)
                 page.wait_for_function("cache.get(viewKey(S.sel,S.agent)).activity?.state==='failed'")
-                expect(page.locator("#activity")).to_have_attribute("title", "执行失败")
+                expect(page.locator("#activity [role=status]")).to_have_text("未运行")
+                expect(page.locator("#activity")).to_have_attribute("data-state", "idle")
+                page.locator("#activity").click()
+                expect(page.get_by_role("dialog", name="完整状态")).to_contain_text("Synthetic history page turn failure")
+                page.keyboard.press("Escape")
                 page.evaluate("window.__deferNextPageRender=true")
                 click_page()
                 page.wait_for_function("window.__heldPageRender!==null")
