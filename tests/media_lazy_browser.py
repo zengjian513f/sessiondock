@@ -43,11 +43,12 @@ def build(root):
     inline_dir = root / 'inline'
     inline_dir.mkdir(mode=0o700)
     (inline_dir / 'inline.png').write_bytes(base64.b64decode(PNG))
-    corpus.put('codex-inline','codex',[
-        codex_row('session_meta',{'id':'codex-inline','cwd':str(inline_dir)}),
-        codex_row('response_item',{'type':'message','role':'user','content':[
-            {'type':'input_text','text':'INLINE IMAGE\n' + 'INLINE FOLD FILLER\n' * 240
-                + '\nINLINE FULL IMAGE ![inline](inline.png)'}]})],[])
+    for sid in ('codex-inline', 'codex-inline-stale'):
+        corpus.put(sid,'codex',[
+            codex_row('session_meta',{'id':sid,'cwd':str(inline_dir)}),
+            codex_row('response_item',{'type':'message','role':'user','content':[
+                {'type':'input_text','text':'INLINE IMAGE\n' + 'INLINE FOLD FILLER\n' * 240
+                    + '\nINLINE FULL IMAGE ![inline](inline.png)'}]})],[])
     return corpus
 
 
@@ -180,7 +181,8 @@ def main():
                             stream.write(encoded(codex_row("response_item",{"type":"message","role":"user",
                                 "content":[{"type":"input_text","text":"LAZY SSE AFTER RELOAD"}]})))
                         page.wait_for_function("cache.get(viewKey(S.sel,S.agent)).msgs.at(-1).text==='LAZY SSE AFTER RELOAD'")
-                    activity=codex_row("event_msg",{"type":"task_complete","error":status==404,"turn_id":"lazy-reset-turn"})
+                    activity=codex_row("event_msg",{"type":"task_complete","turn_id":"lazy-reset-turn",
+                        "error":{"message":"Synthetic media reset turn failure"} if status==404 else None})
                     activity["timestamp"]=datetime.now(timezone.utc).isoformat()
                     with corpus.paths["codex-lazy"].open("ab") as stream:
                         stream.write(encoded(activity))
@@ -198,10 +200,10 @@ def main():
                         assert body.count('LAZY SSE AFTER RELOAD')==1
                         assert body.index('LAZY SSE AFTER RELOAD')>body.index('LAZY ROW 1399'),"reset render placed SSE before its older history"
                         expect(page.locator('#activity')).to_contain_text('未运行')
-                        expect(page.locator('#activity')).to_have_attribute('title', '执行失败')
+                        expect(page.locator('#activity')).to_have_attribute('data-state', 'idle')
                         page.locator('#activity').click()
                         expect(page.locator('#conversation-status-menu')).to_be_visible()
-                        expect(page.locator('#conversation-status-menu')).to_have_text('执行失败')
+                        expect(page.locator('#conversation-status-menu')).to_contain_text('Synthetic media reset turn failure')
                         page.keyboard.press('Escape')
                     else:
                         expect(page.locator('#activity')).to_have_count(0)
@@ -259,10 +261,12 @@ def main():
                 page.locator(f'#side .item[data-uid="{uid(corpus,"codex-inline")}"]').click()
                 inline_toggle=page.locator('#msgs .msg[data-role="user"] .more[aria-expanded]')
                 expect(inline_toggle).to_have_attribute('aria-expanded','false')
-                expect(page.locator('#msgs img')).to_have_count(0)
-                inline_toggle.click()
                 inline_image=page.locator('#msgs img')
+                # The clipped preview keeps the entire Markdown tree, with
+                # the browser's lazy image behavior and the same recovery UI.
                 expect(inline_image).to_have_count(1)
+                preview=inline_image.locator('xpath=ancestor::div[contains(@class,"content-preview")]')
+                assert preview.evaluate("node=>node.classList.contains('clip') && node.scrollHeight>node.clientHeight")
                 page.locator('#msgs .media-load').scroll_into_view_if_needed()
                 assert inline_image.get_attribute('data-vue-media') is None
                 expect(page.locator('.media-load-error')).to_contain_text('HTTP 503')
@@ -277,11 +281,13 @@ def main():
                 # through the same actual retry/reload controls.
                 failed_wrapper=inline_image.locator('xpath=ancestor::span[contains(@class,"media-load")]').element_handle()
                 inline_toggle.click()
-                expect(inline_toggle).to_have_attribute('aria-expanded','false')
-                expect(page.locator('#msgs img')).to_have_count(0)
-                expect(page.locator('.media-load-error')).to_have_count(0)
+                expect(inline_toggle).to_have_attribute('aria-expanded','true')
                 assert failed_wrapper.evaluate('wrapper=>!wrapper.isConnected')
                 assert state()==inline_snapshot
+                inline_toggle.click()
+                expect(inline_toggle).to_have_attribute('aria-expanded','false')
+                expect(inline_image).to_have_count(1)
+                assert preview.evaluate("node=>node.classList.contains('clip') && node.scrollHeight>node.clientHeight")
                 inline_toggle.click()
                 expect(inline_toggle).to_have_attribute('aria-expanded','true')
                 expect(inline_image).to_have_count(1)
@@ -316,8 +322,12 @@ def main():
                     inline_toggle.click()
                 inline_image.scroll_into_view_if_needed()
                 page.wait_for_function("document.querySelector('#msgs img').naturalWidth===2")
+                # Use a fresh token in a second session. Chromium can reuse a
+                # decoded image when its original src is assigned again.
                 mode['status']=503;mode['hold_diagnostic']=True
-                inline_image.evaluate("img=>{const src=img.src;img.removeAttribute('src');setTimeout(()=>img.src=src,30)}")
+                page.locator(f'#side .item[data-uid="{uid(corpus,"codex-inline-stale")}"]').click()
+                expect(inline_toggle).to_have_attribute('aria-expanded','false')
+                page.locator('#msgs .media-load').scroll_into_view_if_needed()
                 page.wait_for_function('(globalThis.SessionDockOverlays ? SessionDockOverlays.mediaState.diagnosticActive : mediaDiagnosticActive)===1')
                 expect(page.locator('.media-load-error')).to_have_count(1)
                 expect(page.locator('.media-load-error')).to_contain_text('正在读取错误说明')
