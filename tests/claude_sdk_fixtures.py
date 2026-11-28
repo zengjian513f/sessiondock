@@ -294,9 +294,12 @@ def fake_cli():
     def stream_text(content, message_id, hold=False, burst=False):
         send({"type": "stream_event", "event": {"type": "message_start", "message": {"id": message_id, "model": state["model"]}}})
         send({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}})
-        parts = [f"[{i:03}]" for i in range(300)] if burst else (content[:8], content[8:])
-        for part in parts:
+        parts = [f"[{i:03}]" + ("界🙂" if i in (0, 149, 150, 299) else "") for i in range(300)] if burst else (content[:8], content[8:])
+        for i, part in enumerate(parts):
             send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": part}}})
+            if burst and i in (74, 224):
+                while log.with_name(f"delta-burst-{i}").exists():
+                    time.sleep(.02)
         if burst:
             content = "".join(parts)
             # Keep stdout live but quiet until the browser sees all incremental text.

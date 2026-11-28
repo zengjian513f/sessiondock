@@ -5,7 +5,7 @@ Regression for the session-switch payload optimization:
 - `api/native-sdk/open` HTTP response must NOT carry the transcript
   (`raw.items`/`raw.subtasks`); the open path only needs capabilities.
 - The SSE snapshot must window `items` to a recent, user-turn-aligned tail
-  (<=400) instead of the whole transcript, while earlier turns still render
+  (at most 40 user turns), while earlier turns still render
   from the paginated `/api/messages` history.
 """
 from __future__ import annotations
@@ -73,12 +73,12 @@ def run(args):
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.goto(base, wait_until="domcontentloaded")
                 page.wait_for_function("T.listLoaded")
-                page.wait_for_function(
-                    "async sid => { await loadSessions(true); return S.sessions.some(r => r.sid === sid); }",
-                    arg=fixture.sid, polling=500, timeout=30000)
-                uid = next(r["uid"] for r in page.evaluate("S.sessions") if r.get("sid") == fixture.sid)
+                find_uid = "sid => S.sessions.find(row => row.sid === sid)?.uid"
+                if not page.evaluate(find_uid, fixture.sid):
+                    page.evaluate("loadSessions(true)")
+                uid = page.wait_for_function(find_uid, arg=fixture.sid).json_value()
 
-                # Start the SDK session (composer click loads it) and watch events.
+                # Explicitly start the SDK session and observe the native events.
                 page.locator(f'#side .item[data-uid="{uid}"]').click()
                 page.locator("#a-sdk").click()
                 with page.expect_response(lambda r: r.url.endswith("/api/native-sdk/open") and r.request.method == "POST") as opened:
@@ -114,7 +114,7 @@ def run(args):
                     assert "items" not in st, f"subtask still embeds items: {st.get('id')}"
 
                 # (c) The live tail renders.
-                page.wait_for_function("txt => document.querySelector('#msgs')?.textContent.includes(txt)", arg=LATE_MARKER)
+                expect(page.locator(".sdk-live")).to_contain_text(LATE_MARKER)
 
                 # (d) The live/history seam is gap-free: history is loaded, and it
                 # is truncated exactly at the first live item (no duplicate, no

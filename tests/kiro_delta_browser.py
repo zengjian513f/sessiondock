@@ -4,7 +4,9 @@ import argparse
 import json
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
+from urllib.parse import quote, urlencode
 
 from playwright.sync_api import expect, sync_playwright
 from history_fixtures import BINARY
@@ -23,8 +25,16 @@ METER = r'''(() => {
       super(url, options);
       if (String(url).includes('/native-sdk/events')) Original.prototype.addEventListener.call(this, 'sdk', event => {
         const packet = JSON.parse(event.data);
+        const textEdits = change => {
+          if (!change) return [];
+          if (change.kind === 'text') return [change];
+          return change.fields?.flatMap(([, patch]) => textEdits(patch)) || [];
+        };
+        const edit = packet.type === 'snapshot_delta' && textEdits(packet.raw)
+          .find(change => /^ 增量[0-9]+界🙂$/.test(change.text));
         window.sdkWire.push({type:packet.type, bytes:new TextEncoder().encode(event.data).length,
-          version:packet.snapshot_version, base:packet.snapshot_base});
+          version:packet.snapshot_version, base:packet.snapshot_base,
+          append:edit ? {start:edit.start, text:edit.text, delete:edit.delete} : null});
       });
     }
     addEventListener(type, callback, options) {
@@ -43,6 +53,8 @@ METER = r'''(() => {
 
 def prompt_count(root):
     path = root / 'kiro-acp-received.jsonl'
+    if not path.exists():
+        return 0
     return sum(json.loads(line).get('method') == 'session/prompt' for line in path.read_text().splitlines())
 
 
@@ -57,14 +69,26 @@ def exercise(browser, base, root, shots, label):
     output = '工具日志🙂起点\n' + ''.join(f'line {i:06d}: synthetic tool output; keep every byte.\n' for i in range(22000)) + '完整输出终点\n'
     assert len(output.encode()) > 1_000_000
     (directory / 'delta-output.txt').write_text(output)
+    seed = '长正文 e\u0301🙂 ' * 5000 + '初始正文终点'
+    (directory / 'delta-text-seed.txt').write_text(seed)
     release = directory / 'delta-release'
     release.write_text('-1')
     page.goto(base, wait_until='domcontentloaded')
-    uid = page.wait_for_function('''async sid => {await loadSessions(true);
-      return S.sessions.find(row => row.sid === sid)?.uid;}''', arg=SID, polling=500).json_value()
+    page.wait_for_function("T.listLoaded")
+    await_uid = "sid => S.sessions.find(row => row.sid === sid)?.uid"
+    if not page.evaluate(await_uid, SID):
+        page.evaluate("loadSessions(true)")
+    uid = page.wait_for_function(await_uid, arg=SID).json_value()
     page.locator(f'#side .item[data-uid="{uid}"]').click()
     page.locator('#a-sdk').click()
     start_sdk(page)
+    observer = context.new_page()
+    observer.set_default_timeout(30000)
+    observer.on('pageerror', lambda error: errors.append(str(error)))
+    observer.goto(base, wait_until='domcontentloaded')
+    observer.locator(f'#side .item[data-uid="{uid}"]').click()
+    observer.locator('#a-sdk').click()
+    start_sdk(observer)
     before = prompt_count(root)
     box = page.locator('#sdk-input')
     box.fill('delta-bandwidth ' + label)
@@ -73,14 +97,37 @@ def exercise(browser, base, root, shots, label):
       JSON.stringify(NativeSdkView.raw.items).includes('完整输出终点')''')
     # The live turn is complete even though it exceeds the history-window budget.
     assert page.evaluate('text => JSON.stringify(NativeSdkView.raw.items).includes(text)', 'line 021999:')
+    seen = '''text => NativeSdkView.items.some(i => i.role === "assistant" && i.text?.endsWith(text))'''
+    for tab in (page, observer):
+        tab.wait_for_function(seen, arg='初始正文终点')
+    child = f'delta-child-{label}'
+    child_body = f'子任务正文 {label}'
+    assert page.evaluate("""id => NativeSdkView.raw.subtasks.some(task =>
+        task.id === id && task.status === 'in_progress' && !('items' in task))""", child)
+    assert not page.evaluate('body => JSON.stringify(NativeSdkView.raw.items).includes(body)', child_body)
+    child_history = f'{base}/api/messages/{quote(uid, safe="")}?{urlencode({"agent": child})}'
+    deadline = time.monotonic() + 10
+    while child_body not in page.request.get(child_history).text():
+        assert time.monotonic() < deadline, 'subtask history was not projected'
+        page.wait_for_timeout(100)
     start = page.evaluate('sdkWire.length')
+    observer_start = observer.evaluate('sdkWire.length')
     for step in range(20):
         release.write_text(str(step))
-        page.wait_for_function('text => NativeSdkView.items.some(i => i.role === "assistant" && i.text?.includes(text))',
-                               arg=f'增量{step:02d}界🙂')
+        for tab in (page, observer):
+            tab.wait_for_function(seen, arg=f'增量{step:02d}界🙂')
     frames = page.evaluate('start => sdkWire.slice(start)', start)
     assert any(f['type'] == 'snapshot_delta' for f in frames), frames
-    assert not any(f['type'] == 'snapshot' for f in frames), frames
+    offset = len(seed.encode('utf-16-le')) // 2
+    edits = []
+    for step in range(20):
+        chunk = f' 增量{step:02d}界🙂'
+        edits.append({'start': offset, 'delete': 0, 'text': chunk})
+        offset += len(chunk.encode('utf-16-le')) // 2
+    for captured in (frames, observer.evaluate('start => sdkWire.slice(start)', observer_start)):
+        assert not any(f['type'] == 'snapshot' for f in captured), captured
+        assert [f['append'] for f in captured if f['append']] == edits, captured
+    observer.close()
     size = sum(f['bytes'] for f in frames)
     assert size < 160_000, (label, size, frames)
     # Unicode correction/deletion does not duplicate a surrogate or retain old text.
@@ -153,7 +200,9 @@ def exercise(browser, base, root, shots, label):
         release.write_text(str(step))
         page.wait_for_function('text => NativeSdkView.items.some(i => i.text?.includes(text))', arg=f'增量{step:02d}界🙂')
     page.wait_for_function('!NativeSdkView.running')
-    expected = ''.join(f' 增量{step:02d}界🙂' for step in range(28))
+    assert page.evaluate("""id => NativeSdkView.raw.subtasks.some(task =>
+        task.id === id && task.status === 'completed' && !('items' in task))""", child)
+    expected = seed + ''.join(f' 增量{step:02d}界🙂' for step in range(28))
     assert page.evaluate('text => NativeSdkView.items.some(i => i.role === "assistant" && i.text === text)', expected)
     assert prompt_count(root) == before + 1
     assert page.evaluate('text => JSON.stringify(NativeSdkView.raw.items).includes(text)', 'line 021999:')
@@ -167,10 +216,16 @@ def exercise(browser, base, root, shots, label):
         if shots:
             page.screenshot(path=str(shots / f'kiro-delta-{label}-{width}-{theme}.png'), full_page=True)
     # A new user turn drops the old live window; the old turn remains in history.
+    page.set_viewport_size({'width':1280,'height':900})
     box.fill('after-large-delta-turn')
-    page.locator('#sdk-send').click()
-    page.wait_for_function('NativeSdkView.raw.last_turn?.status === "completed" && !NativeSdkView.running')
-    expect(page.locator('.sdk-live')).to_contain_text('Kiro ACP V3 final answer for: after-large-delta-turn')
+    with page.expect_response('**/api/native-sdk/turn') as submitted:
+        page.locator('#sdk-send').click()
+    assert submitted.value.ok, submitted.value.text()
+    final = 'Kiro ACP V3 final answer for: after-large-delta-turn'
+    page.wait_for_function('text => !NativeSdkView.running && NativeSdkView.items.some(i => i.text === text)',
+                           arg=final)
+    expect(page.locator('.sdk-live').get_by_text(final, exact=True)).to_be_visible()
+    assert prompt_count(root) == before + 2
     assert not page.evaluate('text => JSON.stringify(NativeSdkView.raw.items).includes(text)', 'line 021999:')
     assert not errors, errors
     context.close()
