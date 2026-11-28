@@ -5,8 +5,8 @@
 //! An entry is keyed by the session uid and validated by its version — the
 //! canonical JSON `SessionStore::search_version` derives from `stat` and the
 //! index (data file `size/mtime/dev:ino:ctime`, Claude display pin, Codex
-//! fixed-prefix parents with their versions) — plus the build fingerprint,
-//! so a different binary never trusts text projected by an older parser.
+//! fixed-prefix parents with their versions) — plus the search cache schema,
+//! which versions the stored format and the search projection.
 //! Deterministic open failures (501/413) are cached under the same version so
 //! an unreadable fork is not re-streamed by every search. A changed session is
 //! parsed again whole and transiently: incremental decoding would need its
@@ -42,9 +42,9 @@ use serde_json::{Value, json};
 use super::{SearchError, fold};
 use crate::{lifecycle::model::Source, sessions::SearchVersion};
 
-/// Bump when `search::body`'s text or the header format changes; the build
-/// fingerprint already covers parser changes between binaries.
-pub const SCHEMA: u32 = 1;
+/// Bump when the cache format, searchable projection (including provider and
+/// parent history parsers), or deterministic open errors change.
+pub const SCHEMA: u32 = 2;
 /// Memory-only cap when no directory is configured.
 pub const MEMORY_ONLY_BYTES: u64 = 64 * 1024 * 1024;
 /// Default byte budget of the resident folded copies
@@ -298,7 +298,7 @@ pub enum Hit {
 }
 
 /// The answer of a version-checked lookup: the entry at exactly this
-/// version under this build, or nothing (absent, another version, another
+/// version under this schema, or nothing (absent, another version, another
 /// build, unreadable).
 pub enum Lookup {
     Hit(Hit),
@@ -339,7 +339,6 @@ pub struct SearchCache {
     dir: Option<PathBuf>,
     limit: u64,
     fold_limit: u64,
-    fingerprint: String,
     state: Mutex<State>,
     folded: Mutex<FoldTier>,
     inflight: Mutex<HashSet<String>>,
@@ -395,33 +394,6 @@ fn file_name_uid(name: &str) -> Option<String> {
         .map(|_| uid)
 }
 
-/// `SCHEMA / crate version / size:mtime_ns of the running binary`: any
-/// other binary rebuilds its entries instead of trusting text an older
-/// projection produced. The identity is the executable's stamp, not a digest:
-/// hashing the whole binary before the listener binds cost 7 s on a debug
-/// build (startup must stay sub-second), and a redeployed binary is always a
-/// new file. Unreadable metadata yields "unknown" (entries rebuild every start).
-fn build_fingerprint() -> String {
-    static FINGERPRINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    FINGERPRINT
-        .get_or_init(|| {
-            let exe = std::env::current_exe()
-                .and_then(fs::metadata)
-                .map(|meta| {
-                    let mtime = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    format!("{}:{mtime}", meta.len())
-                })
-                .unwrap_or_else(|_| "unknown".to_owned());
-            format!("{SCHEMA}/{}/{exe}", env!("CARGO_PKG_VERSION"))
-        })
-        .clone()
-}
-
 fn check_private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)
 }
@@ -432,7 +404,6 @@ impl SearchCache {
     /// foreign files are ignored. `fold_limit` bounds the resident folded
     /// copies.
     pub fn open(dir: Option<PathBuf>, limit: u64, fold_limit: u64) -> io::Result<Self> {
-        let fingerprint = build_fingerprint();
         let mut state = State {
             entries: HashMap::new(),
             total: 0,
@@ -485,7 +456,6 @@ impl SearchCache {
             dir,
             limit,
             fold_limit,
-            fingerprint,
             state: Mutex::new(state),
             folded: Mutex::new(FoldTier {
                 entries: HashMap::new(),
@@ -629,7 +599,6 @@ impl SearchCache {
     fn header(&self, uid: &str, version: &SearchVersion, cached: &Cached) -> Value {
         json!({
             "schema": SCHEMA,
-            "build": self.fingerprint,
             "uid": uid,
             "version": version.key,
             "kind": cached.kind(),
@@ -639,9 +608,7 @@ impl SearchCache {
     }
 
     fn current(&self, header: &Value, version: &SearchVersion) -> bool {
-        header["schema"] == SCHEMA
-            && header["build"] == self.fingerprint
-            && header["version"] == version.key
+        header["schema"] == SCHEMA && header["version"] == version.key
     }
 
     /// The entry of `uid` when it carries exactly `version` under this build;
@@ -877,7 +844,6 @@ impl Default for SearchCache {
             dir: None,
             limit: MEMORY_ONLY_BYTES,
             fold_limit: FOLD_BYTES,
-            fingerprint: build_fingerprint(),
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 total: 0,
