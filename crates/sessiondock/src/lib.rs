@@ -40,6 +40,7 @@ pub(crate) mod metadata;
 pub(crate) mod model_cache;
 mod native_replay;
 pub(crate) mod native_sdk;
+mod sdk_frames;
 mod observe;
 pub(crate) mod opencode_sdk;
 pub(crate) mod polls;

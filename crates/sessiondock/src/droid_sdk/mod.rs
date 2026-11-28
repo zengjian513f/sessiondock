@@ -128,7 +128,7 @@ struct Live {
     streaming_message: String,
     streaming_blocks: BTreeMap<u64, Value>,
     #[serde(skip, default = "live_events")]
-    events: broadcast::Sender<Arc<str>>,
+    events: crate::sdk_frames::Frames,
 }
 
 pub fn new(
@@ -227,7 +227,7 @@ fn project_key(cwd: &Path) -> String {
 
 impl Session {
     fn new(uid: String, sid: String, cwd: PathBuf, path: PathBuf, input: &Value) -> Self {
-        let (events, _) = broadcast::channel(128);
+        let events = crate::sdk_frames::Frames::new(128);
         Self {
             uid,
             sid,
@@ -290,10 +290,14 @@ impl Session {
     }
 
     fn snapshot(&self, live: &Live) -> Value {
-        crate::presentation::native_snapshot(
-            "droid",
-            json!({"seq":live.seq,"type":"snapshot","raw":{
-            "session_id":self.sid,"running":!live.turns.is_empty() || live.native_running,"items":live.items,
+        let mut snapshot = self.snapshot_header(live);
+        snapshot["raw"]["items"] = json!(live.items);
+        crate::presentation::native_snapshot("droid", snapshot)
+    }
+
+    fn snapshot_header(&self, live: &Live) -> Value {
+        json!({"seq":live.seq,"type":"snapshot","raw":{
+            "session_id":self.sid,"running":!live.turns.is_empty() || live.native_running,
             "requests":live.requests.values().collect::<Vec<_>>(),"model":live.model.as_ref().or(self.observed_model.as_ref()),"effort":live.effort,
             "model_observed":live.model.is_none() && self.observed_model.is_some(),
             "settings":live.settings,"usage":live.usage,"model_usage":live.model_usage,
@@ -304,8 +308,7 @@ impl Session {
             "background_commands":live.background_commands(&self.sid),"error":live.error,"error_kind":live.error_kind,
             "last_turn":live.last_turn,"runtime_error":live.runtime_error,
             "progress":live.turns.front().map(|id|json!({"request_id":id})),
-            "capabilities":capabilities()}}),
-        )
+            "capabilities":capabilities()}})
     }
 
     fn publish(&self, live: &mut Live) {
@@ -331,7 +334,9 @@ impl Session {
         } else {
             live.last_checkpoint_error = None;
         }
-        let _ = live.events.send(Arc::from(self.snapshot(live).to_string()));
+        live.events.publish("droid", || {
+            (self.snapshot_header(live), live.items.iter().collect())
+        });
     }
 
     fn receipt(&self) -> Value {
@@ -461,7 +466,10 @@ impl Bridge {
 
     /// Snapshot and receiver are acquired under the same lock as every update.
     /// Public owner:agent scope aliases the proven child native UID.
-    pub fn subscribe(&self, key: &str) -> Result<(Value, broadcast::Receiver<Arc<str>>), String> {
+    pub fn subscribe(
+        &self,
+        key: &str,
+    ) -> Result<(Value, broadcast::Receiver<crate::sdk_frames::Frame>), String> {
         let session = {
             let state = lock(&self.state);
             let native_key = state.aliases.get(key).map(String::as_str).unwrap_or(key);
@@ -1000,8 +1008,8 @@ impl Bridge {
     }
 }
 
-fn live_events() -> broadcast::Sender<Arc<str>> {
-    broadcast::channel(128).0
+fn live_events() -> crate::sdk_frames::Frames {
+    crate::sdk_frames::Frames::new(128)
 }
 impl Live {
     fn save_checkpoint(&mut self) -> io::Result<()> {

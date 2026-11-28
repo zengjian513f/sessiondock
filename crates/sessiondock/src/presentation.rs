@@ -26,12 +26,17 @@ fn text(v: &Value) -> String {
         _ => v.to_string(),
     }
 }
-fn message_text(m: &Value) -> String {
-    text(if m["text"].is_null() {
+fn message_text(m: &Value) -> std::borrow::Cow<'_, str> {
+    let value = if m["text"].is_null() {
         &m["content"]
     } else {
         &m["text"]
-    })
+    };
+    match value {
+        Value::String(s) => s.as_str().into(),
+        Value::Null => "".into(),
+        _ => value.to_string().into(),
+    }
 }
 fn present(v: &Value) -> bool {
     match v {
@@ -474,8 +479,15 @@ pub(crate) fn native_snapshot(source: &str, mut snapshot: Value) -> Value {
     let Some(items) = snapshot["raw"]["items"].as_array() else {
         return snapshot;
     };
+    let rows: Vec<_> = items.iter().collect();
+    snapshot["raw"]["presentation"] = native_plan(source, &snapshot["raw"], &rows);
+    snapshot
+}
+
+pub(crate) fn native_plan(source: &str, raw: &Value, items: &[&Value]) -> Value {
     let messages: Vec<_> = items
         .iter()
+        .copied()
         .filter(|m| {
             !(source == "kiro"
                 && role(m) == "system"
@@ -483,7 +495,7 @@ pub(crate) fn native_snapshot(source: &str, mut snapshot: Value) -> Value {
                 && !(source == "agy" && role(m) == "system" && m["native_type"] == "checkpoint")
         })
         .collect();
-    let complete = snapshot["raw"]["running"] != true && !nonempty(&snapshot["raw"]["requests"]);
+    let complete = raw["running"] != true && !nonempty(&raw["requests"]);
     let ids: Vec<_> = (0..messages.len()).collect();
     let planner = Planner {
         messages: &messages,
@@ -493,6 +505,5 @@ pub(crate) fn native_snapshot(source: &str, mut snapshot: Value) -> Value {
         json!(planner.turns(&ids, complete, complete, true));
     let mut presentation = json!({"version": 1, "spans": [span]});
     presentation["ids"] = json!(messages.iter().map(|m| text(&m["id"])).collect::<Vec<_>>());
-    snapshot["raw"]["presentation"] = presentation;
-    snapshot
+    presentation
 }

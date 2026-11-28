@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
 
 use super::transport::{Session, now_secs};
 
@@ -105,7 +104,7 @@ pub(super) struct LiveState {
     pub(super) agent_capabilities: Value,
     pub(super) seq: u64,
     #[serde(skip, default = "events")]
-    pub(super) events: broadcast::Sender<Arc<str>>,
+    pub(super) events: crate::sdk_frames::Frames,
     next_item_id: u64,
     pub(super) current_assistant_id: Option<String>,
     pub(super) current_thinking_id: Option<String>,
@@ -125,13 +124,13 @@ pub(super) struct Subtask {
     pub(super) state: LiveState,
 }
 
-fn events() -> broadcast::Sender<Arc<str>> {
-    broadcast::channel(256).0
+fn events() -> crate::sdk_frames::Frames {
+    crate::sdk_frames::Frames::new(256)
 }
 
 impl LiveState {
     pub(super) fn new() -> Self {
-        let (events, _) = broadcast::channel(256);
+        let events = crate::sdk_frames::Frames::new(256);
         Self {
             transcript_version: 2,
             subtasks: Default::default(),
@@ -332,8 +331,12 @@ impl LiveState {
 
     pub(super) fn broadcast(&self) {
         // Public SSE frame: windowed items, no subtask transcripts.
-        let snap = self.snapshot(&self.uid, &self.cwd, true);
-        let _ = self.events.send(Arc::from(snap.to_string()));
+        self.events.publish("kiro", || {
+            (
+                self.snapshot_header(&self.uid, &self.cwd, true),
+                self.windowed_items().iter().collect(),
+            )
+        });
     }
 
     pub(super) fn supports_method(&self, method: &str) -> bool {
@@ -1705,7 +1708,18 @@ impl LiveState {
         let mut bytes = 0usize;
         let mut start = self.items.len();
         for (i, item) in self.items.iter().enumerate().rev() {
-            bytes += serialized_len(item);
+            if bytes <= WIRE_BYTES {
+                // One unescaped string is already a lower bound on its JSON size.
+                let remaining = WIRE_BYTES - bytes;
+                if ["text", "content", "output"]
+                    .iter()
+                    .any(|key| item[*key].as_str().is_some_and(|s| s.len() > remaining))
+                {
+                    bytes = WIRE_BYTES + 1;
+                } else {
+                    bytes += serialized_len(item);
+                }
+            }
             if item["role"].as_str() == Some("user") {
                 if turns > 0 && bytes > WIRE_BYTES {
                     break;
@@ -1733,6 +1747,21 @@ impl LiveState {
     ///   (multi-MB) transcript on every frame. Earlier history is fetched by the
     ///   client from `/api/messages`.
     pub(super) fn snapshot(&self, uid: &str, cwd: &str, wire: bool) -> Value {
+        let mut value = self.snapshot_header(uid, cwd, wire);
+        if wire {
+            value["raw"]["items"] = json!(self.windowed_items());
+            crate::presentation::native_snapshot("kiro", value)
+        } else {
+            value["raw"]["items"] = if self.projection_dirty {
+                json!(self.items)
+            } else {
+                Value::Null
+            };
+            value
+        }
+    }
+
+    fn snapshot_header(&self, uid: &str, cwd: &str, wire: bool) -> Value {
         let mut requests: Vec<Value> = self.requests.values().map(|r| r.card.clone()).collect();
         requests.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
         let capabilities = json!({
@@ -1765,7 +1794,6 @@ impl LiveState {
             "running": self.running,
             "progress":self.running.then(||json!({"stream_item":self.progress_stream_item})),
             "loading": self.loading,
-            "items": if wire { json!(self.windowed_items()) } else if self.projection_dirty { json!(self.items) } else { Value::Null },
             // The projection needs each subtask's full `state.items` to write the
             // per-subagent message store that `/api/messages` serves. The wire
             // never renders subtask items from the snapshot (subagent views read
@@ -1834,11 +1862,7 @@ impl LiveState {
             "capabilities": capabilities,
             "raw": raw,
         });
-        if wire {
-            crate::presentation::native_snapshot("kiro", snapshot)
-        } else {
-            snapshot
-        }
+        snapshot
     }
 }
 

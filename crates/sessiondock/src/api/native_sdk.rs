@@ -1,5 +1,5 @@
 //! HTTP/SSE transport shared by native SDK providers.
-mod snapshot_delta;
+use crate::sdk_frames::{Encoder, Frame};
 
 use crate::{error::ApiError, state::AppState};
 use axum::{
@@ -540,7 +540,7 @@ pub async fn events(
     let target = target(&state, &query.uid, &query.agent).await?;
     crate::log::phase("sdk_stream_attach");
     let source = target["source"].as_str().unwrap_or_default();
-    let mut encoder = snapshot_delta::Encoder::new(query.snapshot_delta.as_deref() == Some("1"));
+    let mut encoder = Encoder::new(query.snapshot_delta.as_deref() == Some("1"));
     let uid = target["uid"].as_str().unwrap_or(&query.uid);
     let scope = super::sdk_resume::Scope(
         "native_sdk",
@@ -618,7 +618,18 @@ pub async fn events(
                     Err(broadcast::error::RecvError::Closed)=>break,
                 },
                 event = async { match events.as_mut() {Some(events)=>events.recv().await,None=>std::future::pending().await} } => match event {
-                    Ok(event) => {
+                    Ok(Frame::Snapshot(frame)) => {
+                        yield Ok(Event::default().event("sdk").data(encoder.encode(sdks.with_inputs(&target, (*frame).clone(), None)).to_string()));
+                    }
+                    Ok(Frame::Update(update)) => {
+                        if let Some(packet) = encoder.update(&update, sdks.input_snapshot(&target)) {
+                            yield Ok(Event::default().event("sdk").data(packet.to_string()));
+                        } else {
+                            yield Ok(Event::default().event("sdk").data(json!({"method":"bridge/reset","raw":{}}).to_string()));
+                            break;
+                        }
+                    }
+                    Ok(Frame::Wire(event)) => {
                         match serde_json::from_str::<Value>(&event) {
                             Ok(snapshot)=>yield Ok(Event::default().event("sdk").data(encoder.encode(sdks.with_inputs(&target,snapshot,None)).to_string())),
                             Err(_)=>yield Ok(Event::default().event("sdk").data(&*event)),

@@ -161,7 +161,7 @@ impl Bridge {
         Ok(true)
     }
 
-    pub fn subscribe(&self, key: &str) -> Result<(Value, broadcast::Receiver<Arc<str>>), String> {
+    pub fn subscribe(&self, key: &str) -> Result<(Value, broadcast::Receiver<crate::sdk_frames::Frame>), String> {
         let session = self
             .sessions
             .lock()
