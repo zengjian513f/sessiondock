@@ -250,16 +250,20 @@ impl Store {
         )?;
         *state = next;
         drop(state);
-        if drafts_changed
-            && let Some(listener) = self
-                .draft_listener
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .as_ref()
+        if drafts_changed {
+            self.notify_draft_change();
+        }
+        Ok(result)
+    }
+    fn notify_draft_change(&self) {
+        if let Some(listener) = self
+            .draft_listener
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
         {
             listener();
         }
-        Ok(result)
     }
     pub fn draft(&self, key: &str) -> Draft {
         self.state
@@ -296,22 +300,25 @@ impl Store {
         })
     }
     pub fn save(&self, key: &str, expected: u64, value: Value) -> Result<Draft> {
-        self.update(|doc| {
-            let completed = completed_editor_value(&doc.requests, key, &value);
-            let old = doc.drafts.entry(key.into()).or_default();
-            if completed.as_ref().is_some_and(|v| {
-                v["text"].as_str().unwrap_or("").is_empty()
-                    && v["attachments"].as_array().is_none_or(Vec::is_empty)
-                    && v["quotes"].as_array().is_none_or(Vec::is_empty)
-            }) {
-                // A complete sent replica is no edit. It must not replace a
-                // later draft even if a stale page adopted the latest revision.
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let completed = completed_editor_value(&state.requests, key, &value);
+        let already_sent = completed.as_ref().is_some_and(|v| {
+            v["text"].as_str().unwrap_or("").is_empty()
+                && v["attachments"].as_array().is_none_or(Vec::is_empty)
+                && v["quotes"].as_array().is_none_or(Vec::is_empty)
+        });
+        let saved = state.drafts.get(key);
+        let default = Draft::default();
+        let old = saved.unwrap_or(&default);
+        let value = completed.unwrap_or(value);
+        let draft = if already_sent || old.value == value {
+            // A complete sent replica is no edit, even if a stale page
+            // adopted the revision of a later draft.
+            if saved.is_some() {
                 return Ok(old.clone());
             }
-            let value = completed.unwrap_or(value);
-            if old.value == value {
-                return Ok(old.clone());
-            }
+            default
+        } else {
             if old.revision != expected {
                 return Err(Failure::new(
                     409,
@@ -319,13 +326,24 @@ impl Store {
                     "另一页面已更新草稿，当前输入保留",
                 ));
             }
-            old.revision = old
+            let revision = old
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| Failure::new(503, "conversation_storage", "草稿版本无法更新"))?;
-            old.value = value;
-            Ok(old.clone())
-        })
+            Draft { revision, value }
+        };
+        disk::save_draft(
+            &self.database.lock().unwrap_or_else(|p| p.into_inner()),
+            key,
+            &draft,
+        )?;
+        let revision_changed = draft.revision != 0;
+        state.drafts.insert(key.to_owned(), draft.clone());
+        drop(state);
+        if revision_changed {
+            self.notify_draft_change();
+        }
+        Ok(draft)
     }
     fn request_key(key: &str, id: &str) -> String {
         format!("{key}\0{id}")
