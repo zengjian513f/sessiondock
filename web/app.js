@@ -1712,10 +1712,9 @@ function applyCoveredActivity(uid, agent, entry, data) {
   markInterruptedTurn(entry.msgs, entry.activity);
   if (S.sel !== uid || S.agent !== agent) return;
   const box = $('#msgs');
-  $('#activity')?.remove();
-  $('#queued-sends')?.remove();
-  if (box && entry.activity?.state !== 'working') sealTurnTail(box, entry);
-  renderConversationTail(entry.activity, uid);
+  if (SessionContentView.kind === 'sdk') {
+    if (box && !box._sdkDeferred) box._sdkPendingMessages ||= [];
+  } else paintConversationDiff(box, entry, []);
 }
 
 function applyMigrationMeta(uid, agent, entry, meta) {
@@ -1904,10 +1903,9 @@ async function applyDiffPacket(uid, data, bytes = 0, agent = null) {
   if (!data.messages.length) {
     if (S.sel === uid && S.agent === agent) {
       const box = $('#msgs');
-      $('#activity')?.remove();
-      $('#queued-sends')?.remove();
-      if (box && e.activity?.state !== 'working') sealTurnTail(box, e);
-      renderConversationTail(e.activity, uid);
+      if (SessionContentView.kind === 'sdk') {
+        if (box && !box._sdkDeferred) box._sdkPendingMessages ||= [];
+      } else paintConversationDiff(box, e, []);
     }
     return 0;
   }
@@ -1920,16 +1918,12 @@ async function applyDiffPacket(uid, data, bytes = 0, agent = null) {
   if (S.sel !== uid || S.agent !== agent) return data.messages.length;
   const box = $('#msgs');
   if (!box) return data.messages.length;
-  $('#activity')?.remove();
-  $('#queued-sends')?.remove();
-  const built = appendMessages(box, data.messages, null,
-    {openTail: e.activity?.state === 'working'});
-  const sealed = sealTurnTail(box, e);
-  if (!sealed) {
-    built.forEach(markMatches);
-    if (S.term) updateMatchNav();
-  }
-  renderConversationTail(e.activity, uid);
+  if (SessionContentView.kind === 'sdk') {
+    if (!box._sdkDeferred) {
+      const pending = box._sdkPendingMessages ||= [];
+      for (const message of data.messages) pending.push(message);
+    }
+  } else paintConversationDiff(box, e, data.messages);
   const c = $('#mcount-total');
   const total = entryTotal(e);
   if (c) c.textContent = `${total} 条消息`;
@@ -1939,6 +1933,20 @@ async function applyDiffPacket(uid, data, bytes = 0, agent = null) {
     mc.setAttribute('aria-label', `${total} 条消息`);
   }
   return data.messages.length;
+}
+
+function paintConversationDiff(box, entry, messages) {
+  // Limit tail cleanup to the ordinary pane when an SDK is being closed.
+  box?.querySelector('#activity')?.remove();
+  box?.querySelector('#queued-sends')?.remove();
+  if (messages.length) {
+    const built = appendMessages(box, messages, null, {openTail: entry.activity?.state === 'working'});
+    if (!sealTurnTail(box, entry)) {
+      built.forEach(markMatches);
+      if (S.term) updateMatchNav();
+    }
+  } else if (box && entry.activity?.state !== 'working') sealTurnTail(box, entry);
+  renderConversationTail(entry.activity, entry.meta.uid);
 }
 
 /** 兜底用的主动拉取。正常情况下更新由服务端 SSE 推过来, 这里只在
@@ -6498,6 +6506,7 @@ function jumpWithinConversation(target, block = 'center') {
 function disposeMessageObservers(box) {
   box?._ro?.disconnect();
   box?._mo?.disconnect();
+  box?._previewObserver?.disconnect();
 }
 
 function watchBottom(box) {
@@ -6546,45 +6555,64 @@ function observeMessageLayout(box, onLayout = () => {}) {
     // 位于很早的消息里，加载或窄屏重排也会改变总高度，必须额外观察。
     const rich = new Set(), ordinary = new Set();
     const richSelector = `img, .katex, .tw, ${BUBBLE_SCROLL_PREVIEW}`;
-    const observeRich = root => {
-      const observe = node => { rich.add(node); ro.observe(node); };
-      if (root.matches?.(richSelector)) observe(root);
-      root.querySelectorAll?.(richSelector).forEach(observe);
+    const previews = window.IntersectionObserver && new IntersectionObserver(entries => {
+      for (const {target, isIntersecting} of entries) {
+        if (!rich.has(target)) continue;
+        if (isIntersecting) ro.observe(target);
+        else if (!ordinary.has(target)) ro.unobserve(target);
+      }
+    }, {root: box, rootMargin: '400px 0px'});
+    box._previewObserver = previews;
+    const visitRich = (root, visit) => {
+      if (root.matches?.(richSelector)) visit(root);
+      root.querySelectorAll?.(richSelector).forEach(visit);
     };
+    const observeRich = root => visitRich(root, node => {
+      if (rich.has(node)) return;
+      rich.add(node);
+      if (previews && node.matches(BUBBLE_SCROLL_PREVIEW)) previews.observe(node);
+      else ro.observe(node);
+    });
     const syncTail = () => {
       const tail = new Set();
       for (let node = box.lastElementChild; node && tail.size < 30; node = node.previousElementSibling) tail.add(node);
       for (const node of ordinary) if (!tail.has(node)) { ordinary.delete(node); if (!rich.has(node)) ro.unobserve(node); }
       for (const node of tail) if (!ordinary.has(node)) { ordinary.add(node); ro.observe(node); }
     };
-    const pruneRich = () => {
-      for (const node of rich) if (!node.isConnected) { rich.delete(node); ro.unobserve(node); }
-    };
     const isContainerTarget = target => target === box
-      || Boolean(target?.matches?.('.sdk-live, .sdk-history, .sdk-queue, .turn-process, .turn-process-body, .grp, .tool-group'));
+      || Boolean(target?.matches?.('.sdk-live, .sdk-history, .sdk-queue, .turn-process, .turn-process-body, .grp:not(.sdk-tool-group), .tool-group'));
     syncTail();
     ConversationUI.refreshToolTails(box);
     observeRich(box);
     box._ro = ro;
     const mo = new MutationObserver(ms => measureBrowserWork('conversation.mutations', () => {
-      let boxChildrenChanged = false, hadRemovedElements = false, containerElementsChanged = false;
+      let boxChildrenChanged = false, containerElementsChanged = false;
       for (const m of ms) {
         queueScrollFade(m.target.closest?.(BUBBLE_SCROLL_PREVIEW));
         let addedEl = false, removedEl = false;
         for (const n of m.addedNodes) {
-          if (n.nodeType === 1) { addedEl = true; observeRich(n); }
+          if (n.nodeType === 1) {
+            addedEl = true;
+            if (box.contains(n)) observeRich(n);
+          }
         }
         for (const n of m.removedNodes) {
-          if (n.nodeType === 1) { removedEl = true; break; }
+          if (n.nodeType !== 1) continue;
+          removedEl = true;
+          if (box.contains(n)) continue;
+          visitRich(n, node => {
+            if (!box.contains(node) && rich.delete(node)) {
+              previews?.unobserve(node);
+              if (!ordinary.has(node)) ro.unobserve(node);
+            }
+          });
         }
-        if (removedEl) hadRemovedElements = true;
         if (addedEl || removedEl) {
           if (m.target === box) boxChildrenChanged = true;
           if (isContainerTarget(m.target)) containerElementsChanged = true;
         }
       }
       if (boxChildrenChanged) syncTail();
-      if (hadRemovedElements && rich.size) pruneRich();
       if (containerElementsChanged) ConversationUI.refreshToolTails(box);
       onLayout();
     }, {mutations: ms.length}));
@@ -9793,11 +9821,12 @@ function turnProcessNode(turn, initiallyOpen = false, buildGroup = groupNode) {
   return n;
 }
 
-function paintGroupPreview(peek, items) {
-  const calls = items.filter(m => m.role === 'tool');
-  const visible = calls.length ? calls : items;
-  const heads = visible.slice(0, 3).map(m => m.summary || m.name || 'tool');
-  const hasErr = items.some(m => m.result?.error || (m.role === 'tool_result' && m.error));
+function paintGroupPreview(peek, items, commands = null) {
+  const calls = commands ? null : items.filter(m => m.role === 'tool');
+  const visible = calls?.length ? calls : items;
+  const length = commands?.length ?? visible.length;
+  const heads = visible.slice(0, Math.min(3, length)).map(m => m.summary || m.name || 'tool');
+  const hasErr = commands?.hasErr ?? items.some(m => m.result?.error || (m.role === 'tool_result' && m.error));
   if (!peek._groupPreview) {
     const count = el('span', 'group-count');
     const outline = el('span', 'group-outline');
@@ -9805,8 +9834,8 @@ function paintGroupPreview(peek, items) {
     peek._groupPreview = {count, outline, rows: []};
   }
   const {count, outline, rows} = peek._groupPreview;
-  const agyResults = calls.length ? items.filter(m => m.role === 'tool_result' && m.native_type === 'GENERIC').length : 0;
-  const label = `🔧 ×${visible.length}${agyResults ? ` · ${agyResults} 项结果` : ''}${hasErr ? ' ⚠' : ''}`;
+  const agyResults = calls?.length ? items.filter(m => m.role === 'tool_result' && m.native_type === 'GENERIC').length : 0;
+  const label = `🔧 ×${length}${agyResults ? ` · ${agyResults} 项结果` : ''}${hasErr ? ' ⚠' : ''}`;
   if (count.textContent !== label) count.textContent = label;
   heads.forEach((head, i) => {
     if (rows[i]?.head === head) return;
@@ -9822,7 +9851,7 @@ function paintGroupPreview(peek, items) {
     paintSyntax(row);
   });
   while (rows.length > heads.length) rows.pop().node.remove();
-  const remaining = visible.length - heads.length;
+  const remaining = length - heads.length;
   let rest = peek._groupPreview.rest;
   if (remaining > 0) {
     if (!rest) outline.appendChild(rest = peek._groupPreview.rest = el('span', 'group-rest'));
@@ -9902,6 +9931,16 @@ function groupNode(items, initiallyOpen = false, externalNodes = null) {
     toggle.setAttribute('aria-label', toggle.title);
   };
   let externalPaint = 0, externalOpened = false, externalTail = null;
+  let commandTools = false, commandErrors = 0;
+  const indexCommands = nodes => {
+    commandTools = Boolean(nodes?.length && nodes.every(node => node._sdkCommand));
+    commandErrors = 0;
+    nodes?.forEach((node, index) => {
+      node._sdkToolIndex = index;
+      if (commandTools) commandErrors += Number(Boolean(n._toolItems[index].result?.error));
+    });
+  };
+  indexCommands(externalNodes);
   const paintExternalTools = () => {
     if (externalPaint || !n.querySelector(':scope > .sdk-tool-placeholder')) return;
     const paint = () => {
@@ -9955,6 +9994,17 @@ function groupNode(items, initiallyOpen = false, externalNodes = null) {
   };
   n._refreshToolTail = () => {
     const all = n._toolItems;
+    if (commandTools) {
+      const tail = n._tailAtEnd === false ? null : n.lastElementChild;
+      if (externalTail !== tail) externalTail?.classList.remove('tool-active-tail');
+      externalTail = tail;
+      if (tail) { tail.classList.add('tool-active-tail'); resumeToolSyntax(tail); }
+      n.classList.toggle('has-active-tool', !!tail);
+      const hasErr = commandErrors > Number(Boolean(tail && all.at(-1)?.result?.error));
+      paintGroupPreview(peek, all, {length: all.length - Number(Boolean(tail)), hasErr});
+      preview.hidden = !!tail && all.length === 1;
+      return;
+    }
     const observed = all.findLast(item => item.native_type === 'PLANNER_RESPONSE' && item.call_id
       && item.status === 'in_progress');
     const last = observed || all.at(-1);
@@ -9997,6 +10047,7 @@ function groupNode(items, initiallyOpen = false, externalNodes = null) {
   n._syncExternalTools = (items, nodes) => {
     let changed = n._toolItems.length !== items.length || n._toolItems.some((item, index) => item !== items[index]);
     n._toolItems = items;
+    indexCommands(nodes);
     const action = n.querySelector(':scope > .disclosure');
     const members = new Set(nodes);
     for (const child of [...n.children]) {
@@ -10013,6 +10064,25 @@ function groupNode(items, initiallyOpen = false, externalNodes = null) {
       before = node;
     }
     if (changed) n._refreshToolTail();
+  };
+  n._appendExternalTool = node => {
+    node._sdkToolIndex = n._toolItems.length;
+    if (commandTools && node._sdkCommand) {
+      commandErrors += Number(Boolean(node._sdkToolMessage.result?.error));
+    } else commandTools = false;
+    n._toolItems.push(node._sdkToolMessage);
+    node.classList.remove('tool-active-tail');
+    n.append(node);
+    n._refreshToolTail();
+  };
+  n._updateExternalTool = (node, message) => {
+    const index = node._sdkToolIndex;
+    if (index === undefined) return false;
+    if (commandTools) commandErrors += Number(Boolean(message.result?.error))
+      - Number(Boolean(n._toolItems[index]?.result?.error));
+    n._toolItems[index] = message;
+    n._refreshToolTail();
+    return true;
   };
   n._setTailAtEnd = enabled => {
     if (n._tailAtEnd === enabled) return;
@@ -10526,18 +10596,26 @@ function messageBodyNode(m) {
   const body = el('div', collapsible ? 'mb content-preview' : 'mb');
   const linkContext = {uid: S.sel, agent: S.agent, attachments: m.role === 'user'};
   const mdCache = {prefix: '', html: ''};
-  const render = full => {
+  const stableBoundary = document.createComment('');
+  let plainTextNode = null;
+  const plainProse = /^[\p{L}\p{N} \t]+$/u;
+  const paint = full => {
     const attachmentRefs = new Set();
     const cache = full && !linkContext.attachments && !m.media?.length ? mdCache : null;
-    return md(m.text, full, m.media, {...linkContext, attachmentRefs}, cache)
-      + mediaGallery(m.media?.filter(item => !attachmentRefs.has(item.ref)), m.media_more)
+    const html = md(m.text, full, m.media, {...linkContext, attachmentRefs}, cache);
+    const extras = mediaGallery(m.media?.filter(item => !attachmentRefs.has(item.ref)), m.media_more)
       + nativeFileLinks(m.native_files, linkContext);
-  };
-  const paint = full => {
+    const keepPrefix = cache?.reused && stableBoundary.parentNode === body;
     const next = document.createElement('template');
-    next.innerHTML = render(full);
+    const advance = cache?.prefix && (!keepPrefix || cache.added);
+    next.innerHTML = (advance
+      ? (keepPrefix ? cache.added : cache.html) + '<!--stable-->' + cache.tail
+      : keepPrefix ? cache.tail : html) + extras;
+    const oldTail = [];
+    for (let node = keepPrefix ? stableBoundary.nextSibling : body.firstChild;
+      node; node = node.nextSibling) oldTail.push(node);
     // Keep the completed fence and its presentation as later prose arrives.
-    const previous = [...body.querySelectorAll('pre > code.code-block')];
+    const previous = oldTail.flatMap(node => [...node.querySelectorAll?.('pre > code.code-block') || []]);
     const retained = [];
     next.content.querySelectorAll('pre > code.code-block').forEach((code, index) => {
       const old = previous[index];
@@ -10552,9 +10630,20 @@ function messageBodyNode(m) {
       if (scrollport) retained.push([scrollport, scrollport.scrollLeft, scrollport.scrollTop]);
       (preview || code.parentElement).replaceWith(oldPreview || pre);
     });
-    body.replaceChildren(next.content);
+    if (advance) {
+      const marker = [...next.content.childNodes].find(node => node.nodeType === Node.COMMENT_NODE);
+      marker?.replaceWith(stableBoundary);
+    }
+    const published = [...next.content.children];
+    for (const node of oldTail) if (node.parentNode === body && node !== stableBoundary) node.remove();
+    if (!cache?.prefix) stableBoundary.remove();
+    body.append(next.content);
     for (const [pre, left, top] of retained) { pre.scrollLeft = left; pre.scrollTop = top; }
-    renderFormulae(body); paintSyntax(body);
+    for (const node of published) { renderFormulae(node); paintSyntax(node); }
+    const p = body.firstElementChild;
+    plainTextNode = cache && !extras && p?.tagName === 'P' && p === body.lastElementChild
+      && p.firstChild === p.lastChild && p.firstChild?.nodeType === Node.TEXT_NODE
+      && plainProse.test(m.text) ? p.firstChild : null;
   };
   n.appendChild(body);
   const setAction = addAction(n);
@@ -10617,10 +10706,22 @@ function messageBodyNode(m) {
       m = next;
       return;
     }
+    const previousText = m.text;
+    const plainAppend = plainTextNode && !S.term && !next.media?.length && !next.media_more
+      && !next.native_files?.length && next.text.startsWith(previousText)
+      && plainProse.test(next.text.slice(previousText.length));
     m = next;
     long = Boolean(thinkingTitle) || (collapsible && m.text.length > CLIP);
     needsMore = collapsible && (needsMore || long);
-    if (expanded) full();
+    if (plainAppend) {
+      const follow = body.scrollHeight - body.clientHeight - body.scrollTop < 2;
+      plainTextNode.appendData(next.text.slice(previousText.length));
+      if (!expanded && thinkingAction) paintThinking();
+      else if (!expanded) {
+        body._refreshClip();
+        if (follow) queuePreviewTail(body);
+      }
+    } else if (expanded) full();
     else if (thinkingAction) clipped();
     else {
       const follow = body.scrollHeight - body.clientHeight - body.scrollTop < 2;
@@ -11411,7 +11512,7 @@ function renderConversationQuestion(uid = S.sel) {
 
 function renderConversationTail(activity, uid = S.sel) {
   const box = $('#msgs');
-  if (!box) return;
+  if (!box || SessionContentView.kind === 'sdk') return;
   $('#activity')?.remove();
   renderConversationQuestion(uid);
   renderActivity($('#conversation-question.live-question') ? {state: 'waiting'} : activity);
@@ -11660,6 +11761,8 @@ function md(text, full, media = [], context = {}, cache = null) {
   const reuse = canCache && cache.prefix && text.length >= cache.prefix.length && text.startsWith(cache.prefix);
   const baseOffset = reuse ? cache.prefix.length : 0;
   if (canCache && !reuse) { cache.prefix = ''; cache.html = ''; }
+  const saved = canCache ? cache.html : '';
+  if (canCache) { cache.reused = Boolean(reuse); cache.added = ''; }
   const source = reuse ? text.slice(baseOffset) : (full ? text : clipText(text));
   const lines = source.split('\n');
   const lineStarts = canCache ? new Array(lines.length) : null;
@@ -11667,17 +11770,24 @@ function md(text, full, media = [], context = {}, cache = null) {
     let pos = baseOffset;
     for (let k = 0; k < lines.length; k++) { lineStarts[k] = pos; pos += lines[k].length + 1; }
   }
-  const output = reuse ? [cache.html] : [], prose = [];
+  const output = [], prose = [];
   let hadUnclosedFence = false;
-  const flush = () => {
+  const save = (line, html) => {
+    if (!canCache || hadUnclosedFence || lineStarts[line] <= cache.prefix.length) return;
+    cache.prefix = text.slice(0, lineStarts[line]);
+    cache.added = output.join('') + html;
+  };
+  const flush = (end = lines.length) => {
     if (!prose.length) return;
-    output.push(blocks(prose.join('\n'), media, context));
+    const first = end - prose.length;
+    output.push(blocks(prose.join('\n'), media, context, canCache && !hadUnclosedFence
+      ? (line, html) => save(first + line, html) : null));
     prose.length = 0;
   };
   for (let i = 0; i < lines.length;) {
     const attachment = context.attachments && messageAttachmentHtml(lines[i], media, context);
     if (attachment) {
-      flush();
+      flush(i);
       output.push(attachment);
       i++;
       continue;
@@ -11702,7 +11812,7 @@ function md(text, full, media = [], context = {}, cache = null) {
       prose.push(lines[i++]);
       continue;
     }
-    flush();
+    flush(i);
     const info = open[2].trim();
     const language = info.match(/^[\w+.-]+/)?.[0] || '';
     const code = fenceContent(lines, i + 1, close);
@@ -11716,13 +11826,17 @@ function md(text, full, media = [], context = {}, cache = null) {
       output.push(`<sd-mermaid${wide ? ' data-left-to-right' : ''} style="--diagram-height:${height}px">${fence}</sd-mermaid>`);
     } else output.push(fence);
     if (canCache && !hadUnclosedFence && close < lines.length - 1) {
-      cache.prefix = text.slice(0, lineStarts[close + 1]);
-      cache.html = output.join('');
+      save(close + 1, '');
     }
     i = close < lines.length ? close + 1 : close;
   }
   flush();
-  return output.join('') || '<p></p>';
+  const rendered = output.join('');
+  if (canCache) {
+    cache.html = saved + cache.added;
+    cache.tail = rendered.slice(cache.added.length);
+  }
+  return (saved + rendered) || '<p></p>';
 }
 
 // SEND keeps attachments as textual paths in every CLI/SDK. Recognize that
@@ -11763,9 +11877,17 @@ const isSep = s => /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(s) && s.includes('-');
 const cells = s => s.trim().replace(/^\||\|$/g, '').split('|').map(x => x.trim());
 const isTable = (ls, i) => ls[i].includes('|') && i + 1 < ls.length && isSep(ls[i + 1]);
 
-function blocks(src, media = [], context = {}) {
+function blocks(src, media = [], context = {}, checkpoint = null) {
   const ls = src.split('\n');
   let out = '', i = 0;
+  const boundaries = [];
+  const emit = html => {
+    out += html;
+    if (checkpoint) {
+      boundaries.push({line: i, bytes: out.length});
+      if (boundaries.length > 3) boundaries.shift();
+    }
+  };
   while (i < ls.length) {
     const line = ls[i];
     if (!line.trim()) { i++; continue; }
@@ -11778,15 +11900,15 @@ function blocks(src, media = [], context = {}) {
       i += 2;
       const rows = [];
       while (i < ls.length && ls[i].trim() && ls[i].includes('|')) rows.push(cells(ls[i++]));
-      out += `<div class="tw"><table><thead><tr>${head.map((c, j) => `<th ${at(j)}>${inline(c, media, context)}</th>`).join('')}</tr></thead>`
-        + `<tbody>${rows.map(r => `<tr>${r.map((c, j) => `<td ${at(j)}>${inline(c, media, context)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+      emit(`<div class="tw"><table><thead><tr>${head.map((c, j) => `<th ${at(j)}>${inline(c, media, context)}</th>`).join('')}</tr></thead>`
+        + `<tbody>${rows.map(r => `<tr>${r.map((c, j) => `<td ${at(j)}>${inline(c, media, context)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`);
       continue;
     }
 
     const h = line.match(RE_HEAD);
-    if (h) { out += `<h3 class="h${h[1].length}">${inline(h[2], media, context)}</h3>`; i++; continue; }
+    if (h) { i++; emit(`<h3 class="h${h[1].length}">${inline(h[2], media, context)}</h3>`); continue; }
 
-    if (RE_HR.test(line)) { out += '<hr>'; i++; continue; }
+    if (RE_HR.test(line)) { i++; emit('<hr>'); continue; }
 
     if (RE_LIST.test(line)) {
       const tag = /^\s*\d/.test(line) ? 'ol' : 'ul';
@@ -11805,14 +11927,14 @@ function blocks(src, media = [], context = {}) {
         while (next < ls.length && !ls[next].trim()) next++;
         if (next < ls.length && sameList(ls[next])) i = next;
       }
-      out += `<${tag}${tag === 'ol' && start !== 1 ? ` start="${start}"` : ''}>${items.join('')}</${tag}>`;
+      emit(`<${tag}${tag === 'ol' && start !== 1 ? ` start="${start}"` : ''}>${items.join('')}</${tag}>`);
       continue;
     }
 
     if (RE_QUOTE.test(line)) {
       const qs = [];
       while (i < ls.length && RE_QUOTE.test(ls[i])) qs.push(ls[i++].replace(RE_QUOTE, ''));
-      out += `<blockquote>${inline(qs.join('\n'), media, context)}</blockquote>`;
+      emit(`<blockquote>${inline(qs.join('\n'), media, context)}</blockquote>`);
       continue;
     }
 
@@ -11821,9 +11943,12 @@ function blocks(src, media = [], context = {}) {
            && !RE_QUOTE.test(ls[i]) && !RE_HR.test(ls[i]) && !isTable(ls, i)) {
       para.push(ls[i++]);
     }
-    if (para.length) out += `<p>${inline(para.join('\n'), media, context)}</p>`;
+    if (para.length) emit(`<p>${inline(para.join('\n'), media, context)}</p>`);
     else i++;                                 // 兜底: 保证 i 一定前进
   }
+  // Two blocks remain mutable: an unfinished line can still become a
+  // table separator or merge into the preceding loose list.
+  if (boundaries.length === 3) checkpoint(boundaries[0].line, out.slice(0, boundaries[0].bytes));
   return out;
 }
 

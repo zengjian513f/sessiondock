@@ -261,11 +261,17 @@ const SessionContentView = {
     // the ordinary conversation, build it now from the current cache. Opening
     // another embedded view or selecting another session needs no hidden tree.
     queueMicrotask(() => {
-      const deferred = $('#msgs')?._sdkDeferred;
-      if (this.kind || !deferred || deferred.uid !== S.sel || deferred.agent !== S.agent
+      const box = $('#msgs');
+      if (this.kind || !box || this.uid !== S.sel || this.agent !== S.agent
           || SdkView.defaultFor(S.sel, S.agent)) return;
       const entry = cache.get(viewKey(S.sel, S.agent));
-      if (entry) void renderSession(entry.meta, entry.msgs, entry.activity);
+      if (!entry) return;
+      if (box._sdkDeferred) void renderSession(entry.meta, entry.msgs, entry.activity);
+      else if (box._sdkPendingMessages) {
+        const pending = box._sdkPendingMessages;
+        delete box._sdkPendingMessages;
+        paintConversationDiff(box, entry, pending);
+      }
     });
   },
   sync() {

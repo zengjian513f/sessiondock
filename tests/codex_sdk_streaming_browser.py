@@ -8,7 +8,7 @@ import tempfile
 from playwright.sync_api import sync_playwright, expect
 from codex_sdk_browser import THREAD, build, server, open_sdk
 from codex_sdk_fixtures import FakeAppServer
-from history_fixtures import BINARY
+from history_fixtures import BINARY, codex_message, encoded
 from sdk_ui_fixtures import start_sdk
 
 
@@ -121,11 +121,60 @@ def main():
                 emit('item/agentMessage/delta', {'itemId':'dense-answer', 'delta':'pending tail'})
                 emit('item/completed', {'item':{'id':'dense-answer','type':'agentMessage','text':'FINAL AUTHORITATIVE BODY'}})
                 expect(page.locator('[data-sdk-item="dense-answer"] .mb')).to_have_text('FINAL AUTHORITATIVE BODY')
+
+                tool_count = 20 if width < 600 else 200
+                for index in range(tool_count):
+                    emit('item/started', {'item': {'id': f'counted-tool-{index}',
+                        'type': 'commandExecution', 'command': f'completed-check-{index}',
+                        'status': 'completed', 'aggregatedOutput': 'unchanged tool output'}})
+                expect(page.locator(f'[data-sdk-item="counted-tool-{tool_count - 1}"]')).to_be_attached()
+                page.evaluate('''() => {
+                    window.countedGroup = document.querySelector('[data-sdk-item="counted-tool-0"]').closest('.sdk-tool-group');
+                    window.movedExistingTools = 0;
+                    window.appendObserver = new MutationObserver(records => {
+                        for (const record of records) for (const node of record.removedNodes)
+                            if (node === countedGroup || node.dataset?.sdkItem?.startsWith('counted-tool-')) movedExistingTools++;
+                    });
+                    appendObserver.observe(document.querySelector('.sdk-live'), {childList:true, subtree:true});
+                }''')
+                emit('item/started', {'item': {'id':'new-command', 'type':'commandExecution',
+                    'command':'next-command', 'status':'inProgress'}})
+                emit('item/completed', {'item': {'id':'new-command', 'type':'commandExecution',
+                    'command':'next-command', 'status':'completed', 'aggregatedOutput':'done'}})
+                expect(page.locator('[data-sdk-item="new-command"]')).to_contain_text('done')
+                assert page.evaluate('appendObserver.disconnect(); movedExistingTools') == 0
+                assert page.evaluate("document.querySelector('[data-sdk-item=new-command]').parentElement === countedGroup")
+                print(f'PASS live tool group: {tool_count} existing cards, 0 moved on next command start/completion', flush=True)
+
+                # An appended plain paragraph keeps its text node. Once the
+                # reply grows multiple blocks, a settled block stays mounted.
+                emit('item/started', {'item': {'id':'incremental-prose', 'type':'agentMessage',
+                    'text':'稳定正文' * 1500}})
+                prose = page.locator('[data-sdk-item="incremental-prose"] .mb')
+                prose.locator('p').evaluate('node => { window.plainNode = node.firstChild; }')
+                emit('item/agentMessage/delta', {'itemId':'incremental-prose', 'delta':'新增字符'})
+                expect(prose).to_contain_text('新增字符')
+                assert prose.locator('p').evaluate('node => node.firstChild === plainNode')
+                emit('item/agentMessage/delta', {'itemId':'incremental-prose',
+                    'delta':'\n\n- 一\n\n- 二\n\n## 标题\n\n变动尾段'})
+                expect(prose.locator('li')).to_have_count(2)
+                prose.locator('p').first.evaluate('node => { window.settledProse = node; }')
+                emit('item/agentMessage/delta', {'itemId':'incremental-prose', 'delta':'随后追加'})
+                expect(prose).to_contain_text('随后追加')
+                assert prose.locator('p').first.evaluate('node => node === settledProse')
+
                 page.locator('#sdk-stop').click()
                 expect(page.locator('#sdk-stop')).to_be_hidden()
                 expect(page.locator('#sdk-input')).to_have_value('unsent draft ' + theme)
                 starts = len(fake.methods('turn/start'))
+                marker = f'PERSISTED HISTORY WHILE SDK VISIBLE {theme}'
+                with corpus.paths['sdk'].open('ab') as file:
+                    file.write(encoded(codex_message('user', marker)))
+                page.wait_for_function('text => cache.get(viewKey(S.sel, S.agent))?.msgs.some(m => m.text === text)',
+                                       arg=marker)
+                expect(page.locator('#msgs .msg').filter(has_text=marker)).to_have_count(0)
                 page.locator('#a-chat').click()
+                expect(page.locator('#msgs .msg').filter(has_text=marker)).to_be_visible()
                 page.locator('#a-sdk').click()
                 expect(page.locator('#sdk-input')).to_be_visible()
                 assert len(fake.methods('turn/start')) == starts, 'view reentry replayed accepted input'

@@ -222,7 +222,7 @@ const CodexSdkView = {
     });
     const disconnected = (stalled = false) => {
       if (!this.current(generation) || this.es !== es) return;
-      if (this.snapshotBuild) this.sdkCursor = null;
+      if (this.snapshotBuild || this.eventDrain) this.sdkCursor = null;
       this.cancelSnapshotBuild();
       this.reconnecting ||= this.connected;
       this.setConnected(false);
@@ -246,6 +246,7 @@ const CodexSdkView = {
 
   reconnect() {
     clearTimeout(this.streamWatchdog);
+    if (this.snapshotBuild || this.eventDrain) this.sdkCursor = null;
     this.cancelSnapshotBuild();
     if (!this.pane) return;
     this.es?.close();
@@ -624,11 +625,33 @@ const CodexSdkView = {
 
   cancelSnapshotBuild() {
     clearTimeout(this.snapshotBuild?.timer);
+    clearTimeout(this.eventDrain?.timer);
     this.snapshotBuild = null;
+    this.eventDrain = null;
   },
 
-  applySnapshot(raw) {
-    if (this.snapshotBuild) { this.snapshotBuild.events.push({snapshot: raw}); return; }
+  drainSnapshotEvents(job) {
+    if (!job.events.length) return;
+    this.eventDrain = job;
+    const drain = () => {
+      if (this.eventDrain !== job || !this.current(job.generation) || this.snapshotBuild) return;
+      const start = performance.now();
+      let count = 0;
+      while (job.read < job.events.length && count++ < 32 && performance.now() - start < 8) {
+        const event = job.events[job.read++];
+        if (event.snapshot) this.applySnapshot(event.snapshot, true);
+        else this.applyEvent(event.method, event.raw, true);
+        if (this.eventDrain !== job || this.snapshotBuild) return;
+      }
+      if (job.read < job.events.length) job.timer = setTimeout(drain, 0);
+      else this.eventDrain = null;
+    };
+    job.timer = setTimeout(drain, 0);
+  },
+
+  applySnapshot(raw, queued = false) {
+    const backlog = this.eventDrain || this.snapshotBuild;
+    if (!queued && backlog) { backlog.events.push({snapshot: raw}); return; }
     const items = raw.items || [];
     if (items.length < 80) { this.applySnapshotNow(raw); return; }
     const job = {generation: this.generation, index: 0, nodes: new Map(), events: [], timer: 0};
@@ -652,12 +675,8 @@ const CodexSdkView = {
       this.preparedItems = job.nodes;
       try { measureBrowserWork('codex.commit', () => this.applySnapshotNow(raw)); }
       finally { this.preparedItems = null; }
-      // Unlike full native snapshots, Codex deltas must all reduce in order.
-      for (const event of job.events) {
-        if (!this.current(job.generation)) break;
-        if (event.snapshot) this.applySnapshot(event.snapshot);
-        else this.applyEvent(event.method, event.raw);
-      }
+      const backlog = this.eventDrain || {events: job.events, read: 0, generation: job.generation};
+      this.drainSnapshotEvents(backlog);
     };
     job.timer = setTimeout(prepare, 0);
   },
@@ -700,10 +719,11 @@ const CodexSdkView = {
     if (stick) this.scrollBottom();
   },
 
-  applyEvent(method, raw) {
-    if (this.snapshotBuild) {
+  applyEvent(method, raw, queued = false) {
+    const backlog = this.eventDrain || this.snapshotBuild;
+    if (!queued && backlog) {
       if (method === 'bridge/stopped' || method === 'bridge/reset') this.cancelSnapshotBuild();
-      else { this.snapshotBuild.events.push({method, raw}); return; }
+      else { backlog.events.push({method, raw}); return; }
     }
     // Reduce every token in order, but do not lay out the whole pane for each
     // SSE packet. Raw reasoning is not displayed at all. Lifecycle/request
@@ -832,19 +852,26 @@ const CodexSdkView = {
       }
       const old = item?.id ? this.nodes.get(item.id) : null;
       const preview = !item?.id || this.replayOmitted?.has(item.id) || item.questions?.length ? null : itemMessage(item);
-      if ((!old && !preview) || (old && preview && old._updateMessage && old.dataset.role === preview.role)) {
+      if (!old || (preview && old.dataset.role === preview.role
+          && (old._updateMessage || item.type === 'commandExecution'))) {
         if (this.summary) this.summary.retry_error = null;
         if (item?.type === 'contextCompaction')
           item.status = method === 'item/started' ? 'inProgress' : 'completed';
         if (item?.id) {
           this.items.set(item.id, item);
-          if (old && preview) {
-            this.paintItem(item);
-            markMatches(old);
+          if (preview) {
+            const firstRequest = this.live.querySelector(':scope > .sdk-request');
+            const tail = firstRequest ? firstRequest.previousElementSibling : this.live.lastElementChild;
+            const group = !old && isGroupableTool(preview) && tail?.classList.contains('sdk-tool-group')
+              ? tail : null;
+            this.paintItem(item, false, group);
+            const node = this.nodes.get(item.id);
+            if (!old && !group) SdkUI.appendLiveTool(this, node);
+            if (node) markMatches(node);
             updateMatchNav();
           }
         }
-        SdkUI.syncAssistantBubbles(this);
+        if (preview?.role === 'user' || (!old && preview?.role === 'assistant')) SdkUI.syncAssistantBubbles(this);
         CodexSdkQuestions.paint(this);
         CodexSdkActions.paint(this);
         CodexSdkControls.paint(this);
@@ -930,9 +957,11 @@ const CodexSdkView = {
       const item = this.items.get(id);
       const before = this.nodes.get(id);
       const group = before?.closest('.sdk-tool-group');
-      if (group) groups.add(group);
+      if (group && !before._sdkCommand) groups.add(group);
       if (item) this.paintItem(item, true);
       const node = this.nodes.get(id);
+      if (group && node?._sdkCommand && !group._updateExternalTool?.(node, node._sdkToolMessage))
+        groups.add(group);
       if (Boolean(before) !== Boolean(node)) mountedChanged = true;
       if (node) markMatches(node);
     }
@@ -953,7 +982,7 @@ const CodexSdkView = {
   },
 
   // ---------------------------------------------------------------- 渲染
-  paintItem(item, appended = false) {
+  paintItem(item, appended = false, appendGroup = null) {
     let message = this.replayOmitted?.has(item.id) || item.questions?.length ? null : itemMessage(item);
     const old = this.nodes.get(item.id);
     if (!message) { old?.remove(); this.nodes.delete(item.id); return; }
@@ -971,12 +1000,14 @@ const CodexSdkView = {
       old._sdkMessage = decoratedMessage;
       old._sdkToolMessage = message;
       old._toolItems = [message];
+      if (!appended) old.parentElement?._updateExternalTool?.(old, message);
       return;
     }
     const toolState = TOOL_ROLES.has(message.role) ? ConversationUI.toolState(old) : null;
     const ready = this.preparedItems?.get(item);
     const node = ready && ready.ts === message.ts ? ready.node : msgNode(message);
     node.dataset.sdkItem = item.id;
+    node._sdkCommand = item.type === 'commandExecution';
     node._sdkMessage = decoratedMessage;
     node._sdkToolMessage = message;
     CodexSdkActions.decorate(this, node, decoratedMessage);
@@ -986,12 +1017,17 @@ const CodexSdkView = {
       if (!status.parentElement) node.querySelector('.tool-entry')?.append(status);
     }
     if (old) old.replaceWith(node);
+    else if (appendGroup) appendGroup._appendExternalTool(node);
     else {
       // Match history reconciliation: live items precede all pending cards.
       const firstRequest = this.live.querySelector(':scope > .sdk-request');
       this.live.insertBefore(node, firstRequest);
     }
     ConversationUI.restoreToolState(node, toolState);
+    if (old && node._sdkCommand) {
+      node._sdkToolIndex = old._sdkToolIndex;
+      if (!appended) node.parentElement?._updateExternalTool?.(node, message);
+    }
     this.nodes.set(item.id, node);
   },
 
