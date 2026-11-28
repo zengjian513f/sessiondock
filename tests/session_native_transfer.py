@@ -5,7 +5,7 @@ is never transferred by the bundle or printed by this helper.
 """
 # run_validation: skip
 import base64
-from transfer_ui import select_target
+from transfer_ui import select_target, submit_transfer
 import hashlib
 import json
 import os
@@ -17,10 +17,25 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 
 
+def move_group(page, hub, uid, destination, family_count):
+    from session_bundle_browser import open_move_dialog
+    dialog=open_move_dialog(page,uid)
+    with page.expect_response('**/api/session/clone/plan') as planned:
+        select_target(dialog, destination.nid)
+    assert planned.value.ok,planned.value.text()
+    plan=planned.value.json()
+    assert plan['session_count']==family_count and plan['new_ids'] is False,plan
+    status=submit_transfer(page,dialog,f'http://127.0.0.1:{hub.port}',timeout=120)
+    assert status['phase']=='complete' and status['request']['operation_id']==plan['operation_id'],status
+    return status['result']
+
+
 def move_native(base, home, provider, selected, resume_ids, peer_name, binary, new_ids=False, return_before_resume=False, codex_data=None):
+    if new_ids:
+        raise ValueError("Session moves preserve native identities")
     from playwright.sync_api import sync_playwright, expect
     from history_fixtures import Corpus, isolated_server
-    from session_bundle_browser import Peer, node_call
+    from session_bundle_browser import Peer, assert_retired_source
     from hub_fixtures import Hub, free_port, scoped
     from node_auth_fixtures import TOKEN, node_env
     binary=binary.resolve()
@@ -56,42 +71,25 @@ def move_native(base, home, provider, selected, resume_ids, peer_name, binary, n
             browser=pw.chromium.launch(headless=True,**({'executable_path':os.environ['PLAYWRIGHT_CHROMIUM_EXECUTABLE']} if os.environ.get('PLAYWRIGHT_CHROMIUM_EXECUTABLE') else {}));stack.callback(browser.close)
             page=browser.new_page();page.goto(f'http://127.0.0.1:{hub.port}',wait_until='networkidle')
             source_uid=scoped(a.nid,selected)
-            page.locator(f'#side .item[data-uid="{source_uid}"]').click()
-            page.locator('#a-clone-group').click()
-            dialog=page.locator('#clone-group-dialog')
-            expect(dialog.locator('.clone-confirm')).to_be_enabled(timeout=30000)
-            select_target(dialog, b.nid)
-            with page.expect_response(lambda r:r.url.endswith('/api/session/clone/plan')) as planned:
-                dialog.locator('.transfer-segments label').nth(1).click()
-            if new_ids:
-                with page.expect_response(lambda r:r.url.endswith('/api/session/clone/plan')) as planned:
-                    dialog.locator('#transfer-new-ids').check()
-            assert planned.value.ok,planned.value.text()
-            plan=planned.value.json();assert plan['session_count']==family_count,plan
-            with page.expect_response(lambda r:r.url.endswith('/api/session/transfer/clone'),timeout=120000) as moved:
-                dialog.locator('.clone-confirm').click()
-            assert moved.value.ok,moved.value.text()
-            result=moved.value.json();assert result['phase']=='complete',result
+            result=move_group(page,hub,source_uid,b,family_count)
             page.wait_for_function('uid => S.sel === uid',arg=result['target_uid'])
-            expect(page.locator('#msgs')).to_contain_text({'claude':'def add','grok':'TRANSFER_','codex':'FAMILY_PARENT'}[provider],timeout=30000)
-            operation=json.loads((base/'state/transfers'/plan['operation_id']/'operation.json').read_text())
+            expect(page.locator('#msgs:visible, .sdk-msgs:visible')).to_contain_text({'claude':'def add','grok':'TRANSFER_','codex':'FAMILY_PARENT'}[provider],timeout=30000)
+            operation=json.loads((base/'state/transfers'/result['operation_id']/'operation.json').read_text())
             assert operation['phase']=='retired'
             for file in (operation['plan'] if provider=='codex' else operation['file_plan'])['files']:
                 assert not os.path.lexists(file['source']),file['source']
             manifests=list((base/'trash').glob('move-*/manifest.json'));assert manifests
             trash_before={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (base/'trash').rglob('*') if p.is_file()}
-            status,raw=node_call(a,'/api/session/clone/plan',{'uid':selected})
-            assert status==409 and json.loads(raw)['code']=='move_recovery_required',raw
+            assert_retired_source(a,b,selected,base/'state/transfers'/result['operation_id'])
             identity_map=operation['plan']['identities']['threads'] if provider=='codex' else {key.split(':',1)[1]:value for key,value in operation['file_plan']['sessions'].items() if key.startswith(provider+':')}
-            mapped=[identity_map[sid] if new_ids else sid for sid in resume_ids]
+            mapped=list(resume_ids)
+            assert all(identity_map[sid]==sid for sid in mapped)
             payload={'root':str(base),'home':str(home),'cwd':str(base/'cwd'),'provider':provider,'ids':mapped}
             if codex_data:
                 payload['unrelated']=peer.native_baseline
-                from clone_real_fixtures import remap_pages
-                identities=operation['plan']['identities']
                 outputs={f['source']:str(home/f['relative']) for f in operation['staged']['files']}
                 payload['expected']={identity_map[old]:{
-                    'pages':remap_pages(pages,identities) if new_ids else pages,
+                    'pages':pages,
                     'metadata':codex_data['metadata'][old],
                     'parent':identity_map.get(codex_data['native'][old].get('parentThreadId')),
                     'path':outputs[codex_data['native'][old]['path']],
@@ -99,24 +97,14 @@ def move_native(base, home, provider, selected, resume_ids, peer_name, binary, n
             if provider=='claude':
                 agent=next(m for m in operation['file_plan']['group']['members'] if m['agent'])
                 publication=next(f for f in operation['file_publications'] if f['source']==agent['path'])
-                payload['agent']={'id':operation['file_plan']['sessions']['claude:'+agent['sid']] if new_ids else agent['sid'],
+                payload['agent']={'id':agent['sid'],
                     'path':publication['target'],'parent':mapped[0]}
             worker=Path(__file__).resolve()
             if return_before_resume:
-                page.locator('#a-clone-group').click()
-                dialog=page.locator('#clone-group-dialog')
-                expect(dialog.locator('.clone-confirm')).to_be_enabled(timeout=30000)
-                select_target(dialog, a.nid)
-                with page.expect_response(lambda r:r.url.endswith('/api/session/clone/plan')):
-                    dialog.locator('.transfer-segments label').nth(1).click()
-                with page.expect_response(lambda r:r.url.endswith('/api/session/transfer/clone'),timeout=120000) as returned:
-                    dialog.locator('.clone-confirm').click()
-                assert returned.value.ok,returned.value.text()
-                assert returned.value.json()['phase']=='complete'
-                page.wait_for_function('uid => S.sel === uid',arg=returned.value.json()['target_uid'])
+                returned=move_group(page,hub,result['target_uid'],a,family_count)
+                page.wait_for_function('uid => S.sel === uid',arg=returned['target_uid'])
                 target_local=provider+':'+result['target_uid'].split('~',1)[1]
-                status,raw=node_call(b,'/api/session/clone/plan',{'uid':target_local})
-                assert status==409 and json.loads(raw)['code']=='move_recovery_required',raw
+                assert_retired_source(b,a,target_local,base/'destination/state/transfers'/returned['operation_id'],peer.read)
                 command=[sys.executable,str(worker),'--resume-worker']
             else:
                 command=['ssh','-o','BatchMode=yes','-o','ConnectTimeout=10',peer_name,
@@ -126,7 +114,7 @@ def move_native(base, home, provider, selected, resume_ids, peer_name, binary, n
             evidence=json.loads(remote.stdout)
             assert trash_before=={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in trash_before}
             print('PASS real '+provider+' Chromium whole-family move and target native continuation',flush=True)
-            return {'production_publish':True,'cross_machine':True,'mode':'move','new_ids':new_ids,
+            return {'production_publish':True,'cross_machine':True,'mode':'move','new_ids':False,
                 'family_members':family_count,'round_trip':return_before_resume,'native':evidence,'checks':['native_fork','native_subagent','browser_move',
                     'source_retired_and_fenced','target_native_resume','unchanged_source_trash','daily_defaults_unchanged']}
     finally:

@@ -704,10 +704,22 @@ Kiro 停止：[kiro_stop_browser.py](../tests/kiro_stop_browser.py) 在约 1 MB/
 
 Codex 直接引导：[codex_sdk_steer_browser.py](../tests/codex_sdk_steer_browser.py) 覆盖节点／Hub、键盘／点击入口、原生拒绝、回合结束竞争、草稿与丢回执去重。
 
-The retired copy/new-ID UI acceptance modules carry `run_validation: skip` and refuse standalone execution.
-Their fixture builders remain imported by native-data and recovery tests; the current public migration
-flow is covered by `session_selected_move_browser` and `session_transfer_sources_browser`.
-Historical results in the incident ledger refer to the revision at which those suites ran.
+The default Chromium sweep includes [migration controls and legacy receipt recovery](../tests/session_clone_browser.py),
+[shared-storage move refusal](../tests/session_bundle_browser.py) and [pending tasks and withdrawal](../tests/remaining_ui_tasks_browser.py).
+The public dialog selects a destination and sessions, preserves native IDs, and submits a background job.
+
+The following synthetic suites run directly with `--peer <SSH_ALIAS>` on a shared checkout with separate private temporary filesystems.
+
+| Suite | Coverage |
+| --- | --- |
+| [session_bundle_browser.py](../tests/session_bundle_browser.py) | Codex, Claude and Grok handoff, retry, retirement and return migration. `--dependencies` adds external file checks. The Codex return checks that a name or target-only tool protects the index row and that an empty row can be replaced. `--multi-rollout-placeholder` repeats these checks for a thread with two rollout generations. |
+| [session_prefix_browser.py](../tests/session_prefix_browser.py) | Divergent and prefix histories, receiver recovery after concurrent changes, and source retirement. |
+| [session_large_manifest_browser.py](../tests/session_large_manifest_browser.py) | A manifest with over 64 MiB of native snapshots, target history and native payload. `--progress` also checks rendered progress against work counters. |
+| [session_transfer_isolation_browser.py](../tests/session_transfer_isolation_browser.py) | Independent transfers during a stall, cancellation, streaming, browser closure and Hub restart. |
+| [session_transfer_environment_browser.py](../tests/session_transfer_environment_browser.py) | CLI advice and dynamic tool names, stale and unavailable replies, selected-plan reuse and target navigation. |
+
+[session_native_transfer.py](../tests/session_native_transfer.py) provides the fixed-ID browser move helper and an opt-in native CLI resume worker.
+The isolation suite exercises its browser helper with synthetic histories. Historical copy and new-ID results refer to their recorded revisions.
 
 [Droid 高级操作](../tests/droid_actions_browser.py) covers rename, settings, fork and compact through Node/Hub Chromium.
 [Droid 引导](../tests/droid_steer_browser.py) covers Node/Hub running-turn steering, queue conversion, attachments, drafts and uncertain delivery without replay.

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # run_validation: skip
-# Retired copy/new-ID UI acceptance; current coverage: session_selected_move_browser.py.
+# Requires an explicit private SSH peer.
 """Two private nodes: existing complex history prefixes, merge and recovery."""
 # run_validation: skip
 # Explicit SSH peer required; invoked directly as documented.
 import argparse
 import base64
-from transfer_ui import select_target
+from transfer_ui import select_target, submit_transfer, wait_transfer
 from contextlib import ExitStack
 import json
 import os
@@ -19,7 +19,7 @@ from history_fixtures import BINARY, Corpus, isolated_server
 from session_clone_browser import prepare
 from session_files_browser import fixture, uid
 from session_transfer_browser import ident
-from session_bundle_browser import Peer
+from session_bundle_browser import Peer, node_call, open_move_dialog
 from hub_fixtures import Hub, free_port, scoped
 from node_auth_fixtures import node_env, TOKEN
 
@@ -36,25 +36,37 @@ def seed(peer, source):
     peer.call('seed_cwd',path=str(source.root),entries=entries)
 
 
-def transfer(page, hub, selected, target, count, move=False, error=None):
-    page.goto(f'http://127.0.0.1:{hub.port}',wait_until='networkidle')
-    page.locator(f'#side .item[data-uid="{selected}"]').click()
-    page.locator('#a-clone-group').click()
-    dialog=page.locator('#clone-group-dialog')
+def transfer(page, hub, selected, target, count, error=None, stage_receiver=None):
+    base=f'http://127.0.0.1:{hub.port}'
+    refreshed=page.request.get(base+'/api/sessions?force=1')
+    assert refreshed.ok,refreshed.text()
+    page.goto(base,wait_until='networkidle')
+    expect(page.locator(f'#node-chips [data-node="{target}"]')).not_to_have_attribute('aria-disabled','true',timeout=30000)
+    dialog=open_move_dialog(page,selected)
     expect(dialog.locator('.clone-members tbody tr')).to_have_count(count)
-    select_target(dialog, target)
-    if move:
-        dialog.locator('.transfer-segments label').nth(1).click()
-    else:
-        dialog.locator('#transfer-new-ids').uncheck()
-    expect(dialog.locator('#transfer-new-ids')).not_to_be_checked()
-    with page.expect_response(lambda r:r.url.endswith('/api/session/transfer/clone'),timeout=90000) as result:
-        dialog.locator('.clone-confirm').click()
+    with page.expect_response('**/api/session/clone/plan') as planned:
+        select_target(dialog,target)
+    assert planned.value.ok,planned.value.text()
+    plan=planned.value.json()
+    assert plan['new_ids'] is False and plan['mode']=='move'
+    if stage_receiver:
+        source,destination,uid=stage_receiver
+        operation={'operation_id':plan['operation_id']}
+        status,archive=node_call(source,'/api/session/transfer/export',operation)
+        assert status==200,archive[:200]
+        status,raw=node_call(destination,'/api/session/transfer/receive',raw=archive)
+        assert status==200,raw
+        status,raw=node_call(destination,'/api/session/clone',{**operation,'uid':uid})
+        assert status==200 and json.loads(raw)['phase']=='ready',raw
+        return operation
+    job=submit_transfer(page,dialog,base)
     if error:
-        assert result.value.status==409 and result.value.json()["code"]==error,result.value.text()
-        return result.value.json()
-    assert result.value.ok,result.value.text()
-    return result.value.json()
+        if job['phase']!='aborted':
+            job=wait_transfer(page,base,job['request'],phases=('aborted',))
+        assert job['code']==error,job
+        return job
+    assert job['phase']=='complete',job
+    return job['result']
 
 
 def main():
@@ -157,19 +169,24 @@ def main():
                         peer.call('start')
                         print('PASS Codex same thread with different current rollout rejects prefix replacement',flush=True)
                     for move in (False,True):
-                        result=transfer(page,hub,scoped(a.nid,selected),b.nid,count,move)
+                        result=transfer(page,hub,scoped(a.nid,selected),b.nid,count,
+                            stage_receiver=None if move else (a,b,selected))
                         assert peer.read(primary)==after
                         if old_rollout:assert peer.read(old_rollout)==old_rollout_after
                         if summary:assert peer.read(summary)==new_summary
                         journal=root/'destination/state/transfers'/result['operation_id']/'operation.json'
                         operation=json.loads(peer.read(journal))
-                        assert operation['replaced_files'],operation
-                        assert operation['phase']=='complete'
-                        assert operation['metadata_replaced'][selected]==target_before
+                        if not move:
+                            assert operation['replaced_files'],operation
+                            assert operation['phase']=='ready'
+                            assert operation['metadata_replaced'][selected]==target_before
+                        else:
+                            assert operation['phase']=='complete'
                         published_metadata=json.loads(peer.read(target_metadata))['sessions'][selected]
                         assert published_metadata=={**source_doc['sessions'][selected],
                             'timeline_revision':7,'clone_operation':result['operation_id']},published_metadata
-                        if provider=='codex':
+                        if not move and provider=='codex':
+                            peer.call('receipt_fixture_sql',path=str(database),legacy=result['operation_id'])
                             receipt=peer.call('receipt',path=str(database),operation_id=result['operation_id'])['receipt']
                             old_rows=[r for t in receipt['replaced']['tables'] if t['name']=='threads' for r in t['rows']]
                             assert any(r['id']==ident(2) and r['name']=='Native a' for r in old_rows),receipt
@@ -183,10 +200,13 @@ def main():
                         for target in operation['replaced_files']:
                             target=Path(target)
                             marker=target.with_name('.sessiondock-'+result['operation_id']+'-'+target.name+'.pending')
-                            peer.call('link',path=str(marker),source=str(target))
+                            assert peer.read(marker)==peer.read(target)
                             # Interrupt between hard-link creation and atomic rename.
                             peer.call('link',path=str(marker.with_suffix('.publish')),source=str(target))
-                        operation['phase']='verifying';peer.write(journal,json.dumps(operation).encode())
+                        operation['phase']='verifying'
+                        operation.pop('selection',None)
+                        operation['moving']=False
+                        peer.write(journal,json.dumps(operation).encode())
                         # A target writer after publication must prevent compensation.
                         changed=after+json.dumps({'type':'user','content':'TARGET_LATER'}).encode()+b'\n'
                         peer.write(primary,changed);peer.call('start')
@@ -221,9 +241,12 @@ def main():
                                 with sqlite3.connect(local.name) as db:
                                     assert db.execute('SELECT name FROM threads WHERE id=?',(ident(2),)).fetchone()[0]=='Native a'
                         assert primary.read_bytes()==after
-                        print('PASS '+provider+' Chromium prefix copy and restart restore original bytes and native rows',flush=True)
+                        status,raw=node_call(a,'/api/session/transfer/release',{'operation_id':result['operation_id'],'completed':False})
+                        assert status==200,raw
+                        page.locator('#clone-group-dialog .clone-cancel').click()
+                        print('PASS '+provider+' Chromium prefix receiver and restart restore original bytes and native rows',flush=True)
         finally:browser.close()
 
 
 if __name__ == "__main__":
-    raise SystemExit("Retired copy/new-ID UI suite; run tests/session_selected_move_browser.py")
+    main()

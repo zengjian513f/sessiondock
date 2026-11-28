@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# run_validation: skip
-# Retired copy/new-ID UI acceptance; current coverage: session_selected_move_browser.py.
 """Real transfer job held at private node proxy; tasks UI and withdrawal."""
 import argparse,json,tempfile,threading,http.client,time
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -12,8 +10,8 @@ from history_fixtures import BINARY,isolated_server
 from session_clone_browser import prepare
 from hub_fixtures import Hub,free_port,scoped
 from node_auth_fixtures import node_env,TOKEN
-from browser_evidence_fixtures import run_with_evidence
-from remaining_ui_sidebar_browser import header
+from session_bundle_browser import open_transfer_tasks
+from transfer_ui import select_target
 
 
 def main():
@@ -44,7 +42,9 @@ def main():
   hubroot=root/'hub';hubroot.mkdir();hub=Hub(a.binary.resolve().with_name('sessiondock-hub'),hubroot,nodes);hub.start();stack.callback(hub.stop)
   browser=pw.chromium.launch(headless=True);stack.callback(browser.close);context=browser.new_context(viewport={'width':1280,'height':600});stack.callback(context.close);page=context.new_page();base=f'http://127.0.0.1:{hub.port}';page.goto(base,wait_until='networkidle')
   uid=scoped(nodes[0].nid,source.uid('a'));row=page.locator(f'#side .item[data-uid="{uid}"]');row.hover();page.wait_for_timeout(150);row.click(button='right');page.locator('#item-menu [data-act=clone]').click();dialog=page.locator('#clone-group-dialog')
-  dialog.locator('#transfer-target').click();dialog.locator(f'#transfer-target-options [data-value="{nodes[1].nid}"]').click();dialog.locator('label:has(input[value=move])').click();dialog.locator('#transfer-new-ids').check();expect(dialog.locator('.clone-confirm')).to_be_enabled(timeout=20000)
+  expect(dialog.locator('.transfer-tree input[data-uid]').first).to_be_attached()
+  select_target(dialog, nodes[1].nid)
+  expect(dialog.locator('.clone-confirm')).to_be_enabled(timeout=20000)
   page.set_viewport_size({'width':1280,'height':460});table=dialog.locator('.transfer-table-scroll').first;table.hover();page.mouse.wheel(0,10000);expect(table.locator('tbody tr').last).to_be_in_viewport();assert table.evaluate('(e)=>e.scrollTop')>0;page.mouse.wheel(0,-10000);expect(table.locator('tbody tr').first).to_be_in_viewport()
   done('sd.transfer.plan-scroll','Actual wheel reaches first/last rows of real six-member transfer plan; table overflows at 460px height and actual scrollTop is positive')
   original={str(p):p.read_text() for c in [source,dest] for p in c.paths.values()};mode['hold']=True;dialog.locator('.clone-confirm').click()
@@ -58,23 +58,29 @@ def main():
   other=context.new_page();other.goto(base,wait_until='networkidle')
   expect(other.locator('#transfer-tasks')).not_to_have_attribute('hidden','',timeout=15000)
   for action in ['close','escape','open']:
-   header(other,'#transfer-tasks');panel=other.locator('#transfer-tasks-dialog');expect(panel).to_be_visible();task=panel.locator(f'tr[data-operation="{operation}"]');expect(task).to_be_visible()
+   panel=open_transfer_tasks(other);expect(panel).to_be_visible();task=panel.locator(f'tr[data-operation="{operation}"]');expect(task).to_be_visible()
    if action=='close':panel.locator('.transfer-close').click();expect(panel).to_have_count(0)
    elif action=='escape':other.keyboard.press('Escape');expect(panel).to_have_count(0)
-   else:task.get_by_role('button',name='继续处理').click()
+   else:task.get_by_role('button',name='查看进度').click()
   done('sd.transfer.tasks sd.transfer.tasks-close sd.transfer.tasks-escape sd.transfer.task-open','Real durable pending Hub job listed; close/Escape preserve it; Continue restores exact operation')
-  restored=other.locator('#clone-group-dialog');expect(restored).to_be_visible();expect(restored.locator('.transfer-abort')).to_be_visible();restored.locator('.transfer-abort').click();release.set()
-  expect(restored.locator('.transfer-progress')).to_contain_text('撤回',timeout=30000)
+  restored=other.locator('#clone-group-dialog');expect(restored).to_be_visible();expect(restored.locator('.transfer-abort')).to_be_visible()
+  with other.expect_response('**/api/session/transfer/cancel') as cancelled:
+   restored.locator('.transfer-abort').click()
+   release.set()
+  assert cancelled.value.ok and cancelled.value.request.post_data_json['operation_id']==operation,cancelled.value.text()
   deadline=time.monotonic()+20
   while time.monotonic()<deadline:
    state=json.loads(journal.read_text())
    if state['phase'] in ['cancelled','aborted']:break
    other.wait_for_timeout(100)
   assert state['phase'] in ['cancelled','aborted'],state
+  restored.locator('.clone-cancel').click()
+  recent=open_transfer_tasks(other).locator(f'tr[data-operation="{operation}"]')
+  expect(recent).to_contain_text('已撤回')
   assert all(Path(p).read_text()==v for p,v in original.items())
   done('sd.transfer.withdraw','Actual withdraw button cancels real held job; durable journal terminal state and native sources/destination unchanged')
   other.screenshot(path=str(a.output/'tasks.png'))
  print('PASS remaining transfer task recovery',flush=True)
 
 if __name__ == "__main__":
-    raise SystemExit("Retired copy/new-ID UI suite; run tests/session_selected_move_browser.py")
+    main()

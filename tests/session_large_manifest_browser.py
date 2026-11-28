@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # run_validation: skip
-# Retired copy/new-ID UI acceptance; current coverage: session_selected_move_browser.py.
+# Requires an explicit SSH peer with a separate private filesystem.
 """Chromium transfers a group whose native database makes the manifest exceed 64 MiB."""
 import argparse
-from transfer_ui import select_target, seed_names
+from transfer_ui import select_target, seed_names, wait_transfer
 from contextlib import ExitStack
 import json
 from pathlib import Path
@@ -17,18 +17,16 @@ from hub_fixtures import Hub, free_port, scoped
 from node_auth_fixtures import node_env, TOKEN
 from session_clone_browser import prepare
 from session_transfer_browser import ident
-from session_bundle_browser import Peer
+from session_bundle_browser import open_move_dialog, Peer
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',type=Path,default=BINARY)
-    parser.add_argument('--local',action='store_true',help='Verify same-node copying instead of cross-node transfer')
     parser.add_argument('--progress',action='store_true',help='Add large related histories and verify live work counters in the dialog')
-    parser.add_argument('--preserve',action='store_true',help='Preserve session identities in a peer move')
-    parser.add_argument('--peer',help='Optional SSH peer with shared checkout; move between private local filesystems')
+    parser.add_argument('--preserve',action='store_true',help='Compatibility flag; moves always preserve session identities')
+    parser.add_argument('--peer',required=True,help='SSH peer with shared checkout; move between private local filesystems')
     args=parser.parse_args()
-    if args.local and args.peer:parser.error('--local and --peer are mutually exclusive')
     with tempfile.TemporaryDirectory(prefix='sessiondock-large-manifest-') as tmp, sync_playwright() as pw, ExitStack() as stack:
         root=Path(tmp);source=prepare(root/'source');destination=Corpus(root/'destination')
         custom_title,name_raw,names_before=seed_names(source.root/'codex',ident(2))
@@ -47,10 +45,10 @@ def main():
         for node,corpus in ((a,source),(b,destination)):
             for name in ('state','proc','ids','trash'):(corpus.root/name).mkdir(parents=True,exist_ok=True)
             (corpus.root/'ids/node-id').write_text(node.nid+'\n')
-        peer=Peer(args.peer,root,source,roots,b,args.binary) if args.peer else None
-        if peer:stack.callback(peer.close)
+        peer=Peer(args.peer,root,source,roots,b,args.binary)
+        stack.callback(peer.close)
         for node,corpus in ((a,source),(b,destination)):
-            if peer and node is b:
+            if node is b:
                 peer.call('start');continue
             env=node_env(corpus.root,node.port,'127.0.0.0/8')
             env.update({f'SESSIONDOCK_{k.upper()}_ROOT':v for k,v in roots.items()})
@@ -85,42 +83,42 @@ def main():
         errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
         page.goto(f'http://127.0.0.1:{hub.port}',wait_until='networkidle')
         selected=scoped(a.nid,source.uid('a'))
-        page.locator(f'#side .item[data-uid="{selected}"]').click()
-        page.locator('#a-clone-group').click();dialog=page.locator('#clone-group-dialog')
-        expect(dialog.locator('.clone-confirm')).to_be_enabled()
-        select_target(dialog, a.nid if args.local else b.nid)
-        if peer:
-            dialog.locator('.transfer-segments label').nth(1).click()
-            if not args.preserve:dialog.locator('#transfer-new-ids').check()
-        expect(dialog.locator('.clone-confirm')).to_be_enabled()
+        dialog=open_move_dialog(page,selected)
+        select_target(dialog, b.nid)
+        expect(dialog.locator('.clone-confirm')).to_be_enabled(timeout=30000)
         started=time.monotonic()
-        endpoint='/api/session/clone' if args.local else '/api/session/transfer/clone'
-        with page.expect_response(lambda r:r.url.endswith(endpoint) and r.request.method=='POST',timeout=120000) as done:
+        with page.expect_response('**/api/session/transfer/start') as accepted:
             dialog.locator('.clone-confirm').click()
-        assert done.value.ok,done.value.text()
-        result=done.value.json();assert result['phase']=='complete',result
+        assert accepted.value.status==202,accepted.value.text()
+        request=accepted.value.json()['request']
+        operation_dir=source.root/'state/transfers'/request['operation_id']
+        # Terminal compaction discards these images. Inspect the actual manifest
+        # during transmission while it still owns both native snapshots.
+        manifest=operation_dir/'export-manifest.json'
+        while not manifest.is_file():
+            assert time.monotonic()-started<120, 'export manifest was never published'
+            page.wait_for_timeout(50)
+        images=json.loads(manifest.read_bytes())['operation']
+        native_bytes=sum(len(json.dumps(images[k],separators=(',',':'))) for k in ('native','rewritten'))
+        assert native_bytes>64*1024*1024,native_bytes
+        progress=wait_transfer(page,f'http://127.0.0.1:{hub.port}',request,timeout=180)
+        assert progress['phase']=='complete',progress
+        result=progress['result']
         page.wait_for_function('uid=>S.sel===uid',arg=result['target_uid'])
-        expect(page.locator('#msgs')).to_contain_text('Branch A current')
+        expect(page.get_by_text('Branch A current',exact=True)).to_be_visible(timeout=30000)
         expect(page.locator('.dtitle h2')).to_contain_text(custom_title)
         operation=result['operation_id']
         receipt=json.loads((source.root/'state/transfers'/operation/'operation.json').read_text())
-        # Native before/after images alone exceed the ordinary Hub JSON cap.
-        native_bytes=sum(len(json.dumps(receipt[k],separators=(',',':'))) for k in ('native','rewritten'))
-        assert native_bytes>64*1024*1024,native_bytes
         native_id=result['link_map']['codex:'+ident(2)].split(':',1)[1]
-        expected_name=name_raw.replace(('"id" : "'+ident(2)+'"').encode(),('"id" : "'+native_id+'"').encode())
-        target_names=peer.read(source.root/'codex/session_index.jsonl') if peer else (source.root/'codex/session_index.jsonl').read_bytes()
-        assert expected_name in target_names,target_names
-        if peer:assert (source.root/'codex/session_index.jsonl').read_bytes()==names_before
-        target_db=database
-        if peer:
-            # Fetch only this private test database for native payload verification.
-            target_db=root/'target-history.sqlite';target_db.write_bytes(peer.read(database))
-            assert receipt['phase']=='retired'
-            assert not source.paths['a'].exists()
-            assert any((source.root/'trash').glob('move-*/manifest.json'))
-        else:
-            assert source.paths['a'].exists()
+        assert native_id==ident(2)
+        target_names=peer.read(source.root/'codex/session_index.jsonl')
+        assert name_raw in target_names,target_names
+        source_names=(source.root/'codex/session_index.jsonl').read_bytes()
+        assert source_names==names_before
+        target_db=root/'target-history.sqlite';target_db.write_bytes(peer.read(database))
+        assert receipt['phase']=='retired'
+        assert not source.paths['a'].exists()
+        assert any((source.root/'trash').glob('move-*/manifest.json'))
         with sqlite3.connect(target_db) as db:
             assert db.execute('SELECT count(*) FROM thread_items WHERE thread_id=? AND item_json=?',(native_id,payload)).fetchone()==(1,)
         assert not errors,errors
@@ -137,7 +135,7 @@ def main():
             assert any('复制相关历史' in p['detail'] for p in paints),paints
             assert any('→' in p['detail'] and p['percent'] is not None for p in paints),paints
             assert any('保存迁移记录' in p['detail'] for p in paints),paints
-            if not args.local:assert any(p['phase']=='rechecking' and p['detail'] for p in paints),paints
+            assert any(p['phase']=='rechecking' and p['detail'] for p in paints),paints
             amounts=[float(p['percent']) for p in paints]
             assert amounts==sorted(amounts),('overall progress went backwards',paints)
             assert all(float(p['percent'])<100 for p in paints if p['phase']!='complete'),paints
@@ -157,8 +155,8 @@ def main():
             print('PROGRESS '+json.dumps({'paints':len(paints),'changing_steps':changing,
                 'gap_p95_ms':round(gaps[int((len(gaps)-1)*.95)],1) if gaps else None,
                 'gap_max_ms':round(max(gaps),1) if gaps else None},ensure_ascii=False),flush=True)
-        print(f'PASS Chromium {"move" if peer else "copy"}: native before/after {native_bytes/1024/1024:.1f} MiB, target history and exact native payload intact, {time.monotonic()-started:.2f}s',flush=True)
+        print(f'PASS Chromium move: native before/after {native_bytes/1024/1024:.1f} MiB, target history and exact native payload intact, {time.monotonic()-started:.2f}s',flush=True)
 
 
 if __name__ == "__main__":
-    raise SystemExit("Retired copy/new-ID UI suite; run tests/session_selected_move_browser.py")
+    main()
