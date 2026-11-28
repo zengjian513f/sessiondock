@@ -370,10 +370,10 @@ impl Write for Counter {
 
 pub(super) fn window(
     snapshot: &ViewSnapshot,
-    selected: &mut Vec<Selected<'_>>,
     pages: &PageStore,
-) -> Result<Value, SessionError> {
-    let total = selected.len();
+) -> Result<(usize, usize, Value), SessionError> {
+    let view = &snapshot.view;
+    let total = view.message_count();
     let mut budget = Budget {
         json_target: WINDOW_JSON_BYTES,
         ..Budget::default()
@@ -388,29 +388,29 @@ pub(super) fn window(
         && tail_visible < WINDOW_TAIL_EVENTS
         && budget.take_at(
             snapshot,
-            selected[stop - 1].index,
-            selected[stop - 1].event,
+            stop - 1,
+            view.selected_at(stop - 1).event,
             usize::MAX,
         )?
     {
         stop -= 1;
-        tail_visible += usize::from(selected[stop].event.message["silent"] != true);
+        tail_visible += usize::from(view.selected_at(stop).event.message["silent"] != true);
     }
     // The event target can land inside a long tool-heavy turn, leaving its
     // user input in the gap and only a folded process/reply on the page.
     // Complete that boundary turn when the existing byte/media budget allows.
     // Do not cross into an older turn or infer a turn for untagged records.
     if tail_visible == WINDOW_TAIL_EVENTS
-        && let Some(turn) = selected[stop].event.message["turn_id"]
+        && let Some(turn) = view.selected_at(stop).event.message["turn_id"]
             .as_str()
             .filter(|turn| !turn.is_empty())
     {
         while stop > 0
-            && selected[stop - 1].event.message["turn_id"] == turn
+            && view.selected_at(stop - 1).event.message["turn_id"] == turn
             && budget.take_at(
                 snapshot,
-                selected[stop - 1].index,
-                selected[stop - 1].event,
+                stop - 1,
+                view.selected_at(stop - 1).event,
                 usize::MAX,
             )?
         {
@@ -420,9 +420,7 @@ pub(super) fn window(
     // Droid can emit several visible context blocks before the first prompt.
     // Include that prompt in the contiguous head when it fits the same budget.
     let opening_prompt = if snapshot.view.meta["source"] == "droid" {
-        selected[..stop]
-            .iter()
-            .position(|row| row.event.message["role"] == "user")
+        view.first_user().filter(|&position| position < stop)
     } else {
         None
     };
@@ -430,18 +428,13 @@ pub(super) fn window(
     let mut head_visible = 0;
     while start < stop
         && (head_visible < WINDOW_HEAD_EVENTS || opening_prompt.is_some_and(|index| start <= index))
-        && budget.take_at(
-            snapshot,
-            selected[start].index,
-            selected[start].event,
-            usize::MAX,
-        )?
+        && budget.take_at(snapshot, start, view.selected_at(start).event, usize::MAX)?
     {
-        head_visible += usize::from(selected[start].event.message["silent"] != true);
+        head_visible += usize::from(view.selected_at(start).event.message["silent"] != true);
         start += 1;
     }
     if start == stop {
-        return Ok(Value::Null);
+        return Ok((total, total, Value::Null));
     }
     let grant = PageGrant {
         uid: snapshot.view.meta["uid"].as_str().unwrap_or("").into(),
@@ -462,10 +455,11 @@ pub(super) fn window(
         total,
     };
     let token = pages.issue_page(grant)?;
-    selected.drain(start..stop);
-    Ok(
+    Ok((
+        start,
+        stop,
         json!({"head":start,"tail":total-stop,"omitted":stop-start,"cursor":token,"resume":resume,"batch":WINDOW_TAIL_EVENTS}),
-    )
+    ))
 }
 
 /// Content identity of one projected message, independent of media fields

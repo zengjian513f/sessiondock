@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -240,6 +240,35 @@ impl View {
         }
     }
 
+    pub(crate) fn message_count(&self) -> usize {
+        self.inherited_encoded.message_count()
+            + self.parsed.encoded.message_count()
+            + usize::from(self.rename.is_some())
+    }
+
+    fn position_with_rename(&self, position: usize) -> usize {
+        position + usize::from(self.rename_at.is_some_and(|at| at <= position))
+    }
+
+    pub(crate) fn first_user(&self) -> Option<usize> {
+        self.inherited_encoded
+            .first_user()
+            .or_else(|| {
+                self.parsed
+                    .encoded
+                    .first_user()
+                    .map(|position| self.inherited_encoded.message_count() + position)
+            })
+            .map(|position| self.position_with_rename(position))
+    }
+
+    pub(crate) fn selected_at(&self, index: usize) -> Selected<'_> {
+        Selected {
+            index,
+            event: self.message_at(index).expect("encoded message position"),
+        }
+    }
+
     pub(crate) fn message_at(&self, position: usize) -> Option<&Event> {
         match self.slot(position) {
             Slot::Inherited(index) => self
@@ -349,6 +378,9 @@ pub struct ViewSnapshot {
     pub(crate) head: String,
     pub(crate) anchor: String,
     revision: String,
+    validation: Arc<ViewValidation>,
+    file_references: OnceLock<crate::files::ReferenceIndex>,
+    native_spans: OnceLock<BTreeMap<(u64, u64), Vec<(usize, usize)>>>,
 }
 
 impl std::fmt::Debug for ViewSnapshot {
@@ -364,7 +396,7 @@ impl std::fmt::Debug for ViewSnapshot {
 }
 
 impl ViewSnapshot {
-    pub(crate) fn new(view: Arc<View>) -> Self {
+    fn new(view: Arc<View>, validation: Arc<ViewValidation>) -> Self {
         let head = view.parsed.head(view.parsed.committed);
         let anchor = anchor(&view, view.parsed.committed);
         let revision = hash(
@@ -385,7 +417,31 @@ impl ViewSnapshot {
             head,
             anchor,
             revision,
+            validation,
+            file_references: OnceLock::new(),
+            native_spans: OnceLock::new(),
         }
+    }
+
+    /// Recheck a publisher-held view with the same owner, pin and parent
+    /// tests used by ordinary cache hits.
+    pub(super) fn recheck(
+        self: &Arc<Self>,
+        request: &ViewRequest,
+        deps: &dyn Dependencies,
+    ) -> Result<Option<Arc<Self>>, SessionError> {
+        validate_request(request)?;
+        let owner = restamp(&request.owner)?;
+        let leaf = request
+            .selected
+            .as_ref()
+            .map(restamp)
+            .transpose()?
+            .unwrap_or_else(|| owner.clone());
+        if !self.is_current(&leaf, &owner, leaf_pin(request, &leaf).as_ref(), deps)? {
+            return Ok(None);
+        }
+        recompose(request, self).map(Some)
     }
 
     pub fn revision(&self) -> &str {
@@ -417,13 +473,42 @@ impl ViewSnapshot {
             _ => return Err(SessionError::new(503, "原生后台任务记录暂时不可读取")),
         }
         let stamp = super::stamp(&path)?;
+        // Reuse reducer output only for an exact checked file version. A
+        // growth can also overwrite earlier frames, so replay changed files.
+        use std::collections::VecDeque;
+        type Key = (std::path::PathBuf, String);
+        type Entry = (Key, super::FileStamp, Arc<Value>);
+        static CACHE: Mutex<VecDeque<Entry>> = Mutex::new(VecDeque::new());
+        const CACHE_ENTRIES: usize = 16;
+        let key = (path.clone(), scope.session_id);
+        let cached = {
+            let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            let index = cache
+                .iter()
+                .position(|(entry, version, _)| entry == &key && version == &stamp);
+            index.map(|index| {
+                let entry = cache.remove(index).expect("cached background tasks");
+                let result = entry.2.clone();
+                cache.push_back(entry);
+                result
+            })
+        };
+        if let Some(result) = cached {
+            native_input::CheckedNative::open_prefix(&candidate.root, &path, &stamp, 0)?
+                .finish()?;
+            return Ok((*result).clone());
+        }
         let mut input = native_input::CheckedNative::open(&candidate.root, &path, &stamp)?;
-        let result = crate::grok_sdk::read_background_updates(
-            std::io::BufReader::new(&mut input),
-            &scope.session_id,
-        )
-        .map_err(|_| SessionError::new(503, "原生后台任务记录在读取期间变化"))?;
+        let result =
+            crate::grok_sdk::read_background_updates(std::io::BufReader::new(&mut input), &key.1)
+                .map_err(|_| SessionError::new(503, "原生后台任务记录在读取期间变化"))?;
         input.finish()?;
+        let mut cache = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        cache.retain(|(entry, _, _)| entry != &key);
+        if cache.len() == CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back((key, stamp, Arc::new(result.clone())));
         Ok(result)
     }
 
@@ -506,24 +591,55 @@ impl ViewSnapshot {
         files: &'a crate::files::FileService,
     ) -> Result<crate::files::ScopedFiles<'a>, crate::files::FileError> {
         let meta = &self.view.meta;
-        let refs = self
-            .view
-            .events()
-            .flat_map(|event| {
-                event
-                    .media
-                    .iter()
-                    .filter_map(crate::media::NativeImage::file_ref)
-            })
-            .collect::<Vec<_>>();
+        let refs = self.view.events().flat_map(|event| {
+            event
+                .media
+                .iter()
+                .filter_map(crate::media::NativeImage::file_ref)
+        });
         files.scoped_media_iter(
             meta["uid"].as_str().unwrap_or(""),
             meta["agent_id"].as_str().filter(|id| !id.is_empty()),
             meta["cwd"].as_str().unwrap_or(""),
             self.view.events().map(|event| &event.message),
-            &refs,
+            refs,
             Some(self.revision()),
         )
+    }
+
+    pub(crate) fn file_references(&self) -> &crate::files::ReferenceIndex {
+        self.file_references.get_or_init(|| {
+            let messages = self
+                .view
+                .events()
+                .filter(|event| event.message["role"] != "status")
+                .map(|event| &event.message);
+            crate::files::ReferenceIndex::new(messages)
+        })
+    }
+
+    pub(crate) fn input_history(&self) -> Value {
+        let history: Vec<Value> = self
+            .view
+            .events()
+            .filter_map(|event| {
+                let message = &event.message;
+                (matches!(message["role"].as_str(), Some("user" | "command"))
+                    && message["counted"] != false
+                    && !message["text"].as_str().unwrap_or("").trim().is_empty())
+                .then(|| json!({"text": message["text"], "ts": message["ts"]}))
+            })
+            .collect();
+        json!({"history": history, "end": self.view.parsed.committed,
+            "version": self.version(), "anchor": self.anchor})
+    }
+
+    fn version(&self) -> Value {
+        let parsed = &self.view.parsed;
+        json!({"size": parsed.raw_index.length(),
+            "exists": parsed.candidate.data_stamp().is_some(),
+            "mtime": parsed.candidate.data_stamp().map(|stamp| stamp.modified / 1_000_000),
+            "head": self.head})
     }
 
     pub fn cursor(&self) -> Value {
@@ -544,11 +660,36 @@ impl ViewSnapshot {
         &self,
         span: &crate::media::NativeSpan,
     ) -> Result<&Candidate, SessionError> {
-        if !self
-            .view
-            .events()
-            .flat_map(|event| &event.media)
-            .any(|image| image.native_span() == Some(span))
+        // Use physical offsets only to find candidates. Equality of the
+        // complete descriptor still proves current-branch membership.
+        let events = &self.view.inherited;
+        let leaf = &self.view.parsed.events;
+        let spans = self.native_spans.get_or_init(|| {
+            let mut spans = BTreeMap::<_, Vec<_>>::new();
+            for (event_index, event) in events.iter().chain(leaf).enumerate() {
+                for (image_index, image) in event.media.iter().enumerate() {
+                    if let Some(span) = image.native_span() {
+                        spans
+                            .entry((span.start, span.end))
+                            .or_default()
+                            .push((event_index, image_index));
+                    }
+                }
+            }
+            spans
+        });
+        if !spans
+            .get(&(span.start, span.end))
+            .into_iter()
+            .flatten()
+            .any(|&(event, image)| {
+                let event = if event < events.len() {
+                    &events[event]
+                } else {
+                    &leaf[event - events.len()]
+                };
+                event.media[image].native_span() == Some(span)
+            })
         {
             return Err(SessionError::new(
                 409,
@@ -970,39 +1111,71 @@ fn select_batch<'a>(
     let reset = !valid;
     let begin = if reset { 0 } else { start };
     let append_reset = reset && query.append == "1";
-    let mut selected = Vec::new();
-    let mut activity = Value::Null;
-    let mut activity_changed = false;
-    if !append_reset {
-        let mut index = 0;
-        for event in view.events() {
-            if event.message["role"] == "status" {
-                if reset || event.end > begin as u64 {
-                    activity = event.message.clone();
-                    activity_changed = true;
-                }
-                continue;
-            }
-            if reset || event.end > begin as u64 {
-                selected.push(Selected { index, event });
-            }
-            index += 1;
-        }
-    }
-    let total = selected
-        .iter()
-        .filter(|selected| selected.event.message["counted"] != false)
-        .count();
-    let window = reset && query.window == "1";
-    let partial = if window && let Some(pages) = pages {
-        pages::window(snapshot, &mut selected, pages)?
-    } else if window && selected.len() > 600 {
-        let omitted = selected.len() - 600;
-        selected.drain(100..selected.len() - 500);
-        json!({"head": 100, "tail": 500, "omitted": omitted})
+    let (selected, total, activity, partial) = if append_reset {
+        (Vec::new(), 0, None, Value::Null)
+    } else if reset {
+        let count = view.message_count();
+        let (head, tail, partial) = if query.window == "1"
+            && let Some(pages) = pages
+        {
+            pages::window(snapshot, pages)?
+        } else if query.window == "1" && count > 600 {
+            (
+                100,
+                count - 500,
+                json!({"head": 100, "tail": 500, "omitted": count - 600}),
+            )
+        } else {
+            (count, count, Value::Null)
+        };
+        let selected = (0..head)
+            .chain(tail..count)
+            .map(|index| view.selected_at(index))
+            .collect();
+        let activity = parsed
+            .encoded
+            .last_status()
+            .map(|index| &parsed.events[index])
+            .or_else(|| {
+                view.inherited_encoded
+                    .last_status()
+                    .map(|index| &view.inherited[index])
+            });
+        let total = parsed.encoded.counted() + view.inherited_encoded.counted();
+        (selected, total, activity, partial)
     } else {
-        Value::Null
+        let end = begin as u64;
+        let encoded = &parsed.encoded;
+        let inherited = view.inherited_encoded.message_count();
+        let (selected, activity) = if encoded.ordered() {
+            let selected = (encoded.message_count_through(end)..encoded.message_count())
+                .map(|index| view.selected_at(view.position_with_rename(inherited + index)))
+                .collect::<Vec<_>>();
+            let activity = encoded
+                .last_status()
+                .map(|index| &parsed.events[index])
+                .filter(|event| event.end > end);
+            (selected, activity)
+        } else {
+            let selected = (0..encoded.message_count())
+                .map(|index| view.selected_at(view.position_with_rename(inherited + index)))
+                .filter(|item| item.event.end > end)
+                .collect::<Vec<_>>();
+            let activity = parsed
+                .events
+                .iter()
+                .rev()
+                .find(|event| event.end > end && event.message["role"] == "status");
+            (selected, activity)
+        };
+        let total = selected
+            .iter()
+            .filter(|item| item.event.message["counted"] != false)
+            .count();
+        (selected, total, activity, Value::Null)
     };
+    let activity_changed = activity.is_some();
+    let activity = activity.map_or(Value::Null, |event| event.message.clone());
     Ok(Selection {
         selected,
         reset,
@@ -1029,10 +1202,7 @@ pub(crate) fn batch_fields(snapshot: &ViewSnapshot, selection: &Selection<'_>) -
         "head": parsed.head(parsed.committed), "anchor": current_anchor});
     let head = json!({
         "meta": meta,
-        "version": {"size": parsed.raw_index.length(),
-                    "exists": parsed.candidate.data_stamp().is_some(),
-                    "mtime": parsed.candidate.data_stamp().map(|stamp| stamp.modified / 1_000_000),
-                    "head": parsed.head(parsed.committed)},
+        "version": snapshot.version(),
         "reset": selection.reset, "start": selection.start,
         "end": parsed.committed, "anchor": current_anchor,
     });
@@ -1119,17 +1289,21 @@ struct Prefix {
     digest: Value,
 }
 
+struct ViewValidation {
+    owner: Option<Candidate>,
+    prefixes: Vec<Prefix>,
+    pin: Option<TimelinePin>,
+}
+
 #[derive(Clone)]
 struct CachedView {
     snapshot: Arc<ViewSnapshot>,
     owner: Option<Arc<Parsed>>,
-    prefixes: Vec<Prefix>,
-    pin: Option<TimelinePin>,
     inherited_encoded: usize,
     used: Instant,
 }
 
-impl CachedView {
+impl ViewSnapshot {
     /// Still describes exactly these files: leaf/owner stamps and pin
     /// unchanged, and every inherited parent still resolves (through the
     /// index) to the same file with the same stamp. A parent that became
@@ -1141,16 +1315,17 @@ impl CachedView {
         pin: Option<&TimelinePin>,
         deps: &dyn Dependencies,
     ) -> Result<bool, SessionError> {
-        if self.snapshot.view.parsed.candidate != *leaf
-            || self.pin.as_ref() != pin
+        if self.view.parsed.candidate != *leaf
+            || self.validation.pin.as_ref() != pin
             || self
+                .validation
                 .owner
                 .as_ref()
-                .is_some_and(|parsed| parsed.candidate != *owner)
+                .is_some_and(|cached| cached != owner)
         {
             return Ok(false);
         }
-        for prefix in &self.prefixes {
+        for prefix in &self.validation.prefixes {
             let resolved = deps.thread_from(
                 prefix.candidate.source,
                 &prefix.thread,
@@ -1295,8 +1470,8 @@ fn recompose(
     if old.meta == meta {
         return Ok(snapshot.clone());
     }
-    Ok(Arc::new(ViewSnapshot::new(Arc::new(View::new(
-        ViewParts {
+    Ok(Arc::new(ViewSnapshot::new(
+        Arc::new(View::new(ViewParts {
             parsed: old.parsed.clone(),
             meta,
             inherited: old.inherited.clone(),
@@ -1305,8 +1480,9 @@ fn recompose(
             native_scope: old.native_scope.clone(),
             sources: old.sources.clone(),
             dependencies: old.dependencies.clone(),
-        },
-    )))))
+        })),
+        snapshot.validation.clone(),
+    )))
 }
 
 /// Bounded LRU of opened sessions. The list never opens through it; it
@@ -1411,7 +1587,9 @@ impl Views {
             fresh: false,
         };
         let cached = if let Some(cached) = previous.as_ref()
-            && cached.is_current(&leaf, &owner, pin.as_ref(), deps)?
+            && cached
+                .snapshot
+                .is_current(&leaf, &owner, pin.as_ref(), deps)?
         {
             let mut cached = cached.clone();
             cached.snapshot = recompose(request, &cached.snapshot)?;
@@ -1426,7 +1604,9 @@ impl Views {
                 owner,
                 selected,
                 pin.clone(),
-                previous.as_ref().map(|cached| cached.prefixes.as_slice()),
+                previous
+                    .as_ref()
+                    .map(|cached| cached.snapshot.validation.prefixes.as_slice()),
                 previous.as_ref().map(|cached| {
                     (
                         cached.snapshot.view.inherited.clone(),
@@ -1436,10 +1616,15 @@ impl Views {
                 true,
             )?;
             CachedView {
-                snapshot: Arc::new(ViewSnapshot::new(Arc::new(built.view))),
+                snapshot: Arc::new(ViewSnapshot::new(
+                    Arc::new(built.view),
+                    Arc::new(ViewValidation {
+                        owner: built.owner.as_ref().map(|owner| owner.candidate.clone()),
+                        prefixes: built.prefixes,
+                        pin,
+                    }),
+                )),
                 owner: built.owner,
-                prefixes: built.prefixes,
-                pin,
                 inherited_encoded: built.inherited_encoded,
                 used: Instant::now(),
             }
@@ -1469,17 +1654,9 @@ impl Views {
         let Some(cached) = cached else {
             return Ok(None);
         };
-        let owner = restamp(&request.owner)?;
-        let leaf = request
-            .selected
-            .as_ref()
-            .map(restamp)
-            .transpose()?
-            .unwrap_or_else(|| owner.clone());
-        if !cached.is_current(&leaf, &owner, leaf_pin(request, &leaf).as_ref(), deps)? {
+        let Some(snapshot) = cached.snapshot.recheck(request, deps)? else {
             return Ok(None);
-        }
-        let snapshot = recompose(request, &cached.snapshot)?;
+        };
         let mut cache = lock_views(shared)?;
         if cache.eviction != eviction {
             return Ok(None);
@@ -1699,21 +1876,11 @@ impl PendingView<'_> {
         request: &ViewRequest,
         deps: &dyn Dependencies,
     ) -> Result<(), SessionError> {
-        validate_request(request)?;
-        let owner = restamp(&request.owner)?;
-        let leaf = request
-            .selected
-            .as_ref()
-            .map(restamp)
-            .transpose()?
-            .unwrap_or_else(|| owner.clone());
-        if !self
+        self.cached.snapshot = self
             .cached
-            .is_current(&leaf, &owner, leaf_pin(request, &leaf).as_ref(), deps)?
-        {
-            return Err(SessionError::new(503, "会话在读取期间变化，请重试"));
-        }
-        self.cached.snapshot = recompose(request, &self.cached.snapshot)?;
+            .snapshot
+            .recheck(request, deps)?
+            .ok_or_else(|| SessionError::new(503, "会话在读取期间变化，请重试"))?;
         Ok(())
     }
 

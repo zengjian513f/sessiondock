@@ -4,7 +4,7 @@ use super::{METADATA_FILENAME, MetadataError, MetadataSnapshot, SCHEMA_VERSION, 
 use sha1::{Digest, Sha1};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -31,6 +31,24 @@ fn io_error(error: io::Error) -> MetadataError {
 }
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha1::digest(bytes))
+}
+
+/// Write the existing committed-document fingerprint alongside the bytes
+/// already being persisted, without retaining a second full document.
+struct HashedFile {
+    file: fs::File,
+    digest: Sha1,
+}
+impl Write for HashedFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = self.file.write(bytes)?;
+        self.digest.update(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 
 impl Disk {
@@ -98,9 +116,6 @@ impl Disk {
         }
     }
     pub(super) fn persist(&self, snapshot: &MetadataSnapshot) -> Result<String, MetadataError> {
-        let mut bytes = serde_json::to_vec(&snapshot.document)
-            .map_err(|_| MetadataError::new(503, "metadata_serialize", "无法序列化元数据"))?;
-        bytes.push(b'\n');
         let mut random = [0u8; 16];
         getrandom::fill(&mut random)
             .map_err(|_| MetadataError::new(503, "metadata_entropy", "无法创建元数据暂存文件"))?;
@@ -114,17 +129,29 @@ impl Disk {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            let mut file = options.open(&path).map_err(io_error)?;
-            file.write_all(&bytes)
-                .and_then(|()| file.sync_all())
-                .map_err(io_error)?;
-            drop(file);
+            let mut output = BufWriter::new(HashedFile {
+                file: options.open(&path).map_err(io_error)?,
+                digest: Sha1::new(),
+            });
+            serde_json::to_writer(&mut output, &snapshot.document).map_err(|error| {
+                if let Some(kind) = error.io_error_kind() {
+                    io_error(io::Error::new(kind, error))
+                } else {
+                    MetadataError::new(503, "metadata_serialize", "无法序列化元数据")
+                }
+            })?;
+            output.write_all(b"\n").map_err(io_error)?;
+            let stored = output
+                .into_inner()
+                .map_err(|error| io_error(error.into_error()))?;
+            stored.file.sync_all().map_err(io_error)?;
+            drop(stored.file);
             fs::rename(&path, self.directory.join(METADATA_FILENAME)).map_err(io_error)?;
             #[cfg(unix)]
             fs::File::open(&self.directory)
                 .and_then(|dir| dir.sync_all())
                 .map_err(|_| MetadataError::uncertain())?;
-            Ok(hash(&bytes))
+            Ok(format!("{:x}", stored.digest.finalize()))
         })();
         let _ = fs::remove_file(&path);
         result

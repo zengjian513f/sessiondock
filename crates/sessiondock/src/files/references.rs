@@ -125,26 +125,26 @@ pub(super) fn validate_scope(scope: &FileScope<'_>) -> Result<(), FileError> {
     Ok(())
 }
 
-pub(super) struct ReferenceIndex {
+pub(crate) struct ReferenceIndex {
     pub refs: BTreeSet<String>,
     pub basenames: BTreeMap<String, Vec<String>>,
     pub directories: Vec<String>,
     media: bool,
 }
 impl ReferenceIndex {
-    pub fn new(messages: &[Value]) -> Self {
-        Self::build(messages, false, &[])
+    pub(crate) fn new<'a>(messages: impl IntoIterator<Item = &'a Value>) -> Self {
+        Self::build(messages, false, std::iter::empty())
     }
-    pub(super) fn media<'a>(
+    pub(super) fn media<'a, 'r>(
         messages: impl IntoIterator<Item = &'a Value>,
-        native_refs: &[&str],
+        native_refs: impl IntoIterator<Item = &'r str>,
     ) -> Self {
         Self::build(messages, true, native_refs)
     }
-    fn build<'a>(
+    fn build<'a, 'r>(
         messages: impl IntoIterator<Item = &'a Value>,
         media: bool,
-        native_refs: &[&str],
+        native_refs: impl IntoIterator<Item = &'r str>,
     ) -> Self {
         let mut index = Self {
             refs: BTreeSet::new(),

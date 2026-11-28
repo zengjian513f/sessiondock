@@ -44,6 +44,13 @@ pub(crate) struct EncodedEvents {
     entries: Vec<Entry>,
     /// Entry index of each non-status position.
     messages: Vec<usize>,
+    counted: usize,
+    first_user: Option<usize>,
+    last_status: Option<usize>,
+    ordered: bool,
+    /// Sparse states of the same semantic digest used for the committed
+    /// checkpoint. A state includes all entries before its event index.
+    digest_checkpoints: Vec<(usize, Sha1)>,
     /// Non-status messages, comma-separated, when retained.
     bytes: Option<Vec<u8>>,
     /// Start of each non-status message in `bytes`, plus a sentinel of
@@ -107,9 +114,19 @@ impl EncodedEvents {
         let mut scratch = Vec::new();
         let mut total_len = 0usize;
         let mut digest = Sha1::new();
+        let mut digest_checkpoints = Vec::new();
+        let mut checkpoint_bytes = 0;
+        let mut checkpoint_events = 0;
+        let mut counted = 0;
+        let mut first_user = None;
+        let mut last_status = None;
+        let mut previous_end = 0;
+        let mut ordered = true;
         let previous = previous.filter(|previous| previous.encoded.bytes.is_some());
         for (index, event) in events.into_iter().enumerate() {
             let status = event.message["role"] == "status";
+            ordered &= previous_end <= event.end;
+            previous_end = event.end;
             let reusable = previous.as_ref().and_then(|previous| {
                 let old = previous.events.get(index)?;
                 let entry = previous.encoded.entries.get(index)?;
@@ -154,6 +171,7 @@ impl EncodedEvents {
             }
             total_len = total_len.saturating_add(encoded.len());
             if status {
+                last_status = Some(index);
                 entry.slot = statuses.len();
                 if retain {
                     statuses.push(encoded.to_vec());
@@ -162,6 +180,10 @@ impl EncodedEvents {
                 }
             } else {
                 entry.slot = messages.len();
+                counted += usize::from(event.message["counted"] != false);
+                if first_user.is_none() && event.message["role"] == "user" {
+                    first_user = Some(entry.slot);
+                }
                 messages.push(index);
                 if retain {
                     if !starts.is_empty() {
@@ -172,6 +194,15 @@ impl EncodedEvents {
                 }
             }
             entries.push(entry);
+            let next = index + 1;
+            if retain
+                && ordered
+                && (total_len - checkpoint_bytes >= 256 * 1024 || next - checkpoint_events >= 1024)
+            {
+                digest_checkpoints.push((next, digest.clone()));
+                checkpoint_bytes = total_len;
+                checkpoint_events = next;
+            }
         }
         if retain {
             starts.push(bytes.len() + 1);
@@ -179,6 +210,11 @@ impl EncodedEvents {
         Ok(Self {
             entries,
             messages,
+            counted,
+            first_user,
+            last_status,
+            ordered,
+            digest_checkpoints,
             bytes: retain.then_some(bytes),
             starts,
             statuses: retain.then_some(statuses),
@@ -200,6 +236,22 @@ impl EncodedEvents {
     /// Non-status messages.
     pub(crate) fn message_count(&self) -> usize {
         self.messages.len()
+    }
+
+    pub(crate) fn counted(&self) -> usize {
+        self.counted
+    }
+
+    pub(crate) fn first_user(&self) -> Option<usize> {
+        self.first_user
+    }
+
+    pub(crate) fn last_status(&self) -> Option<usize> {
+        self.last_status
+    }
+
+    pub(crate) fn ordered(&self) -> bool {
+        self.ordered
     }
 
     /// Providers emit events in native record-offset order. Status filtering
@@ -243,8 +295,20 @@ impl EncodedEvents {
     pub(crate) fn digest_upto(&self, events: &[Event], end: u64) -> Option<String> {
         let statuses = self.statuses.as_ref()?;
         self.bytes.as_ref()?;
-        let mut digest = Sha1::new();
-        for (entry, event) in self.entries.iter().zip(events) {
+        let (start, stop, mut digest) = if self.ordered {
+            let stop = self.entries.partition_point(|entry| entry.end <= end);
+            let checkpoint = self
+                .digest_checkpoints
+                .partition_point(|(index, _)| *index <= stop);
+            let (start, digest) = self.digest_checkpoints[..checkpoint].last().map_or_else(
+                || (0, Sha1::new()),
+                |(index, state)| (*index, state.clone()),
+            );
+            (start, stop, digest)
+        } else {
+            (0, self.entries.len(), Sha1::new())
+        };
+        for (entry, event) in self.entries[start..stop].iter().zip(&events[start..stop]) {
             if entry.end > end {
                 continue;
             }

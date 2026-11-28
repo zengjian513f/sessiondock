@@ -9,10 +9,10 @@ use std::{
 use crate::{
     error::ApiError,
     files::{
-        FileBody, FileError, FileResponse, FileScope, FileService, ReadOptions, STREAM_CHUNK_BYTES,
-        WriteService,
+        FileBody, FileError, FileResponse, FileScope, FileService, ReadOptions, ReferenceIndex,
+        STREAM_CHUNK_BYTES, WriteService,
     },
-    sessions::{MessageQuery, SessionStore},
+    sessions::{SessionStore, ViewSnapshot},
     state::{AppState, JsonBytes},
 };
 use axum::{
@@ -26,7 +26,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::OwnedSemaphorePermit;
 
 impl From<FileError> for ApiError {
@@ -93,44 +93,34 @@ async fn work<T: Send + 'static>(
         )
     })?
 }
-fn scope<'a>(view: &'a Value, uid: &'a str, agent: &'a str) -> Result<FileScope<'a>, ApiError> {
-    // An unsupported history is rejected by SessionStore before this point.
-    Ok(FileScope {
+fn scope<'a>(view: &'a ViewSnapshot, uid: &'a str, agent: &'a str) -> FileScope<'a> {
+    FileScope {
         uid,
         agent: (!agent.is_empty()).then_some(agent),
-        cwd: view["meta"]["cwd"].as_str().unwrap_or(""),
-        messages: view["messages"].as_array().ok_or_else(invalid)?,
-    })
+        cwd: view.metadata()["cwd"].as_str().unwrap_or(""),
+    }
 }
 // Publication is server evidence, independent of whether the CLI has consumed
 // the queued input. Draft paths and client-supplied attachment metadata are not.
 fn published_references(
-    view: &mut Value,
-    uid: &str,
-    agent: &str,
+    scope: &FileScope<'_>,
     conversations: Option<&crate::conversation::Conversations>,
-) {
-    if !agent.is_empty() {
-        return;
-    }
-    let Some(conversations) = conversations else {
-        return;
-    };
-    let cwd = std::path::PathBuf::from(view["meta"]["cwd"].as_str().unwrap_or(""));
-    let Some(messages) = view["messages"].as_array_mut() else {
-        return;
-    };
-    for mut attachment in conversations.store.published_attachments(uid) {
-        let Some(path) = attachment["path"].as_str() else {
-            continue;
-        };
+) -> ReferenceIndex {
+    let cwd = std::path::Path::new(scope.cwd);
+    let attachments = conversations
+        .filter(|_| scope.agent.is_none())
+        .map(|conversations| conversations.store.published_attachments(scope.uid))
+        .unwrap_or_default();
+    let messages: Vec<_> = attachments.into_iter().filter_map(|mut attachment| {
+        let path = attachment["path"].as_str()?;
         let relative = attachment["relative_path"].as_str().unwrap_or("");
         // A changed cwd must not redirect a published relative reference.
         if cwd.join(relative) != std::path::Path::new(path) {
             attachment["relative_path"] = json!("");
         }
-        messages.push(json!({"role":"user", "text":crate::conversation::build_prompt("", &[attachment], &[])}));
-    }
+        Some(json!({"role":"user", "text":crate::conversation::build_prompt("", &[attachment], &[])}))
+    }).collect();
+    ReferenceIndex::new(&messages)
 }
 
 #[derive(Deserialize)]
@@ -161,16 +151,12 @@ pub async fn resolve(
     let lease = admission(&state).await?;
     let conversations = state.conversations.clone();
     work(&state, lease, move |store| {
-        let mut view = store.messages(
-            &body.uid,
-            &MessageQuery {
-                agent: body.agent.clone(),
-                ..Default::default()
-            },
-        )?;
-        published_references(&mut view, &body.uid, &body.agent, conversations.as_deref());
+        let view = store.snapshot(&body.uid, &body.agent)?;
+        let scope = scope(&view, &body.uid, &body.agent);
+        let published = published_references(&scope, conversations.as_deref());
         Ok(JsonBytes::new(&files.resolve_many(
-            &scope(&view, &body.uid, &body.agent)?,
+            &scope,
+            &[view.file_references(), &published],
             &body.refs,
         )?))
     })
@@ -237,21 +223,15 @@ async fn get(
     let lease = admission(&state).await?;
     let conversations = state.conversations.clone();
     let prepared = work(&state, lease.clone(), move |store| {
-        let mut view = store.messages(
-            &query.uid,
-            &MessageQuery {
-                agent: query.agent.clone(),
-                ..Default::default()
-            },
+        let view = store.snapshot(&query.uid, &query.agent)?;
+        let scope = scope(&view, &query.uid, &query.agent);
+        let published = published_references(&scope, conversations.as_deref());
+        let target = files.target(
+            &scope,
+            &[view.file_references(), &published],
+            &query.r#ref,
+            query.path.as_deref(),
         )?;
-        published_references(
-            &mut view,
-            &query.uid,
-            &query.agent,
-            conversations.as_deref(),
-        );
-        let scope = scope(&view, &query.uid, &query.agent)?;
-        let target = files.target(&scope, &query.r#ref, query.path.as_deref())?;
         if query.mode == "info" {
             return Ok(Prepared::Json(JsonBytes::new(&files.describe(&target)?)));
         }
@@ -492,26 +472,18 @@ pub async fn upload_attachment(
     let metadata = state.metadata.clone();
     work(&state, lease, move |store| {
         let view;
-        let empty_messages = [];
         let (scope, record_metadata) = match pending_cwd.as_deref() {
             Some(cwd) => (
                 FileScope {
                     uid: &query.uid,
                     agent: None,
                     cwd,
-                    messages: &empty_messages,
                 },
                 false,
             ),
             None => {
-                view = store.messages(
-                    &query.uid,
-                    &MessageQuery {
-                        agent: query.agent.clone(),
-                        ..Default::default()
-                    },
-                )?;
-                (scope(&view, &query.uid, &query.agent)?, true)
+                view = store.snapshot(&query.uid, &query.agent)?;
+                (scope(&view, &query.uid, &query.agent), true)
             }
         };
         let mut upload = match writer.session_attachment_upload(

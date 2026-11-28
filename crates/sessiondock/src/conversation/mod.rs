@@ -764,7 +764,6 @@ impl Conversations {
                             uid: &uid,
                             agent: None,
                             cwd: &cwd.to_string_lossy(),
-                            messages: &[],
                         },
                         batch_id.as_deref(),
                         &name,
