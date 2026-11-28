@@ -198,8 +198,6 @@ const S = {
   term: '',           // 当前要高亮的词 (= 搜索框内容)
   opts: Object.assign({ case: false, word: false, regex: false, mode: 'all' }, store.get('opts', {})),
   cur: -1,            // 匹配跳转游标
-  autoOpen: 0,        // 本次渲染已自动展开的命中消息数
-  markCapped: false,  // 高亮是否因数量上限被截断
   results: null,      // 全文搜索结果, null 表示未处于搜索态
   agent: null,        // 当前查看的子代理 id；null = 主会话
   syncGap: 350,       // 当前会话的同步间隔, 随有无新内容自适应
@@ -5893,10 +5891,11 @@ function reTerm(global) {
 }
 
 let regexWorker = null, regexGeneration = '', regexRequest = 0, regexPaintTimer = null;
-let regexResultRevision = 0, regexFailed = false;
+let regexResultRevision = 0, regexSearchRevision = 0, regexFailed = false;
 let regexFailureCount = 0, regexFailureLoggedAt = -Infinity;
 const regexResults = new Map(), regexPending = new Map(), regexByText = new Map();
 function resetRegexSearch() {
+  regexSearchRevision++;
   regexFailed = false;
   regexWorker?.terminate();
   regexWorker = null;
@@ -6035,6 +6034,74 @@ function activeSearchBox() {
 
 let hasActiveSearchMarks = false, hasActiveSearchHashits = false;
 const searchMarkCounts = new WeakMap();
+// Repainting or switching panes must not give the same query another quota.
+const searchExpansionStates = new WeakMap();
+const searchHighlightKey = () => JSON.stringify([S.term, S.opts.case, S.opts.word, S.opts.regex]);
+
+function bindSearchDisclosure(node, text, expanded, open) {
+  node.dataset.searchDisclosure = '';
+  node._searchDisclosure = key => {
+    const box = node.closest('.msgs');
+    if (!box || !node.isConnected || node.closest('.turn-process-body[hidden]')) return;
+    if (expanded() || node._searchManuallyCollapsed) return;
+    const source = text();
+    let run = node._searchDisclosureRun;
+    if (run?.key !== key || run.source !== source
+        || (S.opts.regex && run.regexRevision !== regexSearchRevision)) {
+      const texts = Array.isArray(source) ? source : [source];
+      const result = S.opts.regex
+        ? Promise.all(texts.map(regexMatches)).then(ranges => ranges.some(matches => matches.matched))
+        : texts.some(hasTerm);
+      run = node._searchDisclosureRun = {key, source, result, regexRevision: regexSearchRevision};
+    }
+    const apply = matched => {
+      if (key !== searchHighlightKey() || node._searchDisclosureRun !== run
+          || (S.opts.regex && run.regexRevision !== regexSearchRevision)
+          || !node.isConnected || node.closest('.msgs') !== box
+          || expanded() || node._searchManuallyCollapsed) return;
+      if (!matched) { node.classList.remove('hashit'); return; }
+      let state = searchExpansionStates.get(box);
+      if (state?.key !== key) {
+        state = {key, opened: new Set()};
+        searchExpansionStates.set(box, state);
+      }
+      if (state.opened.size >= AUTO_OPEN_MAX) {
+        for (const prior of state.opened) if (!box.contains(prior)) state.opened.delete(prior);
+      }
+      if (state.opened.size >= AUTO_OPEN_MAX && !state.opened.has(node)) {
+        hasActiveSearchHashits = true;
+        node.classList.add('hashit');
+      } else {
+        state.opened.add(node);
+        node.classList.remove('hashit');
+        open();
+      }
+    };
+    if (typeof run.result === 'boolean') apply(run.result);
+    else return run.result.then(apply);
+  };
+}
+
+function prepareSearchDisclosures(root, key) {
+  const pending = [];
+  for (const node of [root, ...root.querySelectorAll('[data-search-disclosure]')]) {
+    if (!node.hasAttribute?.('data-search-disclosure')) continue;
+    const work = node._searchDisclosure?.(key);
+    if (work) pending.push(work);
+  }
+  return pending;
+}
+
+function clearSearchAnnotations(root) {
+  for (const mark of root.querySelectorAll('mark')) {
+    const parent = mark.parentNode;
+    mark.replaceWith(document.createTextNode(mark.textContent));
+    parent.normalize();
+    const slice = parent.closest('sd-syntax-slice');
+    if (slice) queueSyntaxSlice(slice, slice._visible);
+  }
+  root.querySelectorAll('.hashit').forEach(node => node.classList.remove('hashit'));
+}
 
 function searchMarkBudget(root) {
   const box = root.closest('.msgs');
@@ -6068,24 +6135,11 @@ function searchMarkBudget(root) {
 // Query changes only repaint annotations. Keep the opened conversation, its
 // disclosure choices and scroll position, including the hidden ordinary view.
 function refreshSearchHighlights() {
-  S.cur = -1; S.autoOpen = 0; S.markCapped = false;
+  S.cur = -1;
   if (hasActiveSearchMarks || hasActiveSearchHashits || S.term) {
     const boxes = document.querySelectorAll('#msgs, .sdk-msgs');
     if (hasActiveSearchMarks || hasActiveSearchHashits) {
-      for (const box of boxes) {
-        if (hasActiveSearchMarks) {
-          for (const mark of box.querySelectorAll('mark')) {
-            const parent = mark.parentNode;
-            mark.replaceWith(document.createTextNode(mark.textContent));
-            parent.normalize();
-            const slice = parent.closest('sd-syntax-slice');
-            if (slice) queueSyntaxSlice(slice, slice._visible);
-          }
-        }
-        if (hasActiveSearchHashits) {
-          box.querySelectorAll('.hashit').forEach(node => node.classList.remove('hashit'));
-        }
-      }
+      for (const box of boxes) clearSearchAnnotations(box);
       hasActiveSearchMarks = false;
       hasActiveSearchHashits = false;
     }
@@ -6099,16 +6153,20 @@ function refreshSearchHighlights() {
 /** 在已渲染的 DOM 里给命中词套 <mark>, 走文本节点所以不会破坏标签。 */
 function markMatches(root) {
   if (!S.term) return 0;
-  if (S.opts.regex) { markRegexMatches(root); return 0; }
+  const key = searchHighlightKey();
+  const budget = searchMarkBudget(root);
+  if (!budget) return 0;
+  const history = root.closest('.sdk-history');
+  if (history) history._searchHighlightKey = key;
+  const disclosures = prepareSearchDisclosures(root, key);
+  if (S.opts.regex) { markRegexMatches(root, key, disclosures); return 0; }
   const re = reTerm(true);
   if (!re) return 0;
-  const budget = searchMarkBudget(root);
-  if (!budget) { S.markCapped = true; return 0; }
   // 只高亮正文: 折叠预览是正文副本, 高亮在那里会造成重复计数。
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode: n => {
       const msg = n.parentElement.closest('.msg');
-      return n.parentElement.closest('mark, .fold-preview, .thinking-disclosure, .katex, .mermaid-toolbar')
+      return n.parentElement.closest('mark, .hashit, .turn-process-body[hidden], .mb[hidden], .fold-preview, .thinking-disclosure, .katex, .mermaid-toolbar')
         || !msg || !SEARCH_ROLES.has(msg.dataset.role)
         ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
     },
@@ -6127,7 +6185,7 @@ function markMatches(root) {
       frag.appendChild(mk);
       hasActiveSearchMarks = true;
       last = m.index + m[0].length;
-      if (++count >= budget) { S.markCapped = true; break; }
+      if (++count >= budget) break;
     }
     const next = count < budget ? walker.nextNode() : null;
     if (last) {
@@ -6139,14 +6197,14 @@ function markMatches(root) {
   return count;
 }
 
-async function markRegexMatches(root) {
-  for (const node of [root, ...root.querySelectorAll('.msg')]) node._applyRegexMatch?.();
-  if (!searchMarkBudget(root)) { S.markCapped = true; updateMatchNav(); return; }
-  const generation = `${S.term}\0${JSON.stringify(S.opts)}`;
+async function markRegexMatches(root, key, disclosures) {
+  if (disclosures.length) await Promise.all(disclosures);
+  if (key !== searchHighlightKey() || !root.isConnected) return;
+  if (!searchMarkBudget(root)) { updateMatchNav(); return; }
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode: n => {
       const msg = n.parentElement?.closest('.msg');
-      return n.parentElement?.closest('mark, .fold-preview, .thinking-disclosure, .katex, .mermaid-toolbar')
+      return n.parentElement?.closest('mark, .hashit, .turn-process-body[hidden], .mb[hidden], .fold-preview, .thinking-disclosure, .katex, .mermaid-toolbar')
         || !msg || !SEARCH_ROLES.has(msg.dataset.role)
         ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
     },
@@ -6156,10 +6214,10 @@ async function markRegexMatches(root) {
   for (const node of targets) {
     const text = node.nodeValue;
     const ranges = await regexMatches(text);
-    if (generation !== `${S.term}\0${JSON.stringify(S.opts)}` || !root.isConnected) return;
+    if (key !== searchHighlightKey() || !root.isConnected) return;
     if (!node.isConnected || node.nodeValue !== text || node.parentElement.closest('mark')) continue;
     const budget = searchMarkBudget(root);
-    if (budget <= 0) { S.markCapped = true; break; }
+    if (budget <= 0) break;
     if (!ranges.length) continue;
     const fragment = document.createDocumentFragment();
     let last = 0;
@@ -6173,28 +6231,28 @@ async function markRegexMatches(root) {
     }
     fragment.append(text.slice(last));
     node.replaceWith(fragment);
-    if (ranges.length >= budget) { S.markCapped = true; break; }
+    if (ranges.length >= budget) break;
   }
   updateMatchNav();
 }
 
 function jumpMark(delta) {
-  const marks = [...(activeSearchBox()?.querySelectorAll('mark') || [])].filter(
-    m => m.checkVisibility ? m.checkVisibility({ visibilityProperty: true }) : m.offsetParent);
+  const paneMarks = [...(activeSearchBox()?.querySelectorAll('mark') || [])];
+  const marks = paneMarks.filter(m => m.checkVisibility ? m.checkVisibility({ visibilityProperty: true }) : m.offsetParent);
   if (!marks.length) return;
   S.cur = (S.cur + delta + marks.length) % marks.length;
   marks.forEach(m => m.classList.remove('cur'));
   marks[S.cur].classList.add('cur');
   marks[S.cur].scrollIntoView({ block: 'center', behavior: 'smooth' });
   const c = $('#mcount');
-  if (c) c.textContent = `${S.cur + 1}/${marks.length}${S.markCapped ? '+' : ''} 处匹配`;
+  if (c) c.textContent = `${S.cur + 1}/${marks.length}${paneMarks.length >= MARK_MAX ? '+' : ''} 处匹配`;
 }
 
 function updateMatchNav({jump = false} = {}) {
   const c = $('#mcount');
   if (!c) return 0;
   c.parentElement.hidden = !S.term;
-  if (!S.term && !hasActiveSearchMarks && !S.markCapped && S.autoOpen < AUTO_OPEN_MAX) {
+  if (!S.term) {
     if (c.textContent !== '本页无匹配') c.textContent = '本页无匹配';
     c.classList.remove('capped');
     c.removeAttribute('title');
@@ -6205,9 +6263,11 @@ function updateMatchNav({jump = false} = {}) {
     }
     return 0;
   }
-  const hits = hasActiveSearchMarks ? (activeSearchBox()?.querySelectorAll('mark').length || 0) : 0;
-  c.textContent = hits ? `${hits}${S.markCapped ? '+' : ''} 处匹配` : '本页无匹配';
-  const capped = S.markCapped || S.autoOpen >= AUTO_OPEN_MAX;
+  const box = activeSearchBox();
+  const hits = box?.querySelectorAll('mark').length || 0;
+  const markCapped = hits >= MARK_MAX;
+  c.textContent = hits ? `${hits}${markCapped ? '+' : ''} 处匹配` : '本页无匹配';
+  const capped = markCapped || Boolean(box?.querySelector('.hashit'));
   c.classList.toggle('capped', capped);
   if (capped) {
     c.title = `命中过多：只标注前 ${MARK_MAX} 处、自动展开前 ${AUTO_OPEN_MAX} 条，其余标 ● 需手动展开`;
@@ -7182,7 +7242,7 @@ async function renderSession(meta, msgs, activity = null, { startWatch = true, h
   box._followLive = () => cache.get(viewKey(uid, agent))?.activity?.state === 'working';
   d.appendChild(box);
   auditDetailRendered('render', {messages: msgs.length, seq});
-  S.cur = -1; S.autoOpen = 0; S.markCapped = false;
+  S.cur = -1;
 
   // SDK owns the visible history. Building a second, hidden conversation tree
   // on every selection doubles parsing/layout and is immediately discarded.
@@ -9874,7 +9934,7 @@ function turnProcessNode(turn, initiallyOpen = false, buildGroup = groupNode) {
         buildPlan(fragment, [plan[offset++]], null, buildGroup);
       }
       body.appendChild(fragment);
-      if (S.term && n.isConnected) { markMatches(body); updateMatchNav(); }
+      if (S.term && !body.hidden && n.isConnected) { markMatches(body); updateMatchNav(); }
       if (offset < plan.length) setTimeout(paint, 0);
     };
     paint();
@@ -9889,14 +9949,15 @@ function turnProcessNode(turn, initiallyOpen = false, buildGroup = groupNode) {
     toggle.title = expandTitle;
   };
   const open = () => {
-    const built = materialize();
+    materialize();
+    n.classList.remove('hashit');
     n.classList.remove('folded');
     body.hidden = false;
     nav.hidden = false;
     toggle.setAttribute('aria-expanded', 'true');
     toggle.setAttribute('aria-label', '收起本轮过程');
     toggle.title = '收起过程';
-    if (built && n.isConnected && S.term) {
+    if (n.isConnected && S.term) {
       markMatches(body);
       updateMatchNav();
     }
@@ -9910,6 +9971,7 @@ function turnProcessNode(turn, initiallyOpen = false, buildGroup = groupNode) {
   toggle.onclick = () => {
     const expanded = n.classList.contains('folded');
     n._onFoldChoice?.(expanded);
+    n._searchManuallyCollapsed = !expanded;
     if (expanded) openAtAnchor(); else foldAtAnchor();
   };
   toStart.onclick = () => jumpWithinConversation(n, 'start');
@@ -9918,23 +9980,15 @@ function turnProcessNode(turn, initiallyOpen = false, buildGroup = groupNode) {
     while (target && !target.matches?.('.msg')) target = target.nextElementSibling;
     jumpWithinConversation(target);
   };
-  const found = items.some(m => SEARCH_ROLES.has(m.role) && hasTerm(m.text));
-  if (found && S.autoOpen >= AUTO_OPEN_MAX) { n.classList.add('hashit'); hasActiveSearchHashits = true; }
-  if (initiallyOpen || (found && S.autoOpen < AUTO_OPEN_MAX)) open();
-  else fold();
-  if (S.term && S.opts.regex && !found) {
-    const generation = regexGeneration;
-    Promise.all(items.filter(m => SEARCH_ROLES.has(m.role)).map(m => regexMatches(m.text))).then(results => {
-      n._applyRegexMatch = () => {
-        if (!n.isConnected) return;
-        n._applyRegexMatch = null;
-        if (generation !== regexGeneration || !results.some(r => r.matched)) return;
-        if (S.autoOpen >= AUTO_OPEN_MAX) { n.classList.add('hashit'); hasActiveSearchHashits = true; }
-        else open();
-      };
-      n._applyRegexMatch();
-    });
-  }
+  let searchItems, searchText;
+  bindSearchDisclosure(n, () => {
+    if (searchItems !== n._turnItems) {
+      searchItems = n._turnItems;
+      searchText = searchItems.filter(m => SEARCH_ROLES.has(m.role)).map(m => m.text);
+    }
+    return searchText;
+  }, () => !n.classList.contains('folded'), open);
+  if (initiallyOpen) open(); else fold();
   return n;
 }
 
@@ -10700,13 +10754,7 @@ function messageBodyNode(m) {
   const thinkingTitle = m.role === 'thinking' && m.text.trim() && ![m.id, m.native_id].includes('plan-1')
     ? (S.sel?.startsWith('codex:') ? '思考摘要' : '思考记录') : '';
   let long = Boolean(thinkingTitle) || (collapsible && m.text.length > CLIP);
-  const found = SEARCH_ROLES.has(m.role) && hasTerm(m.text);
-  const hit = found && S.autoOpen < AUTO_OPEN_MAX;
-  if (hit && long) S.autoOpen++;
-  // 对话内容从不整泡折叠；长内容只在泡内提供“展开全文”。
-  const initialHashit = Boolean(long && found && !hit);
-  if (initialHashit) hasActiveSearchHashits = true;
-  const n = el('div', 'msg' + (initialHashit ? ' hashit' : ''));
+  const n = el('div', 'msg');
   n.dataset.role = m.role;
   if (m.native_type) n.dataset.nativeType = m.native_type;
   if (m.counted === false) n.dataset.counted = 'false';
@@ -10775,7 +10823,7 @@ function messageBodyNode(m) {
   const paintThinking = () => {
     const label = `${expanded ? '收起' : '展开'}${thinkingTitle}`;
     thinkingAction.hidden = false;
-    thinkingAction.onclick = expanded ? clipped : full;
+    thinkingAction.onclick = expanded ? collapse : full;
     thinkingAction.setAttribute('aria-label', label);
     thinkingAction.setAttribute('aria-expanded', String(expanded));
     thinkingPreview.hidden = expanded;
@@ -10783,13 +10831,14 @@ function messageBodyNode(m) {
     if (thinkingPreview.textContent !== preview) thinkingPreview.textContent = preview;
     body.hidden = !expanded;
   };
-  const full = () => {
+  const full = (mark = true) => {
     expanded = true;
     n.classList.remove('hashit');
     body.classList.remove('clip'); paint(true);
     if (thinkingAction) paintThinking();
-    else setAction(needsMore ? '收起' : '', needsMore ? clipped : null, needsMore ? true : null);
-    if (n.isConnected && S.term) { markMatches(n); updateMatchNav(); }
+    else setAction(needsMore ? '收起' : '', needsMore ? collapse : null, needsMore ? true : null);
+    if (mark) n._searchManuallyCollapsed = false;
+    if (mark && n.isConnected && S.term) { markMatches(n); updateMatchNav(); }
   };
   const clipped = () => {
     expanded = false;
@@ -10802,18 +10851,28 @@ function messageBodyNode(m) {
       setAction(`展开全文 (${m.text.length.toLocaleString()} 字符)`, full, false);
     }
   };
-  if (!collapsible) full();
-  else if (long) hit ? full() : clipped();
-  else { body.classList.toggle('clip', !hit); expanded = hit; paint(true);
-    if (!hit) queuePreviewTail(body); }
+  const collapse = () => {
+    n._searchManuallyCollapsed = true;
+    clipped();
+  };
+  const searchable = collapsible && SEARCH_ROLES.has(m.role);
+  if (searchable) {
+    bindSearchDisclosure(n, () => m.text, () => expanded, () => full(false));
+    n.toggleAttribute('data-search-disclosure', needsMore);
+  }
+  if (!collapsible) full(false);
+  else if (long) clipped();
+  else { body.classList.add('clip'); paint(true); queuePreviewTail(body); }
   body._refreshClip = () => {
     if (!body.isConnected || expanded || thinkingAction) return;
     const wasClipped = needsMore;
     needsMore = long || body.scrollHeight > body.clientHeight + 1;
+    if (searchable) n.toggleAttribute('data-search-disclosure', needsMore);
     if (needsMore && !wasClipped) queuePreviewTail(body);
     body.classList.toggle('has-overflow', needsMore);
     setAction(needsMore ? `展开全文 (${m.text.length.toLocaleString()} 字符)` : '',
       needsMore ? full : null, needsMore ? false : null);
+    if (needsMore && !wasClipped && searchable && S.term) markMatches(n);
   };
   // Preserve the disclosure button and its state while SDK text keeps arriving.
   n._updateMessage = next => {
@@ -10830,6 +10889,7 @@ function messageBodyNode(m) {
     m = next;
     long = Boolean(thinkingTitle) || (collapsible && m.text.length > CLIP);
     needsMore = collapsible && (needsMore || long);
+    if (searchable) n.toggleAttribute('data-search-disclosure', needsMore);
     if (plainAppend) {
       const follow = body.scrollHeight - body.clientHeight - body.scrollTop < 2;
       plainTextNode.appendData(next.text.slice(previousText.length));
@@ -10848,23 +10908,6 @@ function messageBodyNode(m) {
       else body.scrollTop = top;
     }
   };
-  if (S.term && S.opts.regex && !found && SEARCH_ROLES.has(m.role)) {
-    const generation = regexGeneration;
-    regexMatches(m.text).then(ranges => {
-      n._applyRegexMatch = () => {
-        if (!n.isConnected) return;
-        n._applyRegexMatch = null;
-        if (generation !== regexGeneration || !ranges.matched) return;
-        if (long) {
-          if (S.autoOpen >= AUTO_OPEN_MAX) { n.classList.add('hashit'); hasActiveSearchHashits = true; return; }
-          S.autoOpen++;
-          full();
-        }
-        markMatches(n);
-      };
-      n._applyRegexMatch();
-    });
-  }
   if (m.interrupted) {
     n.classList.add('native-interrupted');
     const state = el('small', 'native-message-state', '已中断');
