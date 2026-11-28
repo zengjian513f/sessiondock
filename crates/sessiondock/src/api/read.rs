@@ -150,12 +150,20 @@ pub async fn messages(
     let uid_for_cli = uid.clone();
     let query_agent_empty = query.agent.is_empty();
     let started = std::time::Instant::now();
+    let progress = crate::log::request_progress();
+    crate::log::phase("history_reader_queue");
     let (body, scope, mut prompt, echoes, queued_ms, snapshot_ms, body_ms) = state
         .reader
         .run(move |store| {
             let queued_ms = started.elapsed().as_millis();
+            if let Some(progress) = &progress {
+                progress.set("history_snapshot", None);
+            }
             let snapshot = store.snapshot(&uid, &query.agent)?;
             let snapshot_done_ms = started.elapsed().as_millis();
+            if let Some(progress) = &progress {
+                progress.set("history_render", None);
+            }
             let scope = query.agent.is_empty().then(|| PromptScope::of(&snapshot));
             // A hot read splices retained bytes and leaves no projection
             // temporaries behind (a cold open's parse trims its own in
@@ -185,11 +193,13 @@ pub async fn messages(
         })
         .await?;
     let read_ms = started.elapsed().as_millis();
+    crate::log::phase("history_echo_reconciliation");
     retire_echo_list(&state, &uid_for_cli, &echoes).await;
     let echo_ms = started.elapsed().as_millis() - read_ms;
     // `result["prompt"]` is set for every main view:
     // null unless a Claude card or a Codex approval is live.
     if let Some(scope) = scope {
+        crate::log::phase("history_live_prompt");
         codex_prompt_field(
             &state,
             scope.as_ref(),
@@ -218,6 +228,7 @@ pub async fn messages(
             }),
         );
     }
+    crate::log::phase("history_response");
     let cli = cli_field(&state, &uid_for_cli, query_agent_empty);
     Ok(JsonBytes(
         body.finish_with(prompt.as_ref(), cli.as_ref()).into(),

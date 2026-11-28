@@ -98,6 +98,35 @@ Successful history opens taking at least 2 s also emit `history.open.slow`:
 `ms`. These phases separate history work from runtime waits without recording
 message text or native contents.
 
+### Slow requests and SDK streams
+
+`backend.waiting` records a phase still in progress after two seconds for
+history reads and SDK opens, subscriptions and Codex quota reads. The Hub
+labels upstream connection, response headers, body and JSON rewriting. The
+node labels history reader admission, snapshot, response construction and
+live checks, plus SDK identity, attachment, the account lock and native RPC.
+`backend.progress` names the next phase after a slow phase. `backend.wait_end`
+records a slow phase that ends with HTTP headers or with request cancellation.
+`http.request` carries the HTTP status and error code when available.
+
+Join Node and Hub records by `trace` and `page`, with `component` identifying
+each side. Browser SDK subscriptions send those two IDs in the URL and record
+`browser.sdk.stream.opening`; the server extracts only these IDs and forwards
+them as headers. Codex quota requests send the same diagnostic headers.
+
+`backend.stream_open` records established SDK response headers and
+`backend.stream_first_bytes` records when the first chunk leaves that layer.
+A 20-second
+stall produces `backend.waiting` with `kind: stream`. `stream_source` means the
+HTTP body is waiting for its next chunk. `downstream_poll` means the body has
+yielded a chunk and the HTTP layer has yet to request more. This is the local
+HTTP boundary, before delivery to the browser. Progress and
+`backend.stream_end` include chunk/byte counts, SDK event and heartbeat
+headers counted at that layer, and time since the last SDK event header. Each wait logs once per
+phase, and no event or RPC payload is recorded. The [network recovery browser
+suite](../tests/network_recovery_browser.py) holds a native quota call and a
+node stream separately and correlates the live wait and recovery records.
+
 ## Native SDK input and Agy result traces
 
 `native_sdk.input_transition` records durable admission, state/consumption changes,

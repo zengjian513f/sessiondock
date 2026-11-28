@@ -87,8 +87,10 @@ impl Query {
     }
     pub async fn request(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, RpcError> {
         let (reply, result) = oneshot::channel();
+        crate::log::rpc_phase("codex_query_lock", method);
         let mut sender = self.sender.lock().await;
         if sender.as_ref().is_none_or(|tx| tx.is_closed()) {
+            crate::log::rpc_phase("codex_query_connect", method);
             let socket = tokio::time::timeout(Duration::from_secs(30), self.connect())
                 .await
                 .map_err(|_| RpcError::Disconnected)??;
@@ -103,6 +105,7 @@ impl Query {
             .map_err(|_| RpcError::Disconnected)?;
         drop(sender);
         // A stalled query must not close the owning subscription or replay input.
+        crate::log::rpc_phase("codex_query_response", method);
         tokio::time::timeout(Duration::from_secs(120), result)
             .await
             .map_err(|_| RpcError::Disconnected)?

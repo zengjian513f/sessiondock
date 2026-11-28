@@ -6,12 +6,21 @@
 //! request bodies. The request layer logs method, path without the query
 //! string, status, duration and the page's trace/page ids.
 
-use std::sync::OnceLock;
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Instant;
+mod progress;
 #[path = "../../runtime_log.rs"]
 mod runtime;
 
-use axum::{extract::Request, http::HeaderMap, middleware::Next, response::Response};
+use axum::{
+    extract::Request,
+    http::{HeaderMap, HeaderValue, header},
+    middleware::Next,
+    response::Response,
+};
 use serde_json::{Value, json};
 
 /// Which requests the request layer logs (`SESSIONDOCK_LOG_REQUESTS`).
@@ -103,18 +112,114 @@ pub(crate) fn id_header(headers: &HeaderMap, name: &str) -> Option<String> {
         .then(|| value.to_owned())
 }
 
+tokio::task_local! { static REQUEST_PROGRESS: progress::Progress; }
+
+pub(crate) fn request_progress() -> Option<progress::Progress> {
+    REQUEST_PROGRESS.try_with(Clone::clone).ok()
+}
+
+pub(crate) fn phase(name: &'static str) {
+    let _ = REQUEST_PROGRESS.try_with(|progress| progress.set(name, None));
+}
+
+pub(crate) fn rpc_phase(name: &'static str, method: &str) {
+    let _ = REQUEST_PROGRESS.try_with(|progress| progress.set(name, Some(method)));
+}
+
+fn watched_route(path: &str) -> Option<&str> {
+    match path {
+        "/api/codex-sdk/events"
+        | "/api/codex-sdk/open"
+        | "/api/codex-sdk/limits"
+        | "/api/native-sdk/events"
+        | "/api/native-sdk/open" => Some(path),
+        _ if path
+            .strip_prefix("/api/messages/")
+            .is_some_and(|uid| !uid.contains('/')) =>
+        {
+            Some("/api/messages/:uid")
+        }
+        _ => None,
+    }
+}
+
+fn copy_stream_ids(request: &mut Request) {
+    for (key, name) in [
+        ("_trace_id=", "x-sessiondock-trace"),
+        ("_page_id=", "x-sessiondock-page"),
+    ] {
+        let value = request
+            .uri()
+            .query()
+            .unwrap_or_default()
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(key))
+            .filter(|value| {
+                !value.is_empty()
+                    && value.len() <= 64
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            .and_then(|value| HeaderValue::from_str(value).ok());
+        if let Some(value) = value {
+            request.headers_mut().entry(name).or_insert(value);
+        }
+    }
+}
+
 /// Request layer for the `/api` routers.
 pub async fn requests(request: Request, next: Next) -> Response {
+    requests_for("node", request, next).await
+}
+
+pub(crate) async fn hub_requests(request: Request, next: Next) -> Response {
+    requests_for("hub", request, next).await
+}
+
+async fn requests_for(component: &'static str, mut request: Request, next: Next) -> Response {
     let mode = request_mode();
     if mode == RequestLog::Off || !request.uri().path().starts_with("/api/") {
         return next.run(request).await;
     }
     let method = request.method().to_string();
     let path = request.uri().path().to_owned();
+    let route = watched_route(&path);
+    let stream = route.is_some() && path.ends_with("/events");
+    if stream {
+        copy_stream_ids(&mut request);
+    }
+    if route.is_some() && id_header(request.headers(), "x-sessiondock-trace").is_none() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let trace = format!("sd-{}-{seq}", std::process::id());
+        request.headers_mut().insert(
+            "x-sessiondock-trace",
+            HeaderValue::from_str(&trace).unwrap(),
+        );
+    }
     let trace = id_header(request.headers(), "x-sessiondock-trace");
     let page = id_header(request.headers(), "x-sessiondock-page");
     let started = Instant::now();
-    let response = next.run(request).await;
+    let response = if let Some(route) = route {
+        let context = json!({"component":component,"route":route,"trace":trace,"page":page});
+        let mut watch = progress::Watch::new(context.clone(), "route", false);
+        let response = REQUEST_PROGRESS
+            .scope(watch.progress.clone(), next.run(request))
+            .await;
+        watch.outcome("response_headers");
+        let sse = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"));
+        if stream && sse {
+            progress::observe_stream(response, context)
+        } else {
+            response
+        }
+    } else {
+        next.run(request).await
+    };
     let ms = started.elapsed().as_millis();
     let status = response.status();
     let failed = status.is_server_error();

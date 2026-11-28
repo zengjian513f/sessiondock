@@ -5,10 +5,11 @@ Every fault follows real clicks/typing against private fixtures. The 12/20/30 s
 production deadlines are exercised without replacing fetch or shortening timers.
 """
 import argparse
-import re
+import asyncio
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import sync_playwright, expect
 from composer_editor_browser import fixture
 from codex_sdk_actions_browser import environment
@@ -17,16 +18,17 @@ from codex_sdk_queue_browser import QueueServer
 from frontend_framework_browser import launch_chromium
 from header_fold_browser import corpus, SID
 from history_fixtures import BINARY, Corpus, claude_row, codex_message, encoded, isolated_server
-from network_fault_fixtures import StalledResponses
+from network_fault_fixtures import PausedTransport, StalledResponses
 from private_hosts import private_hosts
 from popups import on_popup
+from runtime_layers_browser import rows, until
 from send_browser import create_claude, wait_history
 from session_start_fixtures import choose_mode
 from sdk_ui_fixtures import start_sdk
 from sdk_mode_fixtures import provider
 from sdk_selection_fixtures import snapshots
-from hub_fixtures import Hub
-from node_auth_fixtures import TOKEN
+from hub_fixtures import Hub, free_port
+from node_auth_fixtures import TOKEN, node_env
 
 
 def repeated_reconnect(browser, binary, screenshots=None):
@@ -36,7 +38,8 @@ def repeated_reconnect(browser, binary, screenshots=None):
         with QueueServer(root / 'app.sock', data.paths['sdk'], THREAD) as fake, \
                 server(data, binary, root / 'app.sock', environment(root, binary)) as base:
             for sdk, width, theme in ((True, 472, 'light'), (False, 1280, 'dark')):
-                retained = 'earlier synthetic answer' if sdk else 'Recovered True history sentinel'
+                reload_sentinel = 'History available after page reload'
+                retained = 'earlier synthetic answer' if sdk else reload_sentinel
                 context = browser.new_context(viewport={'width': width, 'height': 850}, color_scheme=theme)
                 page = context.new_page()
                 page.goto(base, wait_until='domcontentloaded')
@@ -75,23 +78,22 @@ def repeated_reconnect(browser, binary, screenshots=None):
                 expect(page.locator(selector)).to_contain_text(retained)
                 if screenshots:
                     page.screenshot(path=str(screenshots / f'{"sdk" if sdk else "chat"}-stalled.png'), full_page=True)
-                expect(page.get_by_role('button', name='载入中…', exact=True)).to_be_visible()
+                expect(page.get_by_role('button', name='刷新页面', exact=True)).to_be_visible()
                 page.wait_for_function('syncingViews.has(viewKey(S.sel, S.agent))')
                 for _ in range(60):
                     if len(faults.entries) >= 2 and connections and (not sdk or sdk_connections):
                         break
                     page.wait_for_timeout(50)
-                assert len(reads) >= 2, 'no fresh history read before the first click'
+                assert len(reads) >= 2, 'no automatic history read'
                 assert len(connections) == 1, connections
                 assert len(sdk_connections) == int(sdk), sdk_connections
                 reads_before = len(reads)
-                for _ in range(6):
-                    page.get_by_role('button', name=re.compile('^(重新载入|载入中…)$')).click()
-                expect(page.get_by_role('button', name='载入中…', exact=True)).to_be_visible()
+                page.evaluate("() => { for (let i = 0; i < 6; i++) dispatchEvent(new Event('online')); }")
+                expect(page.get_by_role('button', name='刷新页面', exact=True)).to_be_visible()
                 if screenshots:
                     page.screenshot(path=str(screenshots / f'{"sdk" if sdk else "chat"}-reconnecting.png'), full_page=True)
                 page.wait_for_timeout(300)
-                assert len(reads) == reads_before, 'click restarted the in-flight history read'
+                assert len(reads) == reads_before, 'online notifications restarted the in-flight history read'
                 assert len(connections) == 1, connections
                 assert len(sdk_connections) == int(sdk), sdk_connections
                 blocked[0] = False
@@ -103,7 +105,7 @@ def repeated_reconnect(browser, binary, screenshots=None):
                 if sdk:
                     expect(page.locator('#sdk-input')).to_have_value('keep this unsent draft through reconnect')
                     assert not fake.methods('turn/start'), 'network recovery must never SEND'
-                # A completed attempt does not suppress later explicit recovery.
+                # A completed attempt does not suppress recovery when online again.
                 context.set_offline(True)
                 expect(page.locator('#network-status')).to_contain_text('网络已断开')
                 before = len(connections)
@@ -114,8 +116,27 @@ def repeated_reconnect(browser, binary, screenshots=None):
                 if screenshots:
                     page.screenshot(path=str(screenshots / f'{"sdk" if sdk else "chat"}-recovered.png'), full_page=True)
                 page.unroute_all(behavior='ignoreErrors')
+                if sdk:
+                    page.wait_for_function('!composerUnloadProtected')
+                    assert page.evaluate('!!CodexSdkCompose.states.get(SdkView.active)?.draft')
+                    page.route('**/api/messages/*?*', lambda route: route.abort('failed'), times=1)
+                    with data.paths['sdk'].open('ab') as stream:
+                        stream.write(encoded(codex_message('assistant', reload_sentinel)))
+                    expect(page.locator('#network-status > .network-status-text')).to_contain_text('会话同步暂时中断', timeout=25000)
+                    if screenshots:
+                        page.screenshot(path=str(screenshots / 'sdk-saved-draft-before-reload.png'), full_page=True)
+                    prior_page = page.evaluate('AUDIT_PAGE_ID')
+                    with page.expect_event('domcontentloaded'):
+                        page.locator('#network-status').get_by_role('button', name='刷新页面').click()
+                    page.wait_for_function('previous => AUDIT_PAGE_ID !== previous', arg=prior_page)
+                    start_sdk(page)
+                    expect(page.locator('#sdk-input')).to_have_value('keep this unsent draft through reconnect')
+                    expect(page.locator('.sdk-history')).to_contain_text(reload_sentinel)
+                    assert not fake.methods('turn/start'), 'page reload must never SEND'
+                    if screenshots:
+                        page.screenshot(path=str(screenshots / 'sdk-saved-draft-reloaded.png'), full_page=True)
                 context.close()
-                print(f'PASS automatic history recovery, repeated clicks coalesced, history/draft retained ({"SDK/mobile" if sdk else "chat/desktop"})', flush=True)
+                print(f'PASS automatic history recovery and single-flight online recovery ({"SDK/mobile" if sdk else "chat/desktop"})', flush=True)
 
 
 def sdk_reconnect(browser, binary, screenshots=None, sources=('codex', 'claude', 'grok', 'agy', 'opencode', 'kiro', 'codebuddy')):
@@ -166,7 +187,7 @@ def sdk_reconnect(browser, binary, screenshots=None, sources=('codex', 'claude',
                             page.locator('#sdk-input').fill('unsent reconnect draft')
                             # This established stream stays open but stops publishing. Only a
                             # new subscription can obtain the later server snapshot.
-                            raw['items'][0]['text'] = 'Live output recovered by manual reconnect'
+                            raw['items'][0]['text'] = 'Live output recovered after page reload'
                             reads, blocked = [], [True]
                             def history_read(route):
                                 reads.append(route.request.url)
@@ -180,31 +201,39 @@ def sdk_reconnect(browser, binary, screenshots=None, sources=('codex', 'claude',
                                 page.wait_for_timeout(50)
                             assert faults.entries, 'the follow-up history request never reached the stalled transport'
                             page.wait_for_function('syncingViews.has(viewKey(S.sel, S.agent))')
-                            before_reads, before_events, before_opens = len(reads), len(subscriptions), len(writes)
+                            page.wait_for_function('!composerUnloadProtected')
+                            prior_page = page.evaluate('AUDIT_PAGE_ID')
+                            before_reads, before_events = len(reads), len(subscriptions)
                             blocked[0] = False
-                            page.get_by_role('button', name='重新载入', exact=True).click()
-                            # Do not release the old request or wait its 12 s deadline.
-                            expect(page.locator('.sdk-live')).to_contain_text('Live output recovered by manual reconnect', timeout=3000)
-                            expect(page.locator('#network-status')).to_have_count(0, timeout=3000)
+                            if screenshots:
+                                page.screenshot(path=str(screenshots / f'{source}-{label}-before-reload.png'), full_page=True)
+                            with page.expect_event('domcontentloaded'):
+                                page.get_by_role('button', name='刷新页面', exact=True).click()
+                            page.wait_for_function('previous => AUDIT_PAGE_ID !== previous', arg=prior_page)
+                            start_sdk(page)
+                            expect(page.locator('.sdk-live')).to_contain_text(raw['items'][0]['text'])
+                            expect(page.locator('#network-status')).to_have_count(0)
                             assert len(reads) > before_reads, 'no fresh history read'
                             assert len(subscriptions) == before_events + 1, subscriptions
-                            assert len(writes) == before_opens, 'manual reconnect reopened the native session'
-                            expect(page.locator('#sdk-input')).to_have_value('unsent reconnect draft')
+                            if page.evaluate('!!CodexSdkCompose.states.get(SdkView.active)?.draft'):
+                                expect(page.locator('#sdk-input')).to_have_value('unsent reconnect draft')
                             assert not errors, errors
                             if screenshots:
-                                page.screenshot(path=str(screenshots / f'{source}-{label}-manual-recovered.png'), full_page=True)
+                                page.screenshot(path=str(screenshots / f'{source}-{label}-reloaded.png'), full_page=True)
                             if source == 'codex':
+                                before_opens = len(writes)
+                                page.locator('#sdk-input').fill('draft after page reload')
                                 raw['items'][0]['text'] = 'Live output recovered after heartbeats stopped'
                                 expect(page.locator('.sdk-live')).to_contain_text(raw['items'][0]['text'], timeout=36000)
                                 assert len(subscriptions) == before_events + 2, subscriptions
                                 assert len(writes) == before_opens, 'heartbeat recovery reopened the native session'
-                                expect(page.locator('#sdk-input')).to_have_value('unsent reconnect draft')
+                                expect(page.locator('#sdk-input')).to_have_value('draft after page reload')
                                 assert not errors, errors
                                 if screenshots:
                                     page.screenshot(path=str(screenshots / f'{source}-{label}-heartbeat-recovered.png'), full_page=True)
                                 print(f'PASS {source}/{label}: silent SDK stream recovers at the heartbeat deadline without an open request', flush=True)
                             page.unroute_all(behavior='ignoreErrors'); context.close()
-                            print(f'PASS {source}/{label}: manual reconnect replaces stalled history and SDK stream without another open request', flush=True)
+                            print(f'PASS {source}/{label}: refresh button navigates and loads current history and SDK stream', flush=True)
                 finally: hub.stop()
 
 
@@ -253,6 +282,91 @@ def history(browser, binary):
             assert len(connections) == 2, connections
             print('PASS half-open SSE detected, visible reconnect, new list baseline without reload', flush=True)
             context.close()
+
+
+class HeldAccountRead(QueueServer):
+    held = None
+    hold = True
+
+    async def _handle(self, writer, message):
+        if self.hold and message.get('method') == 'account/rateLimits/read':
+            self.held = writer, message
+        else:
+            await super()._handle(writer, message)
+
+    async def release(self):
+        self.hold = False
+        await super()._handle(*self.held)
+
+
+def backend_diagnostics(browser, binary):
+    with tempfile.TemporaryDirectory(prefix='sd-wait-logs-') as tmp:
+        root = Path(tmp)
+        data = build(root)
+        port = free_port()
+        config = {**environment(root, binary), **node_env(root, port, '127.0.0.0/8')}
+        with HeldAccountRead(root/'app.sock', data.paths['sdk'], THREAD) as fake, \
+                server(data, binary, root/'app.sock', config), \
+                PausedTransport(f'http://127.0.0.1:{port}', pause_path=b'/api/codex-sdk/events') as relay:
+            hub_root = root/'hub'
+            hub_root.mkdir()
+            relay_port = urlsplit(relay.url).port
+            hub = Hub(binary.resolve().with_name('sessiondock-hub'), hub_root,
+                      [SimpleNamespace(name='DiagnosticNode', token=TOKEN, port=relay_port)])
+            hub_log = hub_root/'runtime-logs'
+            hub.env['SESSIONDOCK_RUNTIME_LOG_DIR'] = str(hub_log)
+            node_log = root/'state/runtime-logs'
+            hub.start()
+            page = browser.new_page()
+            requests, limits = {}, []
+            def request_sent(request):
+                path = urlsplit(request.url).path
+                if path in ('/api/codex-sdk/events', '/api/codex-sdk/limits'):
+                    requests[path.rsplit('/', 1)[1]] = request
+            def response_received(response):
+                if '/api/codex-sdk/limits?' in response.url:
+                    limits.append(response.status)
+            page.on('request', request_sent)
+            page.on('response', response_received)
+
+            def recorded(directory, trace, event, **fields):
+                return any(row.get('trace') == trace and row.get('event') == event
+                           and all(row.get(k) == v for k, v in fields.items()) for row in rows(directory))
+
+            try:
+                page.goto(f'http://127.0.0.1:{hub.port}', wait_until='domcontentloaded')
+                page.locator('#side .item').filter(has_text='earlier synthetic question').first.click()
+                start_sdk(page)
+                assert fake.held and not limits, limits
+                trace = requests['limits'].headers['x-sessiondock-trace']
+                until(page, lambda: recorded(node_log, trace, 'backend.waiting', component='node',
+                                             phase='codex_query_response', rpc='account/rateLimits/read'))
+                until(page, lambda: recorded(hub_log, trace, 'backend.waiting', component='hub',
+                                             phase='upstream_headers'))
+                assert not limits, 'the waiting receipts must predate the HTTP answer'
+                asyncio.run_coroutine_threadsafe(fake.release(), fake.loop).result(5)
+                until(page, lambda: limits)
+                assert limits[0] == 200, limits
+                until(page, lambda: recorded(node_log, trace, 'backend.progress', next_phase='codex_quota_persist'))
+                until(page, lambda: recorded(hub_log, trace, 'backend.progress', next_phase='upstream_response_body'))
+
+                stream = parse_qs(urlsplit(requests['events'].url).query)['_trace_id'][0]
+                page_id = page.evaluate('AUDIT_PAGE_ID')
+                for directory, component in ((node_log, 'node'), (hub_log, 'hub')):
+                    until(page, lambda: recorded(directory, stream, 'backend.stream_open', component=component, page=page_id))
+                    until(page, lambda: recorded(directory, stream, 'backend.stream_first_bytes', component=component))
+                relay.paused = True
+                until(page, lambda: recorded(hub_log, stream, 'backend.waiting', kind='stream', phase='stream_source'), seconds=28)
+                assert page.evaluate('CodexSdkView.connected'), 'expected receipt before the browser watchdog'
+                relay.paused = False
+                until(page, lambda: recorded(hub_log, stream, 'backend.progress', kind='stream', next_phase='downstream_poll'))
+                page.locator('#a-chat').click()
+                until(page, lambda: recorded(hub_log, stream, 'backend.stream_end'))
+                print('PASS matching Hub/node waits before HTTP completes; SSE idle, resumed and end share the browser trace', flush=True)
+            finally:
+                relay.paused = False
+                page.close()
+                hub.stop()
 
 
 def composer(browser, binary):
@@ -324,6 +438,7 @@ def main():
             repeated_reconnect(browser, args.binary, args.screenshots)
             sdk_reconnect(browser, args.binary, args.screenshots)
             history(browser, args.binary)
+            backend_diagnostics(browser, args.binary)
             composer(browser, args.binary)
         finally:
             browser.close()

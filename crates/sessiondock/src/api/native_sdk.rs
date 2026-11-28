@@ -57,6 +57,7 @@ pub async fn call(
     hub: Option<Extension<super::node_auth::AuthenticatedHub>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    crate::log::phase("native_sdk_dispatch");
     tokio::spawn(async move {
         let continuation = if method == "create" {
             super::relations::sdk_continuation(
@@ -535,7 +536,9 @@ pub async fn events(
     State(state): State<AppState>,
     Query(query): Query<Selected>,
 ) -> Result<Response, ApiError> {
+    crate::log::phase("sdk_thread_identity");
     let target = target(&state, &query.uid, &query.agent).await?;
+    crate::log::phase("sdk_stream_attach");
     let source = target["source"].as_str().unwrap_or_default();
     let mut encoder = snapshot_delta::Encoder::new(query.snapshot_delta.as_deref() == Some("1"));
     let uid = target["uid"].as_str().unwrap_or(&query.uid);

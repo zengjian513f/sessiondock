@@ -11,10 +11,11 @@ class PausedTransport:
     The gate is outside Chromium, so a stalled transport never blocks its JS
     thread. Only this fixture's loopback connections are affected.
     """
-    def __init__(self, upstream):
+    def __init__(self, upstream, pause_path=None):
         target = urlsplit(upstream)
         assert target.hostname == '127.0.0.1'
         self.target = (target.hostname, target.port)
+        self.pause_path = pause_path
         self.loop = asyncio.new_event_loop()
         self.ready = threading.Event()
         self.paused = False
@@ -27,10 +28,18 @@ class PausedTransport:
         try:
             incoming, upstream = await asyncio.open_connection(*self.target)
             self.writers.update((writer, upstream))
+            if self.pause_path is None:
+                pause_this_connection = True
+            else:
+                request_line = await reader.readline()
+                words = request_line.split()
+                pause_this_connection = len(words) >= 2 and words[1].split(b'?', 1)[0] == self.pause_path
+                upstream.write(request_line)
+                await upstream.drain()
 
             async def copy(source, destination, downstream=False):
                 while chunk := await source.read(65536):
-                    if downstream and self.paused:
+                    if downstream and pause_this_connection and self.paused:
                         self.held_bytes += len(chunk)
                         try:
                             while self.paused:

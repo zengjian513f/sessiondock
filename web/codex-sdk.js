@@ -184,6 +184,7 @@ const CodexSdkView = {
     if (this.observeOnly) query.set('observe', '1');
     query.set('resume', '1');
     if (this.sdkCursor) query.set('cursor', this.sdkCursor);
+    identifySdkStream(query, uid);
     const es = new EventSource(appUrl(`api/codex-sdk/events?${query}`));
     this.es = es;
     let received = false;
@@ -283,7 +284,9 @@ const CodexSdkView = {
     this.limitsRead = read;
     const requestedAt = new Date().toISOString();
     try {
-      const response = await fetch(appUrl(`api/codex-sdk/limits?${new URLSearchParams({uid: this.uid})}`), {signal: read.signal});
+      const response = await fetch(appUrl(`api/codex-sdk/limits?${new URLSearchParams({uid: this.uid})}`), {
+        signal: read.signal, headers: {'X-SessionDock-Trace': requestId(), 'X-SessionDock-Page': AUDIT_PAGE_ID},
+      });
       const data = await response.json();
       if (!this.current(generation)) return;
       if (!response.ok || !data?.ok) throw new Error('limits unavailable');

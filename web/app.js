@@ -261,6 +261,13 @@ function requestId() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+function identifySdkStream(query, uid) {
+  const traceId = requestId();
+  query.set('_trace_id', traceId);
+  query.set('_page_id', AUDIT_PAGE_ID);
+  browserAuditEvent('sdk.stream.opening', {}, {uid, traceId});
+}
+
 let browserAuditQueue = [];
 let browserAuditTimer = 0;
 let browserAuditDue = 0;
@@ -2117,7 +2124,7 @@ function syncSession(uid, agent = S.agent) {
       return await applyDiff(uid, data, bytes, agent);
     } catch (error) {
       // A silent connection can strand SSE as well as history. Replace the
-      // subscriptions through the same recovery used by the reload button.
+      // subscriptions before waiting for another history poll.
       if (error.name === 'TimeoutError' && S.sel === uid && S.agent === agent && !document.hidden) {
         void recoverNetworkConnection();
       }
@@ -3235,21 +3242,19 @@ function renderNetworkNotice() {
     notice = el('div', 'app-float warn'); notice.id = 'network-status';
     notice.setAttribute('role', 'status'); notice.setAttribute('aria-live', 'polite');
     const text = el('span', 'network-status-text');
-    const actions = el('div', 'app-float-actions'), retry = el('button', 'btn', '重新载入');
-    retry.type = 'button'; retry.onclick = () => { void recoverNetworkConnection(); };
-    actions.append(retry); notice.append(text, actions); floatStack().append(notice);
+    const actions = el('div', 'app-float-actions'), reload = el('button', 'btn', '刷新页面');
+    reload.type = 'button'; reload.onclick = () => location.reload();
+    actions.append(reload); notice.append(text, actions); floatStack().append(notice);
   }
   notice.querySelector('.network-status-text').textContent = issue;
-  notice.querySelector('button').textContent = networkRecovery ? '载入中…' : '重新载入';
 }
 let networkRecovery = null;
 function recoverNetworkConnection() {
-  // Repeated clicks/online events must not cancel the stream that this
+  // A repeated timeout or online event must not cancel the stream that this
   // recovery just opened while its history read is still waiting.
   if (networkRecovery) return networkRecovery;
   networkRecovery = Promise.resolve().then(runNetworkRecovery).finally(() => {
     networkRecovery = null;
-    renderNetworkNotice();
   });
   return networkRecovery;
 }
@@ -3264,7 +3269,7 @@ async function runNetworkRecovery() {
     const key = viewKey(uid, agent);
     SdkUI.reconnectEvents(SdkView.active);
     closeWatch();
-    // An explicit retry must replace the stalled read, not wait for its
+    // Recovery must replace the stalled read without waiting for its
     // deadline or mistake its old response for a new recovery attempt.
     const pending = syncingViews.get(key);
     syncControllers.get(key)?.abort();
@@ -3366,7 +3371,7 @@ function startUiEvents() {
   const disconnected = () => {
     if (uiEvents !== stream) return;
     closeUiEvents();
-    noteNetworkIssue('events', '实时同步中断，正在重新载入；当前内容可能尚未更新。');
+    noteNetworkIssue('events', '实时同步中断，正在尝试恢复；当前内容可能尚未更新。');
     if (!document.hidden && navigator.onLine) {
       uiEventsRetry = setTimeout(startUiEvents, retryDelay(uiEventsRetryAttempt++));
     }

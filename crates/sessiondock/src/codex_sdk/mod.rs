@@ -562,6 +562,7 @@ impl CodexSdk {
     /// earned reset cards. Account-wide, so it needs no thread.
     pub async fn rate_limits(&self, share_in_flight: bool) -> AccountRead {
         let requested = Instant::now();
+        crate::log::phase("codex_account_lock");
         let mut cached = self.inner.account_read.lock().await;
         if let Some((completed, result)) = cached.as_ref()
             && share_in_flight
@@ -572,6 +573,7 @@ impl CodexSdk {
         let captured =
             chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
         let result = async {
+            crate::log::phase("codex_account_connection");
             let connection = self.inner.connection().await?;
             let value = connection
                 .request("account/rateLimits/read", json!({}))

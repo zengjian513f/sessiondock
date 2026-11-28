@@ -840,7 +840,9 @@ pub async fn proxy(
         return Ok(reply);
     }
     if content_type.contains("application/json") {
+        crate::log::phase("upstream_response_body");
         let raw = response.into_body().read_to_end(JSON_LIMIT).await?;
+        crate::log::phase("rewrite_response");
         let value: Value =
             serde_json::from_slice(&raw).map_err(|error| ProxyError::invalid(error.to_string()))?;
         let mut value = public_payload(value, node, forward.path);
