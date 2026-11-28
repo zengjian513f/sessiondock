@@ -29,10 +29,10 @@ pub(super) struct Manifests {
 type CachedManifest = (
     Option<Version>,
     Option<Version>,
-    Result<Manifest, TrashError>,
+    Result<Arc<Manifest>, TrashError>,
 );
 impl Manifests {
-    pub fn read(&mut self, id: &str, path: &Path) -> Result<Manifest, TrashError> {
+    pub fn read(&mut self, id: &str, path: &Path) -> Result<Arc<Manifest>, TrashError> {
         let directory = Version::read(path);
         let manifest = Version::read(&Manifest::path(path));
         if let Some((prior_dir, prior_file, value)) = self.entries.get(id)
@@ -45,7 +45,7 @@ impl Manifests {
         }
         // Keep the pre-read versions: a concurrent replacement is detected on
         // the next scan, never labelled with the version of unread bytes.
-        let value = Manifest::read(path);
+        let value = Manifest::read(path).map(Arc::new);
         self.entries
             .insert(id.to_owned(), (directory, manifest, value.clone()));
         value

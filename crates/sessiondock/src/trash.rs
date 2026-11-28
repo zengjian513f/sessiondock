@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use serde::Serialize;
@@ -181,7 +181,7 @@ pub struct Listing {
 }
 
 /// One trash directory entry: its id and the manifest (or why it is unreadable).
-type ScannedEntry = (String, Result<Manifest, TrashError>);
+type ScannedEntry = (String, Result<Arc<Manifest>, TrashError>);
 
 pub struct TrashService {
     directory: PathBuf,
@@ -542,12 +542,13 @@ impl TrashService {
         ))
     }
 
-    /// Read every manifest, newest first.
-    fn scan(&self) -> Result<(Vec<ScannedEntry>, bool), TrashError> {
-        let mut entries = Vec::new();
+    /// Check each manifest's filesystem version, preserving external edits.
+    fn visit_manifests(
+        &self,
+        mut visit: impl FnMut(&str, Result<Arc<Manifest>, TrashError>),
+    ) -> Result<(), TrashError> {
         let mut cache = self.manifests.lock().unwrap_or_else(|e| e.into_inner());
         let mut present = BTreeSet::new();
-        let truncated = false;
         let directory = fs::read_dir(&self.directory)
             .map_err(|_| TrashError::new(503, "trash_unreadable", "回收站目录暂时不可枚举"))?;
         for entry in directory {
@@ -566,21 +567,28 @@ impl TrashService {
                 continue;
             }
             present.insert(name.to_owned());
-            entries.push((name.to_owned(), cache.read(name, &entry.path())));
+            visit(name, cache.read(name, &entry.path()));
         }
         cache.retain(&present);
+        Ok(())
+    }
+
+    /// Read every manifest, newest first.
+    fn scan(&self) -> Result<(Vec<ScannedEntry>, bool), TrashError> {
+        let mut entries = Vec::new();
+        self.visit_manifests(|name, manifest| entries.push((name.to_owned(), manifest)))?;
         entries.sort_by(|(left_id, left), (right_id, right)| {
-            let key = |manifest: &Result<Manifest, TrashError>| {
+            let key = |manifest: &Result<Arc<Manifest>, TrashError>| {
                 manifest.as_ref().map(|m| m.deleted_at_unix).unwrap_or(0)
             };
             key(right)
                 .cmp(&key(left))
                 .then_with(|| right_id.cmp(left_id))
         });
-        Ok((entries, truncated))
+        Ok((entries, false))
     }
 
-    fn item(&self, id: &str, manifest: &Result<Manifest, TrashError>) -> Value {
+    fn item(&self, id: &str, manifest: &Result<Arc<Manifest>, TrashError>) -> Value {
         match manifest {
             Ok(manifest) => {
                 let restorable = self.restorable(manifest);
@@ -655,8 +663,18 @@ impl TrashService {
     }
 
     fn list_inner(&self, limit: usize, cursor: Option<&str>) -> Result<Listing, TrashError> {
-        let limit = limit.max(1);
         let (entries, truncated) = self.scan()?;
+        self.list_entries(limit, cursor, &entries, truncated)
+    }
+
+    fn list_entries(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+        entries: &[ScannedEntry],
+        truncated: bool,
+    ) -> Result<Listing, TrashError> {
+        let limit = limit.max(1);
         let size = entries
             .iter()
             .filter_map(|(_, manifest)| manifest.as_ref().ok())

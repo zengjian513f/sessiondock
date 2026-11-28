@@ -91,7 +91,7 @@ use cap_std::fs::{Dir, Metadata};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 
-use super::{NativeCatalogEntry, SessionError, SessionRoots, hash, uid_for};
+use super::{NativeCatalogEntry, SessionError, SessionRoots, uid_for};
 use agent_stops::{StopScan, Stops};
 use graph::CutCheck;
 use summary::owner_path;
@@ -371,26 +371,14 @@ impl IndexSnapshot {
     }
 }
 
-/// Sort like today's list and wrap with a fresh signature and build time.
-pub fn signed_document(rows: Vec<Value>) -> Value {
-    let keys: Vec<(Option<&str>, Option<&str>)> = rows
-        .iter()
-        .map(|row| (row["updated"].as_str(), row["uid"].as_str()))
-        .collect();
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    order.sort_by(|&i, &j| {
-        keys[j]
-            .0
-            .cmp(&keys[i].0)
-            .then_with(|| keys[i].1.cmp(&keys[j].1))
-    });
-    let mut slots: Vec<Option<Value>> = rows.into_iter().map(Some).collect();
-    let sorted: Vec<Value> = order
-        .into_iter()
-        .map(|index| slots[index].take().expect("unique row index"))
-        .collect();
-    let sig = hash(&serde_json::to_vec(&sorted).expect("rows serialize"));
-    json!({"sessions": sorted, "sig": sig, "built_at": epoch_now()})
+/// Re-sign the index's already sorted rows after decoration. Decoration
+/// leaves the ordering keys (updated and uid) untouched.
+pub(super) fn signed_document(rows: Vec<Value>) -> Value {
+    let mut bytes = std::io::BufWriter::with_capacity(16 * 1024, Sha1::new());
+    serde_json::to_writer(&mut bytes, &rows).expect("rows serialize");
+    let digest = bytes.into_inner().expect("digest writer is infallible");
+    let sig = format!("{:x}", digest.finalize());
+    json!({"sessions": rows, "sig": sig, "built_at": epoch_now()})
 }
 
 fn epoch_now() -> f64 {
@@ -778,12 +766,13 @@ impl Index {
             }
         }
         let total_rows = built.reused_uids.len() + fresh_values.len();
-        let mut assembled = Vec::with_capacity(total_rows);
+        let mut reused = Vec::new();
         if let Some(snap) = &state.snapshot {
             let prev_sessions = snap.sessions();
+            reused.resize_with(prev_sessions.len(), || None);
             for uid in built.reused_uids {
                 let cached = &state.rows[&uid];
-                assembled.push(AssembledRow {
+                reused[cached.index] = Some(AssembledRow {
                     uid,
                     standalone: true,
                     row: prev_sessions[cached.index].clone(),
@@ -791,33 +780,35 @@ impl Index {
                 });
             }
         }
-        for ((uid, standalone), row) in fresh_meta.into_iter().zip(fresh_values) {
-            let bytes: Arc<[u8]> = serde_json::to_vec(&row).expect("row serialize").into();
-            assembled.push(AssembledRow {
+        let mut fresh: Vec<_> = fresh_meta
+            .into_iter()
+            .zip(fresh_values)
+            .map(|((uid, standalone), row)| AssembledRow {
                 uid,
                 standalone,
+                bytes: serde_json::to_vec(&row).expect("row serialize").into(),
                 row,
-                bytes,
-            });
-        }
-        let keys: Vec<(Option<&str>, Option<&str>)> = assembled
-            .iter()
-            .map(|item| (item.row["updated"].as_str(), item.row["uid"].as_str()))
+            })
             .collect();
-        let mut order: Vec<usize> = (0..assembled.len()).collect();
-        order.sort_by(|&i, &j| {
-            keys[j]
-                .0
-                .cmp(&keys[i].0)
-                .then_with(|| keys[i].1.cmp(&keys[j].1))
+        let compare = |left: &AssembledRow, right: &AssembledRow| {
+            right.row["updated"]
+                .as_str()
+                .cmp(&left.row["updated"].as_str())
+                .then_with(|| left.uid.cmp(&right.uid))
+        };
+        fresh.sort_by(compare);
+        let mut fresh = fresh.into_iter().peekable();
+        let mut reused = reused.into_iter().flatten().peekable();
+        let sorted = std::iter::from_fn(|| match (reused.peek(), fresh.peek()) {
+            (Some(left), Some(right)) if compare(left, right).is_gt() => fresh.next(),
+            (Some(_), _) => reused.next(),
+            (None, _) => fresh.next(),
         });
-        let mut slots: Vec<Option<AssembledRow>> = assembled.into_iter().map(Some).collect();
         let mut hasher = Sha1::new();
         hasher.update(b"[");
-        let mut rows = Vec::with_capacity(slots.len());
-        let mut next_rows = HashMap::with_capacity(slots.len());
-        for (index, slot_index) in order.into_iter().enumerate() {
-            let item = slots[slot_index].take().expect("unique row index");
+        let mut rows = Vec::with_capacity(total_rows);
+        let mut next_rows = HashMap::with_capacity(total_rows);
+        for (index, item) in sorted.enumerate() {
             if index > 0 {
                 hasher.update(b",");
             }

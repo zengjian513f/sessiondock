@@ -49,23 +49,28 @@ impl TrashService {
     }
 
     pub(super) fn pending_deletions_inner(&self) -> Result<BTreeSet<(String, String)>, TrashError> {
-        Ok(self
-            .scan()?
-            .0
-            .into_iter()
-            .filter_map(|(_, m)| m.ok())
-            .filter(|m| m.deferred)
-            .map(|m| (m.source, m.sid))
-            .collect())
+        let mut pending = BTreeSet::new();
+        self.visit_manifests(|_, manifest| {
+            if let Ok(m) = manifest
+                && m.deferred
+            {
+                pending.insert((m.source.clone(), m.sid.clone()));
+            }
+        })?;
+        Ok(pending)
     }
 
     pub(super) fn dependency_rows(&self, rows: &[Value]) -> Result<Vec<Value>, TrashError> {
+        Ok(Self::dependency_rows_from(rows, &self.scan()?.0))
+    }
+
+    fn dependency_rows_from(rows: &[Value], entries: &[ScannedEntry]) -> Vec<Value> {
         let mut all = rows.to_vec();
-        for (_, manifest) in self.scan()?.0 {
+        for (_, manifest) in entries {
             let Ok(manifest) = manifest else {
                 continue;
             };
-            all.extend(members(&manifest));
+            all.extend(members(manifest));
         }
         let mut seen = BTreeSet::new();
         all.retain(|row| {
@@ -75,7 +80,7 @@ impl TrashService {
                 text(row, "sid").to_owned(),
             ))
         });
-        Ok(all)
+        all
     }
 
     /// A logical thread owns every immutable rollout generation. A branch may
@@ -163,14 +168,22 @@ impl TrashService {
     fn cascade_scope(&self, manifest: &Manifest, rows: &[Value]) -> Result<Vec<Value>, TrashError> {
         let universe = self.dependency_rows(rows)?;
         let entries = self.scan()?.0;
+        Ok(Self::cascade_scope_from(manifest, &universe, &entries))
+    }
+
+    fn cascade_scope_from(
+        manifest: &Manifest,
+        universe: &[Value],
+        entries: &[ScannedEntry],
+    ) -> Vec<Value> {
         let mut scope = members(manifest);
         loop {
             let before = uids(&scope);
-            scope.extend(Self::descendants(&universe, &scope));
+            scope.extend(Self::descendants(universe, &scope));
             let selected = uids(&scope);
             // An existing whole-tree trash entry is indivisible; include its
             // complete membership in the preview before allowing its purge.
-            for (_, m) in &entries {
+            for (_, m) in entries {
                 let Ok(m) = m.as_ref() else {
                     continue;
                 };
@@ -185,7 +198,7 @@ impl TrashService {
                 break;
             }
         }
-        Ok(scope)
+        scope
     }
 
     pub fn list_with_dependencies(
@@ -195,8 +208,9 @@ impl TrashService {
         rows: &[Value],
     ) -> Result<Listing, TrashError> {
         let _guard = self.guard();
-        let mut listing = self.list_inner(limit, cursor)?;
-        let entries = self.scan()?.0;
+        let (entries, truncated) = self.scan()?;
+        let mut listing = self.list_entries(limit, cursor, &entries, truncated)?;
+        let universe = std::cell::OnceCell::new();
         for item in &mut listing.items {
             if item["deferred"] != true {
                 continue;
@@ -207,10 +221,14 @@ impl TrashService {
             let m = m.as_ref().map_err(Clone::clone)?;
             let roots = uids(&members(m));
             item["cascade_sessions"] = json!(
-                self.cascade_scope(m, rows)?
-                    .into_iter()
-                    .filter(|r| !roots.contains(text(r, "uid")))
-                    .collect::<Vec<_>>()
+                Self::cascade_scope_from(
+                    m,
+                    universe.get_or_init(|| Self::dependency_rows_from(rows, &entries)),
+                    &entries,
+                )
+                .into_iter()
+                .filter(|r| !roots.contains(text(r, "uid")))
+                .collect::<Vec<_>>()
             );
         }
         Ok(listing)
