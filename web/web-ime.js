@@ -5,7 +5,7 @@
  * Zero external dependencies. Compatible with MyTavern, SessionDock, Desktop keyboards & Android Chrome/PWA.
  *
  * Confirmed scheme & interaction rules:
- * - Pinyin Jiajia with strict `o` zero-initial, no fuzzy pinyin.
+ * - Pinyin Jiajia with leading-vowel `a`/`e`/`o` zero-initial, no fuzzy pinyin.
  * - Bidirectional left + right cursor context sent on every compose request.
  * - Desktop paging: `-` (prev page) and `=` (next page).
  * - Android touch mode: `inputmode="none"` + docked 26-key Pinyin Jiajia soft keyboard
@@ -14,11 +14,21 @@
  * - Transparent WebSocket + HTTP/2 fallback (works cleanly behind HTTP-only proxies like driftnode.cn).
  */
 globalThis.WebIme = (() => {
+  const PILL_POS_STORAGE_KEY = 'webIme.pillPos.v1';
+  const PILL_ICONS = Object.freeze({
+    grip: '<svg viewBox="0 0 10 16" fill="currentColor" aria-hidden="true"><circle cx="3" cy="4.2" r="1.05"/><circle cx="7" cy="4.2" r="1.05"/><circle cx="3" cy="8" r="1.05"/><circle cx="7" cy="8" r="1.05"/><circle cx="3" cy="11.8" r="1.05"/><circle cx="7" cy="11.8" r="1.05"/></svg>',
+    cn: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.5" width="10" height="5.5" rx="1"/><path d="M8 2v12"/></svg>',
+    en: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 13L8 3l3.8 10M5.4 9.8h5.2"/></svg>',
+    off: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 13L8 3l3.8 10M5.4 9.8h5.2M2.5 2.5l11 11"/></svg>',
+    kb: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="3.2" width="13" height="9.6" rx="1.8"/><path d="M4 6.2h1M6.8 6.2h1M9.6 6.2h1M12 6.2h.2M4 8.5h1M6.8 8.5h1M9.6 8.5h1M11.6 8.5h.6M5.2 10.7h5.6"/></svg>',
+    settings: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.8 1.8h2.4l.5 1.6 1.2.7 1.6-.4 1.2 2.1-1.2 1.2v1.6l1.2 1.2-1.2 2.1-1.6-.4-1.2.7-.5 1.6H6.8l-.5-1.6-1.2-.7-1.6.4-1.2-2.1 1.2-1.2V7.2L2.3 6l1.2-2.1 1.6.4 1.2-.7z"/><circle cx="8" cy="8" r="2"/></svg>',
+  });
+
   const KEYCAP_ROWS = Object.freeze([
     Object.freeze([
       { k: 'q', hint: 'er/ing' },
       { k: 'w', hint: 'ei' },
-      { k: 'e', hint: 'e' },
+      { k: 'e', hint: '零/e', init: true },
       { k: 'r', hint: 'en' },
       { k: 't', hint: 'eng' },
       { k: 'y', hint: 'ong' },
@@ -28,7 +38,7 @@ globalThis.WebIme = (() => {
       { k: 'p', hint: 'ou' },
     ]),
     Object.freeze([
-      { k: 'a', hint: 'a' },
+      { k: 'a', hint: '零/a', init: true },
       { k: 's', hint: 'ai' },
       { k: 'd', hint: 'ao' },
       { k: 'f', hint: 'an' },
@@ -326,6 +336,11 @@ globalThis.WebIme = (() => {
       this.shiftDownOnly = false;
       this.systemImeActive = false;
 
+      // Draggable floating pill position
+      this.pillPos = this.loadPillPosition();
+      this.pillDrag = null;
+      this.pillSuppressClick = false;
+
       // Networking state
       this.ws = null;
       this.wsConnected = false;
@@ -335,6 +350,10 @@ globalThis.WebIme = (() => {
       this.wsReconnectDelay = 400;
       this.wsReconnectTimer = null;
       this.seq = 0;
+      this.lastResponseSeq = 0;
+      this.lastResponseFinal = false;
+      this.pendingCommit = null;
+      this.postCommitQueue = [];
       this.lastContextHash = '';
       this.activeScopeNames = ['global'];
       this.httpAbort = null;
@@ -494,7 +513,7 @@ globalThis.WebIme = (() => {
       }
       if (msg.type === 'candidates') {
         if (msg.seq !== this.seq) return;
-        this.applyComposeResponse(msg.payload);
+        this.applyComposeResponse(msg.payload, msg.seq, false);
       }
     }
 
@@ -577,6 +596,7 @@ globalThis.WebIme = (() => {
       this.seq += 1;
       const mySeq = this.seq;
       this.stage = 'pending';
+      this.lastResponseFinal = false;
       this.userInteractedWithPage = false;
 
       const { left, right } = readCursorContext(this.activeEl);
@@ -623,16 +643,44 @@ globalThis.WebIme = (() => {
           .then(r => (r.ok ? r.json() : null))
           .then(data => {
             if (data && mySeq === this.seq) {
-              this.applyComposeResponse(data);
+              this.applyComposeResponse(data, mySeq, true);
             }
           })
-          .catch(() => {});
+          .catch(() => {
+            if (this.pendingCommit && this.pendingCommit.targetSeq === mySeq) {
+              this.flushPendingCommit();
+            }
+          });
       }
     }
 
-    applyComposeResponse(resp) {
-      if (!resp) return;
-      if (resp.stage === 'refined' && this.userInteractedWithPage) {
+    isResponseFinalForCommit(resp, fromHttp) {
+      if (fromHttp || !resp) return true;
+      if (resp.final === true || resp.stage === 'refined') return true;
+      if (!this.opts.useNeural) return true;
+      const cands = Array.isArray(resp.candidates) ? resp.candidates : [];
+      const fullCount = cands.filter(
+        c => (c.consumed_keys || 0) >= this.rawKeys.length && c.source !== 'raw_ascii'
+      ).length;
+      return fullCount < 2;
+    }
+
+    cancelPendingCommit(clearQueue = true) {
+      if (this.pendingCommit) {
+        clearTimeout(this.pendingCommit.timer);
+        this.pendingCommit = null;
+      }
+      if (clearQueue) {
+        this.postCommitQueue.length = 0;
+      }
+    }
+
+    applyComposeResponse(resp, respSeq = this.seq, fromHttp = false) {
+      if (!resp || respSeq !== this.seq) return;
+      this.lastResponseSeq = respSeq;
+      this.lastResponseFinal = this.isResponseFinalForCommit(resp, fromHttp);
+
+      if (resp.stage === 'refined' && this.userInteractedWithPage && !this.pendingCommit) {
         this.stage = 'refined';
         this.tier2Ms = resp.tier2_ms;
         this.neuralModel = resp.neural_model || this.neuralModel;
@@ -652,6 +700,15 @@ globalThis.WebIme = (() => {
 
       this.opts.onCandidates?.(resp);
       this.render();
+
+      if (this.pendingCommit && this.pendingCommit.targetSeq === respSeq) {
+        if (!this.pendingCommit.waitForRefined || this.lastResponseFinal) {
+          this.flushPendingCommit();
+        } else {
+          clearTimeout(this.pendingCommit.timer);
+          this.pendingCommit.timer = setTimeout(() => this.flushPendingCommit(), 180);
+        }
+      }
     }
 
     sendCommitFeedback(code, word, leftBefore) {
@@ -686,6 +743,10 @@ globalThis.WebIme = (() => {
     /* ---------- Composing Actions ---------- */
 
     pushKey(ch, touchPoint = null) {
+      if (this.pendingCommit) {
+        this.postCommitQueue.push({ type: 'key', key: ch, touch: touchPoint });
+        return;
+      }
       if (this.rawKeys.length >= 48) return;
       this.ensureActiveInputFocus();
       this.rawKeys += ch;
@@ -696,6 +757,13 @@ globalThis.WebIme = (() => {
     }
 
     popKey() {
+      if (this.pendingCommit) {
+        if (this.postCommitQueue.length > 0) {
+          this.postCommitQueue.pop();
+          return true;
+        }
+        this.cancelPendingCommit(true);
+      }
       if (!this.rawKeys) return false;
       this.rawKeys = this.rawKeys.slice(0, -1);
       this.keyInputs.pop();
@@ -709,8 +777,11 @@ globalThis.WebIme = (() => {
       return true;
     }
 
-    clearComposing() {
+    clearComposing(clearQueue = true) {
+      this.cancelPendingCommit(clearQueue);
       this.seq += 1;
+      this.lastResponseSeq = 0;
+      this.lastResponseFinal = false;
       this.rawKeys = '';
       this.keyInputs = [];
       this.candidates = [];
@@ -721,10 +792,118 @@ globalThis.WebIme = (() => {
       this.render();
     }
 
-    commitCandidateAt(globalIndex, appendText = '') {
+    commitCandidateAt(globalIndex, appendText = '', options = {}) {
+      if (this.pendingCommit) {
+        this.postCommitQueue.push({
+          type: 'commit',
+          globalIndex,
+          appendText,
+          options,
+          fallbackSpace: Boolean(options.fallbackSpace),
+        });
+        return;
+      }
+      if (!this.rawKeys) return;
+      const waitForRefined = options.waitForRefined !== false;
+      const seqReady = this.lastResponseSeq === this.seq;
+      const ready = seqReady && (!waitForRefined || this.lastResponseFinal);
+      if (!ready) {
+        const timeoutMs = seqReady ? 180 : 500;
+        this.pendingCommit = {
+          globalIndex,
+          useTop: Boolean(options.useTop),
+          appendText,
+          targetSeq: this.seq,
+          waitForRefined,
+          timer: setTimeout(() => this.flushPendingCommit(), timeoutMs),
+        };
+        return;
+      }
+      this.commitCandidateImmediate(globalIndex, appendText);
+    }
+
+    flushPendingCommit() {
+      const pending = this.pendingCommit;
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this.pendingCommit = null;
+
+      if (!this.rawKeys || !this.activeEl) {
+        this.postCommitQueue.length = 0;
+        return;
+      }
+
+      if (this.lastResponseSeq !== pending.targetSeq) {
+        this.commitRaw(pending.appendText, false);
+      } else {
+        const idx = pending.useTop ? 0 : pending.globalIndex;
+        this.commitCandidateImmediate(idx, pending.appendText);
+      }
+      this.drainPostCommitQueue();
+    }
+
+    drainPostCommitQueue() {
+      while (this.postCommitQueue.length > 0 && !this.pendingCommit) {
+        const next = this.postCommitQueue.shift();
+        if (!next) continue;
+        if (next.type === 'key') {
+          if (!this.cnMode) {
+            insertTextIntoElement(this.activeEl, next.key);
+            continue;
+          }
+          if (this.rawKeys.length < 48) {
+            this.ensureActiveInputFocus();
+            this.rawKeys += next.key;
+            this.keyInputs.push({ key: next.key, touch: next.touch ?? null });
+            while (
+              this.postCommitQueue.length > 0
+              && this.postCommitQueue[0]?.type === 'key'
+              && this.rawKeys.length < 48
+            ) {
+              const more = this.postCommitQueue.shift();
+              this.rawKeys += more.key;
+              this.keyInputs.push({ key: more.key, touch: more.touch ?? null });
+            }
+            this.drawerOpen = false;
+            this.requestCompose();
+            this.render();
+          }
+        } else if (next.type === 'toggleMode') {
+          if (this.rawKeys) this.commitRaw('', false);
+          this.cnMode = !this.cnMode;
+          this.render();
+          this.opts.onModeChange?.(this.getState());
+        } else if (next.type === 'commit') {
+          if (this.rawKeys) {
+            this.commitCandidateAt(next.globalIndex, next.appendText, next.options);
+          } else if (next.appendText) {
+            insertTextIntoElement(this.activeEl, next.appendText);
+          } else if (next.fallbackSpace) {
+            insertTextIntoElement(this.activeEl, ' ');
+          }
+        } else if (next.type === 'enter') {
+          if (this.rawKeys) {
+            this.commitRaw('', false);
+          } else if (this.activeEl) {
+            const kev = new KeyboardEvent('keydown', {
+              key: 'Enter',
+              shiftKey: Boolean(next.shiftKey),
+              bubbles: true,
+              cancelable: true,
+            });
+            const ok = this.activeEl.dispatchEvent(kev);
+            if (ok && this.activeEl.tagName === 'TEXTAREA') {
+              insertTextIntoElement(this.activeEl, '\n');
+            }
+          }
+        }
+      }
+    }
+
+    commitCandidateImmediate(globalIndex, appendText = '') {
       const cand = this.candidates[globalIndex];
       if (!cand) {
-        if (this.rawKeys) this.commitRaw(appendText);
+        if (this.rawKeys) this.commitRaw(appendText, false);
         return;
       }
       const { left } = readCursorContext(this.activeEl);
@@ -743,14 +922,15 @@ globalThis.WebIme = (() => {
         this.requestCompose();
         this.render();
       } else {
-        this.clearComposing();
+        this.clearComposing(false);
       }
     }
 
-    commitRaw(appendText = '') {
+    commitRaw(appendText = '', clearQueue = true) {
+      if (clearQueue) this.cancelPendingCommit(true);
       if (!this.rawKeys) return;
       insertTextIntoElement(this.activeEl, this.rawKeys + appendText);
-      this.clearComposing();
+      this.clearComposing(clearQueue);
     }
 
     turnPage(delta) {
@@ -1012,6 +1192,10 @@ globalThis.WebIme = (() => {
 
       if (ev.ctrlKey && ev.code === 'Space') {
         this.consumeEvent(ev);
+        if (this.pendingCommit) {
+          this.postCommitQueue.push({ type: 'toggleMode' });
+          return;
+        }
         if (this.rawKeys) this.commitRaw();
         this.cnMode = !this.cnMode;
         this.render();
@@ -1058,23 +1242,34 @@ globalThis.WebIme = (() => {
         }
         if (ev.key === ' ') {
           this.consumeEvent(ev);
-          this.commitCandidateAt(this.page * this.opts.pageSize + this.activeIdx);
+          this.commitCandidateAt(this.page * this.opts.pageSize + this.activeIdx, '', {
+            waitForRefined: true,
+            useTop: this.page === 0 && this.activeIdx === 0,
+            fallbackSpace: true,
+          });
           return;
         }
         if (/^[1-9]$/.test(ev.key)) {
           const slot = Number(ev.key) - 1;
           if (slot < this.opts.pageSize) {
             const globalIdx = this.page * this.opts.pageSize + slot;
-            if (globalIdx < this.candidates.length) {
+            if (globalIdx < this.candidates.length || this.lastResponseSeq !== this.seq) {
               this.consumeEvent(ev);
-              this.commitCandidateAt(globalIdx);
+              this.commitCandidateAt(globalIdx, '', {
+                waitForRefined: slot === 0 && this.page === 0,
+                useTop: slot === 0 && this.page === 0,
+              });
               return;
             }
           }
         }
         if (ev.key === 'Enter') {
           this.consumeEvent(ev);
-          this.commitRaw();
+          if (this.pendingCommit) {
+            this.postCommitQueue.push({ type: 'enter', shiftKey: ev.shiftKey });
+          } else {
+            this.commitRaw();
+          }
           return;
         }
         if (ev.key === 'Backspace') {
@@ -1096,7 +1291,10 @@ globalThis.WebIme = (() => {
         const punct = this.mapChinesePunctuation(ev.key);
         if (punct) {
           this.consumeEvent(ev);
-          this.commitCandidateAt(this.page * this.opts.pageSize + this.activeIdx, punct);
+          this.commitCandidateAt(this.page * this.opts.pageSize + this.activeIdx, punct, {
+            waitForRefined: true,
+            useTop: this.page === 0 && this.activeIdx === 0,
+          });
           return;
         }
       } else {
@@ -1112,6 +1310,10 @@ globalThis.WebIme = (() => {
       if (!this.enabled || !this.activeEl || document.activeElement !== this.activeEl) return;
       if (ev.key === 'Shift' && this.shiftDownOnly) {
         this.shiftDownOnly = false;
+        if (this.pendingCommit) {
+          this.postCommitQueue.push({ type: 'toggleMode' });
+          return;
+        }
         if (this.rawKeys) this.commitRaw();
         this.cnMode = !this.cnMode;
         this.render();
@@ -1136,7 +1338,6 @@ globalThis.WebIme = (() => {
             <span class="wime-preedit-raw"></span>
           </div>
           <div class="wime-head-meta">
-            <span class="wime-stage-dot" data-stage="fast"></span>
             <span class="wime-pager">
               <button type="button" class="wime-pager-btn" data-page="-1" title="上一页 (-)">-</button>
               <span class="wime-page-label">1/1</span>
@@ -1153,7 +1354,7 @@ globalThis.WebIme = (() => {
       this.floatEl = fl;
       this.floatPyEl = fl.querySelector('.wime-preedit-py');
       this.floatRawEl = fl.querySelector('.wime-preedit-raw');
-      this.floatStageEl = fl.querySelector('.wime-stage-dot');
+      this.floatStageEl = null;
       this.floatPageEl = fl.querySelector('.wime-page-label');
       this.floatPrevBtn = fl.querySelector('[data-page="-1"]');
       this.floatNextBtn = fl.querySelector('[data-page="1"]');
@@ -1162,14 +1363,23 @@ globalThis.WebIme = (() => {
       const pill = document.createElement('div');
       pill.className = 'wime-pill';
       pill.setAttribute('popover', 'manual');
+      pill.setAttribute('role', 'toolbar');
+      pill.setAttribute('aria-label', '拼音加加状态条');
       pill.hidden = true;
-      pill.addEventListener('pointerdown', e => e.preventDefault());
       pill.innerHTML = `
-        <button type="button" class="wime-pill-btn" data-act="mode">拼加·中</button>
-        <button type="button" class="wime-pill-btn" data-act="kb" title="切换触屏软键盘">软键盘</button>
-        <button type="button" class="wime-pill-btn" data-act="settings" hidden title="双拼设置与热词">设置</button>
-        <span class="wime-pill-note"></span>
+        <span class="wime-pill-grip" title="拖动调整悬浮条位置（双击重置）" aria-hidden="true">${PILL_ICONS.grip}</span>
+        <button type="button" class="wime-pill-btn wime-pill-icon" data-act="mode" title="拼音加加：中文模式（点击或按 Shift 切换）" aria-label="切换中英文模式">${PILL_ICONS.cn}</button>
+        <button type="button" class="wime-pill-btn wime-pill-icon" data-act="kb" title="切换触屏软键盘" aria-label="切换触屏软键盘">${PILL_ICONS.kb}</button>
+        <button type="button" class="wime-pill-btn wime-pill-icon" data-act="settings" hidden title="双拼设置与热词" aria-label="双拼设置与热词">${PILL_ICONS.settings}</button>
+        <span class="wime-pill-status" hidden data-state="warn" title="系统输入法激活中 · 切英文启用双拼" aria-label="系统输入法激活中"></span>
       `;
+      pill.addEventListener('click', e => {
+        if (this.pillSuppressClick) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.pillSuppressClick = false;
+        }
+      }, { capture: true });
       pill.querySelector('[data-act="mode"]').addEventListener('click', () => {
         if (this.rawKeys) this.commitRaw();
         this.cnMode = !this.cnMode;
@@ -1189,9 +1399,11 @@ globalThis.WebIme = (() => {
       }
       document.body.appendChild(pill);
       this.pillEl = pill;
+      this.pillGripEl = pill.querySelector('.wime-pill-grip');
       this.pillModeBtn = pill.querySelector('[data-act="mode"]');
       this.pillKbBtn = pill.querySelector('[data-act="kb"]');
-      this.pillNoteEl = pill.querySelector('.wime-pill-note');
+      this.pillNoteEl = pill.querySelector('.wime-pill-status');
+      this.bindPillDrag();
 
       const pop = document.createElement('div');
       pop.className = 'wime-key-pop';
@@ -1525,12 +1737,19 @@ globalThis.WebIme = (() => {
         this.renderVirtualKeyboard();
       });
 
+      const flushActiveLetterPointers = () => {
+        for (const [oldPid, oldInfo] of Array.from(this.activePointers.entries())) {
+          commitActivePointer(oldPid, oldInfo.x, oldInfo.y);
+        }
+      };
+
       this.kbCommaBtn.addEventListener('pointerdown', e => {
         e.preventDefault();
         this.ensureActiveInputFocus();
+        flushActiveLetterPointers();
         const ch = this.cnMode ? '，' : ',';
         if (this.rawKeys) {
-          this.commitCandidateAt(0, ch);
+          this.commitCandidateAt(0, ch, { waitForRefined: true, useTop: true });
         } else {
           insertTextIntoElement(this.activeEl, ch);
         }
@@ -1539,9 +1758,10 @@ globalThis.WebIme = (() => {
       this.kbPeriodBtn.addEventListener('pointerdown', e => {
         e.preventDefault();
         this.ensureActiveInputFocus();
+        flushActiveLetterPointers();
         const ch = this.cnMode ? this.mapChinesePunctuation('.') : '.';
         if (this.rawKeys) {
-          this.commitCandidateAt(0, ch);
+          this.commitCandidateAt(0, ch, { waitForRefined: true, useTop: true });
         } else {
           insertTextIntoElement(this.activeEl, ch);
         }
@@ -1552,6 +1772,7 @@ globalThis.WebIme = (() => {
       this.kbSpaceBtn.addEventListener('pointerdown', e => {
         e.preventDefault();
         this.ensureActiveInputFocus();
+        flushActiveLetterPointers();
         this.abortSpaceVoiceHold(true);
         this.kbSpaceBtn.dataset.pressed = 'true';
         try { this.kbSpaceBtn.setPointerCapture(e.pointerId); } catch {}
@@ -1626,7 +1847,7 @@ globalThis.WebIme = (() => {
         }
         if (cancelledEvent || wasMoved) return;
         if (this.rawKeys) {
-          this.commitCandidateAt(0);
+          this.commitCandidateAt(0, '', { waitForRefined: true, useTop: true, fallbackSpace: true });
         } else {
           insertTextIntoElement(this.activeEl, ' ');
         }
@@ -1712,37 +1933,145 @@ globalThis.WebIme = (() => {
       }
     }
 
+    loadPillPosition() {
+      try {
+        const raw = localStorage.getItem(PILL_POS_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (typeof parsed?.left === 'number' && typeof parsed?.top === 'number'
+            && Number.isFinite(parsed.left) && Number.isFinite(parsed.top)) {
+          return { left: parsed.left, top: parsed.top };
+        }
+      } catch {}
+      return null;
+    }
+
+    savePillPosition(pos) {
+      try {
+        if (!pos) localStorage.removeItem(PILL_POS_STORAGE_KEY);
+        else localStorage.setItem(PILL_POS_STORAGE_KEY, JSON.stringify(pos));
+      } catch {}
+    }
+
+    applyPillPosition(pos, persist = false) {
+      if (!this.pillEl || !pos) return;
+      const rect = this.pillEl.getBoundingClientRect();
+      const w = rect.width || 118;
+      const h = rect.height || 34;
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+      const left = Math.max(8, Math.min(Math.max(8, vw - w - 8), pos.left));
+      const top = Math.max(8, Math.min(Math.max(8, vh - h - 8), pos.top));
+      const zoom = this.pillEl.currentCSSZoom || 1;
+      this.pillEl.style.left = `${left / zoom}px`;
+      this.pillEl.style.top = `${top / zoom}px`;
+      this.pillEl.style.right = 'auto';
+      this.pillEl.style.bottom = 'auto';
+      this.pillPos = { left: Math.round(left), top: Math.round(top) };
+      if (persist) this.savePillPosition(this.pillPos);
+    }
+
+    resetPillPosition() {
+      this.pillPos = null;
+      this.savePillPosition(null);
+      if (this.pillEl) {
+        this.pillEl.style.left = '';
+        this.pillEl.style.top = '';
+        this.pillEl.style.right = '';
+        this.pillEl.style.bottom = '';
+      }
+    }
+
+    bindPillDrag() {
+      const pill = this.pillEl;
+      const sig = this.ac.signal;
+
+      pill.addEventListener('pointerdown', e => {
+        e.preventDefault();
+        if (e.isPrimary === false || (e.pointerType === 'mouse' && e.button !== 0)) return;
+        const rect = pill.getBoundingClientRect();
+        this.pillDrag = {
+          pid: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          origLeft: rect.left,
+          origTop: rect.top,
+          moved: false,
+        };
+      }, { signal: sig });
+
+      window.addEventListener('pointermove', e => {
+        const drag = this.pillDrag;
+        if (!drag || e.pointerId !== drag.pid) return;
+        const dx = e.clientX - drag.startX;
+        const dy = e.clientY - drag.startY;
+        if (!drag.moved) {
+          if (Math.hypot(dx, dy) < 4) return;
+          drag.moved = true;
+          pill.dataset.dragging = 'true';
+          try { pill.setPointerCapture(e.pointerId); } catch {}
+        }
+        this.applyPillPosition({ left: drag.origLeft + dx, top: drag.origTop + dy }, false);
+      }, { signal: sig });
+
+      const endDrag = e => {
+        const drag = this.pillDrag;
+        if (!drag || e.pointerId !== drag.pid) return;
+        const wasMoved = drag.moved;
+        this.pillDrag = null;
+        delete pill.dataset.dragging;
+        if (wasMoved) {
+          this.pillSuppressClick = true;
+          setTimeout(() => { this.pillSuppressClick = false; }, 120);
+          if (this.pillPos) this.savePillPosition(this.pillPos);
+        }
+      };
+      window.addEventListener('pointerup', endDrag, { signal: sig });
+      window.addEventListener('pointercancel', endDrag, { signal: sig });
+
+      this.pillGripEl?.addEventListener('dblclick', e => {
+        e.preventDefault();
+        this.resetPillPosition();
+      }, { signal: sig });
+
+      window.addEventListener('resize', () => {
+        if (this.pillPos && !pill.hidden) {
+          this.applyPillPosition(this.pillPos, false);
+        }
+      }, { signal: sig });
+    }
+
     renderPill() {
       if (!this.activeEl || this.kbVisible || (!this.enabled && !this.opts.showPillWhenDisabled)) {
         hideTopLayer(this.pillEl);
         return;
       }
       showTopLayer(this.pillEl);
-      this.pillModeBtn.textContent = !this.enabled
-        ? '拼加·关'
-        : (this.cnMode ? '拼加·中' : '拼加·英');
+      if (this.pillPos) {
+        this.applyPillPosition(this.pillPos, false);
+      }
+
+      const modeKey = !this.enabled ? 'off' : (this.cnMode ? 'cn' : 'en');
+      if (this.pillModeBtn.dataset.modeIcon !== modeKey) {
+        this.pillModeBtn.dataset.modeIcon = modeKey;
+        this.pillModeBtn.innerHTML = PILL_ICONS[modeKey];
+      }
+      const modeTitle = !this.enabled
+        ? '拼音加加：已关闭'
+        : (this.cnMode ? '拼音加加：中文模式（点击或按 Shift 切换）' : '拼音加加：英文模式（点击或按 Shift 切换）');
+      this.pillModeBtn.title = modeTitle;
+      this.pillModeBtn.setAttribute('aria-label', modeTitle);
       this.pillModeBtn.dataset.on = String(this.enabled && this.cnMode);
-      this.pillKbBtn.textContent = this.nativeKeyboardEscape ? '回双拼键盘' : '软键盘';
+
+      const kbTitle = this.nativeKeyboardEscape ? '返回拼音加加软键盘' : '切换触屏软键盘';
+      this.pillKbBtn.title = kbTitle;
+      this.pillKbBtn.setAttribute('aria-label', kbTitle);
       this.pillKbBtn.dataset.on = String(this.nativeKeyboardEscape);
 
-      if (this.systemImeActive) {
-        this.pillNoteEl.textContent = '系统输入法中·切英文启用双拼';
-      } else if (this.opts.useNeural && this.neuralModel) {
-        this.pillNoteEl.textContent = this.wsConnected ? 'BaseLM' : 'BaseLM·HTTP';
-      } else {
-        this.pillNoteEl.textContent = '-/= 翻页';
-      }
+      this.pillNoteEl.hidden = !this.systemImeActive;
     }
 
-    renderHeaderMetaOnly() {
-      this.floatStageEl.dataset.stage = this.stage;
-      if (this.stage === 'pending') {
-        this.floatStageEl.textContent = '…';
-        return;
-      }
-      const ms = this.tier2Ms != null ? `${(this.tier1Ms + this.tier2Ms).toFixed(0)}ms` : `${this.tier1Ms.toFixed(0)}ms`;
-      this.floatStageEl.textContent = this.stage === 'refined' ? `BaseLM ${ms}` : `快速 ${ms}`;
-    }
+    renderHeaderMetaOnly() {}
 
     renderFloat() {
       if (!this.activeEl || !this.rawKeys || this.kbVisible || !this.enabled) {
@@ -1789,7 +2118,7 @@ globalThis.WebIme = (() => {
           btn.appendChild(tag);
         }
 
-        btn.addEventListener('click', () => this.commitCandidateAt(globalIdx));
+        btn.addEventListener('click', () => this.commitCandidateAt(globalIdx, '', { waitForRefined: false }));
         this.floatCandsEl.appendChild(btn);
       });
 
@@ -1849,10 +2178,7 @@ globalThis.WebIme = (() => {
       if (this.rawKeys) {
         this.kbPreeditEl.dataset.empty = 'false';
         this.kbPreeditText.textContent = `${this.preeditPinyin || this.rawKeys}  [${this.rawKeys}]`;
-        const ms = this.tier2Ms != null ? `${(this.tier1Ms + this.tier2Ms).toFixed(0)}ms` : `${this.tier1Ms.toFixed(0)}ms`;
-        this.kbPreeditMeta.textContent = this.stage === 'pending'
-          ? '解码中…'
-          : (this.stage === 'refined' ? `BaseLM · ${ms}` : `快速 · ${ms}`);
+        this.kbPreeditMeta.textContent = '';
         this.kbDrawerBtn.hidden = this.candidates.length <= 4;
         this.kbDrawerBtn.dataset.active = String(this.drawerOpen);
 
@@ -1865,15 +2191,13 @@ globalThis.WebIme = (() => {
           b.addEventListener('pointerdown', e => {
             e.preventDefault();
             if (this.opts.haptics) navigator.vibrate?.(6);
-            this.commitCandidateAt(idx);
+            this.commitCandidateAt(idx, '', { waitForRefined: false });
           });
           this.kbStripEl.appendChild(b);
         });
       } else {
         this.kbPreeditEl.dataset.empty = 'true';
-        this.kbPreeditText.textContent = this.cnMode
-          ? (this.opts.useNeural ? '拼音加加 · BaseLM' : '拼音加加 · 快速')
-          : '英文直输';
+        this.kbPreeditText.textContent = this.cnMode ? '拼音加加' : '英文直输';
         this.kbPreeditMeta.textContent = this.cnMode ? '中' : 'EN';
         this.kbDrawerBtn.hidden = true;
         this.drawerOpen = false;
@@ -1890,7 +2214,7 @@ globalThis.WebIme = (() => {
           b.addEventListener('pointerdown', e => {
             e.preventDefault();
             if (this.opts.haptics) navigator.vibrate?.(6);
-            this.commitCandidateAt(idx);
+            this.commitCandidateAt(idx, '', { waitForRefined: false });
           });
           this.kbDrawerEl.appendChild(b);
         });
@@ -1900,6 +2224,7 @@ globalThis.WebIme = (() => {
     }
 
     destroy() {
+      this.cancelPendingCommit(true);
       this.ac.abort();
       this.kbResizeObserver?.disconnect();
       clearTimeout(this.wsReconnectTimer);

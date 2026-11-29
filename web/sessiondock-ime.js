@@ -288,8 +288,8 @@
       <span class="sd-ime-pop-meta" id="sd-ime-status-text">就绪</span>
     </div>
     <div class="sd-ime-pop-row">
-      <label><input type="checkbox" id="sd-ime-opt-neural"> <span>BaseLM 语义重排</span></label>
-      <span class="sd-ime-pop-meta">零声母 o · -/= 翻页</span>
+      <label><input type="checkbox" id="sd-ime-opt-neural"> <span>上下文语义重排</span></label>
+      <span class="sd-ime-pop-meta">零声母 a/e/o · -/= 翻页</span>
     </div>
     <div class="sd-ime-pop-row">
       <span>触屏软键盘</span>
@@ -500,7 +500,7 @@
           await fetch(`${API_BASE}/user-words`, {
             method: 'DELETE',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ scope: item.scope, word: item.word }),
+            body: JSON.stringify({ scope: null, word: item.word }),
           });
           void refreshUserWords();
         });

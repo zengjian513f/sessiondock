@@ -123,24 +123,6 @@
   font-size: 11px;
 }
 
-.wime-stage-dot {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: var(--wime-bg-2);
-  border: 1px solid var(--wime-border);
-  font-size: 10px;
-  color: var(--wime-muted);
-}
-
-.wime-stage-dot[data-stage="refined"] {
-  color: var(--wime-accent);
-  border-color: var(--wime-accent);
-  background: var(--wime-accent-soft);
-}
-
 .wime-pager {
   display: inline-flex;
   align-items: center;
@@ -228,7 +210,7 @@
   border-color: var(--wime-accent);
 }
 
-/* ---------- Compact Floating Status Pill (Desktop / Physical Keyboard) ---------- */
+/* ---------- Compact Draggable Floating Status Pill (Desktop / Physical Keyboard) ---------- */
 
 .wime-pill {
   position: fixed;
@@ -237,8 +219,8 @@
   z-index: 2147482990;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 9px;
+  gap: 4px;
+  padding: 4px 7px 4px 5px;
   border-radius: 999px;
   background: var(--wime-bg);
   color: var(--wime-text);
@@ -248,10 +230,40 @@
   font-size: 12px;
   user-select: none;
   -webkit-user-select: none;
+  touch-action: none;
+  cursor: grab;
+}
+
+.wime-pill[data-dragging="true"] {
+  cursor: grabbing;
+  opacity: 0.94;
 }
 
 .wime-pill[hidden] {
   display: none !important;
+}
+
+.wime-pill-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 24px;
+  color: var(--wime-muted);
+  opacity: 0.65;
+  flex-shrink: 0;
+  cursor: grab;
+}
+
+.wime-pill[data-dragging="true"] .wime-pill-grip {
+  cursor: grabbing;
+  opacity: 1;
+}
+
+.wime-pill-grip svg {
+  width: 10px;
+  height: 15px;
+  display: block;
 }
 
 .wime-pill-btn {
@@ -266,15 +278,49 @@
   cursor: pointer;
 }
 
+.wime-pill-btn.wime-pill-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+}
+
+.wime-pill-btn.wime-pill-icon svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
+
+.wime-pill-btn:hover {
+  border-color: var(--wime-accent);
+}
+
 .wime-pill-btn[data-on="true"] {
   background: var(--wime-accent-soft);
   border-color: var(--wime-accent);
   color: var(--wime-accent);
 }
 
-.wime-pill-note {
-  color: var(--wime-muted);
-  font-size: 11px;
+.wime-pill-status {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  margin-left: 2px;
+  flex-shrink: 0;
+  background: var(--wime-muted);
+  opacity: 0.55;
+}
+
+.wime-pill-status[data-state="neural"] {
+  background: var(--wime-accent);
+  opacity: 0.92;
+}
+
+.wime-pill-status[data-state="warn"] {
+  background: #f59e0b;
+  opacity: 1;
 }
 
 /* ---------- Android Docked Soft Keyboard ---------- */
