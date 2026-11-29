@@ -1462,12 +1462,10 @@ globalThis.WebIme = (() => {
         <button type="button" class="wime-kb-tool wime-kb-icon" data-kb-act="native" title="切回系统键盘" aria-label="切回系统键盘"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M2.4 8h11.2M8 2.2c1.7 1.6 2.6 3.6 2.6 5.8S9.7 12.2 8 13.8C6.3 12.2 5.4 10.2 5.4 8S6.3 3.8 8 2.2z"/></svg></button>
         <button type="button" class="wime-kb-tool wime-kb-icon" data-kb-act="hide" title="收起键盘" aria-label="收起键盘"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.2" width="12" height="7.4" rx="1.6"/><path d="M4.6 4.8h.8M7.6 4.8h.8M10.6 4.8h.8M5.4 7.2h5.2M5.6 11.8L8 14l2.4-2.2"/></svg></button>
       `;
-      bar.append(strip, barRight);
-
-      const pre = document.createElement('div');
-      pre.className = 'wime-kb-preedit';
-      pre.dataset.empty = 'true';
-      pre.innerHTML = `<span class="wime-kb-preedit-text"></span><span class="wime-kb-preedit-meta"></span>`;
+      const pre = document.createElement('span');
+      pre.className = 'wime-kb-preedit-text';
+      pre.hidden = true;
+      bar.append(pre, strip, barRight);
 
       const body = document.createElement('div');
       body.className = 'wime-kb-body';
@@ -1549,7 +1547,7 @@ globalThis.WebIme = (() => {
       `;
 
       body.append(grid, symPanel, drawer);
-      kb.append(pre, bar, body);
+      kb.append(bar, body);
       document.body.appendChild(kb);
 
       this.kbEl = kb;
@@ -1558,9 +1556,7 @@ globalThis.WebIme = (() => {
       this.kbHintsBtn = barRight.querySelector('[data-kb-act="hints"]');
       this.kbSettingsBtn = barRight.querySelector('[data-kb-act="settings"]');
       this.kbNativeBtn = barRight.querySelector('[data-kb-act="native"]');
-      this.kbPreeditEl = pre;
-      this.kbPreeditText = pre.querySelector('.wime-kb-preedit-text');
-      this.kbPreeditMeta = pre.querySelector('.wime-kb-preedit-meta');
+      this.kbPreeditText = pre;
       this.kbGridEl = grid;
       this.kbLetterAreaEl = letterArea;
       this.kbDrawerEl = drawer;
@@ -2210,10 +2206,9 @@ globalThis.WebIme = (() => {
       this.kbHintsBtn.dataset.active = String(this.opts.keycapHints !== 'hide');
       this.kbSettingsBtn.hidden = Boolean(this.rawKeys) || typeof this.opts.onOpenSettings !== 'function';
       this.kbNativeBtn.hidden = Boolean(this.rawKeys);
+      this.kbPreeditText.hidden = !this.rawKeys;
+      this.kbPreeditText.textContent = this.rawKeys ? `${this.preeditPinyin || this.rawKeys}  [${this.rawKeys}]` : '';
       if (this.rawKeys) {
-        this.kbPreeditEl.dataset.empty = 'false';
-        this.kbPreeditText.textContent = `${this.preeditPinyin || this.rawKeys}  [${this.rawKeys}]`;
-        this.kbPreeditMeta.textContent = '';
         this.kbDrawerBtn.hidden = this.candidates.length <= 4;
         this.kbDrawerBtn.dataset.active = String(this.drawerOpen);
 
@@ -2231,9 +2226,6 @@ globalThis.WebIme = (() => {
           this.kbStripEl.appendChild(b);
         });
       } else {
-        this.kbPreeditEl.dataset.empty = 'true';
-        this.kbPreeditText.textContent = this.cnMode ? '拼音加加' : '英文直输';
-        this.kbPreeditMeta.textContent = this.cnMode ? '中' : 'EN';
         this.kbDrawerBtn.hidden = true;
         this.drawerOpen = false;
       }
