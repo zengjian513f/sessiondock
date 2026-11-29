@@ -12278,6 +12278,23 @@ const RE_REFERENCE = /(?<![A-Za-z0-9_@/\\:.-])(?:(?:https?:\/\/|www\.)[^\s<>"'`\
 // Prose web addresses also link outside parentheses. Keep Markdown emphasis
 // and Chinese prose delimiters outside the destination.
 const RE_WEB_REFERENCE = /(?<![A-Za-z0-9_@/\\:.-])(?:https?:\/\/|www\.)[^\s<>"'`*\u0000，。；、！？（）【】“”‘’：]+/gi;
+const labdeskBase = SessionDockCapabilities.integration('labdesk');
+const labdeskExperimentProjects = new Map([['M1', 'm1.05pq'], ['M2', 'm2'], ['N15', 'n15.05pq']]);
+const experimentIdPattern = String.raw`(${[...labdeskExperimentProjects.keys()].join('|')})-E\d+(?:/S\d+)?`;
+const RE_EXPERIMENT_ID = new RegExp(`^${experimentIdPattern}$`, 'i');
+const RE_EXPERIMENT_REFERENCE = new RegExp(String.raw`(?<![\w@/\\:.#?&=%-])${experimentIdPattern}(?![\w@/\\#-]|\.\w|:\d)`, 'gi');
+
+function labdeskExperimentUrl(ref) {
+  if (!labdeskBase) return '';
+  const match = ref.match(RE_EXPERIMENT_ID);
+  if (!match) return '';
+  const project = labdeskExperimentProjects.get(match[1].toUpperCase());
+  const [eid, step] = ref.toUpperCase().split('/');
+  const url = new URL('experiments', labdeskBase);
+  url.search = new URLSearchParams({eid, project});
+  if (step) url.searchParams.set('step', step);
+  return url.href;
+}
 
 const isWindowsDrivePath = path => /^[A-Za-z]:[/\\]/.test(path);
 function fileParentDirectory(path) {
@@ -12507,6 +12524,10 @@ function inline(s, media = [], context = {}) {
     links.push(html);
     return `\u0000LINK${links.length - 1}\u0000`;
   };
+  const keepCodeReference = (_raw, i) => {
+    const ref = codeText[+i], code = codeLabels[+i];
+    return keepLink(referenceLink(labdeskExperimentUrl(ref) || ref, code, context) || code);
+  };
   const emphasis = text => text
     .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
     .replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<i>$2</i>');
@@ -12531,6 +12552,12 @@ function inline(s, media = [], context = {}) {
   // Existing Markdown links, images and code spans are already placeholders,
   // so web linkification cannot rewrite their labels or destinations.
   s = s.replace(RE_WEB_REFERENCE, linkCandidate);
+  if (labdeskBase) {
+    s = s.replace(RE_EXPERIMENT_REFERENCE, ref => {
+      const href = labdeskExperimentUrl(ref);
+      return href ? keepLink(referenceLink(href, esc(ref), context)) : ref;
+    });
+  }
   // Parentheses opt file references in prose into linkification. Code spans
   // are explicit references too, including outside parentheses.
   const parenthesized = (part, explicit) => {
@@ -12545,10 +12572,7 @@ function inline(s, media = [], context = {}) {
       if (html) return match[1] + (match[3] ? '<' : '') + keepLink(html)
         + (match[3] ? '>' : '') + match[4];
     }
-    return part.replace(/\u0000CODE(\d+)\u0000/g, (raw, i) => {
-      const code = codeLabels[+i];
-      return keepLink(referenceLink(codeText[+i], code, context) || code);
-    }).replace(RE_REFERENCE, linkCandidate);
+    return part.replace(/\u0000CODE(\d+)\u0000/g, keepCodeReference).replace(RE_REFERENCE, linkCandidate);
   };
   const parts = [], stack = [];
   let start = 0, open = -1;
@@ -12566,8 +12590,7 @@ function inline(s, media = [], context = {}) {
   }
   parts.push(s.slice(start));
   s = parts.join('');
-  s = s.replace(/\u0000CODE(\d+)\u0000/g, (raw, i) =>
-    keepLink(referenceLink(codeText[+i], codeLabels[+i], context) || codeLabels[+i]));
+  s = s.replace(/\u0000CODE(\d+)\u0000/g, keepCodeReference);
   return emphasis(esc(s))
     .replace(/\u0000LINK(\d+)\u0000/g, (_, i) => links[+i] || '')
     .replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeSpans[+i] || '')

@@ -1,12 +1,46 @@
 #!/usr/bin/env python3
 """Droid read-model and SDK flow through Chromium, using an isolated JSON-RPC peer."""
 import argparse
+import json
 import tempfile
 import uuid
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from droid_sdk_fixtures import DroidFixture
 from history_fixtures import BINARY
 from claude_sdk_browser import delta_burst, post, receipt, snapshot, wait_snapshot, open_sdk, send
+
+
+THINKING = '检查 M2-E014/S002 的实验目录。\n也要核对 M2-E014 的研究登记。'
+
+
+def thinking_references(page, expect, screenshot=None):
+    thinking = page.locator('.sdk-history .msg[data-role="thinking"]').filter(has_text='检查 M2-E014/S002')
+    process_toggle = page.locator('.sdk-history .turn-process .fold-toggle').first
+    if process_toggle.is_visible() and process_toggle.get_attribute('aria-expanded') == 'false':
+        process_toggle.click()
+    disclosure = thinking.locator('.thinking-disclosure')
+    if disclosure.get_attribute('aria-expanded') == 'false':
+        disclosure.click()
+    body = thinking.locator('.mb')
+    expect(body).to_be_visible()
+    for label, step in [('M2-E014/S002', 'S002'), ('M2-E014', None)]:
+        with page.expect_popup() as pop:
+            body.get_by_role('link', name=label, exact=True).click()
+        popup = pop.value
+        expect(popup.get_by_role('heading', name='Labdesk 详情')).to_be_visible()
+        assert urlsplit(popup.url).path == '/research-ledger/experiments'
+        params = {'eid': ['M2-E014'], 'project': ['m2']}
+        if step:
+            params['step'] = [step]
+        assert parse_qs(urlsplit(popup.url).query) == params
+        popup.close()
+    disclosure.click()
+    expect(body).to_be_hidden()
+    disclosure.click()
+    if screenshot:
+        body.scroll_into_view_if_needed()
+        page.screenshot(path=str(screenshot),full_page=True)
 
 
 def check(fixture,base,screenshots):
@@ -14,9 +48,12 @@ def check(fixture,base,screenshots):
     with sync_playwright() as p:
         browser=p.chromium.launch(headless=True)
         page=browser.new_page(viewport={'width':1280,'height':900},color_scheme='light')
+        page.context.route('**/research-ledger/experiments?*', lambda route: route.fulfill(
+            content_type='text/html; charset=utf-8', body='<h1>Labdesk 详情</h1>'))
         page.goto(base,wait_until='networkidle')
         expect(page.locator(f'#side .item[data-uid="{fixture.uid}"]')).to_be_visible()
         open_sdk(page,fixture,expect)
+        thinking_references(page,expect,screenshots/'droid-research-wide-light.png' if screenshots else None)
         expect(page.locator('.sdk-history')).to_contain_text('earlier Droid answer')
         page.locator('#sdk-model').select_option('fake-droid-2')
         expect(page.locator('#sdk-send')).to_be_enabled()
@@ -53,6 +90,7 @@ def check(fixture,base,screenshots):
         page.locator('#sdk-stop').click()
         wait_snapshot(page,fixture.uid,lambda r:not r['running'])
         page.set_viewport_size({'width':390,'height':844});page.emulate_media(color_scheme='dark');open_sdk(page,fixture,expect)
+        thinking_references(page,expect,screenshots/'droid-research-mobile-dark.png' if screenshots else None)
         if screenshots:page.screenshot(path=str(screenshots/'droid-mobile-dark.png'),full_page=True)
         page.set_viewport_size({'width':1280,'height':900})
         if not page.locator('#new-session').is_visible():page.locator('#header-more-btn').click()
@@ -162,7 +200,11 @@ def main():
     if args.screenshots:args.screenshots.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sessiondock-droid-browser-') as root:
         f=DroidFixture(root)
-        with f.server(BINARY) as base:check(f,base,args.screenshots)
+        rows = [json.loads(line) for line in f.path.read_text().splitlines()]
+        rows[-1]['message']['content'].insert(0, {'type': 'thinking', 'thinking': THINKING})
+        f.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        with f.server(BINARY, {'SESSIONDOCK_LABDESK_URL': '/research-ledger/'}) as base:
+            check(f,base,args.screenshots)
     with tempfile.TemporaryDirectory(prefix='sessiondock-droid-restart-') as root:restart_check(DroidFixture(root))
     with tempfile.TemporaryDirectory(prefix='sessiondock-droid-hub-') as root:hub_check(root)
     with tempfile.TemporaryDirectory(prefix='sessiondock-droid-cli-') as root:cli_check(root,args.screenshots)

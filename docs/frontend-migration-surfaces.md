@@ -465,6 +465,8 @@ DELTA（BUG-20261105-075749-d52ddc）：时间统一显示在每条消息上方�
 
 消息里的路径、`file://`、带行号的引用变成链接（`referenceLink`）。右键 `#file-menu`：复制完整路径、复制所在目录、下载、复制链接、在新标签页打开。解析在点击时 `POST api/session/resolve-files`，不在每次 SSE 上做。网页链接另走「复制链接 / 在新标签页打开」。`files` 能力关闭时菜单会说明当前不能解析。
 
+DELTA（BUG-20261129-155419-ed3999）：启用 Labdesk 集成时，普通对话和 SDK 消息（含展开的思考记录）中的独立实验号及步骤引用，例如 `M2-E014` 和 `M2-E014/S002`，在新标签页打开对应 Labdesk 详情。`M1`、`M2`、`N15` 前缀分别对应 `m1.05pq`、`m2`、`n15.05pq`。识别适用于正文和行内代码，保留显式网址、文件路径和代码块的既有处理。渲染时直接构造链接，详情由 Labdesk 查询。
+
 左键打开 `file.html?...&open=1`，再跳到 FileDock。见第 7 节。[`tests/files_browser.py`](../tests/files_browser.py)。
 
 ### Claude 时间线固定
