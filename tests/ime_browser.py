@@ -747,11 +747,16 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
 
                     # Switch to symbol panel -> height must not jump
                     sym_btn = page.locator('.wime-kb [data-fn="sym"]')
-                    sym_btn.dispatch_event("pointerdown", {"pointerId": 1})
+                    sym_btn.tap()
                     expect(page.locator(".wime-sym-panel")).to_be_visible()
                     sym_h = page.locator(".wime-kb").bounding_box()["height"]
                     assert abs(sym_h - idle_h) <= 1.5, (tag, idle_h, sym_h)
-                    sym_btn.dispatch_event("pointerdown", {"pointerId": 1})
+                    panel = page.locator(".wime-sym-panel")
+                    for tab in ("cn", "code"):
+                        panel.locator(f'[data-sym-tab="{tab}"]').tap()
+                        assert panel.evaluate("p => p.scrollHeight <= p.clientHeight && p.scrollWidth <= p.clientWidth"), (tag, tab)
+                        page.screenshot(path=str(screenshots / f"{tag}-symbols-{tab}.png"))
+                    panel.locator('[data-fn="sym-back"]').tap()
                     expect(page.locator(".wime-sym-panel")).to_be_hidden()
 
                     # Tap first candidate to commit into #cinput
