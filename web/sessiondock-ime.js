@@ -281,10 +281,10 @@
   pop.setAttribute('popover', 'manual');
   pop.hidden = true;
   pop.setAttribute('role', 'dialog');
-  pop.setAttribute('aria-label', '拼音加加双拼设置');
+  pop.setAttribute('aria-label', '双拼设置');
   pop.innerHTML = `
     <div class="sd-ime-pop-head">
-      <h3>拼音加加双拼</h3>
+      <h3>双拼</h3>
       <span class="sd-ime-pop-meta" id="sd-ime-status-text">就绪</span>
     </div>
     <div class="sd-ime-pop-row">
@@ -357,8 +357,8 @@
       ctrl.group.classList.toggle('ime-on', prefs.enabled);
       ctrl.toggleBtn.setAttribute('aria-pressed', String(prefs.enabled));
       ctrl.toggleBtn.title = prefs.enabled
-        ? '拼音加加双拼已开启（单击关闭，右键或长按打开设置与热词）'
-        : '拼音加加双拼（单击开启，右键或长按打开设置与热词）';
+        ? '双拼已开启（单击关闭，右键或长按打开设置与热词）'
+        : '双拼（单击开启，右键或长按打开设置与热词）';
       ctrl.menuBtn.hidden = !prefs.enabled;
       ctrl.menuBtn.setAttribute('aria-expanded', String(popoverOpen && popoverAnchor === ctrl.group));
     }
@@ -517,7 +517,7 @@
     group.className = 'sd-ime-group';
     group.dataset.imeControls = 'true';
     group.innerHTML = `
-      <button class="btn sd-ime-toggle" type="button" aria-pressed="false" title="拼音加加双拼（单击开关，右键或长按打开设置与热词）" aria-label="拼音加加双拼">${KEYBOARD_SVG}</button>
+      <button class="btn sd-ime-toggle" type="button" aria-pressed="false" title="双拼（单击开关，右键或长按打开设置与热词）" aria-label="双拼">${KEYBOARD_SVG}</button>
       <button class="btn sd-ime-menu-btn" type="button" hidden aria-haspopup="dialog" aria-expanded="false" title="双拼设置与热词" aria-label="双拼设置">▾</button>
     `;
     const toggleBtn = group.querySelector('.sd-ime-toggle');
