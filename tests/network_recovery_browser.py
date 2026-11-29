@@ -7,6 +7,7 @@ production deadlines are exercised without replacing fetch or shortening timers.
 import argparse
 import asyncio
 from pathlib import Path
+import json
 import tempfile
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -240,13 +241,14 @@ def sdk_reconnect(browser, binary, screenshots=None, sources=('codex', 'claude',
 def history(browser, binary):
     with tempfile.TemporaryDirectory(prefix='sessiondock-network-history-') as tmp, StalledResponses() as faults:
         data = corpus(Path(tmp))
-        with isolated_server(data, binary) as (base, _):
+        audit = Path(tmp)/'audit'
+        with isolated_server(data, binary, audit_dir=audit) as (base, _):
             context = browser.new_context(viewport={'width':390, 'height':850})
             page = context.new_page()
             page.goto(base, wait_until='networkidle')
             reads = []
             def stalled_read(route):
-                reads.append(route.request.url)
+                reads.append(route.request.headers['x-sessiondock-trace'])
                 if len(reads) == 1: faults.redirect(route, 'headers')
                 else: route.continue_()
             page.route('**/api/messages/*?*', stalled_read)
@@ -255,6 +257,7 @@ def history(browser, binary):
             expect(page.get_by_role('button', name='重试读取', exact=True)).to_be_visible()
             expect(page.locator('#msgs')).to_contain_text('Fold sweep question', timeout=10000)
             assert len(reads) >= 2
+            expect_transport_audit(page, audit, reads[0], 'history', 'headers')
             faults.release(); page.unroute('**/api/messages/*?*')
             context.set_offline(True)
             expect(page.locator('#network-status')).to_contain_text('网络已断开')
@@ -369,12 +372,34 @@ def backend_diagnostics(browser, binary):
                 hub.stop()
 
 
+def expect_transport_audit(page, audit, trace, route, phase):
+    assert trace
+    for _ in range(220):
+        for path in audit.glob('browser-*.jsonl'):
+            for line in path.read_text().splitlines():
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get('event') != 'browser.http.transport.failed' or event.get('trace_id') != trace:
+                    continue
+                data = event['data']
+                assert data['route'] == route and data['phase'] == phase, data
+                assert data['error_name'] == 'TimeoutError' and data['duration_ms'] >= 11000, data
+                assert data['deadline_lateness_ms'] >= 0, data
+                assert 'url' not in data, data
+                return data
+        page.wait_for_timeout(100)
+    raise AssertionError(f'No correlated client transport failure for {route} {trace}')
+
+
 def composer(browser, binary):
     with tempfile.TemporaryDirectory(prefix='sessiondock-network-composer-') as tmp, private_hosts(Path(tmp)), StalledResponses() as faults:
         root = Path(tmp)
         launcher = fixture(root, binary)
+        audit = root/'audit'
         with isolated_server(Corpus(root), binary, host_dir=root/'host', lifecycle_dir=root/'ledger',
-                launcher_config=launcher, state_dir=root/'state', file_roots=(root/'work',),
+                launcher_config=launcher, state_dir=root/'state', audit_dir=audit, file_roots=(root/'work',),
                 file_write_roots=(root/'work',)) as (base, _):
             context = browser.new_context(viewport={'width':1280, 'height':900})
             page = context.new_page()
@@ -388,16 +413,39 @@ def composer(browser, binary):
             page.locator('#settings-dialog .modal-close').click()
             create_claude(page, base, root/'work', open_terminal=False)
             page.wait_for_function('composerUid && !composerDraft().loading && composerDraft().inputStatus?.state === "ready"')
+            reads = []
+
+            def read_draft(route):
+                reads.append(route.request.headers['x-sessiondock-trace'])
+                if len(reads) == 1:
+                    faults.redirect(route, 'headers')
+                else:
+                    route.continue_()
+
+            def draft_read_url(url):
+                return '/api/session/conversation?uid=' in url
+
+            page.route(draft_read_url, read_draft)
+            with page.expect_request(lambda request: draft_read_url(request.url), timeout=15000) as read:
+                page.reload(wait_until='domcontentloaded')
+            expect_transport_audit(page, audit, read.value.headers['x-sessiondock-trace'], 'draft_read', 'headers')
+            faults.release()
+            page.unroute(draft_read_url)
+            page.wait_for_function('composerUid && !composerDraft().loading && composerDraft().inputStatus?.state === "ready"')
             blocked = {'mode':'body'}
             saves = []
+            save_traces = []
             def save(route):
                 saves.append(route.request.post_data_json)
+                save_traces.append(route.request.headers['x-sessiondock-trace'])
                 if blocked['mode'] == 'body': faults.redirect(route, 'body')
                 elif blocked['mode'] == 'fail': route.fulfill(status=503, json={'error':'synthetic save outage'})
                 else: route.continue_()
             page.route('**/api/session/conversation', save)
             page.locator('#cinput').fill('draft body must time out')
             expect(page.locator('.draft-save-error')).to_contain_text('超时', timeout=15000)
+            data = expect_transport_audit(page, audit, save_traces[0], 'draft_save', 'body')
+            assert data['timing_status'] == 'matched' and data['resource']['response_start_ms'] is not None, data
             blocked['mode'] = ''; faults.release()
             page.wait_for_function('!composerSaving.has(composerDraft()) && !composerDraft().storageError && composerDraft().savedVersion === composerDraft().editVersion', timeout=20000)
             expect(page.locator('#cinput')).to_have_value('draft body must time out')

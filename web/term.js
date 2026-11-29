@@ -616,16 +616,18 @@ async function post(url, body, {timeoutMs = 0} = {}) {
   const started = performance.now();
   let phase = 'headers', headersMs = null, status = null;
   const controller = timeoutMs ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const deadline = controller ? browserRequestDeadline(() => controller.abort(), timeoutMs) : null;
+  deadline?.restart();
+  const timing = url === 'api/session/conversation' ? {} : null;
   try {
-    const r = await fetch(appUrl(url), {
+    const r = await browserTimedFetch(url, {
       method: 'POST', headers: {
         'Content-Type': 'application/json', 'X-SessionDock-Trace': traceId,
         'X-SessionDock-Page': TERM_PAGE_ID, 'X-SessionDock-Build': BUILD_ID,
       },
       body: JSON.stringify(payload),
       ...(controller ? {signal: controller.signal} : {}),
-    });
+    }, timing);
     headersMs = Math.round((performance.now() - started) * 1000) / 1000;
     status = r.status;
     phase = 'body';
@@ -661,9 +663,13 @@ async function post(url, body, {timeoutMs = 0} = {}) {
       duration_ms: Math.round((performance.now() - started) * 1000) / 1000,
     }, {uid: body?.uid || '', traceId, requestId: body?.request_id || '',
       severity: 'error'});
+    if (timing) {
+      auditBrowserTransportFailure('draft_save', phase, error, timing, deadline,
+        {uid: body?.uid || '', traceId, requestId: body?.request_id || ''});
+    }
     throw error;
   } finally {
-    if (timer !== null) clearTimeout(timer);
+    deadline?.clear();
   }
 }
 
@@ -4327,12 +4333,14 @@ async function readServerComposerDraft(uid) {
   const started = performance.now(), timeoutMs = 12000;
   let phase = 'headers', status = null, headersMs = null;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const deadline = browserRequestDeadline(() => controller.abort(), timeoutMs);
+  deadline.restart();
+  const timing = {};
   browserAuditEvent?.('http.request.started', {url, method:'GET'}, fields);
   try {
-    const response = await fetch(appUrl(url), {cache:'no-store', signal:controller.signal,
+    const response = await browserTimedFetch(url, {cache:'no-store', signal:controller.signal,
       headers:{'X-SessionDock-Trace':traceId, 'X-SessionDock-Page':TERM_PAGE_ID,
-        'X-SessionDock-Build':BUILD_ID}});
+        'X-SessionDock-Build':BUILD_ID}}, timing);
     status = response.status;
     headersMs = Math.round(performance.now() - started);
     phase = 'body';
@@ -4353,8 +4361,9 @@ async function readServerComposerDraft(uid) {
       headers_ms:headersMs, timeout_ms:timeoutMs, online:navigator.onLine,
       visibility:document.visibilityState, duration_ms:Math.round(performance.now() - started)},
     {...fields, severity:'warning'});
+    auditBrowserTransportFailure('draft_read', phase, error, timing, deadline, fields);
     throw error;
-  } finally { clearTimeout(timer); }
+  } finally { deadline.clear(); }
 }
 // Read old browser copies once; never write new input into browser storage.
 // Migration copies legacy File bytes to the server before removing verified originals.
