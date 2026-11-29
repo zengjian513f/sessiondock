@@ -202,6 +202,18 @@ class FakeImeUpstream:
                     cand("权利", len(raw), "full_sentence", -11.0),
                     cand("权", 2, "single_char", -20.0),
                 ]
+        elif lower == "kssu":
+            preedit = "kuai'su"
+            if stage == "refined":
+                cands = [
+                    cand("快速", len(raw), "full_sentence", -7.0),
+                    cand("旧选", len(raw), "full_sentence", -12.0),
+                ]
+            else:
+                cands = [
+                    cand("旧选", len(raw), "full_sentence", -9.0),
+                    cand("快速", len(raw), "full_sentence", -10.0),
+                ]
         elif lower == "fdds":
             preedit = "fan'dai"
             if any("反代" in h for h in hotwords):
@@ -306,6 +318,8 @@ class FakeImeUpstream:
                             "type": "candidates", "seq": seq, "payload": fast
                         }, ensure_ascii=False).encode()))
                         if req_body.get("use_neural", True):
+                            if str(req_body.get("raw_keys", "")).lower() == "kssu":
+                                time.sleep(0.07)
                             refined = self._build_compose(req_body, stage="refined")
                             conn.sendall(ws_encode_frame(0x1, json.dumps({
                                 "type": "candidates", "seq": seq, "payload": refined
@@ -328,7 +342,7 @@ class FakeImeUpstream:
                 self._send_http(conn, 200, json.dumps({
                     "status": "ok",
                     "scheme": "pinyin_jiajia",
-                    "zero_initial": "o",
+                    "zero_initial": "a/e/o",
                     "fuzzy": False,
                     "paging_keys": ["-", "="],
                     "neural_model": "mock-baselm-q4.gguf",
@@ -543,9 +557,43 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
 
                     # Type Pinyin Jiajia `plyljbjb`, verify WS compose, paging (`=`/`-`), and commit
                     cinput.click()
+                    pill = page.locator(".wime-pill")
+                    expect(pill).to_be_visible()
+                    pill_info = pill.evaluate(
+                        """el => ({
+                            text: el.innerText.trim(),
+                            svgs: el.querySelectorAll('svg').length,
+                            grip: !!el.querySelector('.wime-pill-grip svg'),
+                            modeSvg: !!el.querySelector('[data-act="mode"] svg'),
+                            kbSvg: !!el.querySelector('[data-act="kb"] svg'),
+                            settingsSvg: !!el.querySelector('[data-act="settings"] svg'),
+                        })"""
+                    )
+                    assert pill_info["text"] == "", f"floating pill must be icon-only, got {pill_info}"
+                    assert pill_info["grip"] and pill_info["modeSvg"] and pill_info["kbSvg"] and pill_info["settingsSvg"], pill_info
+
+                    # Verify dragging the floating pill repositions it without stealing focus or toggling mode
+                    pill_before = pill.bounding_box()
+                    assert pill_before is not None
+                    start_x = pill_before["x"] + pill_before["width"] / 2
+                    start_y = pill_before["y"] + pill_before["height"] / 2
+                    page.mouse.move(start_x, start_y)
+                    page.mouse.down()
+                    page.mouse.move(start_x - 140, start_y - 90, steps=6)
+                    page.mouse.up()
+                    pill_after = pill.bounding_box()
+                    assert pill_after is not None
+                    assert abs((pill_after["x"] - pill_before["x"]) - (-140)) <= 8, (pill_before, pill_after)
+                    assert abs((pill_after["y"] - pill_before["y"]) - (-90)) <= 8, (pill_before, pill_after)
+                    assert page.evaluate("() => document.activeElement?.id") == "cinput"
+                    assert page.locator(".wime-pill [data-act='mode']").get_attribute("data-on") == "true"
+                    assert page.evaluate("() => !!localStorage.getItem('webIme.pillPos.v1')")
+
                     page.keyboard.type("plyljbjb")
                     expect(page.locator(".wime-float")).to_be_visible()
                     expect(page.locator(".wime-cand").first).to_contain_text("拼音加加")
+                    float_text = page.locator(".wime-float").inner_text()
+                    assert "BaseLM" not in float_text and page.locator(".wime-stage-dot").count() == 0, float_text
                     page.screenshot(path=str(screenshots / f"node-desktop-1280-{theme}-composing.png"))
                     # Page forward (`=`) and back (`-`)
                     page.keyboard.press("=")
@@ -558,6 +606,13 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
                     expect(page.locator(".wime-float")).to_be_hidden()
 
                     if theme == "light":
+                        # Fast Space commit race: Space pressed before `kssu` refined finishes (70ms delay)
+                        # plus immediate follow-up `plyl ` must wait for refined #1 ("快速") then commit "拼音"
+                        cinput.fill("")
+                        page.keyboard.type("kssu plyl ")
+                        expect(cinput).to_have_value("快速拼音", timeout=3000)
+                        expect(page.locator(".wime-float")).to_be_hidden()
+                        cinput.fill("拼音加加")
                         # Bidirectional left + right context check
                         cinput.fill("这是和义务。")
                         cinput.evaluate("el => { el.focus(); el.setSelectionRange(2, 2); }")
