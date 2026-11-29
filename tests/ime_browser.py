@@ -723,6 +723,10 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
                     expect(page.locator(".wime-kb")).to_be_visible()
                     page.wait_for_timeout(120)
 
+                    preedit = page.locator(".wime-kb-bar .wime-kb-preedit-text")
+                    expect(preedit).to_be_hidden()
+                    page.screenshot(path=str(screenshots / f"{tag}-idle.png"))
+
                     # Measure height stability and verify composer stays completely visible above .wime-kb
                     idle_h = page.locator(".wime-kb").bounding_box()["height"]
                     comp_box = page.locator("#composer").bounding_box()
@@ -741,6 +745,8 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
                         key_loc.dispatch_event("pointerdown", {"pointerId": 1, "clientX": cx, "clientY": cy})
                         key_loc.dispatch_event("pointerup", {"pointerId": 1, "clientX": cx, "clientY": cy})
                     expect(page.locator(".wime-kb-cand").first).to_contain_text("拼音")
+                    expect(preedit).to_contain_text("[plyl]")
+                    expect(preedit).to_be_visible()
                     composing_h = page.locator(".wime-kb").bounding_box()["height"]
                     assert abs(composing_h - idle_h) <= 1.5, (tag, idle_h, composing_h)
                     page.screenshot(path=str(screenshots / f"{tag}-composing.png"))
@@ -762,6 +768,8 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
                     # Tap first candidate to commit into #cinput
                     page.locator(".wime-kb-cand").first.dispatch_event("pointerdown", {"pointerId": 1})
                     expect(page.locator("#cinput")).to_have_value("拼音")
+
+                    expect(preedit).to_be_hidden()
 
                     if theme == "light" and scale == 100:
                         # Fast two-thumb Space rollover on soft keyboard:

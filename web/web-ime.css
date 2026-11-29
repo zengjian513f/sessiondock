@@ -451,37 +451,13 @@
   color: var(--wime-accent);
 }
 
-.wime-kb-preedit {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  height: 20px;
-  padding: 0 10px;
-  font-size: 11.5px;
-  line-height: 20px;
-  background: var(--wime-bg-2);
-  border-bottom: 1px solid var(--wime-border);
-  color: var(--wime-muted);
-  box-sizing: border-box;
-}
-
-.wime-kb-preedit[data-empty="true"] .wime-kb-preedit-text {
-  color: var(--wime-muted);
-  font-weight: 400;
-}
-
 .wime-kb-preedit-text {
-  color: var(--wime-accent);
+  max-width: 35%;
+  font-size: 11.5px;
   font-weight: 600;
+  color: var(--wime-accent);
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.wime-kb-preedit-meta {
-  flex: none;
-  font-size: 11px;
   white-space: nowrap;
 }
 
