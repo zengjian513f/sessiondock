@@ -19,6 +19,14 @@ from nest_tree_browser import open_item_menu
 
 SID = '15badaae-951a-4fa2-b3fc-d6a7790c95ff'
 MOVED = '15badaae-951a-4fa2-b3fc-d6a7790c9600'
+REFERENCES = '''请先看M2-E014，再打开（M2-E014/S002）。也可查 `N15-E21/S003` 和 **M1-E01**。
+
+现有链接 [M2-E014](https://example.test/research/M2-E014) 与 https://example.test/?eid=M2-E014。
+保留文件 `M2-E014/notes.md`、`M2-E014.json`，以及 xM2-E014、M2-E014/S002/tmp、M2-E014/S002a、ZZ-E014。
+
+```text
+M2-E014/S002
+```'''
 
 
 def retained_moves(corpus, hubroot, current, intermediate, original):
@@ -70,6 +78,31 @@ def synthetic():
     return dict(status='ok', experiments=exps, reports=[report('R1'),report('R404',False)], related_reports=[report('R2')])
 
 
+def conversation_links(page, messages, shot, label):
+    body = messages.locator('.msg[data-role="assistant"] .mb')
+    expect(body).to_contain_text('请先看M2-E014，再打开（M2-E014/S002）。')
+    research = body.locator('a[href*="/research-ledger/experiments?"]')
+    assert research.all_text_contents() == ['M2-E014', 'M2-E014/S002', 'N15-E21/S003', 'M1-E01']
+    for link, (project, experiment, step) in zip(research.all(), [
+            ('m2', 'M2-E014', None), ('m2', 'M2-E014', 'S002'),
+            ('n15.05pq', 'N15-E21', 'S003'), ('m1.05pq', 'M1-E01', None)], strict=True):
+        with page.expect_popup() as pop:
+            link.click()
+        popup = pop.value
+        expect(popup.get_by_role('heading', name='实验步骤目标页')).to_be_visible()
+        params = {'eid': [experiment], 'project': [project]}
+        if step:
+            params['step'] = [step]
+        assert parse_qs(urlsplit(popup.url).query) == params, popup.url
+        popup.close()
+    expect(body.locator('pre a')).to_have_count(0)
+    expect(body.locator('a[data-file-ref]')).to_have_count(2)
+    expect(body.locator('a[href^="https://example.test/"]')).to_have_count(2)
+    expect(body.locator('a[href*="N15-E21"] code')).to_have_text('N15-E21/S003')
+    body.scroll_into_view_if_needed()
+    shot(label)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',type=Path,default=BINARY)
@@ -80,8 +113,11 @@ def main():
         root=Path(temp); corpus=Corpus(root/'node')
         for sid in (SID,'empty','unregistered',MOVED,'other-record'):
             native_id = MOVED if sid == 'other-record' else sid
-            corpus.put(sid,'codex',[codex_row('session_meta',{'id':native_id,'cwd':'/synthetic/research','timestamp':'2026-10-13T01:00:00Z'}),
-                                   codex_message('user','会话研究关联 / Research participation '+sid)],[])
+            rows = [codex_row('session_meta',{'id':native_id,'cwd':'/synthetic/research','timestamp':'2026-10-13T01:00:00Z'}),
+                    codex_message('user','会话研究关联 / Research participation '+sid)]
+            if sid == SID:
+                rows.append(codex_message('assistant', REFERENCES))
+            corpus.put(sid,'codex',rows,[])
         node=SimpleNamespace(name='Friendly display name', nid='a'*32, port=free_port(), token=TOKEN)
         intermediate, original = 'b'*32, 'c'*32
         hubroot=root/'hub';hubroot.mkdir()
@@ -94,7 +130,8 @@ def main():
         hub=Hub(args.binary.resolve().with_name('sessiondock-hub'),hubroot,[node]);hub.env['SESSIONDOCK_LABDESK_URL']='/research-ledger/';hub.start();stack.callback(hub.stop)
         base=f'http://127.0.0.1:{hub.port}'
         plain=Corpus(root/'plain')
-        plain.put(SID,'codex',[codex_row('session_meta',{'id':SID,'cwd':'/synthetic/research'}),codex_message('user','Standalone session')],[])
+        plain.put(SID,'codex',[codex_row('session_meta',{'id':SID,'cwd':'/synthetic/research'}),codex_message('user','Standalone session'),
+                              codex_message('assistant', REFERENCES)],[])
         standalone=stack.enter_context(isolated_server(plain,args.binary))[0]
         defaultroot=root/'default-hub';defaultroot.mkdir()
         default_hub=Hub(args.binary.resolve().with_name('sessiondock-hub'),defaultroot,[node]);default_hub.start();stack.callback(default_hub.stop)
@@ -139,7 +176,7 @@ def main():
             if not status and query['session_uid']!=['codex:'+SID]:status='ok' if query['session_uid']==['codex:empty'] else 'unregistered'
             route.fulfill(json=dict(status=status,experiments=[],reports=[],related_reports=[]) if status else synthetic())
         context.route('**/research-ledger/api/session-research?*',route_research)
-        context.route('**/research-ledger/experiments?*',lambda r:r.fulfill(content_type='text/html',body='<h1>实验步骤目标页</h1>'))
+        context.route('**/research-ledger/experiments?*',lambda r:r.fulfill(content_type='text/html; charset=utf-8',body='<h1>实验步骤目标页</h1>'))
         context.route('**/research-ledger/reports?*',lambda r:r.fulfill(content_type='text/html',body='<h1>研报目标页</h1>'))
         def shot(name):
             if args.screenshots:
@@ -156,6 +193,10 @@ def main():
             assert requests==[],requests
             caps=page.evaluate('SessionDockCapabilities.config')
             assert caps['research'] is False and caps['labdesk_url'] is None,caps
+            page.goto(url+'/?'+urlencode({'sid':uid}))
+            body = page.locator('#msgs .msg[data-role="assistant"] .mb')
+            expect(body).to_contain_text('请先看M2-E014，再打开（M2-E014/S002）。')
+            expect(body.locator('a')).to_have_count(4)  # Two existing web links and two file links.
         shot('disabled')
         page.goto(base)
         expect(page.locator(f'#side .item[data-uid="{scoped(node.nid,corpus.uid(SID))}"]')).to_be_visible()
@@ -163,6 +204,8 @@ def main():
         assert page.locator('#item-menu [data-act="info"]').count() == 0
         page.keyboard.press('Escape')
         page.locator(f'#side .item[data-uid="{scoped(node.nid,corpus.uid(SID))}"]').locator('.body').click()
+        conversation_links(page, page.locator('#msgs'), shot, 'chat-hub-wide-light')
+        assert requests == [], requests
         page.locator('#a-info').click()
         expect(page.frame_locator('#session-content-view iframe').locator('#info-summary')).to_be_visible()
         page.goto(page.locator('#session-content-view iframe').evaluate('e => e.src').replace('embedded=1', 'embedded=0'), wait_until='networkidle')
@@ -210,6 +253,10 @@ def main():
         open_info('empty');expect(page.locator('#research-status')).to_contain_text('尚无已登记');shot('empty')
         open_info('unregistered');expect(page.locator('#research-status')).to_contain_text('尚未登记');shot('unregistered')
         open_info(url=local);expect(page.locator('#research-count')).to_have_text('实验 8 · 步骤 8 · 研报 2')
+        page.set_viewport_size({'width':390,'height':844})
+        page.emulate_media(color_scheme='dark')
+        page.goto(local+'/?'+urlencode({'sid':corpus.uid(SID)}))
+        conversation_links(page, page.locator('#msgs'), shot, 'chat-node-mobile-dark')
         for sid, url, registration, expected_nodes, width, theme in (
             (MOVED, base, original, [node.nid, intermediate, original], 1280, 'light'),
             (MOVED, local, intermediate, [node.nid, intermediate], 390, 'dark'),
