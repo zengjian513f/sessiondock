@@ -291,7 +291,7 @@ globalThis.WebIme = (() => {
         useNeural: true,
         keycapHints: 'hide', // 'show' | 'subtle' | 'hide'
         forceVirtualKeyboard: 'auto', // 'auto' | 'always' | 'never'
-        syncBudgetMs: 45,
+        syncBudgetMs: 65,
         haptics: true,
         showPillWhenDisabled: false,
         onKeyboardHeightChange: null,
@@ -350,6 +350,7 @@ globalThis.WebIme = (() => {
       this.wsReconnectDelay = 400;
       this.wsReconnectTimer = null;
       this.seq = 0;
+      this.clientId = `c_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
       this.lastResponseSeq = 0;
       this.lastResponseFinal = false;
       this.pendingCommit = null;
@@ -471,6 +472,11 @@ globalThis.WebIme = (() => {
           const wasOpen = this.wsConnected;
           this.wsConnected = false;
           this.ws = null;
+          if (this.pendingCommit && this.rawKeys && this.lastResponseSeq !== this.seq) {
+            // Re-issue in-flight pending commit over HTTP immediately so it never stalls on WS drop
+            this.requestCompose();
+            this.pendingCommit.targetSeq = this.seq;
+          }
           if (!wasOpen && !this.wsEverOpened) {
             this.wsFailCount += 1;
             // Behind HTTP-only reverse proxies (e.g. Connection: ""), stop retrying WS and use clean HTTP/2
@@ -637,7 +643,11 @@ globalThis.WebIme = (() => {
         fetch(resolveHttpUrl(this.baseUrl, this.apiPrefix, '/compose'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
+          body: JSON.stringify({
+            ...payload,
+            client_id: this.clientId,
+            seq: mySeq,
+          }),
           signal: ac.signal,
         })
           .then(r => (r.ok ? r.json() : null))
@@ -656,7 +666,8 @@ globalThis.WebIme = (() => {
 
     isResponseFinalForCommit(resp, fromHttp) {
       if (fromHttp || !resp) return true;
-      if (resp.final === true || resp.stage === 'refined') return true;
+      if (typeof resp.final === 'boolean') return resp.final;
+      if (resp.stage === 'refined') return true;
       if (!this.opts.useNeural) return true;
       const cands = Array.isArray(resp.candidates) ? resp.candidates : [];
       const fullCount = cands.filter(
@@ -706,7 +717,7 @@ globalThis.WebIme = (() => {
           this.flushPendingCommit();
         } else {
           clearTimeout(this.pendingCommit.timer);
-          this.pendingCommit.timer = setTimeout(() => this.flushPendingCommit(), 180);
+          this.pendingCommit.timer = setTimeout(() => this.flushPendingCommit(), 1500);
         }
       }
     }
@@ -800,6 +811,7 @@ globalThis.WebIme = (() => {
           appendText,
           options,
           fallbackSpace: Boolean(options.fallbackSpace),
+          fallbackText: options.fallbackText || '',
         });
         return;
       }
@@ -808,7 +820,7 @@ globalThis.WebIme = (() => {
       const seqReady = this.lastResponseSeq === this.seq;
       const ready = seqReady && (!waitForRefined || this.lastResponseFinal);
       if (!ready) {
-        const timeoutMs = seqReady ? 180 : 500;
+        const timeoutMs = 1500;
         this.pendingCommit = {
           globalIndex,
           useTop: Boolean(options.useTop),
@@ -878,6 +890,8 @@ globalThis.WebIme = (() => {
             this.commitCandidateAt(next.globalIndex, next.appendText, next.options);
           } else if (next.appendText) {
             insertTextIntoElement(this.activeEl, next.appendText);
+          } else if (next.fallbackText) {
+            insertTextIntoElement(this.activeEl, next.fallbackText);
           } else if (next.fallbackSpace) {
             insertTextIntoElement(this.activeEl, ' ');
           }
@@ -1253,11 +1267,12 @@ globalThis.WebIme = (() => {
           const slot = Number(ev.key) - 1;
           if (slot < this.opts.pageSize) {
             const globalIdx = this.page * this.opts.pageSize + slot;
-            if (globalIdx < this.candidates.length || this.lastResponseSeq !== this.seq) {
+            if (globalIdx < this.candidates.length || this.lastResponseSeq !== this.seq || this.pendingCommit) {
               this.consumeEvent(ev);
               this.commitCandidateAt(globalIdx, '', {
                 waitForRefined: slot === 0 && this.page === 0,
                 useTop: slot === 0 && this.page === 0,
+                fallbackText: ev.key,
               });
               return;
             }
@@ -1696,6 +1711,10 @@ globalThis.WebIme = (() => {
       this.kbShiftBtn.addEventListener('pointerdown', e => {
         e.preventDefault();
         if (this.opts.haptics) navigator.vibrate?.(6);
+        if (this.pendingCommit) {
+          this.postCommitQueue.push({ type: 'toggleMode' });
+          return;
+        }
         if (this.rawKeys) this.commitRaw();
         this.cnMode = !this.cnMode;
         this.kbShifted = false;
@@ -1776,22 +1795,30 @@ globalThis.WebIme = (() => {
         this.abortSpaceVoiceHold(true);
         this.kbSpaceBtn.dataset.pressed = 'true';
         try { this.kbSpaceBtn.setPointerCapture(e.pointerId); } catch {}
+        const composingNow = Boolean(this.rawKeys || this.pendingCommit);
         const drag = {
           pid: e.pointerId,
           startX: e.clientX,
           startY: e.clientY,
           lastStepX: e.clientX,
           moved: false,
+          committedOnDown: composingNow,
           voiceActive: false,
           voiceCancel: false,
           voiceTimer: null,
         };
         this.spaceDrag = drag;
+        if (composingNow) {
+          // Commit immediately on pointerdown while composing so fast two-thumb typing
+          // cannot roll the next word's first letter into the current pinyin buffer.
+          this.commitCandidateAt(0, '', { waitForRefined: true, useTop: true, fallbackSpace: true });
+          return;
+        }
         const vh = this.opts.voiceHold;
-        if (!this.rawKeys && vh && this.activeEl && (!vh.canStart || vh.canStart(this.activeEl))) {
+        if (vh && this.activeEl && (!vh.canStart || vh.canStart(this.activeEl))) {
           drag.voiceTimer = setTimeout(() => {
             drag.voiceTimer = null;
-            if (this.spaceDrag !== drag || drag.moved || this.rawKeys) return;
+            if (this.spaceDrag !== drag || drag.moved || this.rawKeys || this.pendingCommit) return;
             const started = vh.start?.(this.activeEl, this.kbSpaceBtn);
             if (!started) return;
             drag.voiceActive = true;
@@ -1804,6 +1831,7 @@ globalThis.WebIme = (() => {
       this.kbSpaceBtn.addEventListener('pointermove', e => {
         const drag = this.spaceDrag;
         if (!drag || drag.pid !== e.pointerId) return;
+        if (drag.committedOnDown) return;
         if (drag.voiceActive) {
           const nextCancel = (drag.startY - e.clientY) >= SPACE_VOICE_CANCEL_PX;
           if (nextCancel !== drag.voiceCancel) {
@@ -1818,7 +1846,7 @@ globalThis.WebIme = (() => {
           clearTimeout(drag.voiceTimer);
           drag.voiceTimer = null;
         }
-        if (this.rawKeys) return;
+        if (this.rawKeys || this.pendingCommit) return;
         const dx = e.clientX - drag.lastStepX;
         const stepPx = 14;
         if (Math.abs(dx) >= stepPx) {
@@ -1836,17 +1864,19 @@ globalThis.WebIme = (() => {
         drag.voiceTimer = null;
         const wasMoved = drag.moved;
         const wasVoice = drag.voiceActive;
+        const committedOnDown = drag.committedOnDown;
         const voiceCancel = drag.voiceCancel || cancelledEvent;
         this.spaceDrag = null;
         this.kbSpaceBtn.dataset.pressed = 'false';
         delete this.kbSpaceBtn.dataset.voiceState;
+        if (committedOnDown) return;
         if (wasVoice) {
           this.opts.voiceHold?.end?.(Boolean(voiceCancel));
           this.renderVirtualKeyboard();
           return;
         }
         if (cancelledEvent || wasMoved) return;
-        if (this.rawKeys) {
+        if (this.rawKeys || this.pendingCommit) {
           this.commitCandidateAt(0, '', { waitForRefined: true, useTop: true, fallbackSpace: true });
         } else {
           insertTextIntoElement(this.activeEl, ' ');
@@ -1858,7 +1888,12 @@ globalThis.WebIme = (() => {
       this.kbEl.querySelector('[data-fn="enter"]').addEventListener('pointerdown', e => {
         e.preventDefault();
         this.ensureActiveInputFocus();
+        flushActiveLetterPointers();
         if (this.opts.haptics) navigator.vibrate?.(8);
+        if (this.pendingCommit) {
+          this.postCommitQueue.push({ type: 'enter', shiftKey: false });
+          return;
+        }
         if (this.rawKeys) {
           this.commitRaw();
           return;

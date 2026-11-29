@@ -133,7 +133,7 @@ class FakeImeUpstream:
         except OSError:
             pass
 
-    def _build_compose(self, req: dict, stage: str = "refined") -> dict:
+    def _build_compose(self, req: dict, stage: str = "refined", is_final: bool | None = None) -> dict:
         raw = str(req.get("raw_keys") or "").strip()
         left = str(req.get("left_text") or "")
         right = str(req.get("right_text") or "")
@@ -227,8 +227,11 @@ class FakeImeUpstream:
                 cand("测试", len(raw), "full_sentence", -10.0),
                 cand(raw, len(raw), "raw_ascii", -99.0, "直输"),
             ]
+        if is_final is None:
+            is_final = stage == "refined" or not req.get("use_neural", True)
         return {
             "stage": stage,
+            "final": is_final,
             "preedit_pinyin": preedit,
             "raw_keys": raw,
             "candidates": cands,
@@ -313,14 +316,15 @@ class FakeImeUpstream:
                     if mtype == "compose":
                         seq = msg.get("seq", 0)
                         req_body = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
-                        fast = self._build_compose(req_body, stage="fast")
+                        use_neural = bool(req_body.get("use_neural", True))
+                        fast = self._build_compose(req_body, stage="fast", is_final=not use_neural)
                         conn.sendall(ws_encode_frame(0x1, json.dumps({
                             "type": "candidates", "seq": seq, "payload": fast
                         }, ensure_ascii=False).encode()))
-                        if req_body.get("use_neural", True):
+                        if use_neural:
                             if str(req_body.get("raw_keys", "")).lower() == "kssu":
-                                time.sleep(0.07)
-                            refined = self._build_compose(req_body, stage="refined")
+                                time.sleep(0.26)
+                            refined = self._build_compose(req_body, stage="refined", is_final=True)
                             conn.sendall(ws_encode_frame(0x1, json.dumps({
                                 "type": "candidates", "seq": seq, "payload": refined
                             }, ensure_ascii=False).encode()))
@@ -606,8 +610,9 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
                     expect(page.locator(".wime-float")).to_be_hidden()
 
                     if theme == "light":
-                        # Fast Space commit race: Space pressed before `kssu` refined finishes (70ms delay)
-                        # plus immediate follow-up `plyl ` must wait for refined #1 ("快速") then commit "拼音"
+                        # Fast Space commit race: Space pressed before `kssu` refined finishes (260ms delay,
+                        # exceeding legacy 180ms cap) plus immediate follow-up `plyl ` must wait for refined #1
+                        # ("快速", final:true) instead of committing Tier-1 ("旧选"), then commit "拼音"
                         cinput.fill("")
                         page.keyboard.type("kssu plyl ")
                         expect(cinput).to_have_value("快速拼音", timeout=3000)
@@ -752,6 +757,31 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
                     # Tap first candidate to commit into #cinput
                     page.locator(".wime-kb-cand").first.dispatch_event("pointerdown", {"pointerId": 1})
                     expect(page.locator("#cinput")).to_have_value("拼音")
+
+                    if theme == "light" and scale == 100:
+                        # Fast two-thumb Space rollover on soft keyboard:
+                        # tap `k s s u`, press Space pointerdown (do NOT lift yet), immediately tap `p l y l`,
+                        # then lift Space and tap Space -> must wait for refined "快速" and keep "拼音" separate
+                        def tap_vk(k: str, pid: int = 1) -> None:
+                            kl = page.locator(f'.wime-kb .wime-key[data-key="{k}"]')
+                            b = kl.bounding_box()
+                            cx, cy = b["x"] + b["width"] / 2, b["y"] + b["height"] / 2
+                            kl.dispatch_event("pointerdown", {"pointerId": pid, "clientX": cx, "clientY": cy})
+                            kl.dispatch_event("pointerup", {"pointerId": pid, "clientX": cx, "clientY": cy})
+
+                        for k in ("k", "s", "s", "u"):
+                            tap_vk(k, 1)
+                        sp = page.locator(".wime-kb .wime-key-space")
+                        sb = sp.bounding_box()
+                        spx, spy = sb["x"] + sb["width"] / 2, sb["y"] + sb["height"] / 2
+                        sp.dispatch_event("pointerdown", {"pointerId": 2, "clientX": spx, "clientY": spy})
+                        for k in ("p", "l", "y", "l"):
+                            tap_vk(k, 3)
+                        sp.dispatch_event("pointerup", {"pointerId": 2, "clientX": spx, "clientY": spy})
+                        sp.dispatch_event("pointerdown", {"pointerId": 4, "clientX": spx, "clientY": spy})
+                        sp.dispatch_event("pointerup", {"pointerId": 4, "clientX": spx, "clientY": spy})
+                        expect(page.locator("#cinput")).to_have_value("拼音快速拼音", timeout=3000)
+                        page.locator("#cinput").evaluate("el => { el.value = '拼音'; el.setSelectionRange(2, 2); }")
 
                     # Tapping elsewhere on screen (messages area) MUST NOT dismiss the virtual keyboard!
                     msgs_box = page.locator("#msgs").bounding_box()
