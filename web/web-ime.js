@@ -1344,7 +1344,7 @@ globalThis.WebIme = (() => {
       fl.setAttribute('popover', 'manual');
       fl.hidden = true;
       fl.setAttribute('role', 'listbox');
-      fl.setAttribute('aria-label', '拼音加加候选词');
+      fl.setAttribute('aria-label', '双拼候选词');
       fl.addEventListener('pointerdown', e => e.preventDefault());
       fl.innerHTML = `
         <div class="wime-float-head">
@@ -1379,11 +1379,11 @@ globalThis.WebIme = (() => {
       pill.className = 'wime-pill';
       pill.setAttribute('popover', 'manual');
       pill.setAttribute('role', 'toolbar');
-      pill.setAttribute('aria-label', '拼音加加状态条');
+      pill.setAttribute('aria-label', '双拼状态条');
       pill.hidden = true;
       pill.innerHTML = `
         <span class="wime-pill-grip" title="拖动调整悬浮条位置（双击重置）" aria-hidden="true">${PILL_ICONS.grip}</span>
-        <button type="button" class="wime-pill-btn wime-pill-icon" data-act="mode" title="拼音加加：中文模式（点击或按 Shift 切换）" aria-label="切换中英文模式">${PILL_ICONS.cn}</button>
+        <button type="button" class="wime-pill-btn wime-pill-icon" data-act="mode" title="双拼：中文模式（点击或按 Shift 切换）" aria-label="切换中英文模式">${PILL_ICONS.cn}</button>
         <button type="button" class="wime-pill-btn wime-pill-icon" data-act="kb" title="切换触屏软键盘" aria-label="切换触屏软键盘">${PILL_ICONS.kb}</button>
         <button type="button" class="wime-pill-btn wime-pill-icon" data-act="settings" hidden title="双拼设置与热词" aria-label="双拼设置与热词">${PILL_ICONS.settings}</button>
         <span class="wime-pill-status" hidden data-state="warn" title="系统输入法激活中 · 切英文启用双拼" aria-label="系统输入法激活中"></span>
@@ -1441,7 +1441,7 @@ globalThis.WebIme = (() => {
       kb.dataset.hints = this.opts.keycapHints;
       kb.dataset.pinchOwner = 'true';
       kb.setAttribute('role', 'region');
-      kb.setAttribute('aria-label', '拼音加加虚拟键盘');
+      kb.setAttribute('aria-label', '双拼虚拟键盘');
       kb.addEventListener('pointerdown', e => {
         if (!e.target.closest('.wime-kb-drawer, .wime-kb-strip')) {
           e.preventDefault();
@@ -1527,7 +1527,7 @@ globalThis.WebIme = (() => {
       bottomRow.innerHTML = `
         <button type="button" class="wime-key wime-key-fn wime-key-wide" data-fn="sym">123</button>
         <button type="button" class="wime-key wime-key-fn" data-fn="comma">，</button>
-        <button type="button" class="wime-key wime-key-space" data-fn="space">拼音加加 · 滑动移光标</button>
+        <button type="button" class="wime-key wime-key-space" data-fn="space">双拼 · 滑动移光标</button>
         <button type="button" class="wime-key wime-key-fn" data-fn="period">。</button>
         <button type="button" class="wime-key wime-key-enter" data-fn="enter">换行</button>
       `;
@@ -2088,13 +2088,13 @@ globalThis.WebIme = (() => {
         this.pillModeBtn.innerHTML = PILL_ICONS[modeKey];
       }
       const modeTitle = !this.enabled
-        ? '拼音加加：已关闭'
-        : (this.cnMode ? '拼音加加：中文模式（点击或按 Shift 切换）' : '拼音加加：英文模式（点击或按 Shift 切换）');
+        ? '双拼：已关闭'
+        : (this.cnMode ? '双拼：中文模式（点击或按 Shift 切换）' : '双拼：英文模式（点击或按 Shift 切换）');
       this.pillModeBtn.title = modeTitle;
       this.pillModeBtn.setAttribute('aria-label', modeTitle);
       this.pillModeBtn.dataset.on = String(this.enabled && this.cnMode);
 
-      const kbTitle = this.nativeKeyboardEscape ? '返回拼音加加软键盘' : '切换触屏软键盘';
+      const kbTitle = this.nativeKeyboardEscape ? '返回双拼软键盘' : '切换触屏软键盘';
       this.pillKbBtn.title = kbTitle;
       this.pillKbBtn.setAttribute('aria-label', kbTitle);
       this.pillKbBtn.dataset.on = String(this.nativeKeyboardEscape);
@@ -2194,8 +2194,8 @@ globalThis.WebIme = (() => {
         this.kbSpaceBtn.textContent = this.rawKeys
           ? '首选上屏'
           : (hasVoice
-            ? (this.cnMode ? '拼音加加 · 滑移 / 长按语音' : 'Space · 滑移 / 长按语音')
-            : (this.cnMode ? '拼音加加 · 滑动移光标' : 'Space · 滑动移光标'));
+            ? (this.cnMode ? '双拼 · 滑移 / 长按语音' : 'Space · 滑移 / 长按语音')
+            : (this.cnMode ? '双拼 · 滑动移光标' : 'Space · 滑动移光标'));
       }
 
       this.kbGridEl.hidden = this.symMode;
