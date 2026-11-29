@@ -389,6 +389,93 @@ function browserAuditEvent(event, data = {}, fields = {}) {
   } catch { /* diagnostics never change UI behavior */ }
 }
 
+const recentRequestTimings = [];
+const historyTimingPrefix = appUrl('api/messages/');
+const draftTimingUrl = appUrl('api/session/conversation');
+function rememberRequestTimings(entries) {
+  for (const entry of entries) {
+    if (entry.initiatorType === 'fetch' && (entry.name.startsWith(historyTimingPrefix)
+        || entry.name === draftTimingUrl || entry.name.startsWith(draftTimingUrl + '?'))) {
+      recentRequestTimings.push(entry);
+    }
+  }
+  if (recentRequestTimings.length > 64) {
+    recentRequestTimings.splice(0, recentRequestTimings.length - 64);
+  }
+}
+const requestTimingObserver = (() => {
+  if (!SessionDockCapabilities.allows('audit')
+      || !globalThis.PerformanceObserver?.supportedEntryTypes?.includes('resource')) return null;
+  const observer = new PerformanceObserver(list => rememberRequestTimings(list.getEntries()));
+  observer.observe({type: 'resource'});
+  return observer;
+})();
+
+function browserRequestDeadline(callback, milliseconds) {
+  let timer;
+  return {
+    lateness_ms: null,
+    restart() {
+      clearTimeout(timer);
+      const due = performance.now() + milliseconds;
+      timer = setTimeout(() => {
+        this.lateness_ms = Math.max(0, Math.round(performance.now() - due));
+        callback();
+      }, milliseconds);
+    },
+    clear() { clearTimeout(timer); },
+  };
+}
+
+function browserTimedFetch(url, options, timing) {
+  const href = appUrl(url);
+  if (!timing) return fetch(href, options);
+  timing.url = href;
+  timing.started = performance.now();
+  try {
+    return fetch(timing.url, options);
+  } finally {
+    timing.dispatched = performance.now();
+  }
+}
+
+function auditBrowserTransportFailure(route, phase, error, timing, deadline, fields) {
+  if (!SessionDockCapabilities.allows('audit')
+      || !['TimeoutError', 'TypeError', 'NetworkError'].includes(error?.name)
+      || !['headers', 'body'].includes(phase)) return;
+  const observed = performance.now();
+  const context = {
+    route, phase, online: navigator.onLine, visibility: document.visibilityState,
+    error_name: error.name,
+    duration_ms: Math.round(observed - timing.started),
+    deadline_lateness_ms: deadline?.lateness_ms ?? null,
+  };
+  // Resource Timing can be queued after fetch rejects. Keep the observer's
+  // recent entries so a long-lived page does not depend on the browser buffer.
+  setTimeout(() => {
+    if (requestTimingObserver) rememberRequestTimings(requestTimingObserver.takeRecords());
+    const matches = recentRequestTimings.filter(entry => entry.name === timing.url
+      && entry.startTime >= timing.started - 1 && entry.startTime <= timing.dispatched + 1
+      && entry.responseEnd <= observed + 1);
+    let resource = null;
+    if (matches.length === 1) {
+      const entry = matches[0];
+      const offset = value => value > 0 ? Math.round(value - entry.startTime) : null;
+      resource = {
+        protocol: entry.nextHopProtocol || null,
+        fetch_start_ms: offset(entry.fetchStart),
+        dns_start_ms: offset(entry.domainLookupStart), dns_end_ms: offset(entry.domainLookupEnd),
+        connect_start_ms: offset(entry.connectStart), connect_end_ms: offset(entry.connectEnd),
+        tls_start_ms: offset(entry.secureConnectionStart), request_start_ms: offset(entry.requestStart),
+        response_start_ms: offset(entry.responseStart), response_end_ms: offset(entry.responseEnd),
+      };
+    }
+    browserAuditEvent('http.transport.failed', {...context, resource,
+      timing_status: resource ? 'matched' : matches.length ? 'ambiguous' : 'unavailable',
+    }, {...fields, severity: 'warning'});
+  }, 0);
+}
+
 function auditPayload(events) {
   return JSON.stringify({
     page_id: AUDIT_PAGE_ID, uid: S.sel || '', _build: BUILD_ID, events,
@@ -1545,16 +1632,16 @@ function cachePut(uid, e) {
 /** 带下载进度的取消息。start/head 给定时服务端只回新增部分。 */
 async function fetchMessages(uid, opts = {}) {
   const stall = new AbortController();
-  let timer;
+  const deadline = browserRequestDeadline(() => stall.abort(
+    new DOMException('会话读取超时，请检查连接后重试。', 'TimeoutError')), SYNC_STALL_MS);
   const activity = () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => stall.abort(new DOMException('会话读取超时，请检查连接后重试。', 'TimeoutError')), SYNC_STALL_MS);
+    deadline.restart();
     opts.onActivity?.();
   };
   activity();
   try {
     const result = await fetchMessageBody(uid, {...opts,
-      signal: AbortSignal.any([stall.signal, opts.signal].filter(Boolean)), onActivity: activity});
+      signal: AbortSignal.any([stall.signal, opts.signal].filter(Boolean)), onActivity: activity, deadline});
     noteNetworkIssue(viewKey(uid, opts.agent || null));
     return result;
   } catch (error) {
@@ -1563,7 +1650,7 @@ async function fetchMessages(uid, opts = {}) {
     }
     if (stall.signal.aborted && !opts.signal?.aborted) throw stall.signal.reason;
     throw error;
-  } finally { clearTimeout(timer); }
+  } finally { deadline.clear(); }
 }
 
 async function fetchMessageBody(uid, opts = {}) {
@@ -1579,21 +1666,27 @@ async function fetchMessageBody(uid, opts = {}) {
   const traceId = requestId();
   const url = `api/messages/${encodeURIComponent(uid)}?${p}`;
   const started = performance.now();
+  const timing = {};
+  const recordFailure = (phase, error) => {
+    const cause = opts.signal?.aborted ? opts.signal.reason : error;
+    browserAuditEvent('http.request.failed', {
+      url, phase, error: String(cause?.name || cause),
+      duration_ms: Math.round((performance.now() - started) * 1000) / 1000,
+    }, {uid, traceId, severity: cause?.name === 'AbortError' ? 'warning' : 'error'});
+    auditBrowserTransportFailure('history', phase, cause, timing, opts.deadline, {uid, traceId});
+  };
   browserAuditEvent('http.request.started', {
     url, method: 'GET', start: opts.start || 0, agent: opts.agent || '',
   }, {uid, traceId});
   let r;
   try {
-    r = await fetch(appUrl(url), {
+    r = await browserTimedFetch(url, {
       signal: opts.signal,
       headers: {'X-SessionDock-Trace': traceId, 'X-SessionDock-Page': AUDIT_PAGE_ID,
         'X-SessionDock-Build': BUILD_ID},
-    });
+    }, timing);
   } catch (error) {
-    browserAuditEvent('http.request.failed', {
-      url, error: String(error?.name || error),
-      duration_ms: Math.round((performance.now() - started) * 1000) / 1000,
-    }, {uid, traceId, severity: error?.name === 'AbortError' ? 'warning' : 'error'});
+    recordFailure('headers', error);
     throw error;
   }
   opts.onActivity?.();
@@ -1617,7 +1710,14 @@ async function fetchMessageBody(uid, opts = {}) {
   const chunks = [];
   let got = 0;
   for (;;) {
-    const { done, value } = await reader.read();
+    let chunk;
+    try {
+      chunk = await reader.read();
+    } catch (error) {
+      recordFailure('body', error);
+      throw error;
+    }
+    const { done, value } = chunk;
     if (done) break;
     chunks.push(value);
     got += value.length;

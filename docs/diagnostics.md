@@ -219,6 +219,15 @@ Browser `post()` receipts share `trace_id` and `page_id`:
 - `browser.http.request.failed`: records `phase` (`headers`, `body`, or `parse`),
   nullable `status`/`headers_ms`, `timeout_ms`, visibility and online state.
   An online browser can still have an unreachable or stalled connection.
+- `browser.http.transport.failed`: shares the request trace for history reads
+  and draft reads/saves that time out or fail in the browser's fetch or body
+  reader. `deadline_lateness_ms` measures how late the JavaScript timer ran.
+  A uniquely matched Resource Timing entry adds the protocol and relative
+  DNS, connection, TLS, request and response milestones that the browser
+  made available. Missing or ambiguous entries are identified explicitly.
+  These fields omit request URLs, contents and credentials. They describe
+  browser-visible timing. TCP retransmission and its location require evidence
+  from the transport endpoints.
 
 The node records `terminal.claim.received` on entry to the decoded claim
 handler and `terminal.claim.response_ready` when it returns, including errors.
