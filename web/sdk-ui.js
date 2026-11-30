@@ -22,6 +22,7 @@ const SdkUI = {
     if (!view.history?._sdkPlan) return;
     const key = viewKey(view.uid, view.agent), entry = cache.get(key);
     if (!entry) return;
+    for (const record of view.operationRecords.values()) record.remove();
     this.historyViews.delete(key);
     const state = searchExpansionStates.get(view.box);
     const searchExpansion = state && {key: state.key,
@@ -88,8 +89,7 @@ const SdkUI = {
     pane.setAttribute('aria-label', `${name} SDK`);
     pane.classList.add('sdk-pane');
     pane.innerHTML = `<div class="sdk-view">
-      <div class="msgs sdk-msgs" aria-live="polite"><div class="sdk-history"></div><div class="sdk-live"></div><div class="sdk-queue"></div>
-        <details class="sdk-operation-records" hidden><summary class="sdk-operation-log"></summary><ol aria-label="操作记录"></ol></details></div>
+      <div class="msgs sdk-msgs" aria-live="polite"><div class="sdk-history"></div><div class="sdk-live"></div><div class="sdk-queue"></div></div>
       <div id="sdk-composer">
         <div class="sdk-status-row">
           <button class="sdk-status" data-state="${readOnly ? 'idle' : 'connecting'}" type="button" disabled><span role="status" aria-live="polite">${readOnly ? '未运行' : '载入中'}</span><span class="sdk-turn-metric" aria-hidden="true" hidden></span></button>
@@ -111,7 +111,7 @@ const SdkUI = {
     view.box = pane.querySelector('.sdk-msgs');
     view.reconnecting = false;
     view.stopRequest = null;
-    this.paintOperationLog(view);
+    view.operationRecords = new Map();
     // Same notion of an active turn as the send button (paintSend).
     view.box._followLive = () => !!(view.uid?.startsWith('codex:') ? view.turn : view.running);
     watchBottom(view.box);
@@ -138,6 +138,7 @@ const SdkUI = {
     if (historyReady && !view.history._sdkPlan) view.history.innerHTML = '<div class="spin">正在读取会话…</div>';
     view.processChoices = view.history._sdkProcessChoices ||= new Map();
     view.live = pane.querySelector('.sdk-live');
+    this.paintOperationLog(view);
     view.toolGroupNodes = new Map();
     view.notice = pane.querySelector('.sdk-status');
     view.input = pane.querySelector('#sdk-input');
@@ -187,34 +188,92 @@ const SdkUI = {
     }
     return this.operationLogs.get(viewKey(view.uid, view.agent)) || [];
   },
-  logOperation(view, text, failed = false) {
+  operationInputs(view) {
+    return [...view.box.querySelectorAll(
+      ':is(.sdk-history, .sdk-live) > .msg[data-role="user"]'
+    )].map(node => {
+      const item = node._sdkMessage;
+      const id = view === CodexSdkView ? item?.turn_id : NativeSdkControls.messageIdentity(view, item);
+      const ts = item?.ts || item?.timestamp;
+      return {node, id, key: id ? JSON.stringify([id, Date.parse(ts)]) : undefined,
+        time: Date.parse(ts || item?.received_at)};
+    });
+  },
+  operationBoundary(view, before) {
+    const inputs = this.operationInputs(view);
+    // A native rewind can return before the history mirror drops its old tail.
+    const index = before == null ? inputs.length : inputs.findIndex(input => input.id === before);
+    if (index > 0) return inputs[index - 1].key;
+    if (index === 0 && view.historyData && !view.historyData.partial) return null;
+  },
+  logOperation(view, text, failed = false, {after} = {after: this.operationBoundary(view)}) {
     const entries = this.operationEntries(view);
     const key = viewKey(view.uid, view.agent);
     this.operationLogs.delete(key);
-    this.operationLogs.set(key, [...entries.slice(-9), {text, failed, at: Date.now()}]);
+    this.operationLogs.set(key, [...entries.slice(-9), {text, failed, at: Date.now(), after}]);
     if (this.operationLogs.size > 30) this.operationLogs.delete(this.operationLogs.keys().next().value);
     try { sessionStorage.setItem('sessiondock.sdkOperationLogs', JSON.stringify([...this.operationLogs])); } catch {}
     this.paintOperationLog(view);
     stickBottom(view.box);
   },
+  scheduleOperationLog(view) {
+    const box = view.box;
+    if (!view.operationRecords.size || box._operationLogQueued) return;
+    box._operationLogQueued = true;
+    queueMicrotask(() => {
+      box._operationLogQueued = false;
+      if (view.box === box && box.isConnected) this.paintOperationLog(view);
+    });
+  },
   paintOperationLog(view) {
-    const records = view.box.querySelector('.sdk-operation-records');
     const entries = this.operationEntries(view);
-    records.hidden = !entries.length;
     if (!entries.length) return;
-    const last = entries.at(-1);
-    const summary = records.querySelector('summary');
-    summary.textContent = `操作记录 · ${last.text}`;
-    summary.classList.toggle('blocked', last.failed);
-    records.querySelector('ol').replaceChildren(...entries.map(({text, failed, at}) => {
-      const item = el('li', failed ? 'blocked' : '');
-      const time = el('time');
-      const date = new Date(at);
-      time.dateTime = date.toISOString();
-      time.textContent = ConversationUI.messageTimeFormatter.format(date);
-      item.append(time, document.createTextNode(text));
-      return item;
-    }));
+    const inputs = this.operationInputs(view);
+    const groups = new Map();
+    for (const entry of entries) {
+      // A receipt belongs before the next input, whether it is live or has
+      // joined history. Older receipts only have the recorded operation time.
+      const index = entry.after ? inputs.findIndex(input => input.key === entry.after) : -1;
+      const next = entry.after === null ? inputs[0]
+        : index >= 0 ? inputs[index + 1]
+        : inputs.find(input => input.time > entry.at);
+      const anchor = next?.node || view.box.querySelector('.sdk-queue');
+      if (!groups.has(anchor)) groups.set(anchor, []);
+      groups.get(anchor).push(entry);
+    }
+    const records = new Map();
+    for (const [anchor, group] of groups) {
+      const first = group[0], last = group.at(-1);
+      let record = view.operationRecords.get(first);
+      if (!record) {
+        record = el('details', 'sdk-operation-records');
+        record._sdkOperationRecord = true;
+        record.innerHTML = '<summary class="sdk-operation-log"></summary><ol aria-label="操作记录"></ol>';
+      }
+      if (record._operations?.length !== group.length
+          || !group.every((entry, index) => entry === record._operations[index])) {
+        record.querySelector('summary').textContent = `操作记录 · ${last.text}`;
+        record.querySelector('summary').classList.toggle('blocked', last.failed);
+        record.querySelector('ol').replaceChildren(...group.map(({text, failed, at}) => {
+          const item = el('li', failed ? 'blocked' : '');
+          const time = el('time');
+          const date = new Date(at);
+          time.dateTime = date.toISOString();
+          time.textContent = ConversationUI.messageTimeFormatter.format(date);
+          item.append(time, document.createTextNode(text));
+          return item;
+        }));
+        record._operations = group;
+      }
+      if (record.nextSibling !== anchor) anchor.before(record);
+      records.set(first, record);
+    }
+    for (const [first, node] of view.operationRecords) if (!records.has(first)) node.remove();
+    view.operationRecords = records;
+  },
+  skipOperationRecords(node) {
+    while (node?._sdkOperationRecord) node = node.nextSibling;
+    return node;
   },
   sendUnavailable(view) {
     if (SdkView.discovering) return '正在确认会话状态，确认后可以发送。';
@@ -583,9 +642,9 @@ const SdkUI = {
   },
 
   placeLiveTools(view, parent, nodes, previous, groups) {
-    let before = parent.firstElementChild;
+    let before = this.skipOperationRecords(parent.firstChild);
     const place = node => {
-      if (node === before) before = before.nextElementSibling;
+      if (node === before) before = this.skipOperationRecords(before.nextSibling);
       else parent.insertBefore(node, before);
     };
     const groupable = node => !node._sdkMaterialize && node._sdkToolMessage
@@ -735,6 +794,7 @@ const SdkUI = {
   },
 
   refreshLiveTools(view) {
+    this.scheduleOperationLog(view);
     ConversationUI.refreshToolTails(view.box);
     markMatches(view.live);
     updateMatchNav();
@@ -791,7 +851,7 @@ const SdkUI = {
     const previous = view.history._sdkPlan;
     const old = new Map(previous?.actions === actions ? previous.entries.map(entry => [entry.key, entry]) : []);
     const entries = [], kept = new Set();
-    let before = view.history.firstChild;
+    let before = this.skipOperationRecords(view.history.firstChild);
     for (const item of plan) {
       // A bounded reset can deserialize the same content into new objects.
       // Compare that slot's complete message data before reusing its UI.
@@ -817,7 +877,7 @@ const SdkUI = {
         if (node !== before) view.history.insertBefore(node, before);
       }
       if (choices) this.rememberProcessChoice(view, node, choices);
-      before = node.nextSibling;
+      before = this.skipOperationRecords(node.nextSibling);
       // Activity annotates interruption fields in place; media continuation
       // replaces media fields. Retain the displayed fields, not that mutable row.
       const saved = item.m ? {...item, m: {...item.m}}
@@ -826,8 +886,11 @@ const SdkUI = {
         : item;
       entries.push({key: key(item), plan: saved, node}); kept.add(node);
     }
-    for (const node of [...view.history.childNodes]) if (!kept.has(node)) node.remove();
+    for (const node of [...view.history.childNodes]) {
+      if (!kept.has(node) && !node._sdkOperationRecord) node.remove();
+    }
     view.history._sdkPlan = {entries, actions};
+    this.scheduleOperationLog(view);
     this.syncAssistantBubbles(view, true);
     if (keepToolGroups) ConversationUI.refreshToolTails(view.box);
     markMatches(view.history);

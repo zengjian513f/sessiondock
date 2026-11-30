@@ -608,13 +608,13 @@ const CodexSdkView = {
     for (const [id, node] of this.nodes) {
       if (!this.items.has(id) || this.replayOmitted.has(id)) { node.remove(); this.nodes.delete(id); }
     }
-    let next = this.live.firstChild;
+    let next = SdkUI.skipOperationRecords(this.live.firstChild);
     for (const item of this.items.values()) {
       if (!this.nodes.has(item.id) && !this.replayOmitted.has(item.id)) this.paintItem(item);
       const node = this.nodes.get(item.id);
       if (!node) continue;
       if (node !== next) this.live.insertBefore(node, next);
-      next = node.nextSibling;
+      next = SdkUI.skipOperationRecords(node.nextSibling);
     }
     SdkUI.groupTools(this);
     SdkUI.syncAssistantBubbles(this);
@@ -872,6 +872,7 @@ const CodexSdkView = {
           }
         }
         if (preview?.role === 'user' || (!old && preview?.role === 'assistant')) SdkUI.syncAssistantBubbles(this);
+        if (preview?.role === 'user') SdkUI.scheduleOperationLog(this);
         CodexSdkQuestions.paint(this);
         CodexSdkActions.paint(this);
         CodexSdkControls.paint(this);

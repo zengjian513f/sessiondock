@@ -19,6 +19,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
@@ -26,7 +27,9 @@ from playwright.sync_api import expect, sync_playwright
 from sdk_usage_fixtures import assert_inline_usage, assert_usage_outside_menu, close_more, refresh_usage
 from agy_sdk_fixtures import AgyFixture, MODEL, SID, TITLE
 from history_fixtures import BINARY, REPO, Corpus, claude_row, isolated_server
+from hub_fixtures import Hub
 from new_session_model_browser import open_dialog
+from node_auth_fixtures import TOKEN, free_port, node_env
 from send_browser import initialize
 from media_browser import PNG
 
@@ -636,6 +639,8 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
         db.executemany('INSERT INTO steps (idx,step_type,status) VALUES (?,?,3)', [(0, 14), (1, 1)])
     (fixture.root / 'native-echo-store').touch()
     (fixture.root / 'rewind-reply-delay').unlink(missing_ok=True)
+    for gate in ('rewind-reply', 'rewind-reply-db'):
+        (fixture.root / 'release' / gate).unlink(missing_ok=True)
     fixture.release('rewind-echo')
     prompt = 'hold:rewind-echo'
     abandoned = '这条旧消息已回退'
@@ -690,6 +695,9 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
         footer = page.locator('#sdk-composer .sdk-status-row')
         status = footer.locator('.sdk-status')
         operation = page.locator('.sdk-msgs .sdk-operation-log').filter(has_text='回退完成')
+        following_input = history.locator(
+            '.sdk-operation-records:has-text("回退完成") + .msg[data-role="user"]'
+        )
         background = footer.get_by_role('button', name='后台任务 2', exact=True)
         expect(status.get_by_role('status')).to_have_text('就绪')
         expect(status).to_have_attribute('data-state', 'ready')
@@ -706,8 +714,6 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
         expect(page.get_by_role('dialog', name='后台任务')).to_contain_text('核对报告')
         page.keyboard.press('Escape')
         expect(operation).to_be_visible()
-        if width < 720:
-            return
         # Repeat a message already present in retained history. The new
         # delivery must use the reused index, even without a stream echo.
         (fixture.root / 'rewind-reply-delay').touch()
@@ -717,6 +723,8 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
         new_reply = history.locator('.msg[data-role="assistant"]').filter(has_text='回退后的新回复。')
         users = history.locator('.msg[data-role="user"]').filter(has_text=prompt)
         expect(users).to_have_count(2, timeout=20000)
+        expect(following_input).to_contain_text(prompt)
+        assert following_input.evaluate('(node, last) => node === last', users.last.element_handle())
         page.wait_for_function('''id => window.__agySnapshot?.raw?.items.some(
             item => item.request_id === id && item.role === 'user' && item.native_echo)''',
             arg=receipt['request_id'])
@@ -729,7 +737,7 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
         expect(new_reply).to_have_count(0)
         if screenshots:
             page.locator('.sdk-msgs').evaluate('box => box.scrollTop = box.scrollHeight')
-            page.screenshot(path=str(screenshots / 'agy-rewind-pending.png'), full_page=True)
+            page.screenshot(path=str(screenshots / f'agy-rewind-pending-{width}-{theme}.png'), full_page=True)
         fixture.release('rewind-reply-db')
         # The replacement in SQLite now has a new creation time while JSONL
         # still has only the old line.
@@ -746,8 +754,11 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
             ({raw}) => raw.items.some(item => item.request_id === id &&
                 item.role === 'assistant' && item.content.includes(abandoned)))''',
             [receipt['request_id'], abandoned]), 'bridge hydrated the abandoned reply'
+        expect(following_input).to_contain_text(prompt)
         if screenshots:
-            page.screenshot(path=str(screenshots / 'agy-rewind-after-wide.png'), full_page=True)
+            operation.click()
+            expect(operation.locator('..').locator('li')).to_contain_text('回退完成')
+            page.screenshot(path=str(screenshots / f'agy-rewind-after-{width}-{theme}.png'), full_page=True)
         items = page.evaluate('''id => window.__agySnapshot.raw.items.filter(
             item => item.request_id === id)''', receipt['request_id'])
         item = next(item for item in items if item['role'] == 'user')
@@ -765,13 +776,32 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
         assert len([row for row in fixture.inputs(prompt) if row['sid'] == sid]) == 2
         page.reload(wait_until='domcontentloaded')
         page.wait_for_function('T.listLoaded')
-        select_sdk(page, uid)
-        resize_sdk(page, uid, 390)
-        page.emulate_media(color_scheme='dark')
+        if width < 720:
+            expect(composer).to_be_visible()
+        else:
+            select_sdk(page, uid)
         expect(history.locator('.msg[data-role="user"]').filter(has_text=prompt)).to_have_count(2)
         expect(live.locator('.msg[data-role="user"]')).to_have_count(0)
+        expect(operation).to_have_count(1)
+        expect(following_input).to_contain_text(prompt)
         if screenshots:
-            page.screenshot(path=str(screenshots / 'agy-rewind-after-narrow.png'), full_page=True)
+            operation.scroll_into_view_if_needed()
+            page.screenshot(path=str(screenshots / f'agy-rewind-reloaded-{width}-{theme}.png'), full_page=True)
+        if width == 1280:
+            # Tabs opened on an older release have timestamp-only receipts.
+            page.evaluate('''() => {
+                const key = 'sessiondock.sdkOperationLogs';
+                const logs = JSON.parse(sessionStorage.getItem(key));
+                for (const [, entries] of logs) for (const entry of entries) {
+                    delete entry.after;
+                    entry.at = Date.parse('2026-10-18T00:00:30Z');
+                }
+                sessionStorage.setItem(key, JSON.stringify(logs));
+            }''')
+            page.reload(wait_until='domcontentloaded')
+            page.wait_for_function('T.listLoaded')
+            select_sdk(page, uid)
+            expect(following_input).to_contain_text(prompt)
         print('Agy: rewind, reused stdin step, history join and reload verified', flush=True)
     finally:
         context.close()
@@ -871,6 +901,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--ptyhost', type=Path, default=REPO / 'target/debug/ptyhost')
+    parser.add_argument('--hub-binary', type=Path)
     parser.add_argument('--frontend', type=Path)
     parser.add_argument('--screenshots', type=Path)
     scope = parser.add_mutually_exclusive_group()
@@ -891,11 +922,15 @@ def main():
             claude_row('navigation-history', 'user', 'navigation-user', None,
                        '另一个会话的历史，用于验证 SDK 切换。'),
         ], [])
+        port = free_port() if args.rewind_echo_only else None
+        extra_env = dict(fixture.extra_env)
+        if port is not None:
+            extra_env.update(node_env(root, port, '127.0.0.0/8'))
         with patch.dict(os.environ, fixture.env):
             initialize('--initialize-lifecycle', root / 'ledger', args.binary.resolve(strict=True))
             with isolated_server(corpus, args.binary, host_dir=root / 'host',
                     lifecycle_dir=root / 'ledger', state_dir=root / 'state',
-                    launcher_config=fixture.launcher, extra_env=fixture.extra_env) as (base, _), sync_playwright() as pw:
+                    launcher_config=fixture.launcher, extra_env=extra_env) as (base, _), sync_playwright() as pw:
                 options = {'headless': True}
                 if os.environ.get('PLAYWRIGHT_CHROMIUM_EXECUTABLE'):
                     options['executable_path'] = os.environ['PLAYWRIGHT_CHROMIUM_EXECUTABLE']
@@ -910,7 +945,16 @@ def main():
                     if not args.writer_check_only:
                         exercise_rewind_echo(browser, base, fixture, args.screenshots)
                         if args.rewind_echo_only:
-                            exercise_rewind_echo(browser, base, fixture, args.screenshots, width=390)
+                            hub_root = root / 'hub'
+                            hub_root.mkdir()
+                            hub = Hub((args.hub_binary or args.binary.with_name('sessiondock-hub')).resolve(),
+                                      hub_root, [SimpleNamespace(name='AgyRewindNode', token=TOKEN, port=port)])
+                            hub.start()
+                            try:
+                                exercise_rewind_echo(browser, f'http://127.0.0.1:{hub.port}', fixture,
+                                                     args.screenshots, width=390)
+                            finally:
+                                hub.stop()
                 finally:
                     browser.close()
         if not args.rewind_echo_only:
