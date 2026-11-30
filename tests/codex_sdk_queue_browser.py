@@ -109,8 +109,25 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     starts, steers = len(fake.methods('turn/start')), len(fake.methods('turn/steer'))
     submit('working ' + label)
     expect(send).to_have_text('排队')
+    source = '  <div class="notice">Saving A & B</div>'
+    diff = '\n'.join([
+        'diff --git a/panel.js b/panel.js', '--- a/panel.js', '+++ b/panel.js',
+        '@@ -1,2 +1,3 @@', ' const panel = `', '+' + source, ' `;', '',
+    ])
+    command = {'id': 'panel-diff', 'type': 'commandExecution', 'status': 'completed',
+               'command': 'git diff -- panel.js', 'aggregatedOutput': diff, 'exitCode': 0}
+    asyncio.run_coroutine_threadsafe(fake.notify('item/completed', {'turnId': fake.turn, 'item': command}),
+                                     fake.loop).result(timeout=5)
+    tool = page.locator('.sdk-live [data-sdk-item="panel-diff"]')
+    diff_line = tool.locator('.tool-diff-line.add > code')
+    expect(diff_line).to_have_text(source)
     recall_text = '撤回后编辑 · 中文\n保留第二行 ' + label
     submit(recall_text)
+    expect(row(recall_text)).to_contain_text('已排队，当前回合结束后发送')
+    page.locator('.sdk-tool-group:has([data-sdk-item="panel-diff"]) .fold-toggle').click()
+    expect(diff_line).to_be_visible()
+    if screenshots:
+        page.screenshot(path=str(screenshots / f'{label}-diff-and-queue.png'))
     box.fill('已有草稿')
     # A rejected cancellation must not restore or discard anything.
     page.route('**/api/codex-sdk/queue', lambda route: route.fulfill(status=409,

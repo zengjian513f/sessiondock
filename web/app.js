@@ -9793,7 +9793,8 @@ function toolDiffRow(line, kind, path) {
   if (parts) {
     row.classList.add('code');
     row.appendChild(el('i', '', parts.marker));
-    const code = el('code', '', parts.source || ' ');
+    const code = el('code');
+    code.textContent = parts.source || ' ';
     code.dataset.codePath = path;
     row.appendChild(code);
   } else {
