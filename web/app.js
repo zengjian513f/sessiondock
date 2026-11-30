@@ -5438,6 +5438,7 @@ function paintSearchMode(list) {
   const searching = !!S.term;
   $('#side').classList.toggle('search-mode', searching);
   $('#side-search-state').hidden = !searching;
+  $('#side-search-submit').hidden = S.results !== null || !SessionDockCapabilities.allows('search');
   $('#side-search-label').textContent = S.results !== null ? '搜索结果' : '筛选结果';
   $('#side-search-query').textContent = S.term;
   $('#side-search-count').textContent = `${sidebarMatchCount(list)} 条`;
@@ -5877,7 +5878,8 @@ function renderSide(suppliedList = null) {
     side._windowed = false;
     side.replaceChildren();
     if (S.term) {
-      const empty = el('div', 'empty search-empty', '当前搜索无匹配会话');
+      const empty = el('div', 'empty search-empty',
+        S.results !== null ? '当前搜索无匹配会话' : '当前筛选无匹配会话');
       const back = el('button', 'btn', '返回全部会话');
       back.type = 'button';
       back.onclick = exitSidebarSearch;

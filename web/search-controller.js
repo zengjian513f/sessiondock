@@ -23,6 +23,11 @@ globalThis.SessionDockSearch = Object.freeze({
       runSearch();
     };
 
+    $('#side-search-submit').onclick = () => {
+      $('#q').blur();
+      runSearch();
+    };
+
     let searchSeq = 0, searchRun = 0, searchAbort = null, searchInputTimer = null;
 
     let searchTrace = null;

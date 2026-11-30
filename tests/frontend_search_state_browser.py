@@ -27,7 +27,7 @@ def corpus(root):
         (root / source).mkdir()
     for sid, title, answer in (
         (MAIN, "LocalFilter anchor", "PaneSentinel\n" + "Unchanged paragraph. " * 260 + "\nPaneTail"),
-        (BODY, "Another synthetic session", "BodyNeedle response"),
+        (BODY, "Another synthetic session", "BodyNeedle n16 response"),
         ("search-state-quiet", "Quiet synthetic session", "Quiet response"),
     ):
         data.put(sid, "claude", [claude_row(sid, "user", "u", None, title),
@@ -39,8 +39,10 @@ def is_search(request):
     return urlsplit(request.url).path == "/api/search"
 
 
-async def exercise(browser, base, data, stale_payload, width, height):
+async def exercise(browser, base, data, stale_payload, width, height, theme, screenshots):
+    mobile = width < 600
     context = await browser.new_context(viewport={"width": width, "height": height},
+                                        color_scheme=theme, has_touch=mobile, is_mobile=mobile,
                                         service_workers="block")
     await context.route("**/*", lambda route: route.continue_()
                         if route.request.url.startswith(base + "/") else route.abort())
@@ -51,12 +53,17 @@ async def exercise(browser, base, data, stale_payload, width, height):
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.on("request", lambda request: requests.append(request) if is_search(request) else None)
     q = page.locator("#q")
+    submit = page.get_by_role("button", name="搜正文", exact=True)
     rows = page.locator("#side .item[data-uid]")
     mode = page.locator("#search-mode-toggle")
     flags = {name: page.locator(f'#opts button[data-o="{name}"]')
              for name in ("case", "word", "regex")}
     pane = None
     release = None
+
+    async def screenshot(state):
+        if screenshots:
+            await page.screenshot(path=screenshots / f"search-{width}-{theme}-{state}.png")
 
     async def open_main():
         nonlocal pane
@@ -69,7 +76,7 @@ async def exercise(browser, base, data, stale_payload, width, height):
         await disclosure.click()
         await expect(disclosure).to_have_attribute("aria-expanded", "true")
         await expect(page.locator("#msgs")).to_contain_text("PaneTail")
-        if width == 390:
+        if mobile:
             await page.locator(".mobile-back").click()
             await expect(q).to_be_visible()
         else:
@@ -124,10 +131,34 @@ async def exercise(browser, base, data, stale_payload, width, height):
         await expect(rows).to_have_count(1)
         await expect(page.locator("#side-search-label")).to_have_text("筛选结果")
         await expect(rows.first).to_have_attribute("data-uid", data.uid(MAIN))
+        await expect(submit).to_be_visible()
+
+        await expect(q).to_have_attribute("enterkeyhint", "search")
+        if mobile:
+            await q.clear()
+            await q.tap()
+            cdp = await context.new_cdp_session(page)
+            await cdp.send("Input.imeSetComposition", {
+                "text": "n16", "selectionStart": 3, "selectionEnd": 3,
+            })
+            await expect(q).to_have_value("n16")
+        else:
+            await q.fill("n16")
+        await expect(page.locator("#side-search-query")).to_have_text("n16")
+        await expect(page.locator("#side")).to_contain_text("当前筛选无匹配会话")
+        await expect(submit).to_be_in_viewport()
+        await screenshot("filter")
+        assert not requests, "Typing a local filter issued a fulltext request"
+        await run(submit.tap if mobile else submit.click, 1, mode="all")
+        await expect(rows.first).to_have_attribute("data-uid", data.uid(BODY))
+        await expect(submit).to_be_hidden()
+        await screenshot("fulltext")
+
+        before = len(requests)
         await q.fill("BodyNeedle")
         await q.dispatch_event("keydown", {"key": "Enter", "isComposing": True})
         await expect(rows).to_have_count(0)
-        assert not requests, "Typing a local filter issued a fulltext request"
+        assert len(requests) == before, "Composing Enter issued a fulltext request"
         await run(lambda: q.press("Enter"), 1, mode="all")
         await expect(rows.first).to_have_attribute("data-uid", data.uid(BODY))
 
@@ -153,7 +184,7 @@ async def exercise(browser, base, data, stale_payload, width, height):
         await page.reload(wait_until="domcontentloaded")
         # Mobile Back removes sid and reload stays on the list. Desktop keeps
         # its deep link and restores detail asynchronously after shell mount.
-        if width != 390:
+        if not mobile:
             await expect(page.locator("#msgs")).to_contain_text("PaneSentinel")
         await expect(q).to_have_value("")
         await expect(rows).to_have_count(3)
@@ -211,7 +242,7 @@ async def exercise(browser, base, data, stale_payload, width, height):
         await q.fill("BodyNeedle")
         await run(lambda: q.press("Enter"), 1, mode="any", case="1", word="1")
         assert not errors, errors
-        print(f"PASS search state {width}x{height}: local/fulltext, flags, reload, Escape/stale response, pane identity",
+        print(f"PASS search state {width}x{height} {theme}: filter, click/tap, Enter, flags, reload, Escape, pane identity",
               flush=True)
     finally:
         if release is not None:
@@ -222,7 +253,10 @@ async def exercise(browser, base, data, stale_payload, width, height):
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
+    parser.add_argument("--screenshots", type=Path)
     args = parser.parse_args()
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sessiondock-search-state-") as temporary:
         data = corpus(Path(temporary))
         state = data.root / "state"
@@ -243,7 +277,8 @@ async def main():
                 browser = await playwright.chromium.launch(**launch)
                 try:
                     for width, height in VIEWPORTS:
-                        await exercise(browser, base, data, payload, width, height)
+                        for theme in ("light", "dark"):
+                            await exercise(browser, base, data, payload, width, height, theme, args.screenshots)
                 finally:
                     await browser.close()
 

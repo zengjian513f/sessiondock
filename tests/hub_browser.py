@@ -298,7 +298,28 @@ def check_moved_search(browser, hub, node):
         node.pop("search_matches", "search_error")
 
 
-def check_page(page, nodes, hub):
+def check_search_submit(page, *, touch=False, screenshot=None):
+    q = page.locator("#q")
+    q.fill("needle")
+    expect(page.locator("#side-search-label")).to_have_text("筛选结果")
+    expect(page.locator("#side-search-count")).to_have_text("0 条")
+    submit = page.get_by_role("button", name="搜正文", exact=True)
+    expect(submit).to_be_in_viewport()
+    if screenshot:
+        path = Path(screenshot)
+        page.screenshot(path=path.with_stem(path.stem + "-search-filter"))
+    submit_search = submit.tap if touch else submit.click
+    with page.expect_request(lambda r: "/api/search?" in r.url):
+        submit_search()
+    expect(page.locator("#side-search-label")).to_have_text("搜索结果")
+    expect(page.locator("#side-search-count")).to_have_text("3 条")
+    expect(page.locator("#search-progress")).to_be_hidden()
+    assert {r["node_name"] for r in page.evaluate("S.results")} == {"NodeA", "NodeB", "Vega"}
+    if screenshot:
+        page.screenshot(path=path.with_stem(path.stem + "-search-fulltext"))
+
+
+def check_page(page, nodes, hub, screenshot=None):
     a, b, vega = nodes
     page.wait_for_function(('S.sessions.length === 3 && Nodes.list.length === 3 && !!Nodes.capabilities["' + NID["b"] + '"]'))
     assert page.evaluate("SessionDockCapabilities.namespace") == "sessiondock.hub./."
@@ -391,10 +412,7 @@ def check_page(page, nodes, hub):
     }""")
     page.wait_for_function("S.sessions.length === 3 && S.sessions.every(row => row.source === 'claude')")
     # Search streams NDJSON progress; a slow machine keeps the bar visible.
-    page.locator("#q").fill("needle")
-    page.locator("#q").press("Enter")
-    page.wait_for_function("S.results?.length === 3")
-    assert {r["node_name"] for r in page.evaluate("S.results")} == {"NodeA", "NodeB", "Vega"}
+    check_search_submit(page, screenshot=screenshot)
     for names in (["NodeB"], ["NodeA", "NodeB", "Vega"]):
         seq = page.locator("#stat").get_attribute("data-seq")
         with page.expect_request(lambda r: "/api/search?" in r.url):
@@ -598,6 +616,18 @@ def main():
                     check_moved_search(browser, hub, nodes[0])
                     check_directory_view(browser, hub, args.screenshot)
                     check_trash_order(browser, hub, nodes)
+                    mobile = browser.new_context(viewport={"width": 675, "height": 515},
+                                                 has_touch=True, is_mobile=True,
+                                                 color_scheme="dark", service_workers="block")
+                    try:
+                        page = mobile.new_page()
+                        page.goto(f"http://127.0.0.1:{hub.port}/", wait_until="domcontentloaded")
+                        expect(page.locator("#side .item[data-uid]")).to_have_count(3)
+                        shot = Path(args.screenshot) if args.screenshot else None
+                        check_search_submit(page, touch=True,
+                                            screenshot=shot.with_stem(shot.stem + "-mobile") if shot else None)
+                    finally:
+                        mobile.close()
                     context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
                     injector = Injector()
                     context.route("**/api/sessions*", injector.handle)
@@ -611,7 +641,7 @@ def main():
                             if message.type == "error" and "404" not in message.text else None)
                     response = page.goto(f"http://127.0.0.1:{hub.port}/", wait_until="networkidle")
                     assert response.status == 200
-                    check_page(page, nodes, hub)
+                    check_page(page, nodes, hub, args.screenshot)
                     check_nesting(page, injector)
                     check_settings(page, nodes, hub)
                     if args.screenshot:

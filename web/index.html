@@ -290,7 +290,7 @@
       <div class="side-search">
         <div id="project-view-tools" hidden><strong>会话</strong><button class="btn" id="project-list-close" type="button" aria-label="收起会话列表" title="收起会话列表" hidden>×</button></div>
         <div class="qbox">
-          <input id="q" autocomplete="off" aria-label="搜索会话" placeholder="快速筛选… Enter 搜正文" title="无需回车：筛选标题、UUID / UID、目录、机器名、Agent 名和模型名；空格分词，双引号搜索短语；Enter 搜索对话正文">
+          <input id="q" autocomplete="off" enterkeyhint="search" aria-label="搜索会话" placeholder="快速筛选… Enter 搜正文" title="无需回车：筛选标题、UUID / UID、目录、机器名、Agent 名和模型名；空格分词，双引号搜索短语；Enter 搜索对话正文">
           <div class="opts" id="search-mode" role="group" aria-label="关键词匹配方式">
             <button type="button" id="search-mode-toggle" class="on" title="全部词（AND），点击切换为任一词（OR）" aria-label="全部词（AND），点击切换为任一词（OR）">AND</button>
           </div>
@@ -323,7 +323,10 @@
       </div>
       <div id="side-search-state" hidden>
         <div class="side-search-summary"><strong>⌕ <span id="side-search-label">搜索结果</span></strong><span id="side-search-query"></span><span id="side-search-count"></span></div>
-        <button type="button" class="btn" id="side-search-exit">退出搜索 ×</button>
+        <div class="side-search-actions">
+          <button type="button" class="btn primary" id="side-search-submit" hidden>搜正文</button>
+          <button type="button" class="btn" id="side-search-exit">退出搜索 ×</button>
+        </div>
       </div>
       <div id="side"><div class="spin">正在扫描会话…</div></div>
     </div>
