@@ -1,12 +1,14 @@
 //! Validate a display edge against the fleet before routing the write to its child.
-use super::{Client, Registry, Target, aggregate, namespace, proxy::ProxyError, registry::Node};
+use super::{
+    Client, Registry, Target, aggregate, client::TRANSFER_TREE_IDLE_TIMEOUT, namespace,
+    proxy::ProxyError, registry::Node,
+};
 use crate::session_links::Record;
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
-    time::Duration,
 };
 
 pub static WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -182,7 +184,7 @@ pub async fn complete_transfer_tree(
                     "POST",
                     "/api/session/transfer/tree",
                     Some(&body),
-                    Duration::from_secs(300),
+                    TRANSFER_TREE_IDLE_TIMEOUT,
                 )
                 .await;
             result

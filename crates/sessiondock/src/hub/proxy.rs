@@ -29,7 +29,10 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    client::{Client, ClientError, JSON_LIMIT, PROXY_TIMEOUT, Request, Target, WATCH_TIMEOUT},
+    client::{
+        Client, ClientError, JSON_LIMIT, PROXY_TIMEOUT, Request, TRANSFER_TREE_IDLE_TIMEOUT,
+        Target, WATCH_TIMEOUT,
+    },
     identity::is_node_id,
     namespace::{self, public_payload, qualify, split, truthy},
     registry::{Node, encode_query},
@@ -697,7 +700,10 @@ pub async fn proxy(
     forward: Forward<'_>,
 ) -> Result<Response, ProxyError> {
     let websocket = matches!(forward.path, "/api/term/attach" | "/api/voice/realtime");
-    let idle = if forward.path == "/api/watch" {
+    let transfer_tree = forward.method == "POST" && forward.path == "/api/session/transfer/tree";
+    let idle = if transfer_tree {
+        TRANSFER_TREE_IDLE_TIMEOUT
+    } else if forward.path == "/api/watch" {
         WATCH_TIMEOUT
     } else if forward.path == "/api/native-sdk/compact" {
         // Agy's native request waits for summary generation and a checkpoint.
@@ -796,7 +802,7 @@ pub async fn proxy(
                         target: &request_target,
                         headers: &borrowed,
                         body: payload.as_deref(),
-                        connect: idle,
+                        connect: if transfer_tree { PROXY_TIMEOUT } else { idle },
                         idle,
                     },
                 )

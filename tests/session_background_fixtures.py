@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import threading
+import time
 
 
 def directory_check_env(root, binary):
@@ -35,6 +36,7 @@ class BlockedNode:
         self.freeze_release.set()
         self.freeze_operation = None
         self.tree_requests = []
+        self.tree_delay = 0
         self.legacy_tree = False
         owner = self
 
@@ -47,6 +49,8 @@ class BlockedNode:
                 if self.path.endswith('/transfer/tree'):
                     request = json.loads(body)
                     owner.tree_requests.append(request.copy())
+                    if owner.tree_delay:
+                        time.sleep(owner.tree_delay)
                     if owner.legacy_tree and request.pop('related_uids', None) is not None:
                         body = json.dumps(request).encode()
                 if self.path.endswith('/transfer/freeze') and not owner.freeze_release.is_set():
