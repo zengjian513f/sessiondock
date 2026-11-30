@@ -3,6 +3,7 @@
 
 import argparse
 from datetime import datetime, timezone
+import http.client
 import json
 from pathlib import Path
 import shutil
@@ -245,13 +246,108 @@ def completing_birth(browser, root, binary):
     print('PASS partial native identity completes under its launch parent on first publication', flush=True)
 
 
+def external_launch_receipts(browser, root, binary, screenshots):
+    """The dispatcher still has the start events after its exec workers are gone."""
+    corpus = Corpus(root)
+
+    def put(sid, created, *, failed=False):
+        meta = codex_row('session_meta', {
+            'id': sid, 'session_id': sid, 'cwd': '/synthetic/batch',
+            'timestamp': stamp(created), 'source': 'exec', 'originator': 'codex_sdk_ts',
+            'thread_source': 'user',
+        })
+        entry = (codex_row('event_msg', {'type': 'task_started'}) if failed else
+                 codex_row('response_item', {'type': 'message', 'role': 'user', 'content': f'Inspect {sid}'}))
+        corpus.put(sid, 'codex', [meta, entry], [])
+
+    put('report-parent', 101)
+    put('failed-worker', 401, failed=True)
+    put('same-directory', 401)
+    put('older-session', 100)
+    proc = root / 'proc'
+    (proc / 'net').mkdir(parents=True)
+    (proc / 'stat').write_text(f'btime {BTIME}\n')
+    proc_pid(proc, 200, 'node', ['node', 'dispatch.mjs'], 1,
+             env=[('CODEX_THREAD_ID', 'report-parent')], fds={4: 'socket:[900]'})
+    state = root / 'state'
+    state.mkdir(mode=0o700)
+    env = {'SESSIONDOCK_PROC_ROOT': proc, 'SESSIONDOCK_STATE_DIR': state,
+           'SESSIONDOCK_GROK_ACTIVE': root / 'absent'}
+    with server_with_env(corpus, env, binary) as (base, _):
+        def report(*ids, identified=True):
+            port = urlsplit(base).port
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=20)
+            try:
+                conn.connect()
+                local = conn.sock.getsockname()[1]
+                socket_row = f' 0: 0100007F:{local:04X} 0100007F:{port:04X} 01 0 0 0 0 0 900\n'
+                (proc / 'net/tcp').write_text('header\n' + (socket_row if identified else ''))
+                conn.request('POST', '/api/codex-sdk/record-launches',
+                             json.dumps({'thread_ids': ids}), {'Content-Type': 'application/json'})
+                response = conn.getresponse()
+                return response.status, json.loads(response.read())
+            finally:
+                conn.close()
+
+        page = browser.new_page(viewport={'width': 1280, 'height': 900})
+        page.goto(base)
+        page.wait_for_function('T.listLoaded')
+        if not page.evaluate('S.nest'):
+            page.locator('#nest-toggle').click()
+
+        def item(sid):
+            return page.locator(f'#side .item[data-uid="{corpus.uid(sid)}"]')
+
+        expect(item('failed-worker')).to_have_attribute('data-depth', '0')
+        status, refusal = report('failed-worker', identified=False)
+        assert status == 409 and refusal['code'] == 'sdk_launch_parent_unknown', refusal
+        assert report('failed-worker', 'late-worker', 'older-session', 'report-parent') == (200, {
+            'recorded': ['failed-worker'], 'pending': ['late-worker'],
+            'skipped': ['older-session', 'report-parent'],
+        })
+        put('late-worker', 402)
+        assert report('late-worker') == (200, {'recorded': ['late-worker'], 'pending': [], 'skipped': []})
+        page.reload()
+        expect(item('failed-worker')).to_have_attribute('data-depth', '1')
+        expect(item('late-worker')).to_have_attribute('data-depth', '1')
+        expect(item('same-directory')).to_have_attribute('data-depth', '0')
+        open_history(page, item('late-worker'), 'Inspect late-worker')
+        if screenshots:
+            screenshots.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=screenshots / 'external-launch-wide.png', full_page=True)
+        item('failed-worker').click(button='right')
+        page.locator('#item-menu [data-act="detach"]').click()
+        expect(item('failed-worker')).to_have_attribute('data-depth', '0')
+        assert report('failed-worker', 'late-worker') == (200, {
+            'recorded': ['late-worker'], 'pending': [], 'skipped': ['failed-worker'],
+        })
+        page.close()
+
+    shutil.rmtree(proc / '200')
+    with server_with_env(corpus, env, binary) as (base, _):
+        page = browser.new_page(viewport={'width': 390, 'height': 844}, color_scheme='dark')
+        page.goto(base)
+        page.wait_for_function('T.listLoaded')
+        if not page.evaluate('S.nest'):
+            page.locator('#nest-toggle').click()
+        expect(item('failed-worker')).to_have_attribute('data-depth', '0')
+        expect(item('late-worker')).to_have_attribute('data-depth', '1')
+        if screenshots:
+            page.screenshot(path=screenshots / 'external-launch-narrow.png', full_page=True)
+        open_history(page, item('late-worker'), 'Inspect late-worker')
+        page.close()
+    print('PASS exited SDK workers, pending identities, caller evidence, detach/retry and restart', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
+    parser.add_argument('--screenshots', type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='codex-exec-nest-') as tmp, sync_playwright() as pw:
         root = Path(tmp)
         browser = pw.chromium.launch(headless=True)
+        external_launch_receipts(browser, root / 'external-launches', args.binary, args.screenshots)
         first_publication(browser, root / 'first-publication', args.binary)
         completing_birth(browser, root / 'completing-birth', args.binary)
         inactive_children(browser, root / 'inactive-children', args.binary)
@@ -341,6 +437,16 @@ def main():
                 page.wait_for_function('S.sessions.length >= 10')
                 def item(sid):
                     return page.locator(f'#side .item[data-uid="{corpus.uid(sid)}"]')
+
+                def choose_action(sid, action):
+                    row = item(sid)
+                    row.scroll_into_view_if_needed()
+                    # Sidebar scroll dismisses open menus. Let that event run
+                    # before opening the menu for a previously offscreen row.
+                    page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+                    row.click(button='right')
+                    page.locator(f'#item-menu [data-act="{action}"]').click()
+
                 expect(item('imported-detached')).to_have_attribute('data-depth', '0')
                 expect(item('imported-attached')).to_have_attribute('data-depth', '1')
                 open_history(page, item('imported-detached'), 'Inspect imported-detached')
@@ -350,16 +456,13 @@ def main():
                 expect(item('standalone')).to_have_attribute('data-depth', '0')
                 open_history(page, item('standalone'), 'Inspect standalone')
                 if not restarted:
-                    item(children[0]).click(button='right')
-                    page.locator('#item-menu [data-act="detach"]').click()
+                    choose_action(children[0], 'detach')
                     expect(item(children[0])).to_have_attribute('data-depth', '0')
-                    item(children[1]).click(button='right')
-                    page.locator('#item-menu [data-act="attach"]').click()
+                    choose_action(children[1], 'attach')
                     item('other').click()
                     page.wait_for_function('uid => S.sessions.find(s => s.uid === uid).nest_parent?.sid === "other"', arg=corpus.uid(children[1]))
                 else:
-                    item('standalone').click(button='right')
-                    page.locator('#item-menu [data-act="attach"]').click()
+                    choose_action('standalone', 'attach')
                     item('parent').click()
                     expect(item('standalone')).to_have_attribute('data-depth', '1')
                 get_json(opener, base, '/api/live?force=1')

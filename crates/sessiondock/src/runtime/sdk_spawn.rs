@@ -1,11 +1,13 @@
-//! Capture the initiator while a direct local SDK create request is alive.
-//! Shared SDK daemons cannot supply per-request ancestry after creation.
-use super::procscan::SessionRow;
+//! Capture the initiator while a direct local SDK request is alive.
+//! The caller can report a new native thread even after its CLI has exited.
+use super::procscan::{SessionRow, parse_created};
 use crate::{error::ApiError, metadata::NestParent, state::AppState};
+use axum::http::StatusCode;
 use process_links::{Process, linux};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
+    sync::Arc,
     time::Duration,
 };
 
@@ -22,13 +24,23 @@ pub async fn capture(
     let Some(peer) = peer.filter(|p| p.ip().is_loopback()) else {
         return Ok(None);
     };
-    let Some(scanner) = state.proc_scan.clone() else {
+    if state.proc_scan.is_none() {
         return Ok(None);
-    };
+    }
     let Ok(document) = state.reader.run(|store| store.list(true)).await else {
         return Ok(None);
     };
-    let rows = SessionRow::from_list(&document);
+    capture_from_rows(state, peer, SessionRow::from_list(&document).into()).await
+}
+
+async fn capture_from_rows(
+    state: &AppState,
+    peer: SocketAddr,
+    rows: Arc<[SessionRow]>,
+) -> Result<Option<Initiator>, ApiError> {
+    let Some(scanner) = state.proc_scan.clone() else {
+        return Ok(None);
+    };
     let root = scanner.root().to_path_buf();
     // Anchor runtime lookups to the process tree observed for this live socket.
     let caller = tokio::task::spawn_blocking(move || {
@@ -119,8 +131,8 @@ pub async fn capture(
             lineage,
             ssh,
             snapshot.boot_id,
-            rows.into_iter()
-                .map(|r| ((r.source, r.sid), r.uid))
+            rows.iter()
+                .map(|r| ((r.source.clone(), r.sid.clone()), r.uid.clone()))
                 .collect(),
         ))
     })
@@ -177,6 +189,107 @@ pub async fn capture(
 
 fn same_process(root: &std::path::Path, process: &Process) -> bool {
     linux::identity(root, process.pid).is_some_and(|(current, _)| current == *process)
+}
+
+#[derive(serde::Serialize)]
+pub struct ExternalLaunchReport {
+    recorded: Vec<String>,
+    pending: Vec<String>,
+    skipped: Vec<String>,
+}
+
+/// The dispatcher supplies the exact IDs from new SDK threads' start events.
+/// Native inventory verifies their identity; the request socket identifies
+/// the dispatcher independently of the lifetime of any child process.
+pub async fn record_external(
+    state: &AppState,
+    peer: SocketAddr,
+    thread_ids: BTreeSet<String>,
+) -> Result<ExternalLaunchReport, ApiError> {
+    let metadata = state.metadata.clone().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "metadata_disabled",
+            "此机器未启用会话元数据",
+        )
+    })?;
+    let document = state.reader.run(|store| store.list(true)).await?;
+    let rows: Arc<[SessionRow]> = SessionRow::from_list(&document).into();
+    let identity_error = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "sdk_launch_parent_unknown",
+            "无法从分发器进程确认本机发起会话",
+        )
+    };
+    let initiator = capture_from_rows(state, peer, rows.clone())
+        .await?
+        .filter(|initiator| initiator.parent.node_id.is_none())
+        .ok_or_else(identity_error)?;
+    let parent = initiator.parent;
+    let mut parent_rows = rows
+        .iter()
+        .filter(|row| row.source == parent.source && row.sid == parent.sid);
+    let parent_created = parent_rows
+        .next()
+        .and_then(|row| parse_created(&row.created))
+        .filter(|_| parent_rows.next().is_none())
+        .ok_or_else(identity_error)?;
+    let continued: BTreeSet<_> = rows
+        .iter()
+        .filter_map(|row| row.continued_in.as_deref())
+        .collect();
+    let mut children = BTreeMap::new();
+    for row in rows
+        .iter()
+        .filter(|row| row.source == "codex" && thread_ids.contains(&row.sid))
+    {
+        children
+            .entry(row.sid.as_str())
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(row));
+    }
+    let mut report = ExternalLaunchReport {
+        recorded: Vec::new(),
+        pending: Vec::new(),
+        skipped: Vec::new(),
+    };
+    let mut accepted = Vec::new();
+    let mut updates = Vec::new();
+    for sid in thread_ids {
+        match children.get(sid.as_str()) {
+            Some(Some(row))
+                if !(row.source == parent.source && row.sid == parent.sid)
+                    && row.forked_from_id.is_empty()
+                    && !continued.contains(row.uid.as_str())
+                    && parse_created(&row.created)
+                        .is_some_and(|created| created >= parent_created) =>
+            {
+                accepted.push((sid, row.uid.as_str()));
+                updates.push((row.uid.clone(), parent.clone()));
+            }
+            Some(_) => report.skipped.push(sid),
+            None => report.pending.push(sid),
+        }
+    }
+    let identities = initiator.identities.into_iter().collect();
+    let before = metadata.snapshot();
+    let after = metadata.initialize_nest_parents(&updates, &identities)?;
+    if !Arc::ptr_eq(&before, &after) {
+        state.ui_events.publish_sessions();
+    }
+    for (sid, uid) in accepted {
+        if after.nest_parent(uid).is_some_and(|existing| {
+            existing.source == parent.source
+                && existing.sid == parent.sid
+                && existing.node_id.is_none()
+        }) {
+            report.recorded.push(sid);
+        } else {
+            report.skipped.push(sid);
+        }
+    }
+    Ok(report)
 }
 
 pub fn record(

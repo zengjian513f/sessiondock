@@ -1,7 +1,11 @@
 //! Transport for native Codex conversation actions.
-use std::path::Path;
+use std::{collections::BTreeSet, net::SocketAddr, path::Path};
 
-use axum::{Json, extract::State};
+use axum::{
+    Extension, Json,
+    extract::{ConnectInfo, State},
+    http::StatusCode,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -13,6 +17,37 @@ pub struct Target {
     uid: String,
     #[serde(default)]
     agent: String,
+}
+
+#[derive(Deserialize)]
+pub struct ExternalLaunches {
+    thread_ids: BTreeSet<String>,
+}
+
+pub async fn record_launches(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    hub: Option<Extension<super::node_auth::AuthenticatedHub>>,
+    Json(body): Json<ExternalLaunches>,
+) -> Result<Json<crate::runtime::sdk_spawn::ExternalLaunchReport>, ApiError> {
+    let peer = peer.map(|Extension(ConnectInfo(peer))| peer);
+    let Some(peer) = peer.filter(|peer| peer.ip().is_loopback() && hub.is_none()) else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "sdk_launch_local_only",
+            "请从分发器直接连接本机 SessionDock",
+        ));
+    };
+    if body.thread_ids.is_empty() || body.thread_ids.contains("") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "sdk_launch_missing_id",
+            "需要新建 Codex 会话的 thread_id",
+        ));
+    }
+    Ok(Json(
+        crate::runtime::sdk_spawn::record_external(&state, peer, body.thread_ids).await?,
+    ))
 }
 
 pub async fn get_goal(
