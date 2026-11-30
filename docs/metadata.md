@@ -122,9 +122,11 @@ On Linux, `@openai/codex-sdk` launches native `codex exec` processes, so these
 sessions use the same process discovery. A transient user service started with
 `systemd-run --user` gets its process environment from the user manager. When
 launching one from Codex, pass `--setenv=CODEX_THREAD_ID="$CODEX_THREAD_ID"`
-on that invocation so the dispatcher retains the parent identity. If the
-launch already happened without that identity, recover an exact child SID
-from the SDK's `thread.started` event and attach through `/api/session/nest`.
+on that invocation so the dispatcher retains the parent identity. Process
+sampling can miss workers that exit quickly or during a node restart.
+Dispatchers can [report the exact SDK start events](codex-sdk.md#record-external-sdk-launches)
+to initialize the same relation after the workers have exited. Existing sessions
+with independently verified launch evidence can be attached through `/api/session/nest`.
 For OpenCode, which exposes no per-session file handle, a new
 top-level row is paired with the OpenCode processes already running in its
 directory at birth; every matching process must identify the same initiator.

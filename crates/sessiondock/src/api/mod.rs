@@ -243,6 +243,7 @@ pub fn router() -> Router<AppState> {
         .route("/native-sdk/events", get(native_sdk::events))
         .route("/native-sdk/{method}", post(native_sdk::call))
         .route("/codex-sdk/create", post(codex_sdk::create))
+        .route("/codex-sdk/record-launches", post(codex_sdk_actions::record_launches))
         .route("/codex-sdk/discard", post(codex_sdk::discard))
         .route("/codex-sdk/open", post(codex_sdk::open))
         .route("/codex-sdk/events", get(codex_sdk::events))

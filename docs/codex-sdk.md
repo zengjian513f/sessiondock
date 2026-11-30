@@ -504,6 +504,32 @@ this journal existed, and does not infer parents from message text.
 Browser regression: [late creation](../tests/codex_sdk_late_create_browser.py)
 also checks first SEND, native child discovery and migration-tree membership.
 
+### Record external SDK launches
+
+A Linux dispatcher using `@openai/codex-sdk` can record the display parent
+for short-lived workers through the node's direct loopback listener. Collect
+`event.thread_id` from each `thread.started` event emitted by a **new**
+`startThread()`, including turns that later fail. Send those IDs in one request
+from the dispatcher before it exits.
+
+```js
+const response = await fetch(new URL("/api/codex-sdk/record-launches", nodeUrl), {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ thread_ids: startedThreadIds }),
+});
+if (!response.ok) throw new Error(`SessionDock launch receipt: ${response.status}`);
+const { recorded, pending, skipped } = await response.json();
+```
+
+`nodeUrl` is the local node listener, for example `http://127.0.0.1:8741`.
+SessionDock derives the parent from the dispatcher's live socket and process
+ancestry or inherited session identity. The child may have already exited.
+`recorded` contains IDs with the expected parent. Retry the exact `pending` IDs
+when their native entries become visible, or resend the same batch after a lost
+response. `skipped` covers existing parent decisions and conflicting identities.
+A dispatcher with no verifiable parent receives HTTP 409.
+
 ## View
 
 Shared status, layout, conditional menus and immediate cached usage follow
