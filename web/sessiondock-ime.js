@@ -134,6 +134,7 @@
     apiPrefix: '/api/ime',
     wsPath: '/api/ime/ws',
     appId: 'sessiondock',
+    commitDiagnostics: true,
     initialEnabled: prefs.enabled,
     pageSize: 5,
     useNeural: prefs.useNeural,

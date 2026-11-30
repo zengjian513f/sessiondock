@@ -298,6 +298,7 @@ globalThis.WebIme = (() => {
         onCandidates: null,
         onModeChange: null,
         onCommit: null,
+        commitDiagnostics: false,
         onOpenSettings: null,
         voiceHold: null,
       }, opts);
@@ -658,7 +659,7 @@ globalThis.WebIme = (() => {
           })
           .catch(() => {
             if (this.pendingCommit && this.pendingCommit.targetSeq === mySeq) {
-              this.flushPendingCommit();
+              this.flushPendingCommit('request_failed');
             }
           });
       }
@@ -701,6 +702,9 @@ globalThis.WebIme = (() => {
       }
 
       this.stage = resp.stage || 'fast';
+      this.candidateFrame = this.opts.commitDiagnostics
+        ? { seq: respSeq, stage: this.stage, final: this.lastResponseFinal, transport: fromHttp ? 'http' : 'ws' }
+        : null;
       this.preeditPinyin = resp.preedit_pinyin || resp.raw_keys || this.rawKeys;
       this.candidates = Array.isArray(resp.candidates) ? resp.candidates : [];
       this.tier1Ms = resp.tier1_ms || 0;
@@ -717,18 +721,19 @@ globalThis.WebIme = (() => {
           this.flushPendingCommit();
         } else {
           clearTimeout(this.pendingCommit.timer);
-          this.pendingCommit.timer = setTimeout(() => this.flushPendingCommit(), 1500);
+          this.pendingCommit.timer = setTimeout(() => this.flushPendingCommit('timeout'), 1500);
         }
       }
     }
 
-    sendCommitFeedback(code, word, leftBefore) {
+    sendCommitFeedback(code, word, leftBefore, trace) {
       const payload = {
         scopes: this.activeScopeNames,
         code,
         word,
         left_text: leftBefore,
       };
+      if (trace) payload.trace = trace;
       if (!this.wsSend({ type: 'commit', ...payload })) {
         fetch(resolveHttpUrl(this.baseUrl, this.apiPrefix, '/commit'), {
           method: 'POST',
@@ -796,6 +801,7 @@ globalThis.WebIme = (() => {
       this.rawKeys = '';
       this.keyInputs = [];
       this.candidates = [];
+      this.candidateFrame = null;
       this.preeditPinyin = '';
       this.page = 0;
       this.activeIdx = 0;
@@ -803,7 +809,39 @@ globalThis.WebIme = (() => {
       this.render();
     }
 
+    captureCandidateView(globalIndex) {
+      if (!this.candidateFrame) return null;
+      const describe = candidate => ({
+        text: /^\p{Unified_Ideograph}+$/u.test(candidate.text) ? candidate.text : null,
+        score: candidate.score,
+        neural: candidate.breakdown?.neural_lm,
+        user: candidate.breakdown?.user_boost,
+      });
+      const selected = this.candidates[globalIndex];
+      const start = this.page * this.opts.pageSize;
+      return {
+        ...this.candidateFrame,
+        page: this.page + 1,
+        rank: globalIndex + 1,
+        selected: selected ? describe(selected) : null,
+        candidates: this.candidates.slice(start, start + Math.min(this.opts.pageSize, 5)).map(describe),
+      };
+    }
+
     commitCandidateAt(globalIndex, appendText = '', options = {}) {
+      if (this.opts.commitDiagnostics && options.trigger && !options.trace) {
+        options = {
+          ...options,
+          trace: {
+            started: performance.now(),
+            trigger: options.trigger,
+            action_seq: this.seq,
+            requested_rank: globalIndex + 1,
+            follow_top: Boolean(options.useTop),
+            shown: this.captureCandidateView(globalIndex),
+          },
+        };
+      }
       if (this.pendingCommit) {
         this.postCommitQueue.push({
           type: 'commit',
@@ -827,14 +865,15 @@ globalThis.WebIme = (() => {
           appendText,
           targetSeq: this.seq,
           waitForRefined,
-          timer: setTimeout(() => this.flushPendingCommit(), timeoutMs),
+          trace: options.trace,
+          timer: setTimeout(() => this.flushPendingCommit('timeout'), timeoutMs),
         };
         return;
       }
-      this.commitCandidateImmediate(globalIndex, appendText);
+      this.commitCandidateImmediate(globalIndex, appendText, options.trace, 'immediate');
     }
 
-    flushPendingCommit() {
+    flushPendingCommit(resolution = 'response') {
       const pending = this.pendingCommit;
       if (!pending) return;
       clearTimeout(pending.timer);
@@ -849,7 +888,7 @@ globalThis.WebIme = (() => {
         this.commitRaw(pending.appendText, false);
       } else {
         const idx = pending.useTop ? 0 : pending.globalIndex;
-        this.commitCandidateImmediate(idx, pending.appendText);
+        this.commitCandidateImmediate(idx, pending.appendText, pending.trace, resolution);
       }
       this.drainPostCommitQueue();
     }
@@ -914,7 +953,7 @@ globalThis.WebIme = (() => {
       }
     }
 
-    commitCandidateImmediate(globalIndex, appendText = '') {
+    commitCandidateImmediate(globalIndex, appendText = '', trace, resolution) {
       const cand = this.candidates[globalIndex];
       if (!cand) {
         if (this.rawKeys) this.commitRaw(appendText, false);
@@ -924,9 +963,19 @@ globalThis.WebIme = (() => {
       const consumed = Math.max(1, Math.min(this.rawKeys.length, cand.consumed_keys || this.rawKeys.length));
       const consumedCode = this.rawKeys.slice(0, consumed);
 
+      let diagnostic = null;
+      if (trace && /^\p{Unified_Ideograph}+$/u.test(cand.text)) {
+        const { started, ...action } = trace;
+        diagnostic = {
+          ...action,
+          elapsed_ms: Math.round(performance.now() - started),
+          resolution,
+          committed: this.captureCandidateView(globalIndex),
+        };
+      }
       insertTextIntoElement(this.activeEl, cand.text + appendText);
       if (cand.source !== 'raw_ascii') {
-        this.sendCommitFeedback(consumedCode, cand.text, left);
+        this.sendCommitFeedback(consumedCode, cand.text, left, diagnostic);
       }
 
       if (consumed < this.rawKeys.length) {
@@ -1260,6 +1309,7 @@ globalThis.WebIme = (() => {
             waitForRefined: true,
             useTop: this.page === 0 && this.activeIdx === 0,
             fallbackSpace: true,
+            trigger: 'space',
           });
           return;
         }
@@ -1273,6 +1323,7 @@ globalThis.WebIme = (() => {
                 waitForRefined: slot === 0 && this.page === 0,
                 useTop: slot === 0 && this.page === 0,
                 fallbackText: ev.key,
+                trigger: 'digit',
               });
               return;
             }
@@ -1309,6 +1360,7 @@ globalThis.WebIme = (() => {
           this.commitCandidateAt(this.page * this.opts.pageSize + this.activeIdx, punct, {
             waitForRefined: true,
             useTop: this.page === 0 && this.activeIdx === 0,
+            trigger: 'punctuation',
           });
           return;
         }
@@ -1764,7 +1816,7 @@ globalThis.WebIme = (() => {
         flushActiveLetterPointers();
         const ch = this.cnMode ? '，' : ',';
         if (this.rawKeys) {
-          this.commitCandidateAt(0, ch, { waitForRefined: true, useTop: true });
+          this.commitCandidateAt(0, ch, { waitForRefined: true, useTop: true, trigger: 'virtual_punctuation' });
         } else {
           insertTextIntoElement(this.activeEl, ch);
         }
@@ -1776,7 +1828,7 @@ globalThis.WebIme = (() => {
         flushActiveLetterPointers();
         const ch = this.cnMode ? this.mapChinesePunctuation('.') : '.';
         if (this.rawKeys) {
-          this.commitCandidateAt(0, ch, { waitForRefined: true, useTop: true });
+          this.commitCandidateAt(0, ch, { waitForRefined: true, useTop: true, trigger: 'virtual_punctuation' });
         } else {
           insertTextIntoElement(this.activeEl, ch);
         }
@@ -1807,7 +1859,7 @@ globalThis.WebIme = (() => {
         if (composingNow) {
           // Commit immediately on pointerdown while composing so fast two-thumb typing
           // cannot roll the next word's first letter into the current pinyin buffer.
-          this.commitCandidateAt(0, '', { waitForRefined: true, useTop: true, fallbackSpace: true });
+          this.commitCandidateAt(0, '', { waitForRefined: true, useTop: true, fallbackSpace: true, trigger: 'virtual_space' });
           return;
         }
         const vh = this.opts.voiceHold;
@@ -1873,7 +1925,7 @@ globalThis.WebIme = (() => {
         }
         if (cancelledEvent || wasMoved) return;
         if (this.rawKeys || this.pendingCommit) {
-          this.commitCandidateAt(0, '', { waitForRefined: true, useTop: true, fallbackSpace: true });
+          this.commitCandidateAt(0, '', { waitForRefined: true, useTop: true, fallbackSpace: true, trigger: 'virtual_space' });
         } else {
           insertTextIntoElement(this.activeEl, ' ');
         }
@@ -2149,7 +2201,7 @@ globalThis.WebIme = (() => {
           btn.appendChild(tag);
         }
 
-        btn.addEventListener('click', () => this.commitCandidateAt(globalIdx, '', { waitForRefined: false }));
+        btn.addEventListener('click', () => this.commitCandidateAt(globalIdx, '', { waitForRefined: false, trigger: 'click' }));
         this.floatCandsEl.appendChild(btn);
       });
 
@@ -2221,7 +2273,7 @@ globalThis.WebIme = (() => {
           b.addEventListener('pointerdown', e => {
             e.preventDefault();
             if (this.opts.haptics) navigator.vibrate?.(6);
-            this.commitCandidateAt(idx, '', { waitForRefined: false });
+            this.commitCandidateAt(idx, '', { waitForRefined: false, trigger: 'touch' });
           });
           this.kbStripEl.appendChild(b);
         });
@@ -2241,7 +2293,7 @@ globalThis.WebIme = (() => {
           b.addEventListener('pointerdown', e => {
             e.preventDefault();
             if (this.opts.haptics) navigator.vibrate?.(6);
-            this.commitCandidateAt(idx, '', { waitForRefined: false });
+            this.commitCandidateAt(idx, '', { waitForRefined: false, trigger: 'touch' });
           });
           this.kbDrawerEl.appendChild(b);
         });
