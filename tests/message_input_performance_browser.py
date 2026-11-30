@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Typing into long histories must not restyle thousands of message controls.
+"""Typing over long histories keeps style work and report draft writes bounded.
 
 Private fake SDKs and a synthetic HTTP history projection; real Chromium input,
 node/Hub navigation and draft persistence. CDP counts affected elements rather
@@ -11,6 +11,7 @@ from pathlib import Path
 import tempfile
 import time
 from types import SimpleNamespace
+from urllib.parse import urlencode, urljoin, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 from frontend_framework_browser import launch_chromium
@@ -20,7 +21,47 @@ from node_auth_fixtures import TOKEN
 from sdk_start_stop_fixtures import provider
 
 
-def exercise(browser, base, source, width, theme, screenshots, label):
+def exercise_report(page, screenshots, label):
+    report = page.locator('.dhead [data-report-bug]:visible')
+    if not report.is_visible():
+        page.locator('#a-more').click()
+    report.click()
+    dialog = page.locator('#bug-report-dialog')
+    editor = page.locator('#bug-report-description')
+    expect(editor).to_be_enabled()
+    editor.click()
+    expect(editor).to_be_focused()
+    writes = []
+
+    def observe(request):
+        if request.method == 'POST' and urlsplit(request.url).path.endswith('/api/session/conversation'):
+            data = request.post_data_json
+            if data['uid'].startswith('report:'):
+                writes.append(data['value']['text'])
+
+    page.on('request', observe)
+    try:
+        text = '输入时保持流畅，停下来保存完整草稿。'
+        for character in text:
+            page.keyboard.insert_text(character)
+            page.wait_for_timeout(220)
+        expect(editor).to_have_value(text)
+        expect(editor).to_be_focused()
+        if screenshots:
+            page.screenshot(path=str(screenshots / f'{label}-report.png'))
+            dialog.screenshot(path=str(screenshots / f'{label}-report-dialog.png'))
+        uid = page.evaluate('BUG_REPORT_DRAFT_UID')
+        dialog.locator('.modal-close').click()
+        assert all(page.evaluate('async () => await composerDraftWrites'))
+        assert writes == [text], f'{label}: {len(writes)} report saves for one typing burst: {writes}'
+        saved = page.request.get(urljoin(page.url, 'api/session/conversation?' + urlencode({'uid': uid})))
+        assert saved.ok and saved.json()['draft']['value']['text'] == text, saved.text()
+        print(f'PASS {label}: report typed with {len(writes)} draft save', flush=True)
+    finally:
+        page.remove_listener('request', observe)
+
+
+def exercise(browser, base, source, width, theme, screenshots, label, report_only=False):
     context = browser.new_context(viewport={'width': width, 'height': 900},
                                   color_scheme=theme, service_workers='block')
     page = context.new_page()
@@ -72,6 +113,11 @@ def exercise(browser, base, source, width, theme, screenshots, label):
           observer.observe(history, {childList:true, subtree:true});
           quiet();
         })''')
+        if source == 'agy':
+            exercise_report(page, screenshots, label)
+            assert not errors, errors
+        if report_only:
+            return
         cdp = context.new_cdp_session(page)
         events, completed = [], []
         cdp.on('Tracing.dataCollected', lambda data: events.extend(data['value']))
@@ -134,6 +180,7 @@ def main():
     parser.add_argument('--hub-binary', type=Path)
     parser.add_argument('--sources', default='codex,claude,grok,agy,opencode,kiro,codebuddy')
     parser.add_argument('--screenshots', type=Path)
+    parser.add_argument('--report-only', action='store_true', help='Only type in the report dialog over long Agy history')
     args = parser.parse_args()
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
@@ -142,10 +189,10 @@ def main():
         root = Path(temporary)
         browser = launch_chromium(pw)
         try:
-            for source in args.sources.split(','):
+            for source in (['agy'] if args.report_only else args.sources.split(',')):
                 work = root / source
                 work.mkdir()
-                with provider(source, work, args.binary) as (base, peer, extra):
+                with provider(source, work, args.binary, report=source == 'agy') as (base, peer, extra):
                     hub_root = work / 'hub'
                     hub_root.mkdir()
                     port = int(extra['SESSIONDOCK_NODE_BIND'].rsplit(':', 1)[1])
@@ -157,7 +204,7 @@ def main():
                                 ('hub', f'http://127.0.0.1:{hub.port}', 390, 'dark')]:
                             print(f'RUN {source}-{mode}-{width}-{theme}', flush=True)
                             exercise(browser, url, source, width, theme, args.screenshots,
-                                     f'{source}-{mode}-{width}-{theme}')
+                                     f'{source}-{mode}-{width}-{theme}', args.report_only)
                     finally:
                         hub.stop()
         finally:

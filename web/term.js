@@ -1037,7 +1037,7 @@ $('#bug-report-source').addEventListener('change', () => {
 $('#bug-report-dialog .modal-close').onclick = () => $('#bug-report-dialog').close();
 $('#bug-report-description').addEventListener('input', event => {
   bugReportDraftObject().text = event.target.value;
-  persistComposerDraft(BUG_REPORT_DRAFT_UID);
+  persistComposerDraft(BUG_REPORT_DRAFT_UID, {waitForPause: true});
   autoGrow(event.target);
 });
 // 与 composer 一致：Enter 提交、Shift+Enter 换行；手机上 Enter 始终换行，只用按钮提交。
@@ -4583,17 +4583,32 @@ function refreshComposerDraft(uid) {
 }
 const composerPendingSaves=new Map();
 const composerSaving=new Set();
-function queueComposerSave(draft, uid) {
-  composerPendingSaves.set(draft,{uid,version:++draft.editVersion,value:composerDraftRecord(draft,uid)});
+function queueComposerSave(draft, uid, waitForPause = false) {
+  const pending = {uid, version:++draft.editVersion, value:composerDraftRecord(draft,uid)};
+  let pause = composerPendingSaves.get(draft)?.pause;
+  if (pause) clearTimeout(pause.timer);
+  if (waitForPause) {
+    // Each saved revision can wake the session behind the report dialog.
+    // Keep one save pending while typing, even if the server is fast.
+    if (!pause) {
+      pause = {};
+      pause.wait = new Promise(resolve => { pause.release = resolve; });
+    }
+    pending.pause = pause;
+    pause.timer = setTimeout(() => { delete pending.pause; pause.release(); }, 650);
+  } else {
+    pause?.release();
+  }
+  composerPendingSaves.set(draft, pending);
   syncComposerUnloadProtection();
 }
-function persistComposerDraft(uid = composerUid) {
+function persistComposerDraft(uid = composerUid, {waitForPause = false} = {}) {
   uid = composerDraftOwner(uid);
   const draft = composerDrafts.get(uid);
   if (!draft) return Promise.resolve(false);
   if (uid === BUG_REPORT_DRAFT_UID) noteBugReportDraftNode();
   // Draft storage remains available across deployments; only SEND is build-gated.
-  queueComposerSave(draft, uid);
+  queueComposerSave(draft, uid, waitForPause);
   if (composerSaving.has(draft)) return composerSaveQueues.get(draft);
   composerSaving.add(draft);
   const task=(async () => {
@@ -4603,7 +4618,12 @@ function persistComposerDraft(uid = composerUid) {
       if (draft.loadFailed) return false; // Keep the read error; never wrap it again.
       if (!conversationSendEnabled()) throw new Error('草稿保存未启用');
       while (composerPendingSaves.has(draft)) {
-        const pending=composerPendingSaves.get(draft);composerPendingSaves.delete(draft);
+        const pending = composerPendingSaves.get(draft);
+        if (pending.pause) {
+          await pending.pause.wait;
+          if (composerPendingSaves.get(draft) !== pending) continue;
+        }
+        composerPendingSaves.delete(draft);
         let data=await post('api/session/conversation',{uid:pending.uid,revision:draft.revision,value:pending.value}, {timeoutMs:12000});
         for (let attempt=0;data.code==='draft_revision' && attempt<2;attempt++) {
           // Another page saved first. This page is the one still editing, so
