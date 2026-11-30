@@ -44,6 +44,9 @@ pub const SEARCH_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Proxied requests; `/api/watch` SSE heartbeats are 20 s apart.
 pub const PROXY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const WATCH_TIMEOUT: Duration = Duration::from_secs(45);
+/// A migration tree read may rebuild the source's native relationship index
+/// before sending its first response byte.
+pub const TRANSFER_TREE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Idle timeout while a node works through a bulk write (delete, fork
 /// visibility, purge): it answers only once every session is handled, and
 /// removing OpenCode sessions or moving large files takes seconds each. Kept

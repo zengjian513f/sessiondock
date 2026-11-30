@@ -126,7 +126,7 @@ def main():
         page.reload(wait_until='networkidle')
         selected = scoped(nodes[0].nid, source.uid('1'))
 
-        def choose(uid):
+        def choose(uid, *, wait_for_tree=True):
             if page.locator('#detail .mobile-back').is_visible():
                 page.locator('#detail .mobile-back').click()
             row = page.locator(f'#side .item[data-uid="{uid}"]')
@@ -138,7 +138,8 @@ def main():
             row.click(button='right')
             page.locator('#item-menu [data-act="clone"]').click()
             dialog = page.locator('#clone-group-dialog')
-            expect(dialog.locator('.transfer-tree input[data-uid]').first).to_be_attached()
+            if wait_for_tree:
+                expect(dialog.locator('.transfer-tree input[data-uid]').first).to_be_attached()
             return dialog
 
         def checkbox(dialog, uid):
@@ -146,8 +147,9 @@ def main():
 
         def read_tree(uid):
             with page.expect_response(lambda r: r.url.endswith('/api/session/transfer/tree')) as response:
-                dialog = choose(uid)
+                dialog = choose(uid, wait_for_tree=False)
             assert response.value.ok, response.value.text()
+            expect(dialog.locator('.transfer-tree input[data-uid]').first).to_be_attached()
             return dialog, response.value.json()['sessions']
 
         third_child = scoped(nodes[2].nid, third.uid('1'))
@@ -158,10 +160,14 @@ def main():
 
         # Inspect the full tree in both responsive layouts, with default selections,
         # disabled unsupported/other-node members and linked native dependencies.
+        # A cold source relationship scan can leave the response idle beyond
+        # the Hub's regular ten-second proxy deadline.
+        source_proxy.tree_delay = 12
         for width, theme in ((1280, 'light'), (390, 'dark')):
             page.set_viewport_size({'width': width, 'height': 900})
             page.emulate_media(color_scheme=theme)
             dialog, tree = read_tree(selected)
+            source_proxy.tree_delay = 0
             assert len(remote_order) == 2 and [row['uid'] for row in tree[-2:]] == remote_order, tree
             parents = {row['uid']: row.get('parent_uid') for row in tree}
             assert parents[third_child] == selected and parents[third_grandchild] == third_child, parents
