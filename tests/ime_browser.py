@@ -323,7 +323,7 @@ class FakeImeUpstream:
                         }, ensure_ascii=False).encode()))
                         if use_neural:
                             if str(req_body.get("raw_keys", "")).lower() == "kssu":
-                                time.sleep(0.26)
+                                time.sleep(0.45)
                             refined = self._build_compose(req_body, stage="refined", is_final=True)
                             conn.sendall(ws_encode_frame(0x1, json.dumps({
                                 "type": "candidates", "seq": seq, "payload": refined
@@ -406,7 +406,7 @@ class FakeImeUpstream:
         code = str(msg.get("code") or "")
         scopes = msg.get("scopes") or ["global"]
         with self.lock:
-            self.commits.append({"scopes": scopes, "code": code, "word": word})
+            self.commits.append({"scopes": scopes, "code": code, "word": word, "trace": msg.get("trace")})
             for existing in self.user_words:
                 if existing["word"] == word:
                     existing["count"] += 1
@@ -610,13 +610,33 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
                     expect(page.locator(".wime-float")).to_be_hidden()
 
                     if theme == "light":
-                        # Fast Space commit race: Space pressed before `kssu` refined finishes (260ms delay,
-                        # exceeding legacy 180ms cap) plus immediate follow-up `plyl ` must wait for refined #1
+                        # Space pressed before `kssu` refined finishes plus immediate follow-up
+                        # `plyl ` must wait for refined #1
                         # ("快速", final:true) instead of committing Tier-1 ("旧选"), then commit "拼音"
                         cinput.fill("")
-                        page.keyboard.type("kssu plyl ")
+                        page.keyboard.type("kssu")
+                        page.wait_for_function("WebIme.getInstance().candidates[0]?.text === '旧选'")
+                        page.keyboard.type(" plyl ")
                         expect(cinput).to_have_value("快速拼音", timeout=3000)
                         expect(page.locator(".wime-float")).to_be_hidden()
+                        trace = next(c["trace"] for c in reversed(ime_up.commits) if c["code"] == "kssu")
+                        assert trace["trigger"] == "space" and trace["resolution"] == "response", trace
+                        assert trace["shown"]["stage"] == "fast" and trace["shown"]["selected"]["text"] == "旧选", trace
+                        assert trace["committed"]["stage"] == "refined" and trace["committed"]["selected"]["text"] == "快速", trace
+                        cinput.fill("")
+                        page.keyboard.type("kssu")
+                        page.wait_for_function("WebIme.getInstance().candidates[0]?.text === '快速'")
+                        page.keyboard.press("2")
+                        expect(cinput).to_have_value("旧选")
+                        page.wait_for_function("WebIme.getInstance().rawKeys === ''")
+                        deadline = time.monotonic() + 3
+                        while time.monotonic() < deadline:
+                            trace = next(c["trace"] for c in reversed(ime_up.commits) if c["code"] == "kssu")
+                            if trace["trigger"] == "digit":
+                                break
+                            page.wait_for_timeout(20)
+                        assert trace["trigger"] == "digit" and trace["requested_rank"] == 2, trace
+                        assert trace["shown"]["selected"]["text"] == trace["committed"]["selected"]["text"] == "旧选", trace
                         cinput.fill("拼音加加")
                         # Bidirectional left + right context check
                         cinput.fill("这是和义务。")
