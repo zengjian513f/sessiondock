@@ -560,6 +560,9 @@ const NativeSdkControls = {
       }
       const {restore_text,hide_source,command_text,after_reply,...nativeBody}=body;
       const sourceUid=view.uid;
+      const rewindBefore = method === 'revert' ? body.message_id
+        : method === 'rewind' && !droid && body.prompt_index != null ? `prompt:${body.prompt_index}` : null;
+      const boundary = rewindBefore == null ? undefined : {after: SdkUI.operationBoundary(view, rewindBefore)};
       const response=await view.request(`api/native-sdk/${method}`,{uid:view.uid,...nativeBody,request_id:crypto.randomUUID()});
       if(!view.current(generation)){
         // Inventory can select a native continuation before its receipt arrives.
@@ -620,7 +623,7 @@ const NativeSdkControls = {
         const label = {revert:opencode ? '已暂存回退' : response.reverted===true ? '回退完成' : '已请求回退',
           rewind:view.uid.startsWith('grok:') ? '回退完成' : '已请求回退',
           unrevert:'已撤销回退', revert_commit:'回退已提交'}[method] || '操作已受理';
-        SdkUI.logOperation(view, label);
+        SdkUI.logOperation(view, label, false, boundary);
       }
       return true;
     }catch(error){

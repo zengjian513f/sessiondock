@@ -104,13 +104,14 @@ const CodexSdkActions = {
         if (argument && !await appConfirm(`回退对话到此轮之前？\n\n将移除 ${turn} 及之后的对话，仅修改会话历史，不回滚工作区文件。`, {ok:'回退'})) return true;
         if (!current()) return true;
         operation.timelineUid = uid;
+        const boundary = {after: SdkUI.operationBoundary(view, turn)};
         await view.request('api/codex-sdk/revert', {uid, before_turn_id:turn});
         if (current()) {
           if (input?.value === text) {
             input.value = ''; view.fitInput(); CodexSdkCompose.input(view);
           }
           if (await this.finishRevert(view, generation, operation))
-            SdkUI.logOperation(view, '回退完成。');
+            SdkUI.logOperation(view, '回退完成。', false, boundary);
         }
         succeeded = true;
       } else if (action === 'compact') {
@@ -255,12 +256,13 @@ const CodexSdkActions = {
         if (!await appConfirm('回退到这条消息之前？该条及之后的对话会被移除，消息内容将放回输入框。工作区文件保持原样。', {ok:'回退'})) return;
         if (!current()) return;
         operation.timelineUid = uid;
+        const boundary = {after: SdkUI.operationBoundary(view, message.turn_id)};
         await view.request('api/codex-sdk/revert', {uid, before_turn_id:message.turn_id});
         if (!current()) return;
         if (await this.finishRevert(view, generation, operation)) {
           const resultUid = view.uid, resultGeneration = view.generation;
           await this.restoreInput(view, String(message.text || ''));
-          if (view.current(resultGeneration) && view.uid === resultUid) SdkUI.logOperation(view, '回退完成。');
+          if (view.current(resultGeneration) && view.uid === resultUid) SdkUI.logOperation(view, '回退完成。', false, boundary);
         }
       } else {
         if (!await appConfirm('从这条消息之前创建分支？原会话保持不变，消息内容将追加到新分支的输入框。', {ok:'分支'})) return;
