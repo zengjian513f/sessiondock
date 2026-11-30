@@ -1229,9 +1229,6 @@ const CodexSdkView = {
       if(steer)steerOutcome=response.raw?.accepted ? 'native_received' : 'unconfirmed';
       if (!await CodexSdkCompose.accepted(this, payload, response, request_id)) return;
       if(steer && response.raw?.accepted !== true)throw new Error(response.raw?.error || '原生尚未确认接收引导，请核对投递记录。');
-      if (this.input === input) {
-        this.paintPickers();
-      }
       await CodexSdkCompose.sent(this, payload);
     } catch (error) {
       if (this.current(generation)) this.setFeedback(`发送失败：${error.message}`, true);
