@@ -155,6 +155,7 @@ def exercise(browser, base, fixture, screenshots):
         raise
     pending = page.evaluate("window.__grokSnapshot")
     assert pending["running"] and pending["requests"][0]["type"] == "approval"
+    expect(page.locator('.sdk-request .sdk-request-title')).to_contain_text('Synthetic permission for <workspace> & notes')
     prompts_before_settings = len(fixture.received('session/prompt'))
     if not page.locator('#sdk-model').is_visible():page.locator('#sdk-more').click()
     page.locator('#sdk-model').select_option('fake-other')

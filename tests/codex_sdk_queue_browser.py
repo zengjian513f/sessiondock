@@ -21,6 +21,9 @@ from node_auth_fixtures import TOKEN, node_env
 from sdk_ui_fixtures import start_sdk
 
 
+QUEUE_ERROR = 'Synthetic queued rejection for <workspace> & notes'
+
+
 class QueueServer(ControlsServer):
     async def _handle(self, writer, message):
         method, params = message.get('method'), message.get('params') or {}
@@ -29,7 +32,7 @@ class QueueServer(ControlsServer):
             text = params['input'][0]['text']
             if text.startswith('reject once') and not getattr(self, 'rejected', False):
                 self.rejected = True
-                await self.send(writer, {'id': message['id'], 'error': {'code': -32000, 'message': 'Synthetic queued rejection'}})
+                await self.send(writer, {'id': message['id'], 'error': {'code': -32000, 'message': QUEUE_ERROR}})
                 return
             self.turn = f"queue-turn-{len(self.methods('turn/start'))}"
             self.current_text = text
@@ -191,7 +194,7 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     fake.rejected = False
     submit('reject once ' + label)
     fake.complete()
-    expect(row('reject once')).to_contain_text('Synthetic queued rejection')
+    expect(row('reject once').locator('.queued-send-state')).to_contain_text(QUEUE_ERROR)
     if screenshots:
         page.screenshot(path=str(screenshots / f'{label}-failed.png'))
     row('reject once').locator('[data-queue-action="retry"]').click()

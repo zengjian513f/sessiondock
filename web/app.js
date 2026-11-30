@@ -898,10 +898,16 @@ window.addEventListener('resize', () => {
     scheduleBrowserSnapshot('resized');
   }, 200);
 });
-const el = (tag, cls, html) => {
+const el = (tag, cls, text) => {
   const n = document.createElement(tag);
   if (cls) n.className = cls;
-  if (html != null) n.innerHTML = html;
+  if (text != null) n.textContent = text;
+  return n;
+};
+// Use only for application markup whose interpolated values are escaped.
+const htmlEl = (tag, cls, markup) => {
+  const n = el(tag, cls);
+  n.innerHTML = markup;
   return n;
 };
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -997,9 +1003,8 @@ async function checkShellEnv() {
   renderShellEnvNotice(found.filter(Boolean));
 }
 
-const textEl = (tag, cls, text) => { const node = el(tag, cls); node.textContent = text; return node; };
 function shellEnvButton(label, aria, onclick) {
-  const button = textEl('button', 'btn', label);
+  const button = el('button', 'btn', label);
   button.type = 'button';
   if (aria) button.setAttribute('aria-label', aria);
   button.onclick = onclick;
@@ -1018,7 +1023,7 @@ function renderShellEnvNotice(items) {
   }
   const pending = items.filter(item => !item.restarting);
   const head = el('div', 'app-float-head');
-  head.appendChild(textEl('strong', '', '登录环境（zshrc）已变化'));
+  head.appendChild(el('strong', '', '登录环境（zshrc）已变化'));
   if (pending.length > 1) {
     head.appendChild(shellEnvButton(`全部重启 (${pending.length})`, '', event => restartShellEnv(pending, event.currentTarget)));
   }
@@ -1029,17 +1034,17 @@ function renderShellEnvNotice(items) {
   close.className = 'modal-close';
   close.title = '忽略这些变化';
   head.appendChild(close);
-  const note = textEl('span', '', '新开的会话仍用旧环境，重启后端后生效；正在运行的会话不受影响。');
+  const note = el('span', '', '新开的会话仍用旧环境，重启后端后生效；正在运行的会话不受影响。');
   const table = el('table', 'shell-env-table');
   const header = table.createTHead().insertRow();
-  for (const title of ['机器', '变化', '', '']) header.appendChild(textEl('th', '', title));
+  for (const title of ['机器', '变化', '', '']) header.appendChild(el('th', '', title));
   const body = table.createTBody();
   for (const item of items) {
     const row = body.insertRow();
     row.dataset.node = item.key;
-    row.appendChild(textEl('td', 'shell-env-node', item.name));
+    row.appendChild(el('td', 'shell-env-node', item.name));
     const names = item.data.changed || [];
-    row.appendChild(textEl('td', 'shell-env-changed', item.restarting ? '正在重启…' : names.join('、')));
+    row.appendChild(el('td', 'shell-env-changed', item.restarting ? '正在重启…' : names.join('、')));
     const restart = row.insertCell(), ignore = row.insertCell();
     if (item.restarting) continue;
     restart.appendChild(shellEnvButton('重启', `重启 ${item.name} 后端`, event => restartShellEnv([item], event.currentTarget)));
@@ -4874,7 +4879,7 @@ function renderChips() {
     let c = box.querySelector(`:scope > .chip[data-source="${CSS.escape(k)}"]`);
     if (c && c.tagName !== 'BUTTON') { c.remove(); c = null; }
     if (!c) {
-      c = el('button', 'chip', `${icon(k)}<span>${v.name}</span><b></b>`);
+      c = htmlEl('button', 'chip', `${icon(k)}<span>${esc(v.name)}</span><b></b>`);
       c.type = 'button';
       c.dataset.source = k;
       c.onclick = () => {
@@ -5367,7 +5372,7 @@ function sidebarTitle(session, agent = null) {
 }
 
 function agentRow(s, a, depth) {
-  const it = el('div', 'item sd-session-card agent tree',
+  const it = htmlEl('div', 'item sd-session-card agent tree',
     `${nestLeadMarkup({s, agent: a, depth, kids: 0, closed: false})}
      <span class="ico">${icon(s.source)}<span class="item-status"></span><span class="agent-mark" title="子代理" aria-hidden="true">${uiIcon('tree')}</span></span>
      <div class="body">
@@ -5531,7 +5536,7 @@ function createSidebarRow(r, picked = pickedSessions) {
   const pickable = S.picking && sessionPickable(s);
   // 正在看的子代理有自己那一行，主会话行不再一起亮
   const selected = S.sel === s.uid && !S.agent;
-  const it = el('div', 'item sd-session-card tree' + (selected ? ' sel' : '') + (r.closed ? ' nest-closed' : '')
+  const it = htmlEl('div', 'item sd-session-card tree' + (selected ? ' sel' : '') + (r.closed ? ' nest-closed' : '')
                           + (s.pending ? (pendingRowRunning(s) ? ' pending live live-tmux' : ' pending') : '')
                           + (!s.pending && S.live.has(s.uid) ? ' live' : '')
                           + (!s.pending && S.liveTmux.has(s.uid) ? ' live-tmux' : '')
@@ -5915,7 +5920,7 @@ function renderSide(suppliedList = null) {
     const groupUids = summary ? summary.pickUids : items.filter(sessionPickable).map(x => x.uid);
     const headSignature = JSON.stringify([label, key, count, S.view, first?.node_name]);
     const oldHead = g.querySelector(':scope > .ghead');
-    const head = oldHead?._signature === headSignature ? oldHead : el('div', 'ghead',
+    const head = oldHead?._signature === headSignature ? oldHead : htmlEl('div', 'ghead',
       `<span class="caret">▼</span><span class="gname" title="${esc(key)}">${S.view === 'tree' ? nodeDirectoryMarkup(first) : esc(label)}</span>
        <span class="gcount">${count}</span>`);
     head.onclick = event => {
@@ -10018,7 +10023,7 @@ function turnProcessNode(turn, initiallyOpen = false, buildGroup = groupNode) {
   const toggle = preview.querySelector('.fold-toggle');
   const peek = preview.querySelector('.peek');
   peek.classList.add('turn-peek');
-  const label = el('b', 'turn-label', uiIcon('process'));
+  const label = htmlEl('b', 'turn-label', uiIcon('process'));
   const stats = el('span', 'turn-stats');
   summary.stats.forEach(value => stats.appendChild(el('span', '', value)));
   peek.replaceChildren(label, stats);
@@ -11390,7 +11395,7 @@ function paintBackgroundCommands(row, entry) {
     return true;
   }
   if (!trigger) {
-    trigger = el('button', 'btn background-commands', uiIcon('list') + '<span>后台任务</span> <b></b>');
+    trigger = htmlEl('button', 'btn background-commands', uiIcon('list') + '<span>后台任务</span> <b></b>');
     trigger.type = 'button';
     menu = el('div', 'new-model-menu sdk-toolbar-menu background-command-list');
     menu.id = (row.id || 'sdk') + '-background-tasks';
@@ -11447,7 +11452,7 @@ function paintBackgroundTaskList(menu) {
     const readable = TaskOutput.readable(log);
     let item = previous.get(key);
     if (!item) {
-      item = el(readable ? 'button' : 'div', 'sdk-timer-item command-option',
+      item = htmlEl(readable ? 'button' : 'div', 'sdk-timer-item command-option',
         '<span class="command-name"></span><small class="sdk-timer-origin"></small>');
       item.dataset.key = key;
       if (readable) {
@@ -14794,14 +14799,14 @@ async function refreshTransferTasks(refreshFreeze = true) {
       const session = document.createElement('td');
       const members = task.plan?.sessions;
       const title = task.title || (members?.find(m => m.uid === task.request.uid) || members?.[0])?.title || '会话组';
-      const sessionName = el('div', 'transfer-session-name', esc(title));
+      const sessionName = el('div', 'transfer-session-name', title);
       sessionName.title = title;
       session.append(sessionName, el('div', 'transfer-session-detail',
-        `${esc(name(nodeOf(task.request.uid)))} → ${esc(name(task.request.target_node))}`));
+        `${name(nodeOf(task.request.uid))} → ${name(task.request.target_node)}`));
       if (task.created_ms) session.append(el('div', 'transfer-session-detail', fmtTime(task.created_ms)));
       const phase = document.createElement('td');
       phase.textContent = transferPhaseLabel(task);
-      if (task.error) phase.append(el('div', 'transfer-task-error', esc(task.error)));
+      if (task.error) phase.append(el('div', 'transfer-task-error', task.error));
       const action = document.createElement('td'), open = document.createElement('button');
       open.type = 'button'; open.className = 'btn';
       const terminal = task.phase === 'complete' || task.phase === 'aborted';

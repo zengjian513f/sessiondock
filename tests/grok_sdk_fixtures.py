@@ -381,7 +381,7 @@ class FakeGrok:
                         content=[{"type":"content","content":{"type":"text","text":"partial native stdout"}}])
             self.permission_id = "permission-" + uuid.uuid4().hex
             self.send({"jsonrpc": "2.0", "id": self.permission_id, "method": "session/request_permission",
-                "params": {"sessionId": self.sid, "toolCall": {"toolCallId": call_id, "title": "Synthetic permission"},
+                "params": {"sessionId": self.sid, "toolCall": {"toolCallId": call_id, "title": "Synthetic permission for <workspace> & notes"},
                     "options": [{"optionId": "once", "name": "Allow once", "kind": "allow_once"},
                                 {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]}})
             self.permission.wait(30)
