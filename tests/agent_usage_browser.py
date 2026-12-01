@@ -207,6 +207,8 @@ def price_sync_case(browser, binary, output):
                     if remote['revision']==1 else
                     '| gpt-6.1-sol | $6 | $30 | $0.3 | $7.5 | $15 | $12 | $45 | $0.6 | $15 | $30 |\n'
                     '| gpt-sync-new | $3 | $15 | $0.15 | $3.75 | $7.5 | $6 | $22.5 | $0.3 | $7.5 | $15 |')
+                rows += ('\n| gpt-6.2-sol | $2 | $10 | $0.1 | $2.5 | $5 | $4 | $15 | $0.2 | $5 | $10 |\n'
+                         '| gpt-6.2-astra | $8 | $40 | $0.4 | $10 | $20 | $16 | $60 | $0.8 | $20 | $40 |')
                 header=('| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Short context 12h write | Long context input | Long context output | Long context cached input | Long context 30m write | Long context 12h write |\n'
                         '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n')
                 body=('### Standard pricing data\n'+header+rows+'\n'
@@ -222,9 +224,11 @@ def price_sync_case(browser, binary, output):
                       'Short context: ≤272K input tokens. Long context: >272K input tokens.\n'
                       'Ultrafast costs 3 times the Standard rate through February 28, 2027, and 6 times the Standard rate starting March 1, 2027 (Pacific time).\n'
                       '### Ultrafast promotion pricing data\n'+header+
-                      '| gpt-sync-new | $6 | $30 | $0.3 | $7.5 | $15 | $12 | $45 | $0.6 | $15 | $30 |\n'
+                      '| gpt-6.2-sol | $6 | $30 | $0.3 | $7.5 | $15 | $12 | $45 | $0.6 | $15 | $30 |\n'
+                      '| gpt-6.2-astra | $24 | $120 | $1.2 | $30 | $60 | $48 | $180 | $2.4 | $60 | $120 |\n'
                       '### Ultrafast list pricing data\n'+header+
-                      '| gpt-sync-new | $12 | $60 | $0.6 | $15 | $30 | $24 | $90 | $1.2 | $30 | $60 |\n'
+                      '| gpt-6.2-sol | $12 | $60 | $0.6 | $15 | $30 | $24 | $90 | $1.2 | $30 | $60 |\n'
+                      '| gpt-6.2-astra | $48 | $240 | $2.4 | $60 | $120 | $96 | $360 | $4.8 | $120 | $240 |\n'
                       'Specialized models\n\nStandard\n\n### Grouped Pricing Table data\n'
                       '| Category | Model | Input | Output | Cached input | 30m write | 12h write |\n'
                       '| --- | --- | --- | --- | --- | --- | --- |\n'
@@ -350,24 +354,31 @@ def price_sync_case(browser, binary, output):
         fast = request('tier-fast',now-18,'gpt-6.1-sol',100000)
         fast[1]['timestamp'] = fast[2]['timestamp'] = iso(now-17)
         append(path,settings('priority',now-19),fast[0],settings('ultrafast',now-17.5),*fast[1:],
-               *request('tier-ultra',now-16,'gpt-sync-new',300000),
+               *request('tier-ultra-long',now-16,'gpt-6.2-astra',300000),
+               *request('tier-ultra-short',now-16,'gpt-6.2-sol',100000),
                *request('tier-standard',now-15,'gpt-6.1-sol',100000,'default'))
         result = refresh()
         pricing = json.loads((directory/'online-prices.json').read_text())
         assert pricing['tiers']['fast']['gpt-5.3-codex']['output'] == 28
-        promotion, regular = pricing['tiers']['ultrafast']['gpt-sync-new']
+        promotion, regular = pricing['tiers']['ultrafast']['gpt-6.2-sol']
         assert promotion['until'] == regular['from'] == '2027-03-01T08:00:00Z'
-        expected = '$15.91' if iso(now-16) < '2027-03-01T08:00:00+00:00' else '$21.95'
+        expected = '$37.31' if iso(now-16) < '2027-03-01T08:00:00+00:00' else '$64.76'
+        expected_cycle = '整轮 ≈ $264.32'
         expect(cell).to_contain_text(expected)
+        expect(cell).to_contain_text(expected_cycle)
         expect(tier_hint).to_have_text('含 Fast、Ultrafast')
+        assert '以普通档 API 单价的 6 倍折算' in cell.get_attribute('title')
+        assert '$64.76 ÷ 24.5%' in cell.get_attribute('title')
         assert 'gpt-6.1-sol · Standard' in cell.get_attribute('title')
         assert 'gpt-6.1-sol · Fast：$2.17' in cell.get_attribute('title')
-        assert 'gpt-sync-new · Ultrafast' in cell.get_attribute('title')
-        assert '2 次调用未记录实际档位' in cell.get_attribute('title')
+        assert 'gpt-6.2-sol · Ultrafast' in cell.get_attribute('title')
+        assert 'gpt-6.2-astra · Ultrafast' in cell.get_attribute('title')
+        assert '3 次调用未记录实际档位' in cell.get_attribute('title')
         assert result['rows'][0]['unpriced'] == 0
         remote['mode'] = 'offline'
         result = refresh(True)
         expect(cell).to_contain_text(expected)
+        expect(cell).to_contain_text(expected_cycle)
         assert result['price_sync']['error'] and result['rows'][0]['unpriced'] == 0
         for url, mode in ((base,'node'),(f'http://127.0.0.1:{hub.port}','hub')):
             for modal in (False, True):
@@ -383,6 +394,7 @@ def price_sync_case(browser, binary, output):
                         page.locator('#quota-open').click()
                     page.evaluate('(theme)=>document.documentElement.dataset.theme=theme',theme)
                     expect(cell).to_contain_text(expected)
+                    expect(cell).to_contain_text(expected_cycle)
                     expect(tier_hint).to_have_text('含 Fast、Ultrafast')
                     assert 'Ultrafast' in cell.get_attribute('aria-label')
                     if width==390:
@@ -610,7 +622,9 @@ def main():
             assert '14.5%' in current.get_attribute('title')
             assert '首次显示 15%' in current.get_attribute('title')
             expect(page.locator('[data-source="claude"] tbody .quota-api')).to_contain_text('$6.35')
-            expect(page.locator('[data-source="agy"] tbody .quota-api')).to_have_text('$8.80整轮 ≈ $58.67')
+            agy_value = ('$8.80整轮 ≈ $58.67' if second['captured_at'] < '2026-12-01T00:00:00+00:00'
+                         else '$15.20整轮 ≈ $101.33')
+            expect(page.locator('[data-source="agy"] tbody .quota-api')).to_have_text(agy_value)
             droid_cell=page.locator('[data-source="droid"] tbody .quota-api')
             expect(droid_cell).to_have_text('$22.20–$28.20整轮 ≈ $148.00–$188.00')
             assert '5 分钟至 1 小时' in droid_cell.get_attribute('title')

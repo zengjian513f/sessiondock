@@ -23,6 +23,7 @@ SOURCES = ('codex', 'claude', 'grok', 'agy', 'kiro', 'droid', 'opencode', 'codeb
 UTC = timezone.utc
 TOKEN_KEYS = ('input', 'output', 'cache_read', 'cache_write', 'cache_write_long')
 CODEX_COUNTER_KEYS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens')
+CODEX_ULTRAFAST_QUOTA_MULTIPLIERS = {'gpt-6.2-astra': 6, 'gpt-6.2-sol': 6}
 
 
 def stamp(value):
@@ -824,6 +825,7 @@ def summarize(ledger, config, settings, prices, statuses, now, ownership=None):
                 and ownership.contains(source, {'sid':s.get('sid'), 'at':s.get('partial_at')}) for s in file_states)
             estimate_until = stamp(point['at']) if point else until
             estimate_amount = base_amount = range_extra = estimate_extra = 0
+            normalized_ultrafast = missing_estimate_price = False
             by_model = {}
             unknown = 0
             inferred_tiers = 0
@@ -873,7 +875,18 @@ def summarize(ledger, config, settings, prices, statuses, now, ownership=None):
                         base_amount += model_price(model, item['tokens'], prices, price_at,
                                                   aggregate=source=='grok', long_context=False, tier=tier) or 0
                         if item['at'] <= estimate_until:
-                            estimate_amount += cost
+                            estimate_cost = cost
+                            if source == 'codex' and tier == 'ultrafast':
+                                canonical = prices.get('aliases', {}).get(model, model)
+                                multiplier = CODEX_ULTRAFAST_QUOTA_MULTIPLIERS.get(canonical)
+                                if multiplier is not None:
+                                    normalized_ultrafast = True
+                                    standard_cost = model_price(model, item['tokens'], prices, now)
+                                    estimate_cost = standard_cost * multiplier if standard_cost is not None else None
+                            if estimate_cost is None:
+                                missing_estimate_price = True
+                            else:
+                                estimate_amount += estimate_cost
                             estimate_extra += upper - cost
                     for key, value in item['tokens'].items():
                         if number(value):
@@ -899,6 +912,7 @@ def summarize(ledger, config, settings, prices, statuses, now, ownership=None):
             if not reason and start > until: reason = '周期起点晚于采集时间'
             if not reason and used == 0: reason = '已用 0%，暂不估算'
             if not reason and sampling_reason: reason = sampling_reason
+            if not reason and missing_estimate_price: reason = '缺少整轮估算所需的普通档单价'
             denominator = point['percent'] if point else used
             estimate = estimate_amount * 100 / denominator if not reason and amount is not None else None
             if point:
@@ -908,6 +922,8 @@ def summarize(ledger, config, settings, prices, statuses, now, ownership=None):
                 notes.append('缓存写入未记录有效期，金额范围按 5 分钟至 1 小时单价计算')
             if inferred_tiers:
                 notes.append(f'{inferred_tiers} 次调用未记录实际档位，按该轮开始时的设置估算')
+            if normalized_ultrafast and estimate is not None:
+                notes.append('整轮估值按 GPT‑6.2 Ultrafast 的套餐倍率，以普通档 API 单价的 6 倍折算')
             rows.append({'source': source, 'id': bucket.get('id'), 'group': bucket.get('group'),
                          'window': bucket.get('window'), 'start': iso(start) if start is not None else None,
                          'end': iso(end) if end is not None else None, 'used_percent': used,
