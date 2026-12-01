@@ -569,7 +569,12 @@ const CodexSdkView = {
     const tailStart = partial?.head || 0;
     const firstTailItem = partial && turnId
       ? messages.slice(tailStart).find(message => message.turn_id === turnId) : null;
-    const crossesGap = firstTailItem && (nativeStart < tailStart || firstTailItem.role !== 'user'
+    // Codex can assign different IDs to the same input in the SDK and rollout.
+    // A preceding turn in the loaded tail proves this user starts after the gap.
+    const startsInTail = firstTailItem?.role === 'user' && firstTailItem === messages[nativeStart]
+      && nativeStart > tailStart && messages.slice(tailStart, nativeStart).some(message =>
+        message.turn_id && message.turn_id !== turnId);
+    const crossesGap = firstTailItem && !startsInTail && (nativeStart < tailStart || firstTailItem.role !== 'user'
       || !firstTailItem.native_item_id || firstTailItem.native_item_id !== replayUser?.id);
     this.replayOmitted = new Set();
     this.messageTimeReplayStart = null;
