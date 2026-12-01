@@ -159,6 +159,27 @@ def check_startup_interrupt(page, fixture, uid, screenshots=None, *, reject_firs
 
 
 def check_writer_admission(page, fixture, screenshots=None):
+    # SessionDock's concurrent read-only history/step queries open this same
+    # database. Their own fd must not be mistaken for an independent TUI.
+    own_fd = fixture.proc / str(fixture.server_pid) / 'fd/37'
+    own_fd.parent.mkdir(parents=True, exist_ok=True)
+    if not own_fd.exists():
+        own_fd.symlink_to(fixture.native / 'conversations' / (SID + '.db'))
+    send(page, 'while SessionDock reads native history')
+    expect(page.locator('.sdk-msgs')).to_contain_text(
+        'Synthetic Agy reply: while SessionDock reads native history')
+    idle(page)
+    send(page, 'hold:writer-self-reader')
+    expect(page.locator('.sdk-msgs')).to_contain_text('Agy running writer-self-reader')
+    page.locator('#sdk-input').fill('steer while SessionDock reads native history')
+    with page.expect_response('**/api/native-sdk/steer') as steered:
+        page.locator('#sdk-input').press('Control+Enter')
+    assert steered.value.ok, steered.value.text()
+    expect(page.locator('.sdk-msgs')).to_contain_text(
+        'Agy steered: steer while SessionDock reads native history')
+    assert len(fixture.steers('steer while SessionDock reads native history')) == 1
+    fixture.release('writer-self-reader')
+    idle(page)
     fixture.occupy()
     before = len(fixture.inputs())
     blocked = send(page, 'must not take over')['request_id']
@@ -186,6 +207,9 @@ def exercise_writer_admission(browser, base, fixture, screenshots):
     with browser.new_context(viewport={'width': 1280, 'height': 900}, service_workers='block') as context:
         context.route('**/*', lambda route: route.continue_() if route.request.url.startswith(base + '/') else route.abort())
         page = context.new_page()
+        own_fd = fixture.proc / str(fixture.server_pid) / 'fd/37'
+        own_fd.parent.mkdir(parents=True, exist_ok=True)
+        own_fd.symlink_to(fixture.native / 'conversations' / (SID + '.db'))
         page.goto(base, wait_until='domcontentloaded')
         page.wait_for_function('T.listLoaded')
         uid = select_sdk(page)
@@ -878,6 +902,8 @@ def check_diagnostic_logs(fixture, events):
 
 
 def check_writer_logs(events, blocked_input, warm_input):
+    conflicts = [row for row in events if row['event'] == 'agy.sdk.writer_conflict']
+    assert conflicts and all(row['holder_pid'] == 424242 for row in conflicts), conflicts
     for delivery, available, finish in [(blocked_input, False, 'native_sdk.input_transition'),
                                          (warm_input, True, 'agy.sdk.input_written')]:
         def index(event, state=None):
@@ -930,7 +956,8 @@ def main():
             initialize('--initialize-lifecycle', root / 'ledger', args.binary.resolve(strict=True))
             with isolated_server(corpus, args.binary, host_dir=root / 'host',
                     lifecycle_dir=root / 'ledger', state_dir=root / 'state',
-                    launcher_config=fixture.launcher, extra_env=extra_env) as (base, _), sync_playwright() as pw:
+                    launcher_config=fixture.launcher, extra_env=extra_env) as (base, opener), sync_playwright() as pw:
+                fixture.server_pid = opener.sessiondock_pid
                 options = {'headless': True}
                 if os.environ.get('PLAYWRIGHT_CHROMIUM_EXECUTABLE'):
                     options['executable_path'] = os.environ['PLAYWRIGHT_CHROMIUM_EXECUTABLE']
