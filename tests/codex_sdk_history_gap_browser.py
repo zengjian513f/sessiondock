@@ -12,6 +12,7 @@ from history_fixtures import BINARY, codex_row, encoded
 from hub_fixtures import Hub, free_port
 from node_auth_fixtures import TOKEN, node_env
 from sdk_selection_fixtures import snapshots
+from sdk_ui_fixtures import start_sdk
 
 OLD = '不是，你要进行系统复核。这是很早的输入，必须留在历史缺口里面。'
 TURN = 'long-active-turn'
@@ -34,7 +35,7 @@ def repeated_input_rows():
     return rows
 
 
-def exercise_repeated_input(browser, base, events, shots, label):
+def exercise_repeated_input(browser, base, events, shots, label, _corpus):
     for width, theme in [(1440, 'dark'), (390, 'light')]:
         context = browser.new_context(viewport={'width': width, 'height': 960}, color_scheme=theme,
                                       service_workers='block')
@@ -52,6 +53,7 @@ def exercise_repeated_input(browser, base, events, shots, label):
         page.wait_for_function('T.listLoaded')
         page.locator('#side .item[data-uid^="codex:"]').first.click()
         if page.locator('.sdk-pane').count() == 0: page.locator('#a-sdk').click()
+        start_sdk(page)
         history = page.locator('.sdk-history')
         expect(page.locator('.sdk-live')).to_contain_text('新的实时回复')
         expect(history).to_contain_text('旧回复必须保留')
@@ -119,6 +121,7 @@ def exercise(browser, base, events, items, shots, label):
         page.wait_for_function('T.listLoaded')
         page.locator('#side .item[data-uid^="codex:"]').first.click()
         if page.locator('.sdk-pane').count() == 0: page.locator('#a-sdk').click()
+        start_sdk(page)
         expect(page.locator('.sdk-msgs')).to_contain_text('当前尾部进度')
         page.wait_for_function('CodexSdkView.turn !== null')
         expect(page.locator('.sdk-history .history-gap-load')).to_have_count(1)
@@ -158,11 +161,83 @@ def exercise(browser, base, events, items, shots, label):
         if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-loaded.png'), full_page=True)
         events.packet = {'type': 'snapshot', 'seq': 0, 'raw': raw}
         page.reload(wait_until='domcontentloaded')
+        start_sdk(page)
         expect(page.locator('[data-sdk-item="tail-answer"]')).to_have_count(1)
         expect(page.locator('.sdk-msgs')).not_to_contain_text(OLD)
         assert not errors, errors
         context.close()
         print(f'PASS {label} {width} {theme}: gap/replay ordering, repeated prose, stream, load, checkpoint, reload', flush=True)
+
+
+def exercise_tail_streaming(browser, base, events, shots, label, corpus):
+    for width, theme in [(1440, 'dark'), (390, 'light')]:
+        context = browser.new_context(viewport={'width': width, 'height': 960}, color_scheme=theme,
+                                      service_workers='block')
+        page = context.new_page()
+        turn = f'new-{label}-{width}'
+        native_user, answer = f'msg_{turn}-user', f'msg_{turn}-answer'
+        prompt = f'接着处理新一轮（{label} {width}）'
+        opening = '先核对这批材料的原始记录'
+        full = opening + '，再整理可以直接使用的结果，并列出需要补核的条目。'
+        summary = {'settings': {}, 'queue': [], 'status': {'type': 'idle'}}
+        events.packet = {'type': 'snapshot', 'seq': 0, 'raw': {'items': [], 'summary': summary}}
+        context.route('**/api/codex-sdk/open', lambda r: r.fulfill(json={'ok': True, 'raw': {}}))
+        context.route('**/api/codex-sdk/events?*', lambda r: r.continue_(url=events.url))
+        for endpoint in ('models', 'limits'):
+            context.route(f'**/api/codex-sdk/{endpoint}*', lambda r: r.fulfill(json={'ok': True, 'raw': {}}))
+        page.goto(base, wait_until='domcontentloaded')
+        page.locator('#side .item[data-uid^="codex:"]').first.click()
+        if page.locator('.sdk-pane').count() == 0: page.locator('#a-sdk').click()
+        start_sdk(page)
+        history = page.locator('.sdk-history')
+        expect(history.locator('.history-gap-load')).to_have_count(1)
+
+        def emit(method, **raw):
+            events.publish({'seq': events.packet['seq'] + 1, 'method': method, 'raw': {'turnId': turn, **raw}})
+
+        def append(*rows):
+            with corpus.paths['sdk'].open('ab') as file:
+                file.write(b''.join(encoded(row) for row in rows))
+
+        def message(role, identity, body):
+            return codex_row('response_item', {'type': 'message', 'role': role, 'id': identity,
+                'turn_id': turn, 'phase': 'final_answer' if role == 'assistant' else None,
+                'content': [{'type': 'input_text' if role == 'user' else 'output_text', 'text': body}]})
+
+        user = {'id': f'{turn}-sdk-user', 'type': 'userMessage', 'content': [{'type': 'text', 'text': prompt}]}
+        reply = {'id': answer, 'type': 'agentMessage', 'phase': 'final_answer', 'text': ''}
+        emit('turn/started', turn={'id': turn, 'status': 'inProgress'})
+        emit('item/completed', item=user)
+        emit('item/started', item=reply)
+        emit('item/agentMessage/delta', itemId=answer, delta=opening)
+        bubble = page.locator(f'[data-sdk-item="{answer}"] .mb')
+        expect(bubble).to_have_text(opening)
+        bubble.evaluate('node => { window.replyBody = node; }')
+
+        # Codex assigns different IDs to the SDK user item and its rollout message.
+        append(codex_row('event_msg', {'type': 'task_started', 'turn_id': turn}),
+               message('user', native_user, prompt))
+        page.wait_for_function('id => CodexSdkView.historyData?.messages.some(m => m.native_item_id === id)',
+                               arg=native_user)
+        expect(bubble).to_be_visible(timeout=1500)
+        emit('item/agentMessage/delta', itemId=answer, delta=full[len(opening):])
+        expect(bubble).to_have_text(full)
+        assert bubble.evaluate('node => node === replyBody')
+        expect(page.locator('.sdk-msgs .msg[data-role="user"]').filter(has_text=prompt)).to_have_count(1)
+        expect(history.locator('.history-gap-load')).to_have_count(1)
+        if shots:
+            page.screenshot(path=str(shots/f'{label}-{width}-{theme}-stream.png'))
+            bubble.screenshot(path=str(shots/f'{label}-{width}-{theme}-bubble.png'))
+
+        append(message('assistant', answer, full),
+               codex_row('event_msg', {'type': 'task_complete', 'turn_id': turn, 'last_agent_message': full}))
+        emit('item/completed', item={**reply, 'text': full})
+        emit('turn/completed', turn={'id': turn, 'status': 'completed'})
+        expect(history.get_by_text(full, exact=True).last).to_be_visible()
+        expect(bubble).to_have_count(0)
+        if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-settled.png'))
+        context.close()
+        print(f'PASS {label} {width} {theme}: reply stays mounted across mismatched rollout user ID and grows in place', flush=True)
 
 
 def main():
@@ -177,19 +252,20 @@ def main():
             corpus.paths['sdk'].write_bytes(b''.join(encoded(row) for row in rows))
             extra = node_env(root, free_port(), '127.0.0.0/8')
             with StatusDaemon(root/'app.sock', corpus.paths['sdk'], THREAD), server(corpus, args.binary, root/'app.sock', extra) as base, snapshots() as events:
-                check(browser, base, events, args.screenshots, 'node')
+                check(browser, base, events, args.screenshots, 'node', corpus)
                 hub_root = root/'hub'; hub_root.mkdir()
                 hub = Hub(args.binary.resolve().with_name('sessiondock-hub'), hub_root,
                           [SimpleNamespace(name='GapNode', token=TOKEN, port=int(extra['SESSIONDOCK_NODE_BIND'].rsplit(':',1)[1]))])
                 hub.start()
-                try: check(browser, f'http://127.0.0.1:{hub.port}', events, args.screenshots, 'hub')
+                try: check(browser, f'http://127.0.0.1:{hub.port}', events, args.screenshots, 'hub', corpus)
                 finally: hub.stop()
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
             run(browser, repeated_input_rows(), exercise_repeated_input)
             rows, items = corpus_rows()
-            run(browser, rows, lambda b, base, events, shots, label: exercise(b, base, events, items, shots, label))
+            run(browser, rows, lambda b, base, events, shots, label, _: exercise(b, base, events, items, shots, label))
+            run(browser, rows, exercise_tail_streaming)
         finally:
             browser.close()
 
