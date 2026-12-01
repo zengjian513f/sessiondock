@@ -178,20 +178,17 @@ impl ProcessConfig {
             let entries = std::fs::read_dir(&self.proc_root)
                 .map_err(|error| format!("agy_sdk_process_scan: {error}"))?;
             for entry in entries.flatten() {
-                if entry
+                let Some(pid) = entry
                     .file_name()
                     .to_str()
                     .and_then(|name| name.parse::<u32>().ok())
-                    .is_none()
-                {
+                else {
                     continue;
-                }
-                if entry
-                    .file_name()
-                    .to_str()
-                    .and_then(|name| name.parse::<u32>().ok())
-                    .is_some_and(|pid| self.owned.lock().unwrap().contains(&pid))
-                {
+                };
+                // Our history/step readers open the native database read-only
+                // while SDK admission runs on another worker. They are not an
+                // independent CLI owner. Do not exempt other service children.
+                if pid == std::process::id() || self.owned.lock().unwrap().contains(&pid) {
                     continue;
                 }
                 let directory = entry.path();
@@ -217,6 +214,11 @@ impl ProcessConfig {
                             .is_ok_and(|meta| (meta.dev(), meta.ino()) == identity)
                     });
                     if same_path || same_inode {
+                        crate::log::transition(
+                            "info",
+                            "agy.sdk.writer_conflict",
+                            json!({"source":"agy","session_id":sid,"holder_pid":pid}),
+                        );
                         return Err("agy_sdk_session_busy: 原生 conversation 数据库正被独立 Agy/TUI 进程使用；SDK 不接管或终止该进程，请在原生界面正常退出后重试。".into());
                     }
                 }
@@ -232,11 +234,16 @@ impl ProcessConfig {
             )
             .map_err(|error| format!("agy_sdk_process_scan: {error}"))?;
             let owned = self.owned.lock().unwrap().iter().copied().collect();
-            if snapshot
-                .processes
-                .iter()
-                .any(|process| process.holds(&native) && !snapshot.owns(process.pid, &owned))
-            {
+            if let Some(holder) = snapshot.processes.iter().find(|process| {
+                process.pid != std::process::id()
+                    && process.holds(&native)
+                    && !snapshot.owns(process.pid, &owned)
+            }) {
+                crate::log::transition(
+                    "info",
+                    "agy.sdk.writer_conflict",
+                    json!({"source":"agy","session_id":sid,"holder_pid":holder.pid}),
+                );
                 return Err("agy_sdk_session_busy: 原生 conversation 数据库正被独立 Agy/TUI 进程使用；SDK 不接管或终止该进程，请在原生界面正常退出后重试。".into());
             }
             Ok(())
