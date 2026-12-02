@@ -133,8 +133,7 @@ def main():
                 for width, theme in [(1280, 'light'), (390, 'dark')]:
                     page.set_viewport_size({'width': width, 'height': 900})
                     page.emulate_media(color_scheme=theme)
-                    if width < 720 and not page.locator('#sdk-input').is_visible():
-                        page.locator(f'#side .item[data-uid="{uid}"]').click()
+                    expect(gauge).to_be_visible()
                     expect(gauge).to_have_text('33%')
                     page.screenshot(path=str(args.screenshots / f'{mode}-{width}-sdk.png'))
                 # An unlimited native bucket can carry a numeric placeholder for its limit.
