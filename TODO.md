@@ -24,11 +24,10 @@
 
 - 五个在线节点和 Hub 的前端均为 `9c84c179`（`20261128T121843428892Z`），服务版本均为
   `20261128T122338644831Z`（`59770b00`）。三个资源代理的版本均为 `20261121T044547546279Z`（`caca8dbb`）。
-- 后端修复 `f8304f1f` 待补发至 Orion（SSH 超时）和 Cetus（release 构建期间 SSH
-  Broken pipe，线上服务未修改）。Orion 前端仍待补发 `14dbdf88`。
-  恢复连接后核对 ptyhost 是否包含 Droid 接入
-  `b9159b17`，并核对 Orion 与 Cetus 的 sdkhost 版本。`39616151` 的
-  sdkhost 发布记录显示这两台曾连接超时。见[宿主发布记录](docs/history-incidents.md#2026-11-15清理遗留测试宿主并按组件降低常驻开销)和[部署合同](docs/deployment.md)。
+- Orion 的前端和节点服务待补发 `36ea4cb6`（2026-12-02 发布时 SSH 超时）。
+  Orion 和 Cetus 的 ptyhost 是否包含 Droid 接入 `b9159b17` 仍待核对。
+  两台的 sdkhost 版本也待核对，`39616151` 的发布记录显示两台曾连接超时。
+  见[宿主发布记录](docs/history-incidents.md#2026-11-15清理遗留测试宿主并按组件降低常驻开销)和[部署合同](docs/deployment.md)。
 
 ## 会话与 SDK 调查
 
