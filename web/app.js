@@ -1650,10 +1650,11 @@ async function fetchMessages(uid, opts = {}) {
     noteNetworkIssue(viewKey(uid, opts.agent || null));
     return result;
   } catch (error) {
+    if (opts.signal?.aborted) throw opts.signal.reason;
     if (!SessionDockNetwork.paused && (stall.signal.aborted || error.name === 'TypeError')) {
       noteNetworkIssue(viewKey(uid, opts.agent || null), '会话同步暂时中断；已保留当前内容，恢复后会继续同步。');
     }
-    if (stall.signal.aborted && !opts.signal?.aborted) throw stall.signal.reason;
+    if (stall.signal.aborted) throw stall.signal.reason;
     throw error;
   } finally { deadline.clear(); }
 }
@@ -3422,7 +3423,7 @@ async function runNetworkRecovery() {
     if (cache.has(key)) {
       await syncSession(uid, agent);
       if (S.sel === uid && S.agent === agent) watchSession(uid, agent);
-    } else if (!String(uid).startsWith('tmux:')) await openSession(uid, agent);
+    } else if (!String(uid).startsWith('tmux:')) await openSession(uid, agent, {historyMode:'none'});
   }
 }
 addEventListener('offline', renderNetworkNotice);
@@ -6420,6 +6421,7 @@ function updateMatchNav({jump = false} = {}) {
 
 // ---------------------------------------------------------------- 详情
 let inflight = null;
+let pendingSessionOpen = null;
 
 function ensureConsolePlaceholder(title = '控制台') {
   if ($('#a-term')) return;
@@ -6592,9 +6594,6 @@ function revealSessionInSidebar(uid, agent, catalog = null) {
   sidebarRowNode(uid, agent, true)?.scrollIntoView({block: 'nearest'});
 }
 
-/** `follow` continues the page already on screen (a new launch reaching its
- *  native history): keep the composer and its focus, and leave the launch
- *  stage up until the conversation replaces it instead of flashing a spinner. */
 async function openSession(uid, agent = null, {exact = false, historyMode = 'push', follow = false, sidebarCatalog = null} = {}) {
   const selectedAgent = agent || null;
   if (!selectedAgent) uid = followContinuedSession(uid, sidebarCatalog || S.sessions);
@@ -6604,6 +6603,28 @@ async function openSession(uid, agent = null, {exact = false, historyMode = 'pus
   if (!follow && (historyMode === 'push' || uid !== S.sel || selectedAgent !== S.agent)) {
     PROJECT_VIEW.setListOpen(false);
   }
+  const key = viewKey(uid, selectedAgent);
+  const pending = pendingSessionOpen;
+  // Another click on the current loading view shares its ownership and history
+  // reads. Recovery, internal reopens and returning from the mobile list still
+  // go through selection again.
+  if (!follow && historyMode === 'push' && pending?.key === key
+      && S.sel === uid && S.agent === selectedAgent
+      && inflight === pending.controller && !pending.controller.signal.aborted
+      && (!MOBILE.matches || document.body.classList.contains('mobile-detail'))) {
+    updateSessionUrl(uid, selectedAgent, historyMode);
+    return pending.task;
+  }
+  const task = openSelectedSession(uid, selectedAgent, {historyMode, follow, sidebarCatalog})
+    .finally(() => { if (pendingSessionOpen?.task === task) pendingSessionOpen = null; });
+  pendingSessionOpen = {key, task, controller: inflight};
+  return task;
+}
+
+/** `follow` continues the page already on screen (a new launch reaching its
+ *  native history): keep the composer and its focus, and leave the launch
+ *  stage up until the conversation replaces it instead of flashing a spinner. */
+async function openSelectedSession(uid, selectedAgent, {historyMode, follow, sidebarCatalog}) {
   browserAuditEvent('session.opened', {agent: selectedAgent || '', cached: cache.has(viewKey(uid, selectedAgent))},
     {uid});
   inflight?.abort();            // 连点列表时, 放弃上一个还没回来的请求
@@ -6645,7 +6666,7 @@ async function openSession(uid, agent = null, {exact = false, historyMode = 'pus
   const readHistory = () => historyReady ||= fetchMessages(uid, {
     agent: selectedAgent, signal: ac.signal, windowed: true,
   }).then(result => {
-    if (S.sel !== uid || S.agent !== selectedAgent || inflight !== ac) return result;
+    if (ac.signal.aborted || S.sel !== uid || S.agent !== selectedAgent || inflight !== ac) return null;
     const {data, bytes} = result;
     cachePut(key, {meta: data.meta, msgs: data.messages, presentation: data.presentation, version: data.version,
       end: data.end, anchor: data.anchor, activity: data.activity, bytes,
@@ -6653,6 +6674,11 @@ async function openSession(uid, agent = null, {exact = false, historyMode = 'pus
       total: data.message_total, partial: data.partial || null});
     S.lastSync = Date.now();
     return result;
+  }, error => {
+    // Both the detail and SDK views await this read. Superseding the selection
+    // cancels the shared result without reporting a history failure.
+    if (ac.signal.aborted) return null;
+    throw error;
   });
   if (!follow) {
     const selectionReady = SdkView.selectFor(uid, selectedAgent);
@@ -6722,8 +6748,7 @@ async function openSession(uid, agent = null, {exact = false, historyMode = 'pus
     }
     res = await historyReady;
   } catch (e) {
-    if (e.name === 'AbortError') return;      // 已经切到别的会话了
-    if (S.sel !== uid || S.agent !== selectedAgent) return;
+    if (ac.signal.aborted || inflight !== ac || S.sel !== uid || S.agent !== selectedAgent) return;
     progressDone();
     $('#detail').innerHTML = `<div class="empty">读取失败: ${esc(e.message)}</div>`;
     ensureConsolePlaceholder(SdkView.defaultFor(uid, selectedAgent)
@@ -6732,7 +6757,7 @@ async function openSession(uid, agent = null, {exact = false, historyMode = 'pus
     auditDetailRendered('load-failed', {error: String(e.message || e).slice(0, 300)});
     return;
   }
-  if (S.sel !== uid || S.agent !== selectedAgent) return; // 期间切了别的视图
+  if (!res || ac.signal.aborted || inflight !== ac || S.sel !== uid || S.agent !== selectedAgent) return;
   const { data } = res;
   migrationReadFailures.delete(key); openRetries.delete(key);
 

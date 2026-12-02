@@ -1085,7 +1085,7 @@ const SdkUI = {
       try {
         if (this.historyReady) {
           const ready = this.historyReady;
-          try { await ready; }
+          try { if (!await ready) return; }
           catch (error) {
             if (this.historyReady !== ready) return;
             throw error;

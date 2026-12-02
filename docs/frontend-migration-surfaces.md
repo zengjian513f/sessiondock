@@ -341,6 +341,10 @@ DELTA：侧栏资源列及旧偏好已移除；会话资源从右侧「资源」
 
 打开会话：`openSession` → `fetchMessages` `GET api/messages/{uid}`，可选 `start`/`head`/`agent`。随后 `EventSource api/watch`。增量对不上时 `scheduleDiffRecovery`，而不是沿用旧偏移重连。迁移读失败有可见重试（`renderMigrationReadFailure` / `retryMigrationRead`），不静默清空。
 
+DELTA（重复点选）：在详情仍加载时再次点选同一会话或子代理，沿用在途的运行状态和历史读取。
+导航或恢复取代旧读取时，SDK 丢弃已取消的结果。会话切换覆盖见
+[`tests/session_switch_browser.py`](../tests/session_switch_browser.py)。
+
 DELTA（弱网恢复）：首次正文读取和后续同步统一使用 12 秒无进展期限，收到响应头或正文分块重置计时。首次读取超时沿用可见错误与自动重试。前台所选会话的增量读取停滞时自动恢复连接，保留已加载内容。断网、正文同步失败或通知流停滞时使用浮动提示说明内容可能不是最新，恢复后清除相应提示。提示中的「刷新页面」执行浏览器整页刷新，沿用[未保存草稿的离页保护](conversation.md)。取消信号贯穿响应体，不在收到响应头时失效。
 DELTA（重连合并）：自动恢复与 online 通知共用在途操作。开始恢复时取消当前在途的增量历史读取，
 立即从已接受游标重读；同时重新订阅当前已连接 SDK 的浏览器事件流，获取最新快照，
