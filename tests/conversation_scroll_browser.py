@@ -51,13 +51,16 @@ def exercise(browser, base, source, screenshots, label, baseline=False):
             content_type='text/event-stream', body=': static synthetic history\n\n'))
         page.goto(base, wait_until='domcontentloaded')
         page.wait_for_function('T.listLoaded')
+        from browser_runtime import wait_for_async
+        wait_for_async(page, "async source => {await loadSessions(true); return S.sessions.some(row => row.source === source)}",
+                       arg=source, polling=300)
         row = page.locator(f'#side .item[data-uid^="{source}:"]').first
         if not row.is_visible():
             page.locator(f'#chips button[data-source="{source}"]').click()
         row.click()
         page.locator('#a-sdk').click()
         page.wait_for_function('SdkView.pane && !SdkView.historyReady && SdkView.historyData')
-        for mode in (('sdk',) if source in ('kiro', 'codebuddy', 'droid') else ('sdk', 'chat')):
+        for mode in ('sdk', 'chat'):
             page.locator('#a-' + mode).click()
             box = page.locator('.sdk-msgs' if mode == 'sdk' else '#msgs')
             expect(box).to_contain_text('答复 23')

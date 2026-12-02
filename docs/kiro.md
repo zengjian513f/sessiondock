@@ -1,8 +1,8 @@
 # Kiro sessions
 
-Kiro 使用同一原生 SID 提供 CLI 终端与 ACP SDK 两种模式。接入边界见
+Kiro 使用同一原生 SID 提供 CLI 与 ACP SDK 两种模式。CLI 可在普通对话与终端之间切换。接入边界见
 [实施计划](../implementation_plan_codex_for_kiro.md)与[SDK 桥接](kiro-sdk.md)。
-不解析 TUI；原生 V3 历史只读观测，不改写原生会话文件。
+普通对话读取原生 V3 历史，发送前按[当前终端输入区](composer-input.md)核对就绪状态。
 
 ## 全局规则与共享 Markdown
 

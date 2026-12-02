@@ -1,9 +1,8 @@
 # CodeBuddy 会话
 
-CodeBuddy Code（腾讯，npm 包 `@tencent-ai/codebuddy-code`）与 Kiro 一样只提供两种模式：
-[SDK 模式](codebuddy-sdk.md)和 CLI 终端。不解析 PTY 屏幕做对话视图
-（`sessionHasChatView` 为 false），输入就绪识别、菜单题卡和问题报告处理会话均未接入，
-这些入口保持原生终端，不宣称支持。
+CodeBuddy Code（腾讯，npm 包 `@tencent-ai/codebuddy-code`）提供
+[SDK 模式](codebuddy-sdk.md)与 CLI 模式。CLI 可在普通对话和原生终端间切换。
+普通对话展示原生会话历史，发送前核对[终端编辑区](composer-input.md)。菜单和授权在终端操作。
 
 证据版本：CodeBuddy 2.175.0（真实 CLI，中国站账号，测试模型 `glm-5.3-flash`）。
 下列结论来自该版本的实机探测和包内源码阅读；升级后须重新核对。

@@ -22,10 +22,10 @@
 | --- | --- |
 | `observed_at` | 最近一次成功读到画面的 Unix 秒；从未读到为 `null` |
 | `instance.running` | 最近一次读画面成功为 `true`，失败（实例已退出、宿主不可达）为 `false`，尚未尝试为 `null` |
-| `instance.busy` | 最近一次读画面成功时画面是否显示 CLI 的忙碌指示（spinner、`esc to interrupt`；Claude、Codex），或 Codex 当前编辑区上方的 `N background terminal(s) running · /ps to view · /stop to close`（N > 0）；两者之间可有 Codex 的额度提示（包括折行），其他正文仍隔断后台状态识别。后台终端可在模型回合结束后继续运行，仍算活动中，但不改变输入就绪或发送队列中断判定。历史引用和编辑区文字不算后台状态；Agy 根据已识别编辑区下方的原生页脚判断（见下文）；读失败、尚未读到、未知布局或 Grok、OpenCode 为 `null` |
+| `instance.busy` | 最近一次读画面成功时画面是否显示 CLI 的忙碌指示（spinner、`esc to interrupt`；Claude、Codex），或 Codex 当前编辑区上方的 `N background terminal(s) running · /ps to view · /stop to close`（N > 0）；两者之间可有 Codex 的额度提示（包括折行），其他正文仍隔断后台状态识别。后台终端可在模型回合结束后继续运行，仍算活动中，但不改变输入就绪或发送队列中断判定。历史引用和编辑区文字不算后台状态；Agy 根据已识别编辑区下方的原生页脚判断（见下文）；读失败、尚未读到、未知布局或缺少忙碌识别的来源为 `null` |
 | `instance.phase` | 当前 Codex 编辑区正上方显示 `Compacting context (... esc to interrupt)` 时为 `compacting`；完成、中断、读屏失败、有滞后或无法识别时为 `null`。不从历史引用或编辑区文字推断；其他 CLI 当前为 `null` |
 | `input` | 与 CHECK 相同的分类结果（`ready`/`starting`/`blocked`/`unknown` 及 `code`/`message`）；最近一次读失败时为 `null` |
-| `editor.text` | 识别到编辑区时的可见文字（Claude、Codex、Agy）；Grok、OpenCode 尚无提取，为 `null` |
+| `editor.text` | 识别到编辑区时的可见文字（Claude、Codex、Agy、Kiro、CodeBuddy、Droid）；Grok、OpenCode 尚无提取，为 `null` |
 | `queued` | 终端已接受、原生记录尚未出现的 SEND，按发送顺序；`state` 为 `queued`、`returned`、`interrupted`、`rejected` 或 `lost` |
 | `queued[].cli_queued_at` | 确认该正文进入 CLI 自己输入队列的时间：Claude 原生 enqueue 时间，或 Codex 画面首次观察时间；尚未看到为 `null` |
 | `queued[].error` | `rejected` 时保存 CLI 的命令拒绝原文；其他状态可省略 |

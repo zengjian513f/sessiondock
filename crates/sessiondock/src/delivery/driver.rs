@@ -299,15 +299,27 @@ pub fn busy_screen(screen: &str) -> bool {
 
 /// Visible characters with their SGR dim state.
 fn styled_chars(text: &str) -> Vec<(char, bool)> {
+    styled_cells(text, |ch, style| (ch, style.dim))
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CellStyle {
+    pub dim: bool,
+    pub inverse: bool,
+    pub foreground: bool,
+}
+
+/// Preserve printable cells and the attributes used by native software cursors.
+pub(crate) fn styled_cells<T>(text: &str, cell: impl Fn(char, CellStyle) -> T) -> Vec<T> {
     let mut result = Vec::new();
-    let mut dim = false;
+    let mut style = CellStyle::default();
     let mut last = 0;
     for found in ANSI.find_iter(text) {
-        result.extend(text[last..found.start()].chars().map(|ch| (ch, dim)));
+        result.extend(text[last..found.start()].chars().map(|ch| cell(ch, style)));
         last = found.end();
         if let Some(cuf) = CUF.captures(found.as_str()) {
             // Blank cells keep the current dim state like the spaces they are.
-            result.extend(std::iter::repeat_n((' ', dim), cuf_width(&cuf)));
+            result.extend((0..cuf_width(&cuf)).map(|_| cell(' ', style)));
             continue;
         }
         let Some(captures) = SGR.captures(found.as_str()) else {
@@ -331,8 +343,13 @@ fn styled_chars(text: &str) -> Vec<(char, bool)> {
                 }
             };
             match code {
-                0 | 22 => dim = false,
-                2 => dim = true,
+                0 => style = CellStyle::default(),
+                2 => style.dim = true,
+                22 => style.dim = false,
+                7 => style.inverse = true,
+                27 => style.inverse = false,
+                30..=38 | 90..=97 => style.foreground = true,
+                39 => style.foreground = false,
                 _ => {}
             }
             // Numbers inside RGB/256-colour parameters are not SGR dim.
@@ -347,7 +364,7 @@ fn styled_chars(text: &str) -> Vec<(char, bool)> {
             at += 1;
         }
     }
-    result.extend(text[last..].chars().map(|ch| (ch, dim)));
+    result.extend(text[last..].chars().map(|ch| cell(ch, style)));
     result
 }
 

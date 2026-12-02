@@ -155,14 +155,12 @@ class AgyCli extends SessionDockCli {
   }
 }
 
-// Kiro 仅提供 SDK 与 CLI 终端两种模式，不使用 PTY 屏幕解析对话视图。
 class KiroCli extends SessionDockCli {
   constructor() {
     super('kiro', 'Kiro', 'i-kiro', 'var(--kiro)');
   }
 }
 
-// CodeBuddy 与 Kiro 一样只提供 SDK 与 CLI 终端两种模式，不解析 PTY 屏幕做对话视图。
 class CodebuddyCli extends SessionDockCli {
   constructor() {
     super('codebuddy', 'CodeBuddy', 'i-codebuddy', 'var(--codebuddy)');
@@ -201,14 +199,16 @@ function sessionSourceOf(sourceOrUid) {
 // 尚未落盘的新建启动（tmux:<名称>）从待定行取来源，使其与落盘后的行一致。
 function pendingLaunchSource(uid) {
   if (typeof T === 'undefined' || !Array.isArray(T.pending)) return '';
-  const name = String(uid).slice('tmux:'.length).split('~').pop();
+  const name = String(uid).slice('tmux:'.length);
   return T.pending.find(row => row.name === name)?.source || '';
 }
 
-function sessionHasChatView(sourceOrUid) {
+function sessionHasChatView(sourceOrUid, node = nodeOf(sourceOrUid)) {
   let source = sessionSourceOf(sourceOrUid);
   if (source === 'tmux') source = pendingLaunchSource(sourceOrUid);
-  return !['kiro', 'codebuddy', 'droid'].includes(source);
+  if (!SESSIONDOCK_CLIS[source]) return true;
+  const capabilities = HUB_MODE ? observedNodeCapabilities.get(node) || Nodes.capabilities[node] : nodeCapabilities();
+  return capabilities?.cli_chat_sources?.includes(source) ?? !['kiro', 'codebuddy', 'droid'].includes(source);
 }
 
 function sessiondockCli(sourceOrUid) {

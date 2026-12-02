@@ -457,6 +457,16 @@ fn build_app(
     capabilities["conversation_send"] = serde_json::json!(
         metadata.is_some() && terminal.is_some() && lifecycle.is_some() && files_write.is_some()
     );
+    capabilities["cli_chat_sources"] = serde_json::json!([
+        "claude",
+        "codex",
+        "grok",
+        "opencode",
+        "agy",
+        "kiro",
+        "codebuddy",
+        "droid"
+    ]);
     capabilities["conversation_path_completion"] = capabilities["conversation_send"].clone();
     capabilities["session_delete_tree"] = serde_json::json!(
         trash.is_some()

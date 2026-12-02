@@ -141,9 +141,10 @@ def exercise(browser, fixture, restart, hub_mode, screenshots):
         return [row for row in fixture.received("session/set_config_option") if row["params"]["configId"] == "autopilot"]
 
     def navigate(base, uid=None):
+        from browser_runtime import wait_for_async
         page.goto(base, wait_until="domcontentloaded")
         page.wait_for_function("T.listLoaded")
-        page.wait_for_function("async sid => { await loadSessions(true); return S.sessions.some(row => row.sid === sid); }", arg=fixture.sid, polling=300)
+        wait_for_async(page, "async sid => { await loadSessions(true); return S.sessions.some(row => row.sid === sid); }", arg=fixture.sid, polling=300)
         selected = uid or page.evaluate("sid => S.sessions.find(row => row.sid === sid).uid", fixture.sid)
         # A Hub restart keeps the origin and can restore the selected mobile
         # detail automatically; its sidebar is intentionally hidden then.
@@ -350,6 +351,8 @@ def exercise(browser, fixture, restart, hub_mode, screenshots):
     with page.expect_response(lambda response: response.url.endswith("/api/term/create")) as result:
         page.locator("#new-session-go").click()
     assert result.value.ok and result.value.json().get("state") != "failed", result.value.text()
+    expect(page.locator("#a-chat")).to_have_attribute("aria-pressed", "true")
+    page.locator("#a-term").click()
     page.wait_for_function("T.ws?.readyState === WebSocket.OPEN")
     page.wait_for_function("Array.from({length:T.term.buffer.active.length},(_,i)=>T.term.buffer.active.getLine(i)?.translateToString()||'').join('\\n').includes('Kiro CLI v3 Interactive Terminal')")
     launched = [row["fixture_cli_start"] for row in fixture.received() if "fixture_cli_start" in row][-1]

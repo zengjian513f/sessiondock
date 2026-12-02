@@ -182,6 +182,7 @@ impl Registry {
     pub fn record(
         &self,
         key: &str,
+        source: &str,
         observation: &Observation,
         queued: Vec<QueuedSend>,
     ) -> (CliState, bool) {
@@ -193,7 +194,11 @@ impl Registry {
             Ok((input, text, busy, phase)) => {
                 entry.observed_at = Some(unix_now());
                 entry.running = Some(true);
-                entry.input = Some(returned(*input, text.as_deref(), entry, &queued));
+                entry.input = Some(if matches!(source, "claude" | "codex" | "agy") {
+                    returned(*input, text.as_deref(), entry, &queued)
+                } else {
+                    *input
+                });
                 entry.editor_text = text.clone();
                 entry.busy = *busy;
                 entry.phase = *phase;
@@ -264,7 +269,7 @@ pub fn editor_text(
     match source {
         "claude" => driver::inspect(capture).text,
         "codex" => driver::inspect_codex(capture).text,
-        "agy" => super::input::agy_editor(capture),
+        "agy" | "kiro" | "codebuddy" | "droid" => super::input::native_editor(source, capture),
         _ => None,
     }
 }

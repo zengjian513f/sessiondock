@@ -63,7 +63,7 @@ def check(page,base,f,shots,hub):
     assert record['overlay']=={'model':'fake-droid-b','reasoningEffort':'medium','sessionDefaultSettings':{'model':'fake-droid-b','reasoningEffort':'medium'},'outputStyle':'concise'},record
     assert '--model' not in record['args'] and '--reasoning-effort' not in record['args'],record
     assert json.loads(f.overlay.read_text())=={'outputStyle':'concise','sessionDefaultSettings':{'model':'fake-droid-a'}},'profile overlay mutated'
-    expect(page.locator('#termpane')).to_be_visible()
+    expect(page.locator('#a-chat')).to_have_attribute('aria-pressed','true')
 
 
 def main():

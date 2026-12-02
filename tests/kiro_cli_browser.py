@@ -3,8 +3,8 @@
 
 Exercises:
 - Resuming a Kiro V3 session in CLI mode (`kiro-cli chat --agent-engine=v3 --resume-id <sid>`)
-- Terminal view (`#a-console`) rendering xterm.js output while `#a-chat` stays hidden
-- CLI -> SDK mutual exclusion: while CLI PTY is active, SDK open/turn returns `kiro_sdk_session_busy`
+- Terminal view (`#a-console`) rendering xterm.js output alongside the CLI chat view
+- CLI -> SDK mutual exclusion: while CLI PTY is active, SDK open/turn returns HTTP 409
 - Stopping CLI PTY releases the lock and allows SDK mode (`#a-sdk`) to open and run a turn
 """
 from __future__ import annotations
@@ -44,9 +44,9 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None,
     v3_row = next(r for r in rows if r.get("sid") == fixture.sid)
     uid = v3_row["uid"]
 
-    # 1. Select Kiro V3 session and verify view bar shows only #a-sdk and #a-term (#a-chat hidden)
+    # 1. Select Kiro V3 session and verify check all three view buttons
     page.locator(f'#side .item[data-uid="{uid}"]').click()
-    expect(page.locator("#a-chat")).to_be_hidden()
+    expect(page.locator("#a-chat")).to_be_visible()
     expect(page.locator("#a-sdk")).to_be_visible()
     expect(page.locator("#a-term")).to_be_visible()
 
@@ -55,7 +55,7 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None,
         page.locator("#a-term").click()
     receipt = response.value.json()
     assert receipt.get("ok") and not receipt.get("needs_confirm"), receipt
-    expect(page.locator("#a-chat")).to_be_hidden()
+    expect(page.locator("#a-chat")).to_be_visible()
     expect(page.locator("#termpane")).to_be_visible()
     page.wait_for_function("T.ws?.readyState === WebSocket.OPEN")
     page.wait_for_function(
@@ -96,8 +96,8 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None,
         }""",
         uid,
     )
-    assert sdk_open_while_cli["status"] >= 400 or sdk_open_while_cli["body"].get("ok") is False, sdk_open_while_cli
-    assert "kiro_sdk_session_busy" in json.dumps(sdk_open_while_cli["body"]), sdk_open_while_cli
+    assert sdk_open_while_cli["status"] == 409, sdk_open_while_cli
+    assert sdk_open_while_cli["body"]["code"] in ("kiro_sdk_session_busy", "native_sdk_session_busy"), sdk_open_while_cli
 
     # 4. Stop CLI PTY session
     stop_res = page.evaluate(
@@ -190,6 +190,8 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None,
     assert create_receipt.get("record_id") and create_receipt.get("name"), create_receipt
     assert create_request.get("request_id"), create_request
     assert len(fixture.received("session/new")) == new_before + 1
+    expect(page.locator("#a-chat")).to_have_attribute("aria-pressed", "true")
+    page.locator("#a-term").click()
     expect(page.locator("#termpane")).to_be_visible()
     page.wait_for_function("T.ws?.readyState === WebSocket.OPEN")
     deadline = time.monotonic() + 5
@@ -204,7 +206,7 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None,
     new_sid = new_start["sessionId"]
     assert new_start["argv"][new_start["argv"].index("--resume-id") + 1] == new_sid
     page.wait_for_function("sid => Array.from({length:T.term.buffer.active.length}, (_,i)=>T.term.buffer.active.getLine(i)?.translateToString()||'').join('\\n').includes(sid)", arg=new_sid)
-    expect(page.locator("#a-chat")).to_be_hidden()
+    expect(page.locator("#a-chat")).to_be_visible()
     page.wait_for_function("async sid => {await loadSessions(true); return S.sessions.some(row => row.sid === sid)}", arg=new_sid, polling=500, timeout=30000)
     new_uid = page.evaluate("sid => S.sessions.find(row => row.sid === sid).uid", new_sid)
     if screenshots:

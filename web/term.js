@@ -272,6 +272,7 @@ async function fetchTermList(node = '', force = false, observation) {
     T.sources = data.sources || {};
     T.sdkSessions = PROJECT_VIEW.rows(data.sdk_sessions || []);
     T.resume_sources = data.resume_sources || {};
+    T.cli_chat_sources = data.cli_chat_sources;
     T.codex_sdk = (data.codex_sdk ?? SessionDockCapabilities.config.codex_sdk) === true;
     T.native_sdks = data.native_sdks || SessionDockCapabilities.config.native_sdks || {};
     T.bug_report = data.bug_report === true;
@@ -2262,7 +2263,7 @@ async function openPendingSession(info, {historyMode = 'push'} = {}) {
   const retained = T.views?.get(pending.name)?.keepOutput || T.views?.get(pending.name)?.ended;
   const remembered = T.openViews.has(pending.name) && running;
   const finalScreen = pending.source === 'shell' && pending.final_screen && !running;
-  const noChat = !sessionHasChatView(pending.source);
+  const noChat = !sessionHasChatView(pending.source, nodeOf(pendingUid(pending.name)));
   // 已结束但留有最终画面的 SSH 会话：控制台面板里只读显示它。
   if ((pending.source === 'shell' || sessiondockCli(pending.source)?.nativeHistory === false || noChat)
       && (running || retained || pending.final_screen))

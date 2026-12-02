@@ -70,8 +70,7 @@ def watch(page, uid: str):
 
 def select_sdk(page, uid: str):
     page.locator(f'#side .item[data-uid="{uid}"]').click()
-    # Verify #a-chat is hidden for Kiro sessions!
-    expect(page.locator("#a-chat")).to_be_hidden()
+    expect(page.locator("#a-chat")).to_be_visible()
     expect(page.locator("#a-sdk")).to_be_visible()
     expect(page.locator("#a-term")).to_be_visible()
     page.locator("#a-sdk").click()
@@ -144,7 +143,7 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None)
 
     # Selection uses only the app projection. It must not silently activate native SDK.
     page.locator(f'#side .item[data-uid="{uid}"]').click()
-    expect(page.locator("#a-chat")).to_be_hidden()
+    expect(page.locator("#a-chat")).to_be_visible()
     expect(page.locator(".native-history-warning")).to_contain_text("Kiro 历史尚未同步")
     if screenshots:
         page.screenshot(path=str(screenshots / "kiro-history-not-synced.png"), full_page=True)
@@ -212,7 +211,7 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None)
     assert receipt["session"]["source"] == "kiro", receipt
     assert receipt["session"]["title"] == "新建 Kiro 会话", receipt
     expect(page.locator("#sdk-input")).to_be_visible()
-    expect(page.locator("#a-chat")).to_be_hidden()
+    expect(page.locator("#a-chat")).to_be_visible()
     created_open = api(page, "open", {"uid": receipt["uid"]})
     assert created_open["raw"]["model"] == "qwen3-coder-next", created_open["raw"]
     assert created_open["raw"]["effort"] == "low", created_open["raw"]

@@ -50,7 +50,7 @@ def exercise(browser, base, fixture, disabled_fixture, width, theme, screenshots
     uid = page.evaluate("sid => S.sessions.find(row => row.sid === sid && Nodes.capabilities[nodeOf(row.uid)]?.native_sdks?.kiro === true)?.uid", fixture.sid)
     assert uid and "~" in uid, uid
     page.locator(f'#side .item[data-uid="{uid}"]').click()
-    expect(page.locator("#a-chat")).to_be_hidden()
+    expect(page.locator("#a-chat")).to_be_visible()
     expect(page.locator("#a-term")).to_be_visible()
     if missing:
         expect(page.locator("#a-sdk")).to_be_hidden()
@@ -63,7 +63,7 @@ def exercise(browser, base, fixture, disabled_fixture, width, theme, screenshots
     def header_pair():
         expect(page.locator("#a-sdk")).to_be_visible()
         expect(page.locator("#a-term")).to_be_visible()
-        expect(page.locator("#a-chat")).to_be_hidden()
+        expect(page.locator("#a-chat")).to_be_visible()
         # Header metadata updates replace these buttons. Read both rectangles
         # in the same browser turn so a replacement cannot split the assertion.
         page.wait_for_function("""() => {
@@ -168,7 +168,7 @@ def exercise(browser, base, fixture, disabled_fixture, width, theme, screenshots
     disabled_uid = page.evaluate("sid => S.sessions.find(row => row.sid === sid && Nodes.capabilities[nodeOf(row.uid)]?.native_sdks?.kiro !== true).uid", disabled_fixture.sid)
     page.locator(f'#side .item[data-uid="{disabled_uid}"]').click()
     expect(page.locator("#a-sdk")).to_be_hidden()
-    expect(page.locator("#a-chat")).to_be_hidden()
+    expect(page.locator("#a-chat")).to_be_visible()
     expect(page.locator("#a-term")).to_be_visible()
     if screenshots:
         page.screenshot(path=str(screenshots / f"kiro-hub-{width}-{theme}-disabled.png"), full_page=True)
