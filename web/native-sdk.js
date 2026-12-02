@@ -1625,7 +1625,7 @@ function rememberSessionView(uid, agent, mode) {
 }
 function defaultSessionView(uid) {
   const source = typeof sessionSourceOf === 'function' ? sessionSourceOf(uid) : String(uid || '').split(':')[0];
-  const hasChat = sessionHasChatView(source);
+  const hasChat = sessionHasChatView(uid);
   if (!hasChat) {
     if (typeof sessionHasRunningSdk === 'function' && sessionHasRunningSdk(uid)) return 'sdk';
     if (typeof findTermForSession === 'function' && findTermForSession(uid)) return 'terminal';
@@ -1685,10 +1685,9 @@ const SdkView = new Proxy({
   async selectFor(uid, agent) {
     this.selectController?.abort();
     this.selectController = null;
-    const hasChat = sessionHasChatView(uid);
     const key = viewKey(uid, agent);
     if (agent || (!this.available(uid, agent) && (!HUB_MODE || Nodes.capabilities[nodeOf(uid)]))) {
-      if (!hasChat && !agent) {
+      if (!sessionHasChatView(uid) && !agent) {
         const mode = 'terminal';
         this.selection = {key, mode, runningSdk: false};
         return mode;
@@ -1696,8 +1695,6 @@ const SdkView = new Proxy({
       this.selection = null;
       return;
     }
-    const rawCandidate = this.views.get(key) || savedSessionView(uid, agent);
-    const candidate = !hasChat && rawCandidate === 'chat' ? null : rawCandidate;
     const selection = this.selection = {key, mode: 'loading'};
     const controller = this.selectController = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);
@@ -1751,6 +1748,9 @@ const SdkView = new Proxy({
           void openSession(uid, agent, {exact: true, historyMode: 'none'});
       }).catch(() => {});
       if (this.selection !== selection || S.sel !== uid || S.agent !== agent) return;
+      const hasChat = sessionHasChatView(uid);
+      const rawCandidate = this.views.get(key) || savedSessionView(uid, agent);
+      const candidate = !hasChat && rawCandidate === 'chat' ? null : rawCandidate;
       if (!this.available(uid, agent)) {
         if (!hasChat && !agent) {
           this.selection = {key, mode: 'terminal', runningSdk: false};

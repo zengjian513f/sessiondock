@@ -1,7 +1,7 @@
 # Droid SDK 与原生会话
 
 DELTA：Factory Droid 接入原生 JSON-RPC，复用 SessionDock 的 SDK 界面、持久输入
-队列、历史分页和 sdkhost。它也提供原生 CLI 终端；不解析 TUI 屏幕作为对话视图。
+队列、历史分页和 sdkhost。CLI 模式提供普通对话和原生终端，网页发送前核对[终端编辑区](composer-input.md)。
 协议依据：Droid 1.6.0 隔离探测、官方 `@factory/droid-sdk` 0.10.0 协议定义。
 
 ## 配置与身份

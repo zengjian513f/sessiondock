@@ -6,6 +6,8 @@ use crate::delivery::{
 };
 use std::time::Duration;
 
+mod harness;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputState {
@@ -116,8 +118,8 @@ fn classify_with(source: &str, capture: &ScreenCapture, draft_allowed: bool) -> 
         }
         "grok" => (grok_composer(capture), false, false),
         "opencode" => (opencode_editor(capture), false, false),
-        "agy" => {
-            let text = agy_editor(capture);
+        "agy" | "kiro" | "codebuddy" | "droid" => {
+            let text = native_editor(source, capture);
             (
                 text.is_some(),
                 false,
@@ -181,6 +183,14 @@ pub fn transient_input_error(code: &str) -> bool {
     matches!(code, "cli_starting" | "cli_catching_up" | "cli_pasting")
 }
 
+pub(super) fn native_editor(source: &str, capture: &ScreenCapture) -> Option<String> {
+    if source == "agy" {
+        agy_editor(capture)
+    } else {
+        harness::editor(source, capture)
+    }
+}
+
 /// Wait only for transient screen evidence, never for menus or unknown UI.
 /// No terminal writes occur here, and this never retries a paste or Enter.
 pub(super) async fn wait_for_composer<F, Fut>(source: &str, mut capture: F) -> Result<(), Failure>
@@ -216,8 +226,8 @@ where
     Fut: std::future::Future<Output = Result<ScreenCapture, Failure>>,
 {
     let editor_text = |screen: &ScreenCapture| {
-        if source == "agy" {
-            return agy_editor(screen);
+        if !matches!(source, "claude" | "codex") {
+            return native_editor(source, screen);
         }
         let view = if source == "codex" {
             driver::inspect_codex(screen)
@@ -280,6 +290,11 @@ where
             None => stable = None,
         }
         if tokio::time::Instant::now() >= deadline {
+            // These editors can be replaced by a picker while processing a paste.
+            // Its Enter would select an option instead of submitting the draft.
+            if matches!(source, "kiro" | "codebuddy" | "droid") {
+                return status.result();
+            }
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

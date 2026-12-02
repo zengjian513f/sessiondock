@@ -986,6 +986,7 @@ async fn build_list_value(
         "sources":{},"home":home,"sessions":[],"pending":[],"hosts":[],
         "codex_sdk": state.codex_sdk_available(),
         "native_sdks": state.native_sdks.capabilities(),
+        "cli_chat_sources": state.capabilities["cli_chat_sources"],
         "conversation_send": state.conversations.is_some(),
         "conversation_path_completion": state.conversations.is_some(),
         "sdk_sessions": sdk_sessions,

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """CodeBuddy CLI terminal mode browser suite, using a private fake CLI in a real PTY.
 
-CodeBuddy has no PTY chat view (like Kiro): the view bar offers SDK and terminal
-only. Covers resume of a seeded native session, the new-session picker (model
+The view bar offers SDK, CLI conversation and terminal. Covers resume of a seeded native session, the new-session picker (model
 catalog from `--help`, effort, start mode CLI) and the exact argv.
 """
 from __future__ import annotations
@@ -42,9 +41,9 @@ def exercise(browser, base, fixture, screenshots):
     page.goto(base, wait_until="domcontentloaded")
     page.wait_for_function("T.listLoaded")
 
-    # 1. No PTY chat view: SDK and terminal only.
+    # 1. Both CLI surfaces are available alongside SDK.
     page.locator(f'#side .item[data-uid="{fixture.uid}"]').click()
-    expect(page.locator("#a-chat")).to_be_hidden()
+    expect(page.locator("#a-chat")).to_be_visible()
     expect(page.locator("#a-sdk")).to_be_visible()
     expect(page.locator("#a-term")).to_be_visible()
 
@@ -93,6 +92,8 @@ def exercise(browser, base, fixture, screenshots):
     with page.expect_response(lambda r: r.url.endswith("/api/term/create")) as created:
         page.locator("#new-session-go").click()
     assert created.value.status == 200, created.value.text()
+    expect(page.locator("#a-chat")).to_have_attribute("aria-pressed", "true")
+    page.locator("#a-term").click()
     expect(page.locator("#termpane")).to_be_visible()
     page.wait_for_function("T.ws?.readyState === WebSocket.OPEN")
     start = wait_start(fixture, lambda row: "--session-id" in row["args"])
@@ -102,7 +103,7 @@ def exercise(browser, base, fixture, screenshots):
     assert start["args"][start["args"].index("--effort") + 1] == "high", start
     assert "--resume" not in start["args"] and "--input-format=stream-json" not in start["args"], start
     assert start["cwd"] == str(fixture.cwd.resolve()), start
-    expect(page.locator("#a-chat")).to_be_hidden()
+    expect(page.locator("#a-chat")).to_be_visible()
     if screenshots:
         page.screenshot(path=str(screenshots / "codebuddy-cli-new-session.png"), full_page=True)
     assert not failures, failures
@@ -147,7 +148,7 @@ def main():
         finally:
             from sdkhost_fixtures import stop_private_sdkhosts
             stop_private_sdkhosts(fixture.root)
-    print("PASS CodeBuddy CLI terminal: no chat view, native resume argv, picker model/effort/start mode, narrow picker")
+    print("PASS CodeBuddy CLI terminal: chat and terminal, native resume argv, picker model/effort/start mode, narrow picker")
 
 
 if __name__ == "__main__":

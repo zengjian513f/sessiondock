@@ -21,15 +21,16 @@ from opencode_sdk_fixtures import FakeOpenCode
 from send_browser import initialize
 
 
-def mixed_launcher(peer, root, extra):
+def mixed_launcher(peer, root, extra, pty_argv=None):
     """One launcher dispatches PTY CLI to a shell and SDK pipes to its fake peer."""
     import sys
     from terminal_browser import SHELL_SCRIPT
+    argv = pty_argv or ["/bin/sh", "-c", SHELL_SCRIPT]
     config = json.loads(peer.launcher.read_text())
     for index, profile in enumerate(config['profiles']):
         script = root/f'mixed-peer-{index}.py'
         script.write_text('import os, sys\n'
-            + f'if os.isatty(0): os.execv("/bin/sh", ["sh", "-c", {SHELL_SCRIPT!r}])\n'
+            + f'if os.isatty(0): os.execv({argv[0]!r}, {argv!r})\n'
             + f'os.execv({profile["executable"]!r}, [{profile["executable"]!r}, *{profile.get("args", [])!r}, *sys.argv[1:]])\n')
         profile.update(executable=sys.executable, args=[str(script)])
     config.update(host_binary=str(REPO/'target/debug/ptyhost'), host_dir=str(root/'menu-host'))
@@ -38,7 +39,7 @@ def mixed_launcher(peer, root, extra):
 
 
 @contextmanager
-def provider(source, root, binary, *, cli=False, report=False, extra_env=None):
+def provider(source, root, binary, *, cli=False, report=False, extra_env=None, pty_argv=None):
     register_private_sdkhosts(root)
     extra = node_env(root, free_port(), '127.0.0.0/8')
     extra.update(extra_env or {})
@@ -64,19 +65,19 @@ def provider(source, root, binary, *, cli=False, report=False, extra_env=None):
         try:
             if source == 'claude':
                 peer = ClaudeFixture(root)
-                if cli == 'shared': mixed_launcher(peer, root, extra)
+                if cli == 'shared': mixed_launcher(peer, root, extra, pty_argv)
                 with peer.server(binary, extra) as base:
                     yield base, peer, extra
             elif source == 'codebuddy':
                 from codebuddy_sdk_fixtures import CodebuddyFixture
                 peer = CodebuddyFixture(root)
-                if cli == 'shared': mixed_launcher(peer, root, extra)
+                if cli == 'shared': mixed_launcher(peer, root, extra, pty_argv)
                 with peer.server(binary, extra) as base:
                     yield base, peer, extra
             elif source == 'droid':
                 from droid_sdk_fixtures import DroidFixture
                 peer = DroidFixture(root)
-                if cli == 'shared': mixed_launcher(peer, root, extra)
+                if cli == 'shared': mixed_launcher(peer, root, extra, pty_argv)
                 with peer.server(binary, extra) as base:
                     yield base, peer, extra
             elif source == 'codex':
@@ -92,7 +93,7 @@ def provider(source, root, binary, *, cli=False, report=False, extra_env=None):
                 for name in ('claude', 'codex', 'grok', 'state'):
                     (root/name).mkdir()
                 peer = GrokFixture(root)
-                if cli == 'shared': mixed_launcher(peer, root, extra)
+                if cli == 'shared': mixed_launcher(peer, root, extra, pty_argv)
                 initialize('--initialize-lifecycle', root/'ledger', binary.resolve())
                 with server(SimpleNamespace(root=root), binary, 'off', {
                     **peer.env, 'SESSIONDOCK_NATIVE_SDKS': 'auto',
@@ -105,7 +106,7 @@ def provider(source, root, binary, *, cli=False, report=False, extra_env=None):
                 for name in ('claude', 'codex', 'grok', 'state'):
                     (root/name).mkdir()
                 peer = KiroFixture(root, REPO/'target/debug/ptyhost')
-                if cli == 'shared': mixed_launcher(peer, root, extra)
+                if cli == 'shared': mixed_launcher(peer, root, extra, pty_argv)
                 initialize('--initialize-lifecycle', root/'ledger', binary.resolve())
                 with server(SimpleNamespace(root=root), binary, 'off', {
                     **peer.env, 'SESSIONDOCK_NATIVE_SDKS': 'auto',
@@ -116,7 +117,7 @@ def provider(source, root, binary, *, cli=False, report=False, extra_env=None):
                     yield base, peer, extra
             elif source == 'agy':
                 peer = AgyFixture(root, REPO/'target/debug/ptyhost')
-                if cli == 'shared': mixed_launcher(peer, root, extra)
+                if cli == 'shared': mixed_launcher(peer, root, extra, pty_argv)
                 with patch.dict('os.environ', peer.env):
                     initialize('--initialize-lifecycle', root/'ledger', binary.resolve())
                     with isolated_server(Corpus(root), binary, host_dir=root/'host', lifecycle_dir=root/'ledger',
@@ -133,7 +134,7 @@ def provider(source, root, binary, *, cli=False, report=False, extra_env=None):
                         'host_dir': str(root/'host'), 'profiles': [peer.profile()]}))
                     if cli == 'shared':
                         peer.launcher = launcher
-                        mixed_launcher(peer, root, extra)
+                        mixed_launcher(peer, root, extra, pty_argv)
                     initialize('--initialize-lifecycle', root/'ledger', binary.resolve())
                     with isolated_server(Corpus(root), binary, host_dir=root/'host', state_dir=root/'state',
                             lifecycle_dir=root/'ledger', launcher_config=launcher, extra_env={

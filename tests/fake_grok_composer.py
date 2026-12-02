@@ -17,7 +17,7 @@ COMPOSER = ('  ╭────────────────────�
 
 
 def main():
-    root = Path(os.environ['SESSIONDOCK_TEST_SCREEN'])
+    root = Path(sys.argv[2] if sys.argv[1:2] == ['--screen-path'] else os.environ['SESSIONDOCK_TEST_SCREEN'])
     old = termios.tcgetattr(0)
     tty.setraw(0)
     sys.stdout.write('\x1b[?2004h')
@@ -42,6 +42,8 @@ def main():
                     break
                 with root.with_suffix('.trace').open('ab') as trace:
                     trace.write(data)
+                if b'\x1b[200~' in data and root.with_suffix('.pasted').exists():
+                    root.write_text(root.with_suffix('.pasted').read_text())
                 if b'\x1b[200~' in data and root.with_suffix('.block').exists():
                     if root.with_suffix('.block').read_text() == 'wait':
                         root.write_text('')

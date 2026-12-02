@@ -349,7 +349,7 @@ function bindConsoleButton(button, uid, agent = null) {
         chat.setAttribute('aria-pressed', 'false');
       }
       chat.onclick = () => {
-        if (!hasChat || S.sel !== uid || S.agent !== agent) return;
+        if (!sessionHasChatView(uid) || S.sel !== uid || S.agent !== agent) return;
         SdkView.selectMode(uid, agent, 'chat');
         SessionContentView.close();
         if (MOBILE.matches && !sessionTerminalFirst(uid)) closeTermPane();

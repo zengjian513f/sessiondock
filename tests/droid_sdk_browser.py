@@ -155,7 +155,7 @@ def cli_check(root,screenshots):
     f=DroidFixture(root);config=json.loads(f.launcher.read_text());config['host_binary']=str(BINARY.with_name('ptyhost'));f.launcher.write_text(json.dumps(config))
     with private_hosts(f.root/'host'),f.server(BINARY) as base,sync_playwright() as p:
         browser=p.chromium.launch(headless=True);page=browser.new_page(viewport={'width':1280,'height':900});page.goto(base,wait_until='networkidle')
-        page.locator(f'#side .item[data-uid="{f.uid}"]').click();expect(page.locator('#a-chat')).to_be_hidden()
+        page.locator(f'#side .item[data-uid="{f.uid}"]').click();expect(page.locator('#a-chat')).to_be_visible()
         page.locator('#a-term').click();expect(page.locator('#termpane')).to_be_visible()
         start=wait_start(f,lambda r:'--resume' in r['args']);assert start['args'][-1]==f.sid
         page.wait_for_function("T.ws?.readyState === WebSocket.OPEN")
@@ -168,7 +168,7 @@ def cli_check(root,screenshots):
         page.locator('#new-session').click();page.locator('#new-session-form label:has(input[value="droid"])').click();page.locator('#new-cwd').fill(str(f.cwd))
         with page.expect_response(lambda r:r.url.endswith('/api/term/create')) as created:page.locator('#new-session-go').click()
         assert created.value.ok,created.value.text()
-        wait_start(f,lambda r:'--resume' not in r['args']);expect(page.locator('#termpane')).to_be_visible()
+        wait_start(f,lambda r:'--resume' not in r['args']);expect(page.locator('#a-chat')).to_have_attribute('aria-pressed','true')
         page.set_viewport_size({'width':390,'height':844});page.emulate_media(color_scheme='dark')
         page.reload(wait_until='networkidle')
         expect(page.locator('dialog.app-popup[open]')).to_have_count(0)

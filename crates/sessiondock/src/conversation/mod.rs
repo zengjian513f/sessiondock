@@ -218,7 +218,9 @@ impl Conversations {
             Err(error) => Err(error),
         };
         let queued = self.store.queued(&identity.key);
-        let (mut state, lost) = self.cli.record(&identity.key, &observation, queued);
+        let (mut state, lost) =
+            self.cli
+                .record(&identity.key, &identity.source, &observation, queued);
         self.cli.set_transcript(&identity.key, transcript);
         if lost && state.queued.iter().any(|row| row.state != "lost") {
             self.store.mark_queued(&identity.key, "lost")?;
@@ -941,7 +943,10 @@ impl Conversations {
                 .paste(lease, &prompt)
                 .await
                 .map_err(driver_error)?;
-            if matches!(identity.source.as_str(), "claude" | "codex" | "agy") {
+            if matches!(
+                identity.source.as_str(),
+                "claude" | "codex" | "agy" | "kiro" | "codebuddy" | "droid"
+            ) {
                 input::wait_for_pasted_editor(&identity.source, &prompt, &before_paste, || async {
                     self.driver.capture(lease).await.map_err(driver_error)
                 })
