@@ -178,6 +178,17 @@ impl Bridge {
         };
         let resumed = attached.is_some();
         let client = if let Some(client) = attached {
+            let mut live = lock(&session.live);
+            if !live.state_observed {
+                // Older projections stored the last native state without using
+                // it for running, and did not recognise Execute completion.
+                if live.ready {
+                    let status = live.status.clone();
+                    protocol::working_state(&mut live, &status);
+                    live.restore_background_completions(&session.sid, &session.path);
+                }
+                live.state_observed = true;
+            }
             client
         } else {
             if !allow_launch {
@@ -190,7 +201,8 @@ impl Bridge {
                 live.host_key = Some(key.clone());
                 live.stdout_offset = 0;
                 live.ready = false;
-                live.state_observed = false;
+                live.state_observed = true;
+                live.status = Value::Null;
                 live.native_running = false;
                 live.replaying = session.path.is_file();
                 // Reopening the channel must not erase the previous turn's

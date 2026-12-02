@@ -23,6 +23,30 @@ pub(super) fn settings(live: &mut Live, settings: &Value) {
         }
     }
 }
+
+pub(super) fn working_state(live: &mut Live, state: &Value) {
+    match state.as_str() {
+        Some("idle") => live.native_running = false,
+        Some(
+            "thinking"
+            | "streaming_assistant_message"
+            | "executing_tool"
+            | "waiting_for_tool_confirmation"
+            | "compacting_conversation",
+        ) => {
+            if !live.native_running && live.turns.is_empty() && !live.last_turn.is_null() {
+                live.last_turn = Value::Null;
+                if live.error_kind == Some("turn") {
+                    live.error = None;
+                    live.error_kind = None;
+                }
+            }
+            live.native_running = true;
+        }
+        _ => {}
+    }
+    live.status = state.clone();
+}
 fn text(v: &Value) -> String {
     if let Some(s) = v.as_str() {
         return s.into();
@@ -307,10 +331,11 @@ pub(super) fn observe_at(
                     live.requests.remove(id);
                 }
             }
-            "agent_turn_completed" => {
+            "agent_turn_completed" if view_sid.is_some() => {
                 live.retry = Value::Null;
                 live.turns.clear();
                 live.native_running = false;
+                live.status = json!("idle");
                 let reason = n["reason"].as_str().unwrap_or("unknown");
                 let status = match reason {
                     "completed" => "completed",
@@ -331,8 +356,8 @@ pub(super) fn observe_at(
                 live.error = Some(text(&n["message"]));
                 live.error_kind = Some("turn");
             }
-            "droid_working_state_changed" => {
-                live.status = n["newState"].clone();
+            "droid_working_state_changed" if view_sid.is_some() => {
+                working_state(&mut live, &n["newState"]);
             }
             "assistant_message_retracted" => {
                 live.items.retain(|r| r["native_id"] != n["messageId"])

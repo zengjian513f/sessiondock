@@ -4,6 +4,7 @@ import builtins
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from droid_sdk_fixtures import DroidFixture, fake_cli, native_records, project_key
@@ -45,6 +46,12 @@ def settle(tool_id):
         'phase':'settled_after_execution'}
 
 
+def execute_completion(tool_id):
+    request = 'execute-completion:' + tool_id
+    return {'type':'create_message','requestId':request,'message':{
+        'id':request,'role':'user','visibility':'llm_only','content':[]}}
+
+
 class DroidActivityFixture(DroidFixture):
     def __init__(self, root):
         super().__init__(root)
@@ -54,12 +61,26 @@ class DroidActivityFixture(DroidFixture):
 
 if __name__ == '__main__':
     original=builtins.print
+    root = Path(os.environ['SESSIONDOCK_FAKE_DROID_LOG']).parent
+    autonomous = (root / 'auto-background').exists()
+    autonomous_started = False
+
+    def wait(name):
+        deadline = time.monotonic() + 45
+        while not (root / name).exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(name)
+            time.sleep(.025)
+
     def emit(*args, **kwargs):
+        global autonomous_started
         original(*args, **kwargs)
         if len(args) != 1 or not isinstance(args[0],str): return
         try: frame=json.loads(args[0])
         except ValueError: return
         if frame.get('params',{}).get('notification',{}).get('type') == 'agent_turn_completed':
+            if autonomous_started:
+                return
             sid=frame['params']['sessionId']
             path=Path(os.environ['FACTORY_HOME_OVERRIDE'])/'.factory/sessions'/project_key(Path.cwd())/(CHILD_SID+'.jsonl')
             if not path.exists():
@@ -85,10 +106,39 @@ if __name__ == '__main__':
                 notify(owner, heartbeat('bg1'))
             notify('unbound-synthetic-sid', heartbeat('unbound'))
             notify('unbound-synthetic-sid', output('unbound', 'UNBOUND_OUTPUT'))
-            gate = Path(os.environ['SESSIONDOCK_FAKE_DROID_LOG']).parent / 'settle-background'
-            deadline = time.monotonic() + 40
-            while not gate.exists() and time.monotonic() < deadline:
-                time.sleep(.025)
+            if autonomous:
+                autonomous_started = True
+
+                def working(owner, state):
+                    notify(owner, {'type':'droid_working_state_changed','newState':state})
+
+                def follow_up():
+                    notify(CHILD_SID, execute_completion('bg1'))
+                    working(CHILD_SID, 'thinking')
+                    working(sid, 'idle')
+                    wait('start-autonomous-turn')
+                    working(sid, 'streaming_assistant_message')
+                    completion = execute_completion('bg1')
+                    record = {**completion['message'], 'content':[{'type':'text','text':'Background command finished'}]}
+                    with path.with_name(sid + '.jsonl').open('a') as stream:
+                        stream.write(json.dumps({'type':'message','id':record['id'],
+                            'timestamp':'2026-11-09T01:00:00Z','message':record}) + '\n')
+                    notify(sid, completion)
+                    notify(sid, heartbeat('bg1'))
+                    working(sid, 'thinking')
+                    working(CHILD_SID, 'idle')
+                    notify(CHILD_SID, {'type':'agent_turn_completed','reason':'completed'})
+                    notify(sid, {'type':'thinking_text_delta','messageId':'auto-thought','blockIndex':0,
+                                 'textDelta':'Native follow-up after background completion'})
+                    wait('compact-autonomous-turn')
+                    working(sid, 'compacting_conversation')
+                    wait('finish-autonomous-turn')
+                    notify(sid, {'type':'agent_turn_completed','reason':'completed'})
+                    working(sid, 'idle')
+
+                threading.Thread(target=follow_up, daemon=True).start()
+                return
+            wait('settle-background')
             notify(sid, settle('bg1'))
             notify(sid, heartbeat('bg1'))
             notify(CHILD_SID, settle('bg1'))
