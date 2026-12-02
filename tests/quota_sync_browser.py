@@ -148,7 +148,8 @@ def main():
                 expect(chat_coin).to_have_text('🪙 17,911')
                 chat_coin.hover()
                 expect(chat_coin).to_have_attribute('title', re.compile('Kiro re:Invent bonus credits'))
-                page.screenshot(path=str(args.screenshots / f'{mode}-chat.png'))
+                page.emulate_media(color_scheme='light')
+                page.screenshot(path=str(args.screenshots / f'{mode}-1280-light-chat.png'))
                 for width, theme in [(1280, 'dark'), (390, 'light'), (390, 'dark'), (320, 'light'), (320, 'dark')]:
                     page.set_viewport_size({'width': width, 'height': 900})
                     page.emulate_media(color_scheme=theme)
