@@ -269,11 +269,12 @@ def run(args):
                 assert len(steer_rows) == 1, steer_rows
                 database, owner, ordinal = steer_rows[0]
                 with sqlite3.connect(database) as db:
+                    db.execute("UPDATE checkpoint SET state=json_remove(state, '$.steer_evidence')")
                     db.execute("DELETE FROM items WHERE owner=? AND ordinal=?", (owner, ordinal))
                 restart()
                 page.wait_for_function("window.__kiroSnapshot?.running === true")
                 assert not page.evaluate("window.__kiroSnapshot.error"), page.evaluate("window.__kiroSnapshot.error")
-                expect(page.locator(".sdk-live")).to_contain_text("STEER_SURVIVES_RESTART")
+                expect(page.locator(".sdk-live .msg[data-role=user]").filter(has_text="STEER_SURVIVES_RESTART")).to_contain_text("引导已注入回合")
                 steered = page.evaluate("window.__kiroSnapshot.items.filter(i => i.steered).map(i => i.text)")
                 assert steered == ["STEER_SURVIVES_RESTART"], steered
                 assert len(fixture.received("session/prompt")) == before_prompts

@@ -397,7 +397,7 @@ const NativeSdkControls = {
       if(['failed','unknown'].includes(item.state) && item.operation!=='steer')operation(body,item,'queue_retry',item.state==='unknown'?'重新发送':'重试');
       if(['queued','failed','unknown'].includes(item.state))operation(body,item,'queue_cancel',item.state==='unknown'?'移除记录':'撤销');
       if(item.state==='queued')operation(body,item,'queue_cancel','撤回编辑',{},true);
-      if(item.state==='queued' && item.operation==='turn' && queueSteer && (!item.attachments?.length || ['droid','agy'].includes(view.uid.split(':')[0])))operation(body,item,'queue_steer','立即引导');
+      if(item.state==='queued' && item.operation==='turn' && queueSteer && (!item.attachments?.length || ['droid','agy'].includes(view.uid.split(':')[0])))operation(body,item,'queue_steer',uid.startsWith('kiro:')?'转为引导':'立即引导');
       if(['failed','unknown'].includes(item.state) && (item.edit_text ?? item.text)){const restore=el('button','btn','恢复文字');restore.type='button';restore.onclick=()=>{if(!view.current(generation))return;view.input.value=[view.input.value,inputText(item)].filter(Boolean).join('\n');view.fitInput();CodexSdkCompose.input(view);view.input.focus();view.setNotice('文字已追加到输入框；队列记录保留');};actionsFor(body).append(restore);}
     }
     for(const item of nativeRows){const body=userCardFor(item,item.delivery==='steer'?'等待引导':'排队中');body.parentElement.dataset.queueOrigin='native';

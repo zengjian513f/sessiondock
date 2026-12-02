@@ -19,6 +19,8 @@ pub(super) struct LiveState {
     #[serde(default)]
     transcript_version: u8,
     #[serde(default)]
+    steer_evidence: bool,
+    #[serde(default)]
     pub(super) subtasks: std::collections::BTreeMap<String, Subtask>,
     #[serde(default)]
     pub(super) journal: Vec<Rpc>,
@@ -133,6 +135,7 @@ impl LiveState {
         let events = crate::sdk_frames::Frames::new(256);
         Self {
             transcript_version: 2,
+            steer_evidence: true,
             subtasks: Default::default(),
             journal: Vec::new(),
             next_rpc: 1,
@@ -296,6 +299,48 @@ impl LiveState {
             .collect::<Vec<_>>()
             .join("\n");
         self.begin_turn(&text, rpc.request_key.as_deref(), None, None, None);
+    }
+
+    /// Reconcile legacy user echoes with the native events already consumed
+    /// by this checkpoint. Never advance the live cursor while doing so.
+    pub(super) fn upgrade_steer_evidence(&mut self, stdout: &std::path::Path) {
+        use std::io::{BufRead, BufReader, Read};
+        if self.steer_evidence {
+            return;
+        }
+        self.steer_evidence = true;
+        let mut statuses: HashMap<_, _> = self
+            .items
+            .iter()
+            .filter(|item| item["steered"] == true)
+            .filter_map(|item| Some((item["id"].as_str()?.to_owned(), "unconfirmed")))
+            .collect();
+        if statuses.is_empty() {
+            return;
+        }
+        let reader = sdkhost_client::segments::Reader::new(stdout.to_path_buf());
+        for line in BufReader::new(reader.take(self.stdout_offset))
+            .lines()
+            .map_while(Result::ok)
+        {
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let params = &frame["params"];
+            if frame["method"] != "session/update" || params["sessionId"] != self.session_id {
+                continue;
+            }
+            for (id, _, status) in steering_updates(&params["update"]) {
+                if let Some(previous) = statuses.get_mut(id) {
+                    *previous = steer_transition(previous, status);
+                }
+            }
+        }
+        for (id, status) in statuses {
+            if let Some(item) = self.item_mut(&id) {
+                item["steer_status"] = json!(status);
+            }
+        }
     }
 
     pub(super) fn alloc_item_id(&mut self, prefix: &str) -> String {
@@ -1017,6 +1062,11 @@ impl LiveState {
                 {
                     self.interrupt_subtasks();
                 }
+                if !is_replay {
+                    for (id, text, status) in steering_updates(u) {
+                        self.update_steer(id, text, status);
+                    }
+                }
                 self.apply_metadata(u);
                 self.publish();
             }
@@ -1429,16 +1479,20 @@ impl LiveState {
         self.items.push(item);
     }
 
-    /// Record an accepted native steer as a user item. It goes through
-    /// `push_item` so the checkpoint persists the row and its history length.
-    pub(super) fn push_steer(&mut self, id: &str, text: &str) -> bool {
-        if self.items.iter().any(|item| item["id"] == id) {
-            return false;
+    pub(super) fn update_steer(&mut self, id: &str, text: Option<&str>, status: &str) {
+        if let Some(item) = self.item_mut(id) {
+            if item["steered"] == true {
+                let previous = item["steer_status"].as_str().unwrap_or("unconfirmed");
+                item["steer_status"] = json!(steer_transition(previous, status));
+            }
+        } else if let Some(text) = text {
+            let mut item = steer_item(id, text);
+            item["steer_status"] = json!(status);
+            if status == "queued" {
+                item["received_at"] = json!(crate::sdk_message_time::now());
+            }
+            self.push_item(item);
         }
-        let mut item = steer_item(id, text);
-        item["received_at"] = json!(crate::sdk_message_time::now());
-        self.push_item(item);
-        true
     }
 
     /// O(1) mutable access to the item with `id`. Rebuilds `item_index` once if
@@ -1922,6 +1976,38 @@ fn extract_question_options(obj: &Value) -> Vec<Value> {
 
 pub(super) fn steer_item(id: &str, text: &str) -> Value {
     json!({"id":id,"role":"user","text":text,"content":text,"steered":true})
+}
+
+fn steering_updates(update: &Value) -> Vec<(&str, Option<&str>, &'static str)> {
+    let meta = &update["_meta"]["kiro"];
+    match meta["kind"].as_str() {
+        Some(kind @ ("steering_queued" | "steering_injected")) => meta["messageId"]
+            .as_str()
+            .map(|id| {
+                let status = if kind == "steering_queued" {
+                    "queued"
+                } else {
+                    "injected"
+                };
+                (id, meta["content"].as_str(), status)
+            })
+            .into_iter()
+            .collect(),
+        Some("steering_cleared") => meta["messageIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|id| Some((id.as_str()?, None, "cleared")))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn steer_transition<'a>(previous: &'a str, status: &'a str) -> &'a str {
+    match (previous, status) {
+        ("injected", _) | ("cleared", "queued") => previous,
+        _ => status,
+    }
 }
 
 fn extract_tool_output(u: &Value) -> Option<Value> {

@@ -207,6 +207,7 @@ impl Session {
         let stdout = dir.join(sanitize_host_key(key)).join("stdout");
         let mut state = tokio::task::spawn_blocking(move || {
             state.upgrade_transcript(&stdout)?;
+            state.upgrade_steer_evidence(&stdout);
             state.repair_prompt_error();
             Ok::<_, String>(state)
         })
@@ -503,6 +504,14 @@ impl Session {
                                                     st.finish_turn(&result);
                                                     st.active_prompt = None;
                                                     st.requests.clear();
+                                                }
+                                                "_session/steer" if result["queued"] == true => {
+                                                    if let (Some(id), Some(text)) = (
+                                                        result["messageId"].as_str(),
+                                                        rpc.frame["params"]["message"].as_str(),
+                                                    ) {
+                                                        st.update_steer(id, Some(text), "queued");
+                                                    }
                                                 }
                                                 "session/set_config_option"
                                                 | "session/set_model"

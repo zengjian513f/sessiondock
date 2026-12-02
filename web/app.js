@@ -11019,8 +11019,25 @@ function messageBodyNode(m) {
       needsMore ? full : null, needsMore ? false : null);
     if (needsMore && !wasClipped && searchable && S.term) markMatches(n);
   };
+  const steerLabels = {
+    queued: '引导已排队，等待 Kiro 处理',
+    injected: '引导已注入回合',
+    cleared: '引导已移出队列',
+    unconfirmed: '引导处理结果待核对',
+  };
+  const steerState = m.steered === true && String(S.sel || '').startsWith('kiro:')
+    && el('small', 'native-message-state');
+  const paintSteerState = message => {
+    steerState.textContent = Object.hasOwn(steerLabels, message.steer_status)
+      ? steerLabels[message.steer_status] : steerLabels.unconfirmed;
+  };
+  if (steerState) {
+    paintSteerState(m);
+    n.append(steerState);
+  }
   // Preserve the disclosure button and its state while SDK text keeps arriving.
   n._updateMessage = next => {
+    if (steerState && next.steer_status !== m.steer_status) paintSteerState(next);
     if (next.text === m.text && JSON.stringify(next.media) === JSON.stringify(m.media)
         && JSON.stringify(next.media_more) === JSON.stringify(m.media_more)
         && JSON.stringify(next.native_files) === JSON.stringify(m.native_files)) {
