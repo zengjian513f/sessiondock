@@ -254,6 +254,11 @@ const NativeSdkControls = {
     const model=sdkSettingValue(view,'model',view.nativeModel || view.historyData?.model || '');
     const selection=UsageUI.quotaSelection(quota,source,model);
     UsageUI.appendQuotas(gauges,quota,source,selection.inline);
+    if(source==='kiro') {
+      const row=gauges.parentElement,balances=document.createDocumentFragment();
+      row.querySelectorAll(':scope > .sdk-credits[data-balance]').forEach(node=>node.remove());
+      UsageUI.appendCreditBalances(balances,quota);gauges.after(balances);
+    }
     UsageUI.paintQuotaMenu(view.pane.querySelector('#sdk-more-menu'),quota,selection.other);
     for(const bucket of quota?.buckets || []){
       const unit=bucket.unit || (view.uid.startsWith('kiro:') ? 'Credits' : '');

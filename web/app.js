@@ -11365,6 +11365,10 @@ function renderConversationBalances(holder, quota) {
     node.title = `${bucket.group || label}：${value}`
       + (bucket.expires_at ? `；最近到期 ${new Date(bucket.expires_at).toLocaleString()}` : '')
       + (quota.captured_at ? `；记录于 ${new Date(quota.captured_at).toLocaleString()}` : '');
+    if(Array.isArray(bucket.credit_sources)) {
+      node.title=UsageUI.creditTitle(bucket,quota);
+      node.setAttribute('aria-description',node.title);
+    }
     holder.append(node);
   }
 }
@@ -11632,8 +11636,12 @@ function renderConversationUsage(row, uid) {
     trigger.hidden=!selection.other.length;
     if(trigger.hidden && menu.matches(':popover-open'))menu.hidePopover();
     else if(menu.matches(':popover-open'))ConversationUI.placePopover(menu,trigger);
-    renderConversationBalances(gauges, agent);
-    if (!gauges.childElementCount && !selection.other.length) gauges.append(el('span', '', '用量暂无数据'));
+    row.querySelectorAll(':scope > .sdk-credits[data-balance]').forEach(node=>node.remove());
+    if(source==='kiro') {
+      const balances=document.createDocumentFragment();
+      renderConversationBalances(balances,agent);gauges.after(balances);
+    } else renderConversationBalances(gauges, agent);
+    if (!gauges.childElementCount && !selection.other.length && !row.querySelector(':scope > .sdk-credits')) gauges.append(el('span', '', '用量暂无数据'));
   };
   UsageUI.watchQuota(row,UsageUI.accountKey(uid),paint);
   paint(UsageUI.quota(uid));

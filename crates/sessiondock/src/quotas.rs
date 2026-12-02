@@ -493,7 +493,65 @@ fn kiro_snapshot(response: &Value) -> Option<Value> {
         }
         buckets.push(value);
     }
+    if let Some(credits) = kiro_credits(data) {
+        buckets.push(credits);
+    }
     Some(snapshot("kiro", buckets))
+}
+
+fn kiro_credits(data: &Value) -> Option<Value> {
+    let mut parts = Vec::new();
+    let mut overages = Vec::new();
+    let today = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).date_naive();
+    for row in data["usageBreakdowns"].as_array()? {
+        if !row["resourceType"]
+            .as_str()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("credit"))
+        {
+            continue;
+        }
+        if let (Some(used), Some(limit)) = (row["used"].as_f64(), row["limit"].as_f64()) {
+            parts.push(json!({"kind":"plan", "name":data["planName"], "used":used,
+                "limit":limit, "remaining":(limit-used).max(0.), "unlimited":row["hasLimit"] == false}));
+        }
+        overages.push(
+            json!({"used":row["currentOverages"], "rate":row["overageRate"],
+            "charges":row["overageCharges"], "currency":row["currency"]}),
+        );
+    }
+    for (field, kind) in [("bonusCredits", "bonus"), ("addOnCredits", "addon")] {
+        for row in data[field].as_array().into_iter().flatten() {
+            let (Some(used), Some(total)) = (row["used"].as_f64(), row["total"].as_f64()) else {
+                continue;
+            };
+            // The CLI's add-on isActive means the pack currently being consumed;
+            // unused queued packs also contribute to the balance. Expiry is only
+            // a UTC calendar date, so do not manufacture a precise timestamp.
+            let expired = row["expiresAt"].as_str().is_some_and(|date| {
+                chrono::NaiveDate::parse_from_str(date, "%b %d, %Y").is_ok_and(|day| day < today)
+            });
+            parts.push(
+                json!({"kind":kind, "name":row["name"], "used":used, "limit":total,
+                "remaining":(total-used).max(0.), "expired":expired,
+                "days_until_expiry":row["daysUntilExpiry"], "expires_on":row["expiresAt"],
+                "is_active":row["isActive"]}),
+            );
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let unlimited = parts.iter().any(|part| part["unlimited"] == true);
+    let remaining: f64 = parts
+        .iter()
+        .filter(|part| part["expired"] != true)
+        .filter_map(|part| part["remaining"].as_f64())
+        .sum();
+    Some(
+        json!({"id":"kiro:credits", "group":"Kiro credits", "unit":"Credits",
+        "remaining_text":if unlimited {json!("不限量")} else {json!(remaining)},
+        "credit_sources":parts, "overages_enabled":data["overagesEnabled"], "overages":overages}),
+    )
 }
 pub fn claude_snapshot(value: &Value) -> Option<Value> {
     let limits = value.get("rate_limits")?.as_object()?;

@@ -103,6 +103,41 @@ const UsageUI = {
   },
   effort(value) { return {none:'无',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高'}[value] || value; },
   percent(value) { return value.toLocaleString(undefined,{maximumFractionDigits:1}); },
+  creditSourceLines(bucket) {
+    const count=value=>Number.isFinite(value) ? value.toLocaleString(undefined,{maximumFractionDigits:2}) : 'N/A';
+    const lines=(bucket.credit_sources || []).map(part=>{
+      const kind={plan:'套餐',bonus:'赠送',addon:'加购'}[part.kind] || 'Credits';
+      const name=part.name ? `${kind} · ${part.name}` : kind;
+      const amount=part.unlimited ? '无限' : `${count(part.remaining)} / ${count(part.limit)} Credits`;
+      const expiry=part.expires_on ? `；到期 ${part.expires_on}`
+        : Number.isFinite(part.days_until_expiry) ? `；剩余 ${part.days_until_expiry} 天` : '';
+      return `${name}：剩余 ${amount}（已用 ${count(part.used)}）${expiry}${part.expired ? '；已到期，不计入余额' : ''}`;
+    });
+    if(typeof bucket.overages_enabled==='boolean') {
+      lines.push(`超额计费：${bucket.overages_enabled ? '已开启' : '已关闭'}（不计入金币余额）`);
+      for(const row of bucket.overages || [])if(Number.isFinite(row.used) && row.used>0)
+        lines.push(`超额已用 ${count(row.used)} Credits${Number.isFinite(row.charges) ? `；费用 ${count(row.charges)} ${row.currency || ''}` : ''}${Number.isFinite(row.rate) ? `；单价 ${row.rate} ${row.currency || ''}/Credit` : ''}`);
+    }
+    return lines;
+  },
+  creditTitle(bucket, quota) {
+    const raw=bucket.remaining_text,amount=raw==='不限量' ? '无限' : Number(raw).toLocaleString(undefined,{maximumFractionDigits:2});
+    return [`金币余额：${amount} Credits`,...this.creditSourceLines(bucket),
+      ...(quota?.captured_at ? [`记录于 ${this.time(quota.captured_at)}`] : []),
+      ...(quota?.error ? [`查询未完成：${quota.error}`] : [])].join('\n');
+  },
+  appendCreditBalances(holder, quota) {
+    for(const bucket of quota?.buckets || []) {
+      if(!Array.isArray(bucket.credit_sources) || bucket.remaining_text==null)continue;
+      const raw=bucket.remaining_text,number=Number(raw);
+      if(raw!=='不限量' && (String(raw).trim()==='' || !Number.isFinite(number)))continue;
+      const node=document.createElement('span');node.className='sdk-credits';node.dataset.balance=bucket.id;
+      node.textContent=`🪙 ${raw==='不限量' ? '无限' : number.toLocaleString(undefined,{maximumFractionDigits:0})}`;
+      node.setAttribute('aria-label',`金币余额 ${raw==='不限量' ? '无限' : number.toLocaleString(undefined,{maximumFractionDigits:2})} Credits`);
+      node.title=this.creditTitle(bucket,quota);node.setAttribute('aria-description',node.title);
+      holder.append(node);
+    }
+  },
   quotaAmount(bucket, source) {
     if (!Number.isFinite(bucket?.used) && !Number.isFinite(bucket?.limit)) return '';
     const count = value => Number.isFinite(value) ? value.toLocaleString(undefined,{maximumFractionDigits:2}) : 'N/A';
