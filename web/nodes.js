@@ -496,7 +496,7 @@ function renderNodes() {
   const counts = new Map();
   for (const row of sidebarSessions()) if (sessionInScope(row)) counts.set(row.node_id, (counts.get(row.node_id) || 0) + 1);
   for (const n of Nodes.list) {
-    const count = counts.get(n.id) || 0;
+    const count = S.catalogReady ? counts.get(n.id) || 0 : '–';
     const reason = nodeChipReason(n);
     const item = button(n.id, `${n.name} ${count}`,
       !Nodes.off.has(n.id), e => {
