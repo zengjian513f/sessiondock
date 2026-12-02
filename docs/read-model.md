@@ -70,9 +70,11 @@ Agy 的原生 `SYSTEM_MESSAGE` 独立显示为带类型标注的系统气泡，�
 ## 列表：索引与摘要
 
 - **候选发现**：Claude `<root>/<project>/<sid>.jsonl` 主会话与 `agent-*.jsonl`
-  sidecar；Codex 根下递归的 `rollout-*.jsonl`；Grok `<root>/<dir>/summary.json`
+  sidecar；Codex 根下递归的 JSONL；Grok `<root>/<dir>/summary.json`
   （+ `chat_history.jsonl`）。目录递归和普通文件链接跟随 `glob`/`rglob`
-  语义，不另设目录层数、路径组件、canonical root 或硬链接数量门槛。
+  语义，不另设目录层数、canonical root 或硬链接数量门槛。
+  DELTA：Codex 根的直属 `tmp/` 是临时区，恢复副本不进入候选索引。活动、归档和其他
+  历史目录仍按原方式发现；索引中的重复 rollout ID 仍报告冲突。
   已配置的原生读根不存在时，该来源暂为空，不阻断其他来源或服务启动，也不创建目录；
   后续扫描会自动发现重新出现的目录。权限及其他 I/O 错误仍按原有错误语义报告。
   在 Linux 本地文件系统（`ext4`、`btrfs`、`tmpfs`、`xfs`、`ramfs`、`f2fs`、`overlayfs`）

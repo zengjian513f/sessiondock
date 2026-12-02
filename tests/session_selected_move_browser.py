@@ -4,11 +4,12 @@ import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 
 from playwright.sync_api import expect, sync_playwright
-from history_fixtures import BINARY, Corpus, codex_row, codex_message, isolated_server
+from history_fixtures import BINARY, Corpus, codex_row, codex_message, encoded, isolated_server
 from hub_fixtures import Hub, free_port, scoped
 from node_auth_fixtures import node_env, TOKEN
 from opencode_sdk_fixtures import FakeOpenCode, SID
@@ -32,7 +33,7 @@ def corpus_at(root, count=5):
             meta['forked_from_id'] = ident(1)
         corpus.put(str(number), 'codex', [codex_row('session_meta', meta),
             codex_message('user', f'研究会话 {number}：保留父子归属与跨机器历史'),
-            codex_message('assistant', f'会话 {number} 的独立历史')], [])
+            codex_message('assistant', f'会话 {number} 的独立历史', 2)], [])
         path = corpus.paths[str(number)]
         native_path = root/'codex/sessions'/f'rollout-2026-11-01T00-00-00-{ident(number)}.jsonl'
         native_path.parent.mkdir(exist_ok=True)
@@ -50,8 +51,28 @@ def main():
     args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sessiondock-selected-move-') as temporary, sync_playwright() as pw, ExitStack() as stack:
         root = Path(temporary)
-        source = corpus_at(root/'source', 11)
+        source = corpus_at(root/'source', 12)
         third = corpus_at(root/'third', 5)
+        original = source.paths['12']
+        recovery = source.root/'codex/tmp/enospc-recovery.fixture'/original.name
+        recovery.parent.mkdir(parents=True)
+        with original.open('rb') as stream:
+            recovery.write_bytes(stream.readline())
+        continuation = original.with_stem(f'rollout-2026-11-01T01-00-00-{ident(12)}_{ident(13)}')
+        continuation.write_bytes(encoded(codex_row('session_meta', {
+            'id': ident(12), 'cwd': str(source.root/'workspace'), 'timestamp': '2026-11-01T01:00:00Z',
+            'history_base': {'thread_id': ident(12), 'end_byte_offset': original.stat().st_size,
+                             'end_ordinal_exclusive': 3},
+        }, 3)) + encoded(codex_message('user', '续接后的独立提问', 4)))
+        source.paths['12-continuation'] = continuation
+        with sqlite3.connect(source.root/'codex/state_5.sqlite') as db:
+            db.execute('CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)')
+            db.execute('INSERT INTO threads VALUES (?, ?)', (ident(12), str(continuation)))
+        with sqlite3.connect(source.root/'codex/thread_history_1.sqlite') as db:
+            db.execute('CREATE TABLE thread_history_projection_state(thread_id TEXT PRIMARY KEY, '
+                       'next_rollout_byte_offset INTEGER, next_rollout_ordinal INTEGER)')
+            db.execute('INSERT INTO thread_history_projection_state VALUES (?, ?, ?)',
+                       (ident(12), continuation.stat().st_size, 5))
         source_only_cwd = source.root/'private review workspace '
         source_only_cwd.mkdir()
         records = source.paths['9'].read_text().splitlines(keepends=True)
@@ -475,6 +496,31 @@ def main():
             else:
                 dialog.locator('.clone-cancel').click()
         print('PASS target directories gray out only missing rows and linked units, stale probes are ignored, eligible selection moves', flush=True)
+
+        expect(dialog).not_to_be_visible(timeout=30000)
+        page.set_viewport_size({'width': 1280, 'height': 900})
+        page.emulate_media(color_scheme='light')
+        rotated_uid = scoped(nodes[0].nid, source.uid('12-continuation'))
+        dialog, tree = read_tree(rotated_uid)
+        assert {row['uid'] for row in tree} == {rotated_uid, scoped(nodes[0].nid, source.uid('12'))}, tree
+        expect(checkbox(dialog, rotated_uid)).to_be_checked()
+        with page.expect_response('**/api/session/clone/plan') as planned:
+            select_target(dialog, nodes[1].nid)
+        assert planned.value.ok, planned.value.text()
+        assert planned.value.json()['file_count'] == 2, planned.value.text()
+        expect(dialog.locator('.clone-confirm')).to_be_enabled(timeout=30000)
+        for width, theme in ((1280, 'light'), (390, 'dark')):
+            page.set_viewport_size({'width': width, 'height': 900})
+            page.emulate_media(color_scheme=theme)
+            page.screenshot(path=str(args.screenshots/f'tree-codex-recovery-{width}-{theme}.png'), full_page=True)
+        moved = submit_transfer(page, dialog, f'http://127.0.0.1:{hub.port}')
+        assert moved['phase'] == 'complete', moved
+        assert not original.exists() and not continuation.exists() and recovery.is_file()
+        expect(dialog).not_to_be_visible(timeout=30000)
+        page.get_by_role('button', name='对话', exact=True).click()
+        for text in ('会话 12 的独立历史', '续接后的独立提问'):
+            expect(page.locator('#msgs')).to_contain_text(text)
+        print('PASS Codex rotated history migrates without indexing or moving its scratch recovery copy', flush=True)
         assert not errors, errors
     print('PASS selected cross-host migration with fixed identities and durable cross-node nesting')
 

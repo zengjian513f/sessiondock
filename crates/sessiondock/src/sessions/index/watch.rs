@@ -912,6 +912,7 @@ fn refresh_node(
                 }
                 let desired = subs
                     .into_iter()
+                    .filter(|(name, _)| super::codex_history_subdir(node.path == root, name))
                     .map(|(n, _)| (n, NodeKind::CodexDir, inherited_recheck))
                     .collect();
                 sync_children(node, desired, inotify);
