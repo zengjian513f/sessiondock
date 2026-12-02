@@ -57,6 +57,13 @@ place; the Unix installer re-targets `~/.local/bin/claude`) launches its
 current file without a service restart. Only a path that no longer names an
 ordinary executable file is refused (`invalid_launch`).
 
+For a self-updating CLI, configure the executable that its updater maintains.
+On Windows, Codex's standalone installer selects the active release through
+`packages\standalone\current\bin\codex.exe` under the configured Codex home.
+Grok's native updater installs under `.grok\bin\grok.exe` in the user profile.
+A versioned Codex release file or an older WinGet Grok package can stay on an
+older version even after an update has completed.
+
 Regression: `tests/lifecycle_unavailable_cli_browser.py` opens synthetic history
 and creates a working Codex session through the local and Hub pages while four
 other configured executables are unusable, then repeats after service restart.
@@ -191,6 +198,12 @@ restarts. The page polls every 2 s while an update runs and reports the
 finished result in the Machines note; the Hub reaches each machine through the
 explicit `/api/nodes/<id>/api/clients…` proxy. Running sessions keep the
 binary they started with; new launches resolve the executable again.
+
+DELTA (update feedback): an updater's successful exit confirms the command
+completed. If the version remains unchanged, the page reports the version
+the profile still sees. It says the client is already current only when the
+node's last published-version lookup confirms it. If the probe could not read
+the installed version, the page says so.
 
 The child inherits the service environment, then applies `env` and
 `env_remove`. Session-lineage variables are cleared:

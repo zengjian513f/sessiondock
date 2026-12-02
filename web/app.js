@@ -13359,9 +13359,13 @@ function clientUpdateSummary(target, client) {
   const update = client.update || {};
   const name = `${target.name}：${clientName(client)}`;
   if (update.ok) {
-    return update.before && update.after && update.before !== update.after
-      ? `${name} 已更新 ${update.before} → ${update.after}。`
-      : `${name} 已是最新版本${update.after ? ` ${update.after}` : ''}。`;
+    const version = update.after;
+    if (!version) return `${name} 更新命令已完成，未读到当前版本。`;
+    if (update.before && update.before !== version) return `${name} 已更新 ${update.before} → ${version}。`;
+    if (client.latest && compareVersions(version, client.latest) >= 0) {
+      return `${name} 已是最新版本 ${version}。`;
+    }
+    return `${name} 更新命令已完成，当前${update.before ? '仍' : '版本'}为 ${version}。`;
   }
   const last = String(update.output || '').trim().split('\n').pop() || '';
   const code = update.code == null ? '' : `（退出码 ${update.code}）`;
