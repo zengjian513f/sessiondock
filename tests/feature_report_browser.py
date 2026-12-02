@@ -30,7 +30,24 @@ def exercise(browser, base, source, root, label, peer=None, reject=False):
     choose_mode(page, source, 'sdk')
     page.locator('#settings-dialog .modal-close').click()
     open_report(page)
-    page.locator(f'input[name="bug-report-source"][value="{source}"]').check()
+    radio = page.locator(f'input[name="bug-report-source"][value="{source}"]')
+    radio.locator('..').click()
+    expect(radio).to_be_checked()
+    if source == 'droid':
+        expect(page.locator('#bug-report-model')).to_be_enabled()
+        page.locator('#bug-report-model').click()
+        page.get_by_role('option', name='Synthetic Droid 2').click()
+        expect(page.locator('#bug-report-model-label')).to_have_text('Synthetic Droid 2')
+        page.locator('#bug-report-effort').select_option('high')
+        page.screenshot(path=str(shots / f'{label}-{source}-picker.png'))
+        page.set_viewport_size({'width': 390, 'height': 844})
+        page.emulate_media(color_scheme='dark')
+        expect(page.locator('html')).to_have_attribute('data-theme', 'dark')
+        assert len(set(page.locator('#bug-report-source label').evaluate_all(
+            'labels => labels.map(label => label.getBoundingClientRect().top)'))) == 1
+        page.screenshot(path=str(shots / f'{label}-{source}-picker-mobile-dark.png'), animations='disabled')
+        page.set_viewport_size({'width': 1280, 'height': 900})
+        page.emulate_media(color_scheme='light')
     report_type = 'feature' if label == 'node' else 'bug'
     page.locator(f'#bug-report-type label:has(input[value={report_type}])').click()
     tier_id = None
@@ -80,6 +97,7 @@ def exercise(browser, base, source, root, label, peer=None, reject=False):
         page.set_viewport_size({'width': 1280, 'height': 900})
         page.emulate_media(color_scheme='light')
     started = time.monotonic()
+    droid_call_offset = len(peer.frames()) if source == 'droid' else 0
     ledger_path = root/'state/conversations/conversation-ledger.json'
     initial_draft = None
     if source == 'codex' and not reject:
@@ -123,9 +141,14 @@ def exercise(browser, base, source, root, label, peer=None, reject=False):
     assert response.value.ok, reply
     assert response.value.request.post_data_json['mode'] == 'sdk'
     assert reply['worker']['mode'] == 'sdk', reply
+    if source == 'droid':
+        assert response.value.request.post_data_json['model'] == 'fake-droid-2'
+        assert response.value.request.post_data_json['effort'] == 'high'
     if replays:
         assert replays[0] == replays[1], replays
     expect(page.locator('#bug-report-toast')).to_be_visible()
+    if source == 'droid':
+        expect(page.locator('#bug-report-toast')).to_contain_text('Droid 处理会话')
     open_worker = page.locator('#bug-report-toast').get_by_role('button', name='打开', exact=True)
     if initial_draft is None:
         open_worker.click()
@@ -218,6 +241,17 @@ def exercise(browser, base, source, root, label, peer=None, reject=False):
         assert calls.count('thread/name/set') == 1, calls
         assert calls.count('turn/start') == 1, calls
         assert calls.index('thread/name/set') < calls.index('turn/start'), calls
+    if source == 'droid':
+        calls = peer.frames()[droid_call_offset:]
+        starts = [call for call in calls if call.get('method') == 'droid.initialize_session']
+        names = [call for call in calls if call.get('method') == 'droid.rename_session']
+        sends = [call for call in calls if call.get('method') == 'droid.add_user_message']
+        assert len(starts) == 1, starts
+        assert starts[0]['params']['modelId'] == 'fake-droid-2'
+        assert starts[0]['params']['reasoningEffort'] == 'high'
+        assert len(names) == len(sends) == 1 and calls.index(names[0]) < calls.index(sends[0]), calls
+        assert names[0]['params']['title'] == title
+        assert sends[0]['params']['text'] == prompt
     page.screenshot(path=str(shots / f'{label}-{source}-worker.png'))
     page.set_viewport_size({'width': 390, 'height': 844})
     page.emulate_media(color_scheme='dark')
@@ -235,7 +269,7 @@ def exercise(browser, base, source, root, label, peer=None, reject=False):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary',type=Path,default=BINARY)
-    p.add_argument('--sources',default='codex,claude,grok,agy,opencode,kiro')
+    p.add_argument('--sources',default='codex,claude,grok,agy,opencode,kiro,droid')
     a=p.parse_args()
     os.environ.setdefault("SDKHOST", str(REPO/"target/debug/sdkhost"))
     with tempfile.TemporaryDirectory(prefix='sd-feature-report-') as tmp, sync_playwright() as pw:
@@ -257,6 +291,6 @@ def main():
                     peer.reject_report_names = True
                     exercise(browser,base,source,root,'rejected',peer,reject=True)
         browser.close()
-    print('PASS feature/report native titles, attachments, single SDK handoff, retained evidence, six providers node/Hub')
+    print('PASS feature/report native titles, attachments, single SDK handoff and retained evidence on node/Hub')
 
 if __name__=='__main__': main()

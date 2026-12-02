@@ -563,9 +563,7 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
 :is(#new-session-form, #bug-report-form) .new-source { flex: 0 1 212px; min-width: 172px; }
 #new-session-form .new-source:has(input[value="agy"]) { flex-basis: 254px; min-width: 206px; }
 #new-session-form .new-source:has(input[value="kiro"]) { flex-basis: 280px; min-width: 224px; }
-#bug-report-form .new-source { flex-basis: 170px; min-width: 138px; }
-#bug-report-form .new-source:has(input[value="agy"]) { flex-basis: 212px; min-width: 172px; }
-#bug-report-form .new-source:has(input[value="kiro"]) { flex-basis: 240px; min-width: 192px; }
+#bug-report-form .new-source { flex: 0 1 280px; min-width: min(242px, 100%); }
 :is(#new-session-form, #bug-report-form) .new-source label { flex: 1 1 38px; min-width: 30px; }
 :is(#new-session-form, #bug-report-form) .new-source .src-label {
   position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
@@ -577,6 +575,7 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
 .new-choice:has(.launch-tier:not([hidden])) > .new-effort:not(.launch-tier) { flex: 0 1 88px; }
 #bug-report-form .new-choice[hidden], #bug-report-source[hidden] { display: none; }
 .new-model { flex: 1 1 0; min-width: 0; }
+#bug-report-form .new-model { flex-grow: 2; }
 .new-pick {
   display: flex; align-items: center; gap: 6px; width: 100%; height: 39px; padding: 0 10px;
   border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2);
@@ -644,6 +643,10 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
   .new-model-refresh[aria-busy="true"] > .ui-icon { animation: send-spin .75s linear infinite; }
 }
 .new-source .src-label { font-style: normal; }
+@container (max-width: 420px) {
+  #bug-report-form .node-select:not([hidden]) { flex-basis: min(132px, calc(100% - 249px)); }
+  #bug-report-form .new-source { flex: 1 1 242px; }
+}
 @container (max-width: 380px) {
   #new-session-form .node-select:not([hidden]) { flex-basis: min(132px, calc(100% - 179px)); }
   #new-session-form .new-source { flex: 1 1 172px; }
@@ -657,9 +660,12 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
   .new-choice:has(.launch-tier:not([hidden])) { flex-wrap: wrap; }
   .new-choice:has(.launch-tier:not([hidden])) > .new-model { flex-basis: 100%; }
 }
+@container (max-width: 241px) {
+  #bug-report-form .new-source { flex-wrap: wrap; }
+}
 @container (max-width: 220px) {
-  :is(#new-session-form, #bug-report-form) .new-source:has(input[value="agy"]),
-  :is(#new-session-form, #bug-report-form) .new-source:has(input[value="kiro"]) {
+  #new-session-form .new-source:has(input[value="agy"]),
+  #new-session-form .new-source:has(input[value="kiro"]) {
     min-width: 0; max-width: 100%; flex-wrap: wrap;
   }
 }

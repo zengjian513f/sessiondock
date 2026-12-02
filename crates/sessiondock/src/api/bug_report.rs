@@ -165,6 +165,13 @@ async fn report_inner(
     };
     let sdk_mode = body["mode"] == "sdk";
     if state.bug_report_worker && sdk_mode {
+        if source == crate::lifecycle::model::Source::Codebuddy {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "bug_report_sdk_unavailable",
+                "CodeBuddy SDK 不支持报告会话改名，请在设置中选择 CLI。",
+            ));
+        }
         let available = if source_text == "codex" {
             state.codex_sdk.is_some()
         } else {

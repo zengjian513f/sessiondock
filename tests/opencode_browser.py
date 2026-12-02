@@ -318,7 +318,7 @@ def main():
                 page.locator('.dhead-actions [data-report-bug]').click()
                 expect(page.locator('#bug-report-dialog')).to_be_visible()
                 assert page.evaluate("[...document.querySelectorAll('#bug-report-source input')].map(i => i.value)") \
-                    == ['codex', 'kiro', 'agy', 'grok', 'claude', 'opencode']
+                    == ['codex', 'kiro', 'codebuddy', 'droid', 'agy', 'grok', 'claude', 'opencode']
                 page.keyboard.press('Escape')
                 expect(page.locator('#bug-report-dialog')).to_be_hidden()
 

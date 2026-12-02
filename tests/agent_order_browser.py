@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Agent order across node/Hub UI and default Codex creation with a fake SDK."""
 import argparse
+import os
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from playwright.sync_api import expect, sync_playwright
-from history_fixtures import BINARY
+from history_fixtures import BINARY, REPO
 from sdk_start_stop_fixtures import provider
 from hub_fixtures import Hub
 from node_auth_fixtures import TOKEN
@@ -14,8 +15,9 @@ from bug_report_node_browser import open_report
 from frontend_framework_browser import open_settings
 from browser_runtime import open_toolbar_options
 
-ORDER = ['codex', 'kiro', 'agy', 'grok', 'claude', 'opencode']
-LABELS = ['Codex', 'Kiro', 'Agy', 'Grok', 'Claude', 'OpenCode']
+ORDER = ['codex', 'kiro', 'codebuddy', 'droid', 'agy', 'grok', 'claude', 'opencode']
+LABELS = ['Codex', 'Kiro', 'CodeBuddy', 'Droid', 'Agy', 'Grok', 'Claude', 'OpenCode']
+QUOTA_ORDER = ['codex', 'kiro', 'agy', 'claude', 'droid']
 
 
 def values(page, selector, attribute):
@@ -51,9 +53,8 @@ def exercise(browser, base, root, output, label, width):
     assert created.value.request.post_data_json['source'] == 'codex'
     expect(page.locator('#sdk-input')).to_be_visible()
     # Leave detail on narrow displays so header menus are available.
-    page.reload(wait_until='networkidle')
-    if width < 720 and page.locator('.mobile-back').is_visible():
-        page.locator('.mobile-back').click()
+    if width < 720:
+        page.locator('#detail .mobile-back').click()
     open_report(page)
     assert values(page, 'input[name=bug-report-source]', 'value') == ORDER
     expect(page.locator('input[name=bug-report-source][value=codex]')).to_be_checked()
@@ -68,19 +69,17 @@ def exercise(browser, base, root, output, label, width):
     page.locator('.settings-tab[data-tab=machines]').click()
     expect(page.locator('#client-matrix thead th')).to_have_text(['机器'] + LABELS)
     shot('clients')
-    page.get_by_role('link', name='Agent 额度 →').click()
-    expect(page.locator('#quota-dialog .quota-agent')).to_have_count(4)
-    assert values(page, '#quota-dialog .quota-agent', 'data-source') == ['codex', 'kiro', 'agy', 'claude']
+    page.locator('#quota-open').click()
+    expect(page.locator('#quota-dialog .quota-agent')).to_have_count(len(QUOTA_ORDER))
+    assert values(page, '#quota-dialog .quota-agent', 'data-source') == QUOTA_ORDER
     shot('quotas-dialog')
-    page.reload(wait_until='networkidle')
-    if width < 720 and page.locator('.mobile-back').is_visible():
-        page.locator('.mobile-back').click()
+    page.goto(base, wait_until='domcontentloaded')
     open_settings(page)
     page.locator('.settings-tab[data-tab=features]').click()
     expect(page.locator('[data-agent-start-mode=codex]')).to_have_value('cli')
     page.goto(base + '/quotas.html', wait_until='networkidle')
-    expect(page.locator('.quota-agent')).to_have_count(4)
-    assert values(page, '.quota-agent', 'data-source') == ['codex', 'kiro', 'agy', 'claude']
+    expect(page.locator('.quota-agent')).to_have_count(len(QUOTA_ORDER))
+    assert values(page, '.quota-agent', 'data-source') == QUOTA_ORDER
     shot('quotas-page')
     assert not errors, errors
     context.close()
@@ -92,6 +91,7 @@ def main():
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--output', type=Path, default=Path('/tmp/sessiondock-agent-order'))
     args = parser.parse_args()
+    os.environ.setdefault('SDKHOST', str(REPO / 'target/debug/sdkhost'))
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sd-agent-order-') as tmp, sync_playwright() as pw:
         root = Path(tmp)
