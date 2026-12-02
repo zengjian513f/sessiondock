@@ -24,12 +24,16 @@
 
 - 五个在线节点和 Hub 的前端均为 `9c84c179`（`20261128T121843428892Z`），服务版本均为
   `20261128T122338644831Z`（`59770b00`）。三个资源代理的版本均为 `20261121T044547546279Z`（`caca8dbb`）。
-- Orion 的前端和节点服务待补发 `36ea4cb6`（2026-12-02 发布时 SSH 超时）。
+- Orion 的前端和节点服务待补发 `d0fa7558`（2026-12-02 发布时 SSH 超时）。
   Orion 和 Cetus 的 ptyhost 是否包含 Droid 接入 `b9159b17` 仍待核对。
   两台的 sdkhost 版本也待核对，`39616151` 的发布记录显示两台曾连接超时。
   见[宿主发布记录](docs/history-incidents.md#2026-11-15清理遗留测试宿主并按组件降低常驻开销)和[部署合同](docs/deployment.md)。
 
 ## 会话与 SDK 调查
+
+- [ ] 核对两项既有发送回归断言。Grok 的 `send_readiness_browser.py` 要求显示内联提示时
+  整个输入区的上边缘固定。Codex 的 `send_native_codex_browser.py` 要求上报事件中包含
+  带中断队列的 DOM 快照。两项在 `36ea4cb6` 发布产物和 CLI 模式修复验收时均复现。
 
 - [ ] 修复 Codex 多代 rollout 回迁时对空原生索引行的识别。同一 SID 的多个历史路径在
   `returning_placeholders` 中只保留一个候选，旧代路径有时会覆盖当前代，回迁误报
