@@ -183,6 +183,7 @@ const savedDirectories = store.get('visibleDirectories', null);
 
 const S = {
   sessions: [],
+  catalogReady: false,
   view: store.get('view', 'date'),
   childMode: initialChildMode === 'hidden' && !PROJECT_VIEW.cwd ? 'hidden' : 'shown',
   lazyOpen: new Map(),  // 本页临时展开的父会话；刷新不预加载
@@ -2808,15 +2809,16 @@ function renderSessionCounts() {
   const pool = sidebarSessions().filter(s => !S.off.has(s.source) && nodeSelected(s) && directorySelected(s));
   const active = pool.filter(sessionScopeActive).length;
   const known = SessionDockCapabilities.allows('live');
-  $('#session-active').textContent = known ? active : '?';
+  $('#session-active').textContent = known ? (S.catalogReady ? active : '–') : '?';
   if (!known) {
     $('#livecount').dataset.unknown = 'true';
     $('#livecount').title = '运行状态未知：Rust 后端尚未实现进程探测';
   }
-  $('#session-total').textContent = pool.length;
+  $('#session-total').textContent = S.catalogReady ? pool.length : '–';
   for (const [id, selected, label] of [
-    ['#livecount', S.activeOnly, known ? `${active} 个活跃会话` : '运行状态未知，尚未实现进程探测'],
-    ['#allcount', !S.activeOnly, `${pool.length} 个总会话`],
+    ['#livecount', S.activeOnly, known ? (S.catalogReady ? `${active} 个活跃会话` : '活跃会话数待加载')
+      : '运行状态未知，尚未实现进程探测'],
+    ['#allcount', !S.activeOnly, S.catalogReady ? `${pool.length} 个总会话` : '总会话数待加载'],
   ]) {
     const button = $(id);
     button.classList.toggle('on', selected);
@@ -3276,6 +3278,7 @@ async function loadSessions(force, preserveList = false) {
   const wasListed = !hiddenForkParent(S.sessions.find(s => s.uid === S.sel));
   S.sig = d.sig;
   S.sessions = d.sessions;
+  S.catalogReady = true;
   pruneLazyRows();
   applyNodeState(d, 'sessions');
   refreshSessionMeta();
@@ -3335,6 +3338,7 @@ async function readSessionPoll(observation) {
     const wasListed = !hiddenForkParent(S.sessions.find(s => s.uid === S.sel));
     S.sig = d.sig;
     S.sessions = d.sessions;
+    S.catalogReady = true;
     pruneLazyRows();
     renderNodes();
     refreshSessionMeta();
@@ -4922,10 +4926,10 @@ function renderChips() {
       control.classList.toggle('on', !S.off.has(k));
       control.setAttribute('aria-pressed', String(!S.off.has(k)));
       control.querySelector('.ico').style.color = v.color;
-      control.querySelector(':scope > b').textContent = n;
+      control.querySelector(':scope > b').textContent = S.catalogReady ? n : '–';
       control.title = `${v.name}：${filterShortcutHint}`;
-      control.setAttribute('aria-label', `${v.name}，${n} 个会话`);
-      setControlUnavailable(control, n === 0 ? `${v.name} 在当前选择的机器上没有会话。` : '');
+      control.setAttribute('aria-label', `${v.name}，${S.catalogReady ? `${n} 个会话` : '会话数待加载'}`);
+      setControlUnavailable(control, S.catalogReady && n === 0 ? `${v.name} 在当前选择的机器上没有会话。` : '');
     }
     option.parentElement.querySelector('input').checked = toolbarPins.sources.has(k);
   }
@@ -5881,6 +5885,9 @@ new ResizeObserver(queueSidebarWindow).observe($('#side'));
 
 function renderSide(suppliedList = null) {
   globalThis.SessionDockWatchdog?.mark('sidebar.render');
+  // Runtime receipts may arrive before the native catalog. Keep the loading
+  // or retry state until the first catalog can be joined with those receipts.
+  if (!S.catalogReady && S.results === null) return;
   if (sidebarTextSelectionProtected() || transferSidebarPaused()) {
     sidebarRenderDeferred = true;
     return;
@@ -13992,13 +13999,13 @@ async function openExternalSession(spec, historyMode = 'replace') {
     if (pending) { await openSession(pending.uid, null, {historyMode}); return true; }
   }
   const routeRow = route && S.sessions.find(row => row.uid === route.uid);
-  if (S.childMode === 'hidden' && (!routeRow
-      || ((route.agent || directorySelected(routeRow)) && !sidebarRowNode(route.uid, route.agent)))) {
+  if (!routeRow || (S.childMode === 'hidden' && routeRow.nest_parent?.sid
+      && !sidebarRowNode(route.uid, route.agent))) {
     try {
-      // The compact list deliberately omits this target/its ancestors. Resolve
-      // against the complete inventory before treating it as a missing link.
-      const scope = PROJECT_VIEW.scope(new URLSearchParams({force: '1'}));
-      const {response, data} = await SessionDockNetwork.readList(appUrl('api/sessions?' + scope),
+      // A missing target may be new or hidden by the compact list. Refresh
+      // the full inventory only on a miss; a known row may need its ancestors.
+      const scope = PROJECT_VIEW.scope(new URLSearchParams(routeRow ? {} : {force: '1'}));
+      const {response, data} = await SessionDockNetwork.readList(appUrl('api/sessions' + (scope.size ? '?' + scope : '')),
         {signal: AbortSignal.timeout(15000)});
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       if (!Array.isArray(data.sessions)) throw new Error('会话列表格式错误');
@@ -14070,8 +14077,7 @@ function leaveBootDetail() {
   if (PROJECT_VIEW.cwd) ensureConsolePlaceholder();
   layoutHeader();
 }
-// An explicit link may name a just-created/restored file absent from the TTL cache.
-loadSessions(!!DEEP_SID).then(async ok => {
+loadSessions().then(async ok => {
   if (!ok) return leaveBootDetail();
   if (await openExternalSession(DEEP_SID)) return;
   const last = store.get('sel', null);       // 恢复上次看的会话

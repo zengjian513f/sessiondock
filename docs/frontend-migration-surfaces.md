@@ -127,6 +127,11 @@ DELTA（BUG-20261016-083529-776b9e）：浮动卡宽度受缩放后的容器约�
 
 渲染入口是 `renderSide` / `patchSide` / `groupBy`。列表数据来自 `GET api/sessions`，增量签名 `GET api/sessions?sig=`，能力 `list_delta` 时走 [`web/list-sync.js`](../web/list-sync.js) 的 `expand`。`ui_events` 时用 `EventSource api/events`（`startUiEvents`），页面隐藏会停。空闲页不拉未选中会话的正文。[`tests/list_delta_browser.py`](../tests/list_delta_browser.py)、[`tests/ui_events_browser.py`](../tests/ui_events_browser.py)。收到列表失效（`sessions`）或连接基线（`initial`）时派发页面事件 `sessiondock-ui-sessions`，分组和迁移任务据此刷新。选中会话的正文订阅之外，SSE 正常时仍每 20 秒兜底对账一次（`tickSync` / `BACKUP_MS`）：正文订阅可能静默停滞而 `readyState` 仍为 open，这一兜底不是冗余，保留不变。空闲请求预算：[`tests/idle_requests_browser.py`](../tests/idle_requests_browser.py)。
 
+页面首次读取使用普通会话列表请求，带 `sid` 的刷新也复用节点的会话索引缓存。
+左栏在拿到会话目录前保留加载提示，计数显示占位。目录和已到达的终端、SDK 启动记录一起进入列表。
+深链目标缺失时才强制读取完整目录，以查找刚落盘的会话或按需模式省略的子会话。
+[`tests/hub_browser.py`](../tests/hub_browser.py) 在终端列表先返回时阻塞会话目录，验证刷新、深链恢复和计数。
+
 DELTA：主会话和子代理标题可用 Tab 聚焦、Enter 打开；星标与展开按钮保持独立。
 
 同源项目嵌入通过 `project` 让会话、终端列表及事件流使用同一工作目录范围。范围包含目录

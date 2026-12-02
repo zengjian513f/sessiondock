@@ -15,7 +15,9 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
+from urllib.parse import parse_qs, urlsplit
 
 from browser_runtime import choose_toolbar_option, open_directory_filter
 from playwright.sync_api import expect, sync_playwright
@@ -63,6 +65,95 @@ class Injector:
         data["sessions"].extend(children)
         data["sig"] = str(data.get("sig")) + "-nested"
         route.fulfill(status=response.status, headers={"content-type": "application/json"}, body=json.dumps(data))
+
+
+def check_linked_reload(browser, hub, nodes, screenshot):
+    """Runtime rows arrive first, while the linked reload's catalog is held."""
+    base = f"http://127.0.0.1:{hub.port}/"
+    target = f'#side .item[data-uid="{scoped(NID["b"], "claude:same-file-hash")}"]'
+    for node, count in zip(nodes, (4, 5, 4)):
+        node.set(pending=[{"name": f"launch-{i}", "source": ("codex", "kiro", "claude", "shell")[i % 4],
+                           "title": f"Launch receipt {node.name} {i}", "cwd": "/same/project",
+                           "started": 1796220000 + i} for i in range(count)])
+    try:
+        for width, theme in ((1280, "light"), (390, "dark")):
+            context = browser.new_context(viewport={"width": width, "height": 900},
+                                          color_scheme=theme, service_workers="block")
+            try:
+                page = context.new_page()
+                page.goto(base, wait_until="domcontentloaded")
+                page.locator(target).click()
+                expect(page.locator('#detail')).to_contain_text('reply NodeB')
+
+                held, reads = [], []
+                pattern = re.compile(r'/api/sessions(?:\?.*)?$')
+
+                def hold_catalog(route):
+                    reads.append(parse_qs(urlsplit(route.request.url).query))
+                    if not held:
+                        held.append(route)
+                    else:
+                        route.continue_()
+
+                page.route(pattern, hold_catalog)
+                page.reload(wait_until="domcontentloaded")
+                page.wait_for_function('T.listLoaded && !T.listRequest && T.pending.length === 13')
+                assert len(reads) == 1 and 'force' not in reads[0], reads
+                if width >= 720:
+                    # Exercise a real sidebar re-render while receipts are ready.
+                    page.locator('#livecount').click()
+                    page.locator('#allcount').click()
+                    expect(page.locator('#side .spin')).to_have_text('正在扫描会话…')
+                else:
+                    expect(page.locator('#detail .spin')).to_have_text('正在读取会话…')
+                expect(page.locator('#side .item')).to_have_count(0)
+                expect(page.locator('#session-total')).to_have_text('–', use_inner_text=False)
+                if screenshot:
+                    page.screenshot(path=Path(screenshot).with_stem(f'reload-{width}-waiting'))
+                held[0].continue_()
+                expect(page.locator('#detail')).to_contain_text('reply NodeB')
+                assert all('force' not in query for query in reads), reads
+                if width < 720:
+                    page.locator('#detail .mobile-back').click()
+                expect(page.locator('#side .item[data-uid^="tmux:"]')).to_have_count(13)
+                expect(page.locator('#side .item[data-uid^="claude:"]')).to_have_count(3)
+                expect(page.locator('#session-total')).to_have_text('16')
+                if screenshot:
+                    page.screenshot(path=Path(screenshot).with_stem(f'reload-{width}-ready'))
+                page.locator(target).click()
+                expect(page.locator('#detail')).to_contain_text('reply NodeB')
+
+                if width >= 720:
+                    # The first cached inventory can miss a newly recorded link,
+                    # including when the sidebar is already in full-list mode.
+                    page.locator('#nest-flat').click()
+                    page.unroute(pattern, hold_catalog)
+                    reads.clear()
+
+                    def miss_first_catalog(route):
+                        query = parse_qs(urlsplit(route.request.url).query)
+                        reads.append(query)
+                        if len(reads) != 1:
+                            return route.continue_()
+                        headers = {key: value for key, value in route.request.headers.items()
+                                   if key.lower() != 'x-sessiondock-list'}
+                        response = route.fetch(headers=headers)
+                        data = response.json()
+                        data['sessions'] = [row for row in data['sessions'] if row['node_id'] != NID['b']]
+                        data['sig'] += '-before-record'
+                        route.fulfill(json=data)
+
+                    page.route(pattern, miss_first_catalog)
+                    page.reload(wait_until="domcontentloaded")
+                    expect(page.locator('#detail')).to_contain_text('reply NodeB')
+                    expect(page.locator(target)).to_be_visible()
+                    assert 'force' not in reads[0] and any(q.get('force') == ['1'] for q in reads[1:]), reads
+            finally:
+                context.close()
+    finally:
+        for node in nodes:
+            node.set(pending=[])
+    print('PASS linked reload waits for the catalog, and forces a refresh only for a missing target', flush=True)
 
 
 def check_directory_view(browser, hub, screenshot=None):
@@ -613,6 +704,7 @@ def main():
                     if executable:
                         launch["executable_path"] = executable
                     browser = playwright.chromium.launch(**launch)
+                    check_linked_reload(browser, hub, nodes, args.screenshot)
                     check_moved_search(browser, hub, nodes[0])
                     check_directory_view(browser, hub, args.screenshot)
                     check_trash_order(browser, hub, nodes)
