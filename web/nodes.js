@@ -90,17 +90,8 @@ function nativeSdkAvailableFor(sourceOrUid, agent = null) {
   return agentSdkAvailable(source, newNodeId());
 }
 function syncSessionViewBar(uid = typeof S !== 'undefined' ? S.sel : '') {
-  const chat = document.querySelector('#a-chat');
-  if (chat) {
-    const hasChat = sessionHasChatView(uid);
-    chat.hidden = !hasChat;
-    chat.style.display = hasChat ? '' : 'none';
-    if (!hasChat) {
-      chat.classList.remove('on');
-      chat.setAttribute('aria-pressed', 'false');
-    }
-  }
   if (typeof renderTakeoverBtn === 'function') renderTakeoverBtn();
+  else SessionContentView.paintButtons(document.querySelector('#detail .session-views'), uid, S.agent);
 }
 Object.assign(globalThis, {
   sessionHasRunningSdk, findTermForSession, nativeSdkAvailableFor, syncSessionViewBar,
@@ -274,13 +265,27 @@ const SessionContentView = {
       }
     });
   },
+  paintButtons(group, uid, agent) {
+    if (!group) return;
+    const content = this.uid === uid && this.agent === agent ? this.kind : '';
+    const hasChat = sessionHasChatView(uid);
+    const terminalVisible = !content && typeof T !== 'undefined' && !$('#termpane').classList.contains('hidden')
+      && !!takenOver(uid) && (T.mode === 'full' || !hasChat || (MOBILE.matches && !sessionTerminalFirst(uid)));
+    const active = content || (terminalVisible || !hasChat ? 'term' : 'chat');
+    group.querySelector('#a-sdk').hidden = !SdkView.available(uid, agent);
+    const chat = group.querySelector('#a-chat');
+    chat.hidden = !hasChat;
+    chat.style.display = hasChat ? '' : 'none';
+    group.querySelector('#a-term').setAttribute('aria-expanded', String(terminalVisible));
+    for (const button of group.querySelectorAll('button')) {
+      const selected = button.id === 'a-' + active;
+      button.classList.toggle('on', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    }
+  },
   sync() {
     if (this.kind && (this.uid !== S.sel || this.agent !== S.agent)) this.close();
-    for (const kind of ['info', 'resources', 'sdk']) {
-      const button = $(`#a-${kind}`);
-      button?.classList.toggle('on', this.kind === kind);
-      button?.setAttribute('aria-pressed', String(this.kind === kind));
-    }
+    this.paintButtons($('#detail .session-views'), S.sel, S.agent);
     refreshSessionRunControls();
     updateMatchNav();
     return this.kind;
@@ -328,7 +333,7 @@ const SessionContentView = {
 function consoleButtonMarkup() {
   return `<div class="seg session-views" role="group" aria-label="会话视图">
     <button id="a-sdk" type="button" title="SDK" aria-label="SDK" aria-pressed="false" hidden>${uiIcon('sdk')}</button>
-    <button id="a-chat" type="button" title="对话" aria-label="对话" aria-pressed="true" class="on">${uiIcon('chat')}</button>
+    <button id="a-chat" type="button" title="对话" aria-label="对话">${uiIcon('chat')}</button>
     <button id="a-term" type="button" title="终端" aria-label="终端" aria-pressed="false">${uiIcon('terminal')}</button>
     <button id="a-info" type="button" title="信息" aria-label="信息">${uiIcon('info')}</button>
     <button id="a-resources" type="button" title="资源" aria-label="资源" data-session-resources>${uiIcon('resource-cpu')}</button>
@@ -339,15 +344,10 @@ function bindConsoleButton(button, uid, agent = null) {
   if (!button) return;
   const group = button.closest('.session-views');
   if (group) {
+    // A history refresh binds the new header before inserting it into the page.
+    SessionContentView.paintButtons(group, uid, agent);
     const chat = group.querySelector('#a-chat');
-    const hasChat = sessionHasChatView(uid);
     if (chat) {
-      chat.hidden = !hasChat;
-      chat.style.display = hasChat ? '' : 'none';
-      if (!hasChat) {
-        chat.classList.remove('on');
-        chat.setAttribute('aria-pressed', 'false');
-      }
       chat.onclick = () => {
         if (!sessionHasChatView(uid) || S.sel !== uid || S.agent !== agent) return;
         SdkView.selectMode(uid, agent, 'chat');
@@ -374,7 +374,6 @@ function bindConsoleButton(button, uid, agent = null) {
     const sdk = group.querySelector('#a-sdk');
     if (sdk) {
       // 各来源按节点原生协议能力开放 SDK 视图。
-      sdk.hidden = !SdkView.available(uid, agent);
       sdk.onclick = () => { if (SdkView.available(uid, agent)) SessionContentView.open('sdk', uid, agent); };
     }
   }

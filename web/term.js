@@ -2539,27 +2539,7 @@ function renderTakeoverBtn() {
   if (typeof refreshSessionRunControls === 'function') refreshSessionRunControls();
   const b = $('#a-term');
   if (!b) return;
-  const name = takenOver(S.sel);
-  const paneOpen = !!name && !$('#termpane').classList.contains('hidden');
-  const contentView = SessionContentView.sync();
-  const sdk = $('#a-sdk');
-  if (sdk) sdk.hidden = !SdkView.available(S.sel, S.agent);
-  const hasChat = sessionHasChatView(S.sel);
-  const terminalVisible = !contentView && paneOpen && (T.mode === 'full' || !hasChat || (MOBILE.matches && !sessionTerminalFirst(S.sel)));
-  const terminalSelected = terminalVisible || (!hasChat && !contentView);
-  b.innerHTML = uiIcon('terminal');
-  b.title = b.ariaLabel = '终端';
-  b.setAttribute('aria-expanded', String(terminalVisible));
-  b.setAttribute('aria-pressed', String(terminalSelected));
-  b.classList.toggle('on', terminalSelected);
-  const chat = $('#a-chat');
-  if (chat) {
-    chat.hidden = !hasChat;
-    chat.style.display = hasChat ? '' : 'none';
-    const chatActive = hasChat && !contentView && !terminalVisible;
-    chat.setAttribute('aria-pressed', String(chatActive));
-    chat.classList.toggle('on', chatActive);
-  }
+  SessionContentView.sync();
   paintConsoleAvailability(b, S.sel, S.agent);
   renderComposer();
   renderTermOutputNotice(currentTermViewObject());

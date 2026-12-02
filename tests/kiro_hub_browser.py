@@ -77,6 +77,26 @@ def exercise(browser, base, fixture, disabled_fixture, width, theme, screenshots
         if screenshots:
             page.screenshot(path=str(screenshots / f"kiro-hub-{width}-{theme}-{state}.png"), full_page=True)
 
+    def check_history_refresh(expected):
+        # A later task can correct the buttons before Playwright polls them.
+        # Sample each replacement header as soon as the browser attaches it.
+        states = page.evaluate("""async () => {
+          const {data, bytes} = await fetchMessages(S.sel, {windowed: true});
+          if (!data.reset) throw new Error('Expected a full history snapshot');
+          const detail = document.querySelector('#detail'), states = [];
+          const sample = () => states.push(
+            [...detail.querySelectorAll('.session-views button.on, .session-views [aria-pressed="true"]')]
+              .map(b => [b.id, b.classList.contains('on'), b.ariaPressed]));
+          const observer = new MutationObserver(sample);
+          observer.observe(detail, {childList: true});
+          try {
+            await applyDiff(S.sel, data, bytes, S.agent);
+            sample();
+          } finally { observer.disconnect(); }
+          return states;
+        }""")
+        assert all(state == [[f"a-{expected}", True, "true"]] for state in states), (expected, states)
+
     def stop():
         button = page.locator('#a-session-toggle[aria-label="停止会话"]')
         if not button.is_visible():
@@ -97,7 +117,13 @@ def exercise(browser, base, fixture, disabled_fixture, width, theme, screenshots
     page.locator("#sdk-send").click()
     expect(page.locator(".sdk-live")).to_contain_text("合成回复：这条消息已经通过 Hub 到达 Kiro 会话。")
     page.wait_for_function("!SdkView.running && SdkView.raw.last_turn?.status === 'completed'")
+    check_history_refresh("sdk")
     shot("sdk")
+    for kind in ("chat", "info", "resources"):
+        page.locator(f"#a-{kind}").click()
+        check_history_refresh(kind)
+        shot(kind)
+    page.locator("#a-sdk").click()
     page.reload(wait_until="domcontentloaded")
     expect(page.locator("#sdk-input")).to_be_visible()
     page.wait_for_function("SdkView.connected && !SdkView.readOnly")
@@ -122,6 +148,7 @@ def exercise(browser, base, fixture, disabled_fixture, width, theme, screenshots
                 terminals:await (await fetch('/api/term/list')).json()})""")}, ensure_ascii=False), flush=True)
         raise
     page.wait_for_function("Array.from({length:T.term.buffer.active.length},(_,i)=>T.term.buffer.active.getLine(i)?.translateToString()||'').join('\\n').includes('Kiro CLI v3 Interactive Terminal')")
+    check_history_refresh("term")
     shot("cli")
     page.reload(wait_until="domcontentloaded")
     expect(page.locator("#termpane")).to_be_visible(timeout=20000)
