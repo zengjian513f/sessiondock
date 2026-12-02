@@ -12,7 +12,7 @@ from history_fixtures import Corpus, codex_row, codex_message, isolated_server
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--screenshots', type=Path, required=True)
+    parser.add_argument('--screenshots', '--output', type=Path, required=True)
     args = parser.parse_args()
     args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sessiondock-footer-') as temp, sync_playwright() as pw:
