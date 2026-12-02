@@ -103,6 +103,13 @@ const UsageUI = {
   },
   effort(value) { return {none:'无',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高'}[value] || value; },
   percent(value) { return value.toLocaleString(undefined,{maximumFractionDigits:1}); },
+  quotaAmount(bucket, source) {
+    if (!Number.isFinite(bucket?.used) && !Number.isFinite(bucket?.limit)) return '';
+    const count = value => Number.isFinite(value) ? value.toLocaleString(undefined,{maximumFractionDigits:2}) : 'N/A';
+    const amount = bucket.remaining_text === '不限量' ? count(bucket.used) : `${count(bucket.used)} / ${count(bucket.limit)}`;
+    const unit = bucket.unit || (source === 'kiro' ? 'Credits' : '');
+    return unit ? `${amount} ${unit}` : amount;
+  },
   time(value) { return new Date(value).toLocaleString(undefined,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}); },
   countdown(value) {
     const end = typeof value === 'number' ? (value < 1e11 ? value * 1000 : value) : Date.parse(value);
@@ -217,18 +224,22 @@ const UsageUI = {
         target=el('span','sdk-quota-windows');group.append(label,target);holder.append(group);
       }
       for(const bucket of buckets) {
+        const amount=this.quotaAmount(bucket,source);
         if(!Number.isFinite(bucket.remaining_percent)) {
           if(bucket.window!=null) {
             const label=this.window(bucket.window),node=el('span','sdk-gauge',`${this.shortLabel(label)} ${bucket.remaining_text || 'N/A'}`);
-            this.title(node,()=>`${name} · ${label}：${bucket.remaining_text || '暂无数据'}${this.reset(bucket.resets_at)}`);
+            this.title(node,()=>`${name} · ${label}：${bucket.remaining_text || '暂无数据'}${amount ? `（已用 ${amount}）` : ''}${this.reset(bucket.resets_at)}`);
             target.append(node);
           }
           continue;
         }
         const label=this.window(bucket.window || (source==='agy'?'额度':name)),used=100-bucket.remaining_percent;
-        const title=()=>`${name} · ${label} 已用 ${this.percent(used)}%，剩余 ${this.percent(bucket.remaining_percent)}%${this.reset(bucket.resets_at)}${quota.captured_at ? `；更新于 ${this.time(quota.captured_at)}`:''}`;
+        const usedText=`${this.percent(used)}%${amount ? `（${amount}）` : ''}`;
+        const title=()=>`${name} · ${label} 已用 ${usedText}，剩余 ${this.percent(bucket.remaining_percent)}%${this.reset(bucket.resets_at)}${quota.captured_at ? `；更新于 ${this.time(quota.captured_at)}`:''}`;
         const gauge=this.gauge(label,used,title);
-        gauge.querySelector('[role=progressbar]').setAttribute('aria-label',`${name} ${label} 已用`);
+        const bar=gauge.querySelector('[role=progressbar]');
+        bar.setAttribute('aria-label',`${name} ${label} 已用`);
+        if(amount)bar.setAttribute('aria-valuetext',usedText);
         target.append(gauge);
       }
       if(target!==holder && !target.childElementCount)target.parentElement.remove();

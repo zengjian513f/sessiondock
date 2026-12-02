@@ -202,7 +202,9 @@ Kiro：与 SDK 相同的命令、HOME 作用域及 `acp --agent-engine=v3 --auth
 `extensionMethods`，`kiro-cli 2.24.1` 实测可用；不支持时按查询失败保留旧快照。
 要求 `success=true`；每个 `usageBreakdowns[]` 一个 `monthly` 窗口，额度组为 `planName`，
 剩余为 `100 − used×100/limit`（原生 `percentage` 取整，不用于显示），附 used/limit/单位。
-`hasLimit=false` 显示“不限量”。`billingCycleReset` 只有日期，按该日 UTC 00:00 倒计时。
+SDK 与普通对话的月度进度条提示同时显示百分比和“已用点数 / 套餐额度”，
+额度弹窗及独立页在“已使用”列的百分比下方显示同一组点数。`hasLimit=false` 显示“不限量”和已用点数。
+`billingCycleReset` 只有日期，按该日 UTC 00:00 倒计时。
 bonus、add-on 与超额 credits 暂不展示。SDK 打开时按一分钟有效期自动查询，
 网页 `/usage` 和刷新按钮立即查询；回合完成只重读快照。
 

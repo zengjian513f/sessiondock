@@ -159,6 +159,13 @@ async function initQuotas(container) {
             gauge.append(bar,el('b','',`${used.toLocaleString(undefined,{maximumFractionDigits:1})}%`));
             remaining.append(gauge);
           } else remaining.append(el('b','',bucket?.remaining_text ?? 'N/A'));
+          if (source==='kiro') {
+            const amount=UsageUI.quotaAmount(bucket,source);
+            if (amount) {
+              remaining.append(el('small','quota-amount',amount));
+              remaining.title=`已用 ${amount}`;
+            }
+          }
           const api=el('td');cycles.paint(api,node,source,bucket);
           row.append(remaining,api,deadline(bucket?.resets_at));
           if (index===0) {

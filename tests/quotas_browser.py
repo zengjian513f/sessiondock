@@ -156,7 +156,7 @@ def main():
             assert (root/'calls').read_text().count('query')==1, 'countdown must not query CLIs'
             # Explicit refresh still queries; reopening reuses the shared cache.
             (root/'used').write_text('26')
-            page.get_by_role('button',name='刷新').click()
+            machine.get_by_role('button',name='刷新',exact=True).click()
             expect(machine.locator('section[data-source=codex]')).to_contain_text('26%')
             expect(page.locator('#quota-refresh')).to_be_enabled()
             assert (root/'calls').read_text().count('query')==2
@@ -193,17 +193,17 @@ def main():
             assert (root/'calls').read_text().count('query')==3, 'fresh openings must reuse the cache'
             saved=json.loads(codex_snapshot.read_text())
             codex_snapshot.write_text(json.dumps({**saved,'subscription':old_subscription}))
-            (root/'fail').touch();page.get_by_role('button',name='刷新').click();expect(machine.locator('section[data-source=codex]')).to_contain_text('查询失败',timeout=30000);expect(machine.locator('section[data-source=codex]')).to_contain_text('25%');expect(machine.locator('section[data-source=agy]')).to_contain_text('15%')
+            (root/'fail').touch();machine.get_by_role('button',name='刷新',exact=True).click();expect(machine.locator('section[data-source=codex]')).to_contain_text('查询失败',timeout=30000);expect(machine.locator('section[data-source=codex]')).to_contain_text('25%');expect(machine.locator('section[data-source=agy]')).to_contain_text('15%')
             assert 'subscription' not in json.loads(codex_snapshot.read_text())
             page.screenshot(path=str(out/'query-failure.png'),full_page=True)
-            executable.unlink();page.get_by_role('button',name='刷新').click()
+            executable.unlink();machine.get_by_role('button',name='刷新',exact=True).click()
             expect(machine.locator('section[data-source=codex] .quota-error')).to_have_text('CLI 文件缺失')
             expect(machine.locator('section[data-source=codex] .quota-error')).to_have_attribute('title',re.compile('配置的 CLI 文件不存在'))
             page.screenshot(path=str(out/'missing-cli.png'),full_page=True)
             executable.symlink_to(sys.executable)
             # A node transport failure leaves its displayed snapshot in place.
             page.route('**/api/quotas/refresh*',lambda route:route.fulfill(status=503,body='offline') if (root/'ids/node-id').read_text().strip() in route.request.url else route.continue_())
-            page.get_by_role('button',name='刷新').click();expect(page.locator('#quota-status')).to_contain_text('Quota Node 长机器名：节点暂不可达');expect(machine.locator('section[data-source=codex]')).to_contain_text('25%')
+            machine.get_by_role('button',name='刷新',exact=True).click();expect(page.locator('#quota-status')).to_contain_text('Quota Node 长机器名：节点暂不可达');expect(machine.locator('section[data-source=codex]')).to_contain_text('25%')
             expect(machine.locator('section[data-source=codex] .quota-error')).to_have_text('节点暂不可达')
             page.screenshot(path=str(out/'node-unreachable.png'),full_page=True)
             machine.get_by_role('button',name='关闭',exact=True).click()

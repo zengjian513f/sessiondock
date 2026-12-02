@@ -239,7 +239,6 @@ const NativeSdkControls = {
     const usage=Object.keys(view.raw?.usage || {}).length ? view.raw.usage : view.usageData?.usage || {};
     const number=(...values)=>values.find(value=>typeof value==='number' && Number.isFinite(value));
     const count=value=>value.toLocaleString(undefined,{maximumFractionDigits:0});
-    const creditCount=value=>value.toLocaleString(undefined,{maximumFractionDigits:2});
     const lines=[];
     const text=(label,value)=>{lines.push(()=>`${label}：${typeof value==='function' ? value() : value}`);};
     const gauge=(label,used,title,showOverflow=false)=>{
@@ -258,8 +257,8 @@ const NativeSdkControls = {
     UsageUI.paintQuotaMenu(view.pane.querySelector('#sdk-more-menu'),quota,selection.other);
     for(const bucket of quota?.buckets || []){
       const unit=bucket.unit || (view.uid.startsWith('kiro:') ? 'Credits' : '');
-      const usedLimit=bucket.used!=null && bucket.limit!=null ? `${creditCount(bucket.used)} / ${creditCount(bucket.limit)}${unit ? ` ${unit}` : ''} · ` : '';
-      text(`${bucket.group || bucket.id || 'Credit'} · ${UsageUI.window(bucket.window || unit || '额度')}`,()=>`${usedLimit}剩余 ${Number.isFinite(bucket.remaining_percent)?UsageUI.percent(bucket.remaining_percent)+'%':'未知'}${this.formatReset(bucket.resets_at ?? bucket.reset_at ?? bucket.reset)}`);
+      const amount=UsageUI.quotaAmount(bucket,source);
+      text(`${bucket.group || bucket.id || 'Credit'} · ${UsageUI.window(bucket.window || unit || '额度')}`,()=>`${amount ? amount+' · ' : ''}剩余 ${Number.isFinite(bucket.remaining_percent)?UsageUI.percent(bucket.remaining_percent)+'%':bucket.remaining_text || '未知'}${this.formatReset(bucket.resets_at ?? bucket.reset_at ?? bucket.reset)}`);
     }
     if(quota?.error)text('额度查询',quota.error);
     const billing=view.raw?.billing || view.usageData?.billing;const b=billing?.config || billing;
