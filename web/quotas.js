@@ -111,7 +111,7 @@ async function initQuotas(container) {
     for (const [source, name] of Object.entries(names)) {
       const installedNodes=nodes.filter(node => node.clients?.some(client => client.source===source && client.installed));
       if (!installedNodes.length) continue;
-      const grouped=['agy','droid'].includes(source), codex=source==='codex';
+      const grouped=['agy','droid'].includes(source), codex=source==='codex', kiro=source==='kiro';
       const section=el('section','quota-agent');section.dataset.source=source;
       section.id=`quota-panel-${source}`;section.hidden=source!==selected;
       section.setAttribute('role','tabpanel');section.setAttribute('aria-labelledby',`quota-tab-${source}`);
@@ -119,7 +119,7 @@ async function initQuotas(container) {
       scroll.tabIndex=0;scroll.setAttribute('role','region');scroll.setAttribute('aria-label',`${name} 额度表，可横向滚动`);
       const table=el('table','client-matrix quota-table');table.setAttribute('aria-label',name);
       const fields=[['machine','机器'],...(grouped ? [['group','额度组']] : []),['window','窗口'],['remaining','已使用'],['api','API 价值'],['reset','重置倒计时'],
-        ...(codex ? [['credits','Credits'],['cards','重置卡']] : []),['captured','采集']];
+        ...(codex ? [['credits','Credits'],['cards','重置卡']] : kiro ? [['credits','金币余额']] : []),['captured','采集']];
       const columns=el('colgroup'), head=el('thead'), labels=el('tr');
       for (const [key,label] of fields) {
         columns.append(el('col',`quota-col-${key}`));
@@ -131,7 +131,7 @@ async function initQuotas(container) {
         const all=agent?.buckets || [];
         const credits=all.filter(b=>b.id==='credits' || b.id?.endsWith(':credits'));
         const cards=all.find(b=>b.id==='reset-credits');
-        const buckets=codex ? all.filter(b=>!credits.includes(b) && b!==cards) : all;
+        const buckets=codex || kiro ? all.filter(b=>!credits.includes(b) && b!==cards) : all;
         const rows=buckets.length ? buckets : [null];
         const body=el('tbody','quota-node');body.dataset.node=node.id;
         body.dataset.key=`node:${node.id}`;
@@ -185,6 +185,12 @@ async function initQuotas(container) {
                 card.append(detail);
               }
               row.append(balance,card);
+            }
+            if(kiro) {
+              const balance=el('td','quota-credits quota-credit-sources');balance.rowSpan=rows.length;
+              UsageUI.appendCreditBalances(balance,agent);
+              if(!balance.childElementCount)balance.append(el('span','','N/A'));
+              row.append(balance);
             }
             const captured=el('td','quota-time',time(agent?.captured_at));
             if (agent?.captured_at) captured.title=new Date(agent.captured_at).toLocaleString();

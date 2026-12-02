@@ -199,13 +199,24 @@ Claude：原生 statusLine JSON 中的 `rate_limits.five_hour`、`seven_day`、`
 
 Kiro：与 SDK 相同的命令、HOME 作用域及 `acp --agent-engine=v3 --auth-method=cli`，
 只发 `initialize` 与 `_kiro/account/getUsage`，不建会话、不推理。DELTA：该方法未列入
-`extensionMethods`，`kiro-cli 2.24.1` 实测可用；不支持时按查询失败保留旧快照。
+`extensionMethods`，`kiro-cli 2.24.1` 与 `3.8.1` 实测可用；不支持时按查询失败保留旧快照。
 要求 `success=true`；每个 `usageBreakdowns[]` 一个 `monthly` 窗口，额度组为 `planName`，
 剩余为 `100 − used×100/limit`（原生 `percentage` 取整，不用于显示），附 used/limit/单位。
 SDK 与普通对话的月度进度条提示同时显示百分比和“已用点数 / 套餐额度”，
 额度弹窗及独立页在“已使用”列的百分比下方显示同一组点数。`hasLimit=false` 显示“不限量”和已用点数。
 `billingCycleReset` 只有日期，按该日 UTC 00:00 倒计时。
-bonus、add-on 与超额 credits 暂不展示。SDK 打开时按一分钟有效期自动查询，
+DELTA：Kiro SDK 与普通对话底栏同时显示金币余额，按已返回的 CREDIT 套餐剩余、
+`bonusCredits[]`（含试用与活动赠送）、`addOnCredits[]` 的剩余相加；每项为
+`max(total − used, 0)`，套餐用 `limit`。`hasLimit=false` 显示“无限”，没有已知
+来源时隐藏余额，不补零。加购包的 `isActive` 仅表示当前正在消耗，未开始消耗的包也
+计入余额；原生日期已明确过去的加购包保留明细，但不计入余额。原生赠送的
+`daysUntilExpiry=0` 可能仍不足一天，不能据此丢弃。底栏及额度弹窗／独立页只显示
+金币合计，悬浮提示逐项列出来源的已用、总量、剩余和原生到期信息；整数金币沿用 Codex 的四舍五入，
+提示保留两位小数。日期与剩余天数不推造精确到期时刻。
+超额开关、已用 Credits、原生费用与单价独立说明，不当作可用余额或重复扣减。
+验收见 [额度同步浏览器](../tests/quota_sync_browser.py)，覆盖多来源、待使用包、
+已到期包、耗尽、无限、缺失、刷新失败、节点／Hub、SDK／普通对话及宽窄明暗页面。
+SDK 打开时按一分钟有效期自动查询，
 网页 `/usage` 和刷新按钮立即查询；回合完成只重读快照。
 
 DELTA：任一入口取得新额度快照后，按节点和来源同步当前 SDK、普通对话底栏及额度表；

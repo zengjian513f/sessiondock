@@ -14,9 +14,14 @@
 .quota-col-api { width: 19%; }
 .quota-col-reset { width: 18%; }
 .quota-col-captured { width: 17%; }
+[data-source="kiro"] .quota-table { min-width: 750px; }
 [data-source="kiro"] .quota-col-machine { width: 14%; }
 [data-source="kiro"] .quota-col-window { width: 8%; }
 [data-source="kiro"] .quota-col-remaining { width: 24%; }
+[data-source="kiro"] .quota-col-api { width: 14%; }
+[data-source="kiro"] .quota-col-reset { width: 16%; }
+[data-source="kiro"] .quota-col-credits { width: 12%; }
+[data-source="kiro"] .quota-col-captured { width: 12%; }
 :is([data-source="agy"], [data-source="droid"]) .quota-col-machine { width: 15%; }
 .quota-col-group { width: 20%; }
 :is([data-source="agy"], [data-source="droid"]) .quota-col-window { width: 10%; }
