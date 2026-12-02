@@ -11,6 +11,8 @@ Claude's, so no network is used: Claude's cell stays shown with a faded arrow
 background and the page polls until they do.
 Installed-version probes are counted: concurrent reads, polling and reopening
 settings reuse the cache, including the missing CLI; updates refresh it at once.
+A successful installer that leaves the configured executable on an older
+release must report the version still visible to SessionDock.
 The matrix is exercised twice through the real UI: on the node's own page, and
 on a real `sessiondock-hub` page whose requests reach the node through the
 explicit `/api/nodes/<id>/api/…` proxy, next to a fake node that has Codex only
@@ -57,7 +59,9 @@ case "$last" in
     if IFS= read -r line; then echo stdin-open > "$state/codex.stdin"; else echo stdin-closed > "$state/codex.stdin"; fi
     printf '\\033[32m==>\\033[0m Updating Codex CLI\\n10%%\\r50%%\\r100%%\\n'
     sleep 1.5
-    printf '%s' "$SESSIONDOCK_TEST_NEW" > "$state/codex.version"
+    if [ ! -e "$state/codex.keep-version" ]; then
+      printf '%s' "$SESSIONDOCK_TEST_NEW" > "$state/codex.version"
+    fi
     printf 'Codex CLI %s installed successfully.\\n' "$SESSIONDOCK_TEST_NEW"
     ;;
   *) exit 2 ;;
@@ -116,7 +120,26 @@ def concurrent_reads(page, base):
     assert all(len(answer["clients"]) == 3 for answer in answers), answers
 
 
-def check_machine(page, base, state, machine, initial=OLD):
+def check_unchanged_update(page, state, machine, screenshot=None):
+    codex = matrix_row(page, machine).locator('td[data-client-source="codex"]')
+    unchanged = state / "codex.keep-version"
+    unchanged.touch()
+    try:
+        codex.locator(".client-update").click()
+        expect(codex.locator(".client-update")).to_be_disabled()
+        note = f"{machine}：Codex 更新命令已完成，当前仍为 {OLD}。"
+        expect(page.locator("#machine-note")).to_have_text(note, timeout=12000)
+        expect(codex.locator(".client-version")).to_have_text(OLD)
+        expect(codex).to_have_attribute("data-state", "outdated")
+        expect(codex).to_have_attribute("title", re.compile(re.escape(note)))
+        expect(codex.locator(".client-update")).to_be_enabled()
+        if screenshot:
+            page.screenshot(path=screenshot)
+    finally:
+        unchanged.unlink()
+
+
+def check_machine(page, base, state, machine, initial=OLD, screenshots=None):
     page.goto(base + "/")
     if machine == "本机":
         concurrent_reads(page, base)
@@ -126,7 +149,7 @@ def check_machine(page, base, state, machine, initial=OLD):
     open_machines(page)
     matrix = page.locator("#client-matrix table")
     # Columns are the clients installed on some machine: Grok is missing, OpenCode unconfigured.
-    expect(matrix.locator("thead th")).to_have_text(["机器", "Claude", "Codex"])
+    expect(matrix.locator("thead th")).to_have_text(["机器", "Codex", "Claude"])
     row = matrix_row(page, machine)
     codex = row.locator('td[data-client-source="codex"]')
     claude = row.locator('td[data-client-source="claude"]')
@@ -139,6 +162,12 @@ def check_machine(page, base, state, machine, initial=OLD):
     expect(claude).to_have_text("2.1.1↑")
     expect(claude).to_have_attribute("title", re.compile("最新版本查询失败"))
     assert probe_counts(state) == before, probe_counts(state)
+
+    if initial == OLD:
+        # The updater can install elsewhere while this profile still reads its old binary.
+        check_unchanged_update(page, state, machine, screenshots / "node-desktop-dark.png" if screenshots else None)
+        before = {**before, "codex": before["codex"] + 2}
+        assert probe_counts(state) == before, probe_counts(state)
 
     # A successful update: the button waits while the CLI runs, then the cell is current.
     codex.locator(".client-update").click()
@@ -232,8 +261,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--binary", type=Path, default=BINARY)
     parser.add_argument("--hub-binary", type=Path)
+    parser.add_argument("--screenshots", type=Path)
     args = parser.parse_args()
     args.binary = args.binary.resolve()
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
     hub_binary = args.hub_binary or args.binary.parent / HUB_BINARY.name
     if os.name != "posix":
         raise SystemExit("Fake CLI scripts need POSIX sh.")
@@ -280,11 +312,11 @@ def main():
                 with isolated_server(corpus, args.binary, host_dir=root / "host", lifecycle_dir=root / "ledger",
                                      launcher_config=configuration, extra_env=node_env) as (base, _):
                     errors = []
-                    page = browser.new_page(viewport={"width": 1280, "height": 900})
+                    page = browser.new_page(viewport={"width": 1280, "height": 900}, color_scheme="dark")
                     page.on("pageerror", lambda error: errors.append(str(error)))
 
                     (state / "codex.version").write_text(OLD)
-                    check_machine(page, base, state, "本机")
+                    check_machine(page, base, state, "本机", screenshots=args.screenshots)
                     api_contract(page, base)
                     print("PASS local machine settings: versions, update, failure, API contract")
 
@@ -301,6 +333,22 @@ def main():
                         expect(node_b.locator('td[data-client-source="codex"]')).to_have_attribute("data-state", "outdated")
                         expect(node_b.locator('td[data-client-source="codex"]')).to_have_attribute("title", re.compile(f"可更新到 {NEW}"))
                         print("PASS hub matrix through the explicit node proxy, with an empty cell")
+
+                        phone = browser.new_page(viewport={"width": 390, "height": 844}, color_scheme="light")
+                        phone.on("pageerror", lambda error: errors.append(str(error)))
+                        try:
+                            phone.goto(hub_base + "/")
+                            open_machines(phone)
+                            cell = matrix_row(phone, "NodeA").locator('td[data-client-source="codex"]')
+                            expect(cell.locator(".client-version")).to_have_text(NEW)
+                            (state / "codex.version").write_text(OLD)
+                            check_unchanged_update(phone, state, "NodeA",
+                                                   args.screenshots / "hub-mobile-light.png" if args.screenshots else None)
+                            cell.locator(".client-update").click()
+                            expect(phone.locator("#machine-note")).to_have_text(f"NodeA：Codex 已更新 {OLD} → {NEW}。")
+                            print("PASS Hub phone: unchanged older version and successful retry")
+                        finally:
+                            phone.close()
                         # A machine that cannot be reached reads 离线, never 失败.
                         other.stop()
                         page.goto(hub_base + "/")
