@@ -29,13 +29,13 @@ acceptance settles the already-linked report draft even while the new rollout
 is becoming readable. An idle open editor follows that settlement and preserves
 new edits through the normal draft revision checks.
 
-Before the first task, SDK workers rename the native session to the
-report title through their ordinary rename API (Codex `thread/name/set`, or the
-provider's native rename operation). The title is not a model prompt or a local
-display alias. Naming failure retains the diagnostic draft and marks the report
-failed without submitting a turn. Successful naming emits
-`bug_report.worker_named` before submission. Node and Hub coverage, including
-title persistence after reload, lives in `tests/feature_report_browser.py`.
+Before the first task, SDK workers rename the native session to the report
+title through their ordinary rename API. CodeBuddy's stream-json bridge
+reports no rename support, so its worker uses the native title and submits the
+report normally. A failed rename on a supported worker retains the diagnostic
+draft and marks the report failed before submission. Successful naming emits
+`bug_report.worker_named`. Node and Hub coverage lives in
+`tests/feature_report_browser.py`.
 
 DELTA（BUG-20261031-145343-8da58e）：Hub 报告提交沿用原生 SDK 创建接口的
 50 秒等待窗口，覆盖创建、原生改名和提交；不再使用普通代理的 10 秒窗口，
@@ -60,8 +60,7 @@ otherwise the capability stays `false` and the route `501`.
 
 The report dialog shares the new-session client's choices for Codex, Kiro,
 CodeBuddy, Droid, Agy, Grok, Claude and OpenCode. Availability follows the
-chosen machine and the client's SDK or CLI preference. Droid supports both
-modes. CodeBuddy reports require CLI mode because its SDK lacks native rename.
+chosen machine and the client's SDK or CLI preference.
 
 Agy is accepted by the current backend and legacy report-source picker. It
 reuses ordinary model selection, `new_pending`, native binding and composer

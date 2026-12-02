@@ -39,6 +39,8 @@ def exercise(browser, base, source, root, label, peer=None, reject=False):
         page.get_by_role('option', name='Synthetic Droid 2').click()
         expect(page.locator('#bug-report-model-label')).to_have_text('Synthetic Droid 2')
         page.locator('#bug-report-effort').select_option('high')
+    if source in ('codebuddy', 'droid'):
+        expect(page.locator('#bug-report-model')).to_be_enabled()
         page.screenshot(path=str(shots / f'{label}-{source}-picker.png'))
         page.set_viewport_size({'width': 390, 'height': 844})
         page.emulate_media(color_scheme='dark')
@@ -147,8 +149,9 @@ def exercise(browser, base, source, root, label, peer=None, reject=False):
     if replays:
         assert replays[0] == replays[1], replays
     expect(page.locator('#bug-report-toast')).to_be_visible()
-    if source == 'droid':
-        expect(page.locator('#bug-report-toast')).to_contain_text('Droid 处理会话')
+    if source in ('codebuddy', 'droid'):
+        name = 'CodeBuddy' if source == 'codebuddy' else 'Droid'
+        expect(page.locator('#bug-report-toast')).to_contain_text(name + ' 处理会话')
     open_worker = page.locator('#bug-report-toast').get_by_role('button', name='打开', exact=True)
     if initial_draft is None:
         open_worker.click()
@@ -200,7 +203,7 @@ def exercise(browser, base, source, root, label, peer=None, reject=False):
     title = ('功能需求: ' if report_type == 'feature' else 'BUG: ') + description
     if source == 'kiro' and len(title) > 80:
         title = title[:77] + '...'
-    assert reply['worker']['session']['title'] == title
+    assert reply['worker']['session']['title'] == ('新会话' if source == 'codebuddy' else title)
     page.screenshot(path=str(shots / f'{label}-{source}-before-title-check.png'))
     expect(page.locator('.dhead h2')).to_have_text(title)
     expect(page.locator(f'#side .item[data-uid="{reply["worker"]["uid"]}"]')).to_contain_text(title)
@@ -234,7 +237,17 @@ def exercise(browser, base, source, root, label, peer=None, reject=False):
     events = [json.loads(line) for file in (root/'audit').rglob('*.jsonl')
               for line in file.read_text().splitlines()]
     events = [event['event'] for event in events if event.get('trace_id') == reply['report_id']]
-    assert events.index('bug_report.worker_named') < events.index('bug_report.worker_submission'), events
+    if source == 'codebuddy':
+        assert 'bug_report.worker_named' not in events, events
+        from codebuddy_sdk_browser import user_prompts
+        from codebuddy_sdk_fixtures import project_key
+        assert len(user_prompts(peer, prompt)) == 1
+        sid = reply['worker']['session']['session_id']
+        native = peer.projects / project_key(root / 'report-work') / (sid + '.jsonl')
+        rows = [json.loads(line) for line in native.read_text().splitlines()]
+        assert not any(row['type'] == 'custom-title' for row in rows)
+    else:
+        assert events.index('bug_report.worker_named') < events.index('bug_report.worker_submission'), events
     if source == 'codex':
         sid = reply['worker']['session']['sid']
         calls = [m['method'] for m in peer.received if m.get('params', {}).get('threadId') == sid]
@@ -269,7 +282,7 @@ def exercise(browser, base, source, root, label, peer=None, reject=False):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary',type=Path,default=BINARY)
-    p.add_argument('--sources',default='codex,claude,grok,agy,opencode,kiro,droid')
+    p.add_argument('--sources',default='codex,claude,grok,agy,opencode,kiro,droid,codebuddy')
     a=p.parse_args()
     os.environ.setdefault("SDKHOST", str(REPO/"target/debug/sdkhost"))
     with tempfile.TemporaryDirectory(prefix='sd-feature-report-') as tmp, sync_playwright() as pw:
