@@ -14,6 +14,9 @@
 .quota-col-api { width: 19%; }
 .quota-col-reset { width: 18%; }
 .quota-col-captured { width: 17%; }
+[data-source="kiro"] .quota-col-machine { width: 14%; }
+[data-source="kiro"] .quota-col-window { width: 8%; }
+[data-source="kiro"] .quota-col-remaining { width: 24%; }
 :is([data-source="agy"], [data-source="droid"]) .quota-col-machine { width: 15%; }
 .quota-col-group { width: 20%; }
 :is([data-source="agy"], [data-source="droid"]) .quota-col-window { width: 10%; }
@@ -38,6 +41,7 @@
 .quota-table thead th:first-child { position: sticky; left: 0; background: var(--panel); }
 .quota-remaining { font-variant-numeric: tabular-nums; }
 .quota-remaining { font-size: 12px; }
+.quota-amount { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
 .quota-time { font-variant-numeric: tabular-nums; }
 .quota-time > div { margin-top: 4px; }
 .quota-error { color: var(--tool); font-size: 12px; overflow-wrap: anywhere; }
