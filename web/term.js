@@ -708,9 +708,7 @@ function syncBugReportSources() {
   const remembered = store.get('bugReportSource', 'codex');
   let checked = null;
   for (const input of $('#bug-report-source').querySelectorAll('input')) {
-    const missing = input.value === 'codebuddy' && agentStartMode(input.value) === 'sdk'
-      ? 'CodeBuddy SDK 不支持报告会话改名，请在设置中选择 CLI。'
-      : agentStartUnavailable(input.value, bugReportNode());
+    const missing = agentStartUnavailable(input.value, bugReportNode());
     input.disabled = !!missing;
     input.title = missing || '';
     input.closest('label').title = missing || SOURCES[input.value].name;

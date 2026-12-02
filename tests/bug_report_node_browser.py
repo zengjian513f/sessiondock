@@ -470,7 +470,7 @@ def check_report_client_choices(page, node):
     expect(codex).to_have_attribute("title", "本机找不到 codex 命令")
     expect(sources.get_by_role("radio", name="Claude")).to_be_enabled()
     expect(buddy).to_be_disabled()
-    expect(buddy).to_have_attribute("title", "CodeBuddy SDK 不支持报告会话改名，请在设置中选择 CLI。")
+    expect(buddy).to_have_attribute("title", "CodeBuddy SDK 不可用，请在设置中选择 CLI 或配置 SDK。")
     expect(droid).to_be_disabled()
     page.locator("#bug-report-dialog .modal-close").click()
     for source in ("codebuddy", "droid"):
@@ -659,6 +659,8 @@ def main():
     hub_binary = Path(args.hub_binary) if args.hub_binary else Path(args.binary).resolve().parent / "sessiondock-hub"
     nodes = [FakeNode(nid, name) for nid, name in NAMES.items()]
     try:
+        for node in nodes:
+            node.set(conversation_send=True)
         with tempfile.TemporaryDirectory(prefix="sessiondock-bugnode-") as temp:
             hub = Hub(hub_binary, Path(temp), nodes)
             hub.start()
