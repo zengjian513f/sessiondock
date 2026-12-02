@@ -118,6 +118,9 @@ def main():
         first_cut = original.stat().st_size
         with original.open("ab") as stream:
             stream.write(encoded(codex_message("assistant", "Native discarded old tail", 13)))
+        recovery = corpus.root / "codex/tmp/enospc-recovery.fixture" / original.name
+        recovery.parent.mkdir(parents=True)
+        recovery.write_bytes(encoded(meta) + encoded(codex_message("user", "ScratchRecoveryNeedle", 11)))
         meta = batch35_meta(native_sid, "2026-09-11T07:00:00Z", history_base={
             "thread_id": native_sid, "end_byte_offset": first_cut, "end_ordinal_exclusive": 13})
         meta["ordinal"] = 13
@@ -281,6 +284,8 @@ def main():
                 expect(page.locator("#msgs")).not_to_contain_text("Native discarded old tail")
                 for key in ("native-original", "native-middle"):
                     expect(page.locator(f'#side .item[data-uid="{corpus.uid(key)}"]')).to_have_count(0)
+                expect(page.locator('#side .item').filter(has_text="ScratchRecoveryNeedle")).to_have_count(0)
+                assert not get_json(opener, base, "/api/search?q=ScratchRecoveryNeedle")["results"]
                 select("native-fork", "Native fork of reverted thread")
                 expect(page.locator("#msgs")).to_contain_text("Native physical inherited answer")
                 expect(page.locator("#msgs")).to_contain_text("Native middle answer")

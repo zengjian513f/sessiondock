@@ -1193,6 +1193,11 @@ struct Walk<'a> {
     found: &'a mut Vec<Discovered>,
 }
 
+// Codex home scratch data can contain recovery copies with live rollout IDs.
+fn codex_history_subdir(at_root: bool, name: &str) -> bool {
+    !at_root || name != "tmp"
+}
+
 fn utf8_name(entry: &cap_std::fs::DirEntry) -> Option<String> {
     entry.file_name().to_str().map(str::to_owned)
 }
@@ -1381,7 +1386,7 @@ impl Walk<'_> {
         Ok(())
     }
 
-    /// Every `*.jsonl` under the root, recursively.
+    /// History JSONL under the root, excluding its scratch directory.
     fn codex(&mut self, dir: &Dir, relative: PathBuf) -> Result<(), SessionError> {
         let path = self.root.join(&relative);
         for (name, stamp) in files(dir, &path) {
@@ -1402,6 +1407,9 @@ impl Walk<'_> {
             });
         }
         for child in subdirectories(dir, &path) {
+            if !codex_history_subdir(relative.as_os_str().is_empty(), &child) {
+                continue;
+            }
             let Ok(child_dir) = dir.open_dir_nofollow(&child) else {
                 continue;
             };
