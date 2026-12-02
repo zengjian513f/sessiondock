@@ -180,6 +180,7 @@ class FakeKiroAcp:
         self.cancel = threading.Event()
         self.pending_rpc = {}
         self.turn_thread = None
+        self.held_steers = None
         with self.log.open("a") as f:
             f.write(json.dumps({"fixture_start": {"pid": os.getpid(), "argv": sys.argv[1:], "node_options": os.environ.get("NODE_OPTIONS")}}) + "\n")
 
@@ -203,6 +204,14 @@ class FakeKiroAcp:
                 "update": {"sessionUpdate": update_type, **fields},
             },
         })
+
+    def steering_update(self, kind, **fields):
+        self.update("session_info_update", _meta={"kiro": {"kind": kind, **fields}})
+
+    def inject_steer(self, mid, text):
+        self.append_v3_message("user", text)
+        self.steering_update("steering_injected", messageId=mid, content=text)
+        self.update("agent_message_chunk", content={"type": "text", "text": " continuing after steer"})
 
     def config_options(self):
         return [
@@ -454,10 +463,12 @@ class FakeKiroAcp:
                 while gate.exists() and time.monotonic() < until:
                     time.sleep(0.02)
                 mid = "steer-" + params["messageId"]
-                self.append_v3_message("user", text)
-                self.update("steering_queued", messageId=mid, content=text)
+                self.steering_update("steering_queued", messageId=mid, content=text)
+                if self.held_steers is not None:
+                    self.held_steers.append((mid, text))
                 self.reply(message, {"queued": True, "messageId": mid})
-                self.update("agent_message_chunk", content={"type":"text","text":" continuing after steer"})
+                if self.held_steers is None:
+                    self.inject_steer(mid, text)
         elif method == "session/prompt":
             self.cancel.clear()
             self.turn_thread = threading.Thread(target=self.run_prompt, args=(message,), daemon=True)
@@ -512,6 +523,23 @@ class FakeKiroAcp:
         blocks = message["params"].get("prompt") or []
         text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict)).strip()
         self.append_v3_message("user", text)
+
+        if text == "steer-blocked-tool":
+            self.held_steers = []
+            self.update("tool_call", toolCallId="wait-for-tool", title="Wait for tool",
+                        kind="execute", status="in_progress", rawInput={"command": "sleep 1700"})
+            release = self.sessions_root / "release-steer-tool"
+            deadline = time.monotonic() + 90
+            while not release.exists() and not self.cancel.is_set() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            held, self.held_steers = self.held_steers, None
+            self.update("tool_call_update", toolCallId="wait-for-tool", status="completed")
+            if held and not self.cancel.is_set():
+                self.inject_steer(*held[0])
+            self.steering_update("steering_cleared", messageIds=[mid for mid, _ in held])
+            self.reply(message, {"stopReason": "cancelled" if self.cancel.is_set() else "end_turn"})
+            release.unlink(missing_ok=True)
+            return
 
         if text in ("wait-for-cancel", "steer-hold"):
             self.update(

@@ -43,7 +43,7 @@ def exercise(browser, base, root, shots, label, audit):
     queued=page.locator('.sdk-queued').filter(has_text='ordinary queued '+label)
     delivery=page.evaluate('text=>NativeSdkView.raw.input_queue.find(row=>row.text===text)', 'ordinary queued '+label)
     assert delivery['delivery_id'] == delivery['request_id'] and delivery['delivery_id'], delivery
-    expect(queued.get_by_role('button',name='立即引导',exact=True)).to_be_visible()
+    expect(queued.get_by_role('button',name='转为引导',exact=True)).to_be_visible()
     if shots:
         for width,theme in ((1280,'light'),(390,'dark')):
             page.set_viewport_size({'width':width,'height':900});page.emulate_media(color_scheme=theme)
@@ -58,8 +58,8 @@ def exercise(browser, base, root, shots, label, audit):
     box.fill('preserve unrelated draft')
     gate=root/'fake-native-store/steer-delay';gate.touch()
     with page.expect_request(lambda r:'/api/native-sdk/queue_steer' in r.url):
-        queued.get_by_role('button',name='立即引导',exact=True).click()
-    expect(queued.get_by_role('button',name='立即引导',exact=True)).to_be_disabled()
+        queued.get_by_role('button',name='转为引导',exact=True).click()
+    expect(queued.get_by_role('button',name='转为引导',exact=True)).to_be_disabled()
     gate.unlink()
     expect(queued).to_have_count(0)
     expect(box).to_have_value('preserve unrelated draft')
@@ -95,7 +95,7 @@ def exercise(browser, base, root, shots, label, audit):
     box.fill('reject steer');box.press('Enter');expect(box).to_have_value('')
     rejected=page.locator('.sdk-queued').filter(has_text='reject steer')
     rejected_id=rejected.get_attribute('data-queue-id')
-    rejected.get_by_role('button',name='立即引导',exact=True).click()
+    rejected.get_by_role('button',name='转为引导',exact=True).click()
     rejected=page.locator(f'.sdk-queue [data-queue-id="{rejected_id}"]')
     expect(rejected).to_contain_text('Steer unavailable')
     assert not rejected.get_by_role('button',name='重试',exact=True).count()
@@ -121,12 +121,12 @@ def exercise(browser, base, root, shots, label, audit):
     attachment=root/'steer-attachment.txt';attachment.write_text('preserve attachment')
     page.locator('#sdk-file').set_input_files(attachment)
     box.fill('attachment steer');box.press('Control+Enter')
-    expect(page.locator('#sdk-status-menu')).to_contain_text('只支持文字')
+    expect(page.locator('.sdk-input-feedback')).to_contain_text('只支持文字')
     expect(box).to_have_value('attachment steer')
     box.press('Enter');expect(box).to_have_value('')
     attached=page.locator('.sdk-queued').filter(has_text='attachment steer')
     expect(attached).to_be_visible()
-    assert not attached.get_by_role('button',name='立即引导',exact=True).count()
+    assert not attached.get_by_role('button',name='转为引导',exact=True).count()
     attached_id=attached.get_attribute('data-queue-id')
     response=page.request.post(base+'/api/native-sdk/queue_steer',data={'uid':uid,'id':attached_id})
     assert not response.ok
@@ -176,9 +176,51 @@ def exercise(browser, base, root, shots, label, audit):
                 box.press('Control+Enter');expect(box).to_have_value('')
     page.locator('#sdk-stop').click()
     page.wait_for_function('!NativeSdkView.running')
+    page.set_viewport_size({'width':1280, 'height':900})
+    box.fill('steer-blocked-tool');page.locator('#sdk-send').click()
+    expect(box).to_have_value('')
+    page.wait_for_function("NativeSdkView.running && NativeSdkView.items.some(item => item.toolCallId === 'wait-for-tool' && item.status === 'in_progress')")
+    messages = (f'read logs after the tool returns ({label})', f'check another file after the tool returns ({label})')
+    for message in messages:
+        box.fill(message);box.press('Control+Enter')
+        expect(box).to_have_value('')
+    bubbles = [page.locator('.sdk-live .msg[data-role="user"]').filter(has_text=message) for message in messages]
+    for bubble in bubbles:
+        expect(bubble).to_contain_text('引导已排队，等待 Kiro 处理')
+    expect(page.locator('.sdk-status')).to_contain_text('执行工具')
+    prompt_count = sum(row.get('method') == 'session/prompt' for row in rows())
+    page.reload(wait_until='domcontentloaded')
+    page.wait_for_function('NativeSdkView.connected && NativeSdkView.running')
+    for bubble in bubbles:
+        expect(bubble).to_contain_text('引导已排队，等待 Kiro 处理')
+
+    def capture_steer_states(stage):
+        if not shots:
+            return
+        for width in (1280, 390):
+            page.set_viewport_size({'width':width, 'height':900})
+            page.evaluate('() => new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)))')
+            if not box.is_visible():
+                row = page.locator(f'#side .item[data-uid="{uid}"]')
+                (row if row.is_visible() else page.locator('#a-sdk')).click()
+            expect(bubbles[-1]).to_be_visible()
+            bubbles[-1].scroll_into_view_if_needed()
+            for theme in ('light', 'dark'):
+                page.emulate_media(color_scheme=theme)
+                page.screenshot(path=str(shots/f'{label}-steer-{stage}-{width}-{theme}.png'),full_page=True)
+        page.set_viewport_size({'width':1280, 'height':900})
+
+    capture_steer_states('queued')
+    (root/'fake-native-store/release-steer-tool').touch()
+    expect(bubbles[0]).to_contain_text('引导已注入回合')
+    expect(bubbles[1]).to_contain_text('引导已移出队列')
+    page.wait_for_function('!NativeSdkView.running')
+    assert sum(row.get('method') == 'session/prompt' for row in rows()) == prompt_count
+    assert all(sum(row['params']['message'] == message for row in steers()) == 1 for message in messages)
+    capture_steer_states('resolved')
     assert not errors,errors
     assert not [r for r in rows() if r.get('method')=='session/steer']
-    context.close();print('PASS',label,'Enter queue, Ctrl+Enter/click native steer, idle/IME/newline, rejection/dropped, dedup and reload',flush=True)
+    context.close();print('PASS',label,'Enter queue, steer gestures and outcomes, blocked tool, reload and exact native writes',flush=True)
 
 
 def main():

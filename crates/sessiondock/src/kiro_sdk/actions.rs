@@ -906,14 +906,9 @@ impl Bridge {
                 result["dropped"].as_str().unwrap_or("缺少 queued 确认")
             ));
         }
-        let mut state = session.state.lock().unwrap();
         let id = result["messageId"]
             .as_str()
             .ok_or("Kiro 引导回执缺少 messageId，请核对原生历史")?;
-        if state.push_steer(id, &text) {
-            // Keep the active assistant/thinking stream attached to its original item.
-            state.publish();
-        }
         Ok(json!({"accepted":true,"queued":true,"messageId":id,"consumption":"unverified"}))
     }
 
