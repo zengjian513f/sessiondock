@@ -16,6 +16,17 @@ from sdk_start_stop_fixtures import provider
 from session_start_fixtures import choose_mode
 
 
+def source_row(page, source):
+    wait_for_async(page, """async source => {
+        await loadSessions(true);
+        return S.sessions.some(row => row.source === source);
+    }""", arg=source, polling=300)
+    row = page.locator(f'#side .item[data-uid^="{source}:"]').first
+    if not row.is_visible():
+        page.locator(f'#chips button[data-source="{source}"]').click()
+    return row
+
+
 def exercise(browser, base, source, shots, label):
     for width, theme in ((1280, 'light'), (390, 'dark')):
         context = browser.new_context(viewport={'width': width, 'height': 900},
@@ -45,11 +56,7 @@ def exercise(browser, base, source, shots, label):
         try:
             page.goto(base, wait_until='networkidle')
             page.wait_for_function('T.listLoaded')
-            wait_for_async(page, "async source => {await loadSessions(true); return S.sessions.some(row => row.source === source)}",
-                           arg=source, polling=300)
-            row = page.locator(f'#side .item[data-uid^="{source}:"]').first
-            if not row.is_visible():
-                page.locator(f'#chips button[data-source="{source}"]').click()
+            row = source_row(page, source)
             state['uid'] = row.get_attribute('data-uid')
             row = page.locator(f'#side .item[data-uid="{state["uid"]}"]')
             assert ('~' in state['uid']) == (label == 'hub')
@@ -115,7 +122,7 @@ def exercise_chat(browser, base, source, shots, label, frame):
         page = ctx.new_page()
         page.set_default_timeout(20000)
         page.goto(base, wait_until='networkidle')
-        page.locator(f'#side .item[data-uid^="{source}:"]').first.click()
+        source_row(page, source).click()
         page.locator('#a-chat').click()
         uid = page.evaluate('S.sel')
         frame.write_text(screen(source, 'ready'))
@@ -203,6 +210,9 @@ def main():
                     continue
                 frame = root/'active.screen'
                 options = {}
+                if source == 'kiro' and not args.binary.resolve().with_name('sdkhost').is_file():
+                    # A node-only release stage omits the unchanged ACP catalog host.
+                    options['extra_env'] = {'SESSIONDOCK_SDKHOST_BIN': str(REPO/'target/debug/sdkhost')}
                 if recognition:
                     frame.write_text(screen(source, 'ready'))
                     options.update(cli='shared', pty_argv=[sys.executable,
