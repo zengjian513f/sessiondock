@@ -264,6 +264,22 @@ pub(super) fn observe_at(
             .filter(|sid| !sid.is_empty());
         let view_sid = activity_sid.filter(|sid| *sid == session.sid);
         activity::observe(&mut live, n, activity_sid, view_sid.is_some());
+        let resumed = match n["type"].as_str().unwrap_or("") {
+            "assistant_text_delta" | "thinking_text_delta" => {
+                n["textDelta"].as_str().is_some_and(|text| !text.is_empty())
+            }
+            "tool_call" => true,
+            "create_message" => {
+                n["message"]["role"] == "assistant"
+                    && n["message"]["content"]
+                        .as_array()
+                        .is_some_and(|content| !content.is_empty())
+            }
+            _ => false,
+        };
+        if view_sid.is_some() && resumed {
+            live.retry = Value::Null;
+        }
         match n["type"].as_str().unwrap_or("") {
             "create_message" => message(&mut live, n),
             "tool_call" => {

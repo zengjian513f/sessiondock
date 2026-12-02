@@ -8,11 +8,37 @@ from pathlib import Path
 from types import SimpleNamespace
 from playwright.sync_api import expect, sync_playwright
 from droid_activity_fixtures import CHILD_SID, DroidActivityFixture
-from claude_sdk_browser import open_sdk, send, wait_snapshot
+from droid_retry_fixtures import DroidRetryFixture
+from claude_sdk_browser import open_sdk, send, snapshot, wait_snapshot
 from grok_sdk_browser import api
 from history_fixtures import BINARY
 from hub_fixtures import Hub
 from node_auth_fixtures import node_env, free_port, TOKEN
+
+
+def check_retry(page, base, fixture, output):
+    page.goto(base, wait_until='networkidle')
+    uid = page.locator('#side .item[data-uid^="droid:"]').first.get_attribute('data-uid')
+    open_sdk(page, fixture, expect, uid=uid)
+    send(page, 'retry recovery')
+    status = page.locator('.sdk-pane .sdk-status')
+    for kind in ('thinking', 'text', 'tool', 'message'):
+        expect(status).to_have_attribute('data-state', 'retrying')
+        retry = wait_snapshot(page, uid, lambda raw: bool(raw.get('retry')))['raw']
+        assert retry['retry'] == {'attempt': 2, 'reason': 'overloaded'}
+        page.screenshot(path=str(output / f'retry-{kind}.png'))
+        (fixture.root / ('resume-' + kind)).touch()
+        wait_snapshot(page, uid, lambda raw: raw.get('retry') is None)
+        expect(status).to_have_attribute('data-state', 'working')
+        page.reload(wait_until='domcontentloaded')
+        open_sdk(page, fixture, expect, uid=uid)
+        assert snapshot(page, uid)['raw']['retry'] is None
+        expect(status).to_have_attribute('data-state', 'working')
+        page.screenshot(path=str(output / f'recovered-{kind}.png'))
+        (fixture.root / ('observed-' + kind)).touch()
+    wait_snapshot(page, uid, lambda raw: not raw['running'])
+    expect(status).to_have_attribute('data-state', 'ready')
+    assert sum(frame.get('method') == 'droid.add_user_message' for frame in fixture.frames()) == 1
 
 
 def check(page, base, fixture, output, hub=False):
@@ -105,21 +131,29 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--output', type=Path, default=Path('/tmp/sessiondock-droid-activity-browser'))
     args=parser.parse_args();args.output.mkdir(parents=True, exist_ok=True)
-    for hub_mode in (False, True):
+    cases = [(DroidRetryFixture, False, 1280, 'light'), (DroidRetryFixture, False, 390, 'dark'),
+             (DroidRetryFixture, True, 1280, 'dark'), (DroidRetryFixture, True, 390, 'light'),
+             (DroidActivityFixture, False, 1280, 'light'), (DroidActivityFixture, True, 390, 'dark')]
+    for fixture_type, hub_mode, width, theme in cases:
         with tempfile.TemporaryDirectory(prefix='sessiondock-droid-activity-') as directory, ExitStack() as stack:
-            root=Path(directory);fixture=DroidActivityFixture(root)
+            root=Path(directory);fixture=fixture_type(root)
             port=free_port();extra=node_env(root,port,'127.0.0.0/8') if hub_mode else None
             base=stack.enter_context(fixture.server(args.binary,extra))
             if hub_mode:
                 hub_root=root/'hub';hub_root.mkdir()
                 hub=Hub(args.binary.with_name('sessiondock-hub'),hub_root,[SimpleNamespace(name='DroidNode',port=port,token=TOKEN)])
                 hub.start();stack.callback(hub.stop);base=f'http://127.0.0.1:{hub.port}'
-            output=args.output/('hub' if hub_mode else 'node');output.mkdir(exist_ok=True)
+            mode='hub' if hub_mode else 'node'
+            output=args.output/(f'retry-{mode}-{width}-{theme}' if fixture_type is DroidRetryFixture else mode);output.mkdir(exist_ok=True)
             with sync_playwright() as playwright:
                 browser=playwright.chromium.launch(headless=True)
-                viewport = {'width':390,'height':844} if hub_mode else {'width':1280,'height':900}
-                page=browser.new_page(viewport=viewport,color_scheme='dark' if hub_mode else 'light')
-                check(page,base,fixture,output,hub_mode);browser.close()
+                viewport = {'width':width,'height':844 if width == 390 else 900}
+                page=browser.new_page(viewport=viewport,color_scheme=theme)
+                if fixture_type is DroidRetryFixture:
+                    check_retry(page,base,fixture,output)
+                else:
+                    check(page,base,fixture,output,hub_mode)
+                browser.close()
     print('Droid activity Chromium node + Hub: PASS')
 
 

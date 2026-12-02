@@ -82,6 +82,7 @@ create_message 的 requestId 或 messageId 匹配才确认已进入原生记录�
 | `tool_use` / `tool_call` | name、input、工具原生 id |
 | `tool_result` | 按 toolUseId 配对，isError 保留；没有已知调用时独立保留原始结果 |
 | `assistant_text_delta` / `thinking_text_delta` | 按 messageId/blockIndex 增量更新 |
+| `llm_retry` | 保留当前重试次数和原因；同会话恢复非空思考/正文、助手消息或工具调用时清除，刷新和重连保持一致；标题、撤回和后台心跳不表示重试恢复 |
 | `assistant_message_retracted` | 移除该原生消息的实时投影 |
 | `settings_updated` | 回读模型和强度；不修改日常配置文件 |
 | `session_token_usage_changed` / `agent_turn_completed` | Token 用量与结束原因；cancelled 为中断，认证等错误为失败 |
