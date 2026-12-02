@@ -194,10 +194,12 @@ both replace the installed-version cache immediately, even if the update fails.
 (`running, started_at, finished_at, ok, code, before, after, output`, where
 `output` is the last 4000 characters of stdout then stderr with terminal
 escapes and carriage-return redraws removed) stays in memory until the service
-restarts. The page polls every 2 s while an update runs and reports the
-finished result in the Machines note; the Hub reaches each machine through the
-explicit `/api/nodes/<id>/api/clients…` proxy. Running sessions keep the
-binary they started with; new launches resolve the executable again.
+restarts. Clicking update immediately shows `…` and disables that button
+through matrix refreshes. After the request is accepted, or the node reports
+`client_update_running`, the page polls every 2 s until it can show the result
+in the Machines note. The Hub reaches each machine through the explicit
+`/api/nodes/<id>/api/clients…` proxy. Running sessions keep the binary they
+started with; new launches resolve the executable again.
 
 DELTA (update feedback): an updater's successful exit confirms the command
 completed. If the version remains unchanged, the page reports the version

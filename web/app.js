@@ -13360,7 +13360,7 @@ function machineRow(target) {
 // 每台机器自己回答 api/clients（中央经 api/nodes/<id>/ 直连那台机器），连同它查到
 // 的最新版本号。更新在那台机器上后台跑 CLI 自带的 update，不经过任何会话；页面
 // 每 2 秒轮询到它结束。
-const machineClients = new Map();        // 机器 id → {clients, error, loading, seq}
+const machineClients = new Map();        // 机器 id → 版本查询结果与正在提交的更新
 const machineClientPolls = new Map();    // 机器 id → 轮询定时器
 const CLIENT_POLL_MS = 2000;
 
@@ -13399,7 +13399,7 @@ function scheduleMachineClients(target) {
 }
 
 function machineClientEntry(target) {
-  const entry = machineClients.get(target.id) || {clients: null, error: '', seq: 0};
+  const entry = machineClients.get(target.id) || {clients: null, error: '', seq: 0, submitting: new Set()};
   machineClients.set(target.id, entry);
   return entry;
 }
@@ -13422,7 +13422,8 @@ async function loadMachineClients(target) {
     entry.error = '';
     // 本页看着跑完的更新才报结果；打开设置时早已结束的只留在悬停提示里
     for (const client of entry.clients) {
-      if (before.get(client.id)?.update?.running && client.update && !client.update.running) {
+      if (!entry.submitting.has(client.id) && before.get(client.id)?.update?.running
+          && client.update && !client.update.running) {
         setMachineNote(clientUpdateSummary(target, client), !client.update.ok);
       }
     }
@@ -13508,7 +13509,8 @@ function renderClientMatrix() {
       const client = installed(entry).find(item => item.source === source);
       const cell = row.insertCell();
       cell.dataset.clientSource = source;
-      if (client) fillClientCell(cell, target, client, reference[source], published.has(source));
+      if (client) fillClientCell(cell, target, client, reference[source], published.has(source),
+        entry.submitting.has(client.id));
       else {
         cell.className = 'client-missing';
         cell.textContent = '无';
@@ -13521,8 +13523,8 @@ function renderClientMatrix() {
 // 格子只有版本号和一个 ↑：有新版时 ↑ 高亮；最新版本号、更新结果都在悬停提示里
 // 能不能升级看参照版本；自己的最新版本还没查到但别的机器已给出参照时照样能判断。
 // 只有这台机器和别的机器都没给出更高版本、自己又没查到时才是 unknown（↑ 变淡）。
-function fillClientCell(cell, target, client, reference, published) {
-  const running = !!client.update?.running;
+function fillClientCell(cell, target, client, reference, published, submitting) {
+  const running = submitting || !!client.update?.running;
   const outdated = client.version && reference && compareVersions(client.version, reference) < 0;
   cell.dataset.state = running ? 'running' : outdated ? 'outdated'
     : client.version && published ? 'current' : 'unknown';
@@ -13535,7 +13537,7 @@ function fillClientCell(cell, target, client, reference, published) {
   button.textContent = running ? '…' : '↑';
   button.disabled = running;
   button.setAttribute('aria-label', `更新 ${target.name} 上的 ${clientName(client)}`);
-  button.onclick = () => void updateMachineClient(target, client, button);
+  button.onclick = () => void updateMachineClient(target, client);
   const lookup = client.latest_state === 'pending' ? '正在查询最新版本'
     : client.latest_state === 'failed' ? '最新版本查询失败' : '';
   const tips = [client.detail || '',
@@ -13553,27 +13555,35 @@ function fillClientCell(cell, target, client, reference, published) {
   cell.append(wrap);
 }
 
-async function updateMachineClient(target, client, button) {
-  button.disabled = true;
-  button.textContent = '…';
+async function updateMachineClient(target, client) {
+  const entry = machineClientEntry(target);
+  if (entry.submitting.has(client.id) || client.update?.running) return;
+  // 版本轮询会替换整张表和 client 对象，提交状态单独按客户端记录。
+  entry.submitting.add(client.id);
   setMachineNote(`${target.name}：正在更新 ${clientName(client)}…`);
+  renderClientMatrix();
   try {
     const response = await fetch(appUrl(machineApi(target, 'api/clients/update')), {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({id: client.id}),
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok || data.error) throw new Error(data.error || `请求失败（HTTP ${response.status}）`);
-    // 先在本地记成进行中：更新快到第一次轮询前就结束时，结果照样能报出来
-    client.update = {...client.update, running: true};
-    const entry = machineClientEntry(target);
+    const alreadyRunning = response.status === 409 && data.code === 'client_update_running';
+    if (!alreadyRunning && (!response.ok || data.error)) {
+      throw new Error(data.error || `请求失败（HTTP ${response.status}）`);
+    }
+    // 回执之后只采信新的读取，并在当前快照上记下进行中，以便捕捉快速结束的更新。
+    const current = entry.clients?.find(item => item.id === client.id);
+    if (current) current.update = {...current.update, running: true};
     entry.seq++;
     entry.loading = false;
   } catch (error) {
     setMachineNote(`${target.name}：${clientName(client)} 更新失败：${error.message || error}`, true);
+  } finally {
+    entry.submitting.delete(client.id);
+    renderClientMatrix();
+    scheduleMachineClients(target);
   }
-  renderClientMatrix();
-  scheduleMachineClients(target);
 }
 
 // 两类请求的路径不同：展示属性是中央自己的接口，终端后端要转发给那台机器。

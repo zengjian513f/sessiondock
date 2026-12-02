@@ -33,7 +33,6 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
-import time
 from types import SimpleNamespace
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect, sync_playwright
@@ -58,6 +57,7 @@ case "$last" in
     printf '%s\\n' "$@" > "$state/codex.argv"
     if IFS= read -r line; then echo stdin-open > "$state/codex.stdin"; else echo stdin-closed > "$state/codex.stdin"; fi
     printf '\\033[32m==>\\033[0m Updating Codex CLI\\n10%%\\r50%%\\r100%%\\n'
+    while [ -e "$state/codex.pause-update" ]; do sleep 0.1; done
     sleep 1.5
     if [ ! -e "$state/codex.keep-version" ]; then
       printf '%s' "$SESSIONDOCK_TEST_NEW" > "$state/codex.version"
@@ -139,6 +139,43 @@ def check_unchanged_update(page, state, machine, screenshot=None):
         unchanged.unlink()
 
 
+def click_update_during_refresh(page, base, machine, screenshot=None):
+    """A pre-update read redraws the matrix while the update response is in flight."""
+    row = matrix_row(page, machine)
+    node = row.get_attribute("data-machine")
+    clients_url = base + (f"/api/nodes/{node}" if node else "") + "/api/clients"
+    update_url = clients_url + "/update"
+    old = page.request.get(clients_url)
+    assert old.ok, old.text()
+    reads, writes = [], []
+    page.route(clients_url, lambda route: reads.append(route))
+    page.route(update_url, lambda route: writes.append((route, route.fetch())))
+    try:
+        with page.expect_request(clients_url):
+            page.locator("#settings-tab-machines").click()
+        cell = row.locator('td[data-client-source="codex"]')
+        button = cell.locator(".client-update")
+        with page.expect_request(update_url):
+            button.click()
+        expect(button).to_have_text("…")
+        previous = button.element_handle()
+        reads[0].fulfill(response=old)
+        page.wait_for_function("(button) => !button.isConnected", arg=previous)
+        expect(button).to_have_text("…", timeout=2000)
+        expect(button).to_be_disabled()
+        expect(cell).to_have_attribute("data-state", "running")
+        if screenshot:
+            page.screenshot(path=screenshot)
+        route, ack = writes[0]
+        assert ack.ok and ack.json()["started"], ack.text()
+        with page.expect_response(lambda r: r.url == update_url and r.status == 200):
+            route.fulfill(response=ack)
+        expect(button).to_be_disabled()
+    finally:
+        page.unroute(clients_url)
+        page.unroute(update_url)
+
+
 def check_machine(page, base, state, machine, initial=OLD, screenshots=None):
     page.goto(base + "/")
     if machine == "本机":
@@ -170,7 +207,8 @@ def check_machine(page, base, state, machine, initial=OLD, screenshots=None):
         assert probe_counts(state) == before, probe_counts(state)
 
     # A successful update: the button waits while the CLI runs, then the cell is current.
-    codex.locator(".client-update").click()
+    shot = screenshots / "node-desktop-pending.png" if screenshots and machine == "本机" else None
+    click_update_during_refresh(page, base, machine, shot)
     expect(codex.locator(".client-update")).to_have_text("…")
     expect(codex.locator(".client-update")).to_be_disabled()
     expect(codex.locator(".client-version")).to_have_text(NEW, timeout=20000)
@@ -206,22 +244,31 @@ def check_machine(page, base, state, machine, initial=OLD, screenshots=None):
     assert probe_counts(state) == after, probe_counts(state)
 
 
-def api_contract(page, base):
+def api_contract(page, base, state):
     """Unknown profile → 404; a second update while one runs → 409."""
-    result = page.evaluate("""async base => {
-      const post = body => fetch(base + '/api/clients/update', {method: 'POST',
-        headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
-        .then(async r => [r.status, (await r.json()).code || '']);
-      return [await post({id: 'no-such-profile'}), await post({id: 'shell'}),
-              await post({id: 'codex-cli-v1'}), await post({id: 'codex-cli-v1'})];
-    }""", base)
-    assert result == [[404, "unknown_client"], [404, "unknown_client"], [200, ""], [409, "client_update_running"]], result
-    # The accepted update must finish before the next pass resets the fake version.
-    deadline = time.monotonic() + 20
-    while page.evaluate("""base => fetch(base + '/api/clients').then(r => r.json())
-      .then(d => d.clients.some(c => c.update && c.update.running))""", base):
-        assert time.monotonic() < deadline, "the contract's update did not finish"
-        time.sleep(0.2)
+    url = base + "/api/clients/update"
+    for profile_id in ("no-such-profile", "shell"):
+        rejected = page.request.post(url, data={"id": profile_id})
+        assert rejected.status == 404 and rejected.json()["code"] == "unknown_client", rejected.text()
+
+    button = matrix_row(page, "本机").get_by_role("button", name="更新 本机 上的 Codex")
+    note = page.locator("#machine-note")
+    pause = state / "codex.pause-update"
+    pause.touch()
+    try:
+        # The node accepted an update from another caller since the page's last read.
+        started = page.request.post(url, data={"id": "codex-cli-v1"})
+        assert started.ok and started.json()["started"], started.text()
+        with page.expect_response(url) as duplicate:
+            button.click()
+        assert duplicate.value.status == 409 and duplicate.value.json()["code"] == "client_update_running"
+        expect(note).to_have_text("本机：正在更新 Codex…")
+        expect(button).to_have_text("…")
+        expect(button).to_be_disabled()
+    finally:
+        pause.unlink()
+    expect(note).to_have_text(f"本机：Codex 已是最新版本 {NEW}。", timeout=20000)
+    expect(button).to_be_enabled()
 
 
 def check_phone(page, base):
@@ -317,7 +364,7 @@ def main():
 
                     (state / "codex.version").write_text(OLD)
                     check_machine(page, base, state, "本机", screenshots=args.screenshots)
-                    api_contract(page, base)
+                    api_contract(page, base, state)
                     print("PASS local machine settings: versions, update, failure, API contract")
 
                     other = FakeNode("b" * 32, "NodeB")
@@ -344,7 +391,8 @@ def main():
                             (state / "codex.version").write_text(OLD)
                             check_unchanged_update(phone, state, "NodeA",
                                                    args.screenshots / "hub-mobile-light.png" if args.screenshots else None)
-                            cell.locator(".client-update").click()
+                            shot = args.screenshots / "hub-mobile-pending.png" if args.screenshots else None
+                            click_update_during_refresh(phone, hub_base, "NodeA", shot)
                             expect(phone.locator("#machine-note")).to_have_text(f"NodeA：Codex 已更新 {OLD} → {NEW}。")
                             print("PASS Hub phone: unchanged older version and successful retry")
                         finally:
