@@ -2471,10 +2471,24 @@ function sessionBackgroundWorking(uid, includeActivity = true) {
     || (row?.agent_items || []).some(item => agentRunning(uid, item));
 }
 
+function attachedDroidTurn(uid) {
+  const view = NativeSdkView;
+  if (!uid?.startsWith('droid:') || view.uid !== uid || view.agent || !view.connected || !view.raw)
+    return '';
+  if (view.raw.requests?.length)
+    return view.raw.requests.some(request => request.type === 'approval') ? 'approval' : 'waiting';
+  if (view.raw.running) return 'working';
+  if (view.raw.background_commands?.length || sessionBackgroundWorking(uid, !Array.isArray(view.raw.background_commands)))
+    return 'background';
+  return 'idle';
+}
+
 /** 回合状态只在进程还在跑时区分：working = 正在轮转，waiting = 等你回答，idle = 停在输入框。
  *  正在看的会话用最新的对话 activity 和 CLI 画面（cli.instance.busy，docs/cli-state.md），
  *  其他行用列表的 turn（docs/read-model.md）。缺字段的旧节点返回空串，只显示运行点。 */
 function sessionTurn(uid) {
+  const droidTurn = attachedDroidTurn(uid);
+  if (droidTurn) return {background: 'working', approval: 'waiting'}[droidTurn] || droidTurn;
   if (!uid || !S.live.has(uid)) return '';
   const entry = S.sel === uid ? cache.get(viewKey(uid)) : null;
   const row = indexedSessions().byUid.get(uid);
@@ -2487,6 +2501,9 @@ function sessionTurn(uid) {
   return ['working', 'waiting'].includes(state) ? state : (state ? 'idle' : '');
 }
 function turnLabel(turn, uid) {
+  const droidTurn = attachedDroidTurn(uid);
+  if (turn === 'working' && droidTurn === 'background') return ' · 后台运行';
+  if (turn === 'waiting' && droidTurn === 'approval') return ' · 等待批准';
   if (NativeSdkView.uid === uid && !NativeSdkView.agent && NativeSdkView.connected && NativeSdkView.running
       && uid.startsWith('agy:') && NativeSdkView.raw?.foreground_idle && !NativeSdkView.raw?.error)
     return ' · 前台就绪，等待回执';

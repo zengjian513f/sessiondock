@@ -1112,6 +1112,7 @@ const NativeSdkView = {
   paintStatus() {
     const raw=this.raw || {},pending=(raw.input_queue || []).find(item=>item.operation!=='steer');
     const agy = this.uid.startsWith('agy:');
+    const readyLabel = this.uid.startsWith('droid:') && raw.background_commands?.length ? '前台就绪' : '就绪';
     const stop = this.pane.querySelector('#sdk-stop');
     const foregroundIdle = agy && raw.foreground_idle === true;
     const awaitingResult = this.running && foregroundIdle;
@@ -1129,7 +1130,8 @@ const NativeSdkView = {
     const scheduledRetry=raw.retry?.delay_seconds;
     const retryText=scheduledRetry ? `正在重试：${scheduledRetry} 秒后自动重试${raw.retry.retry_at ? `（${new Date(raw.retry.retry_at).toLocaleTimeString()}）` : ''}；可停止重试。${retryReason || ''}` : null;
     const paused=!this.running && !this.requests.size && ['failed','unknown'].includes(pending?.state);
-    const compacting = raw.status === 'compacting' || raw.compact?.state === 'compacting';
+    const compacting = raw.status === 'compacting' || raw.status === 'compacting_conversation'
+      || raw.compact?.state === 'compacting';
     const uncertain = raw.error_kind === 'uncertain';
     const observed = observedConversationActivity(this.historyData?.activity, this.uid, this.agent);
     // Claude's history activity closes on turn_duration, which can arrive
@@ -1182,8 +1184,8 @@ const NativeSdkView = {
       : awaitingInput ? '等待接收输入\nAgy 接收本轮输入后，SessionDock 会发送停止请求。'
       : awaitingCancel ? '停止已受理\n等待 Agy 确认前台空闲。子代理和后台任务会继续运行。收到回合结束回执前暂不能回退对话。'
       : foregroundReady ? '就绪' : this.running ? (raw.cancel_requested ? '正在停止：已发送中断，等待原生结束当前回合；长时间无响应可停止SDK模式' : '处理中') : paused ? '队列暂停，请处理失败或待核对记录' : pending ? '等待发送'
-      : failed ? `就绪\n上一回合失败：${raw.last_turn?.error || observed.activity?.error || raw.error || '原生执行失败'}`
-      : incomplete ? `就绪\n上一回合：${outcome}` : '就绪';
+      : failed ? `${readyLabel}\n上一回合失败：${raw.last_turn?.error || observed.activity?.error || raw.error || '原生执行失败'}`
+      : incomplete ? `${readyLabel}\n上一回合：${outcome}` : readyLabel;
     if (!foregroundReady && raw.runtime_error) text += `\n运行实例：${raw.runtime_error}`;
     this.setNotice(text, kind);
   },

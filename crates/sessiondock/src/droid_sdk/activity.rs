@@ -323,6 +323,12 @@ pub(super) fn observe(live: &mut Live, n: &Value, sid: Option<&str>, owns_view: 
         }
         "create_message" => {
             if let Some(sid) = sid {
+                let message = &n["message"];
+                if let Some(id) = execute_completion_id(message, &message["id"])
+                    && n["requestId"] == message["id"]
+                {
+                    live.finish_background_command(sid, id, owns_view);
+                }
                 for block in n["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] == "tool_use"
                         && block["name"] == "Execute"
@@ -364,6 +370,13 @@ pub(super) fn observe(live: &mut Live, n: &Value, sid: Option<&str>, owns_view: 
     }
 }
 
+fn execute_completion_id<'a>(message: &Value, id: &'a Value) -> Option<&'a str> {
+    if message["role"] != "user" || message["visibility"] != "llm_only" {
+        return None;
+    }
+    id.as_str()?.strip_prefix("execute-completion:")
+}
+
 fn tool_id(notification: &Value) -> Option<&str> {
     notification["toolUseId"]
         .as_str()
@@ -371,6 +384,51 @@ fn tool_id(notification: &Value) -> Option<&str> {
 }
 
 impl Live {
+    pub(super) fn restore_background_completions(&mut self, sid: &str, path: &Path) {
+        use std::io::BufRead;
+
+        if !self.background_tasks.iter().any(|task| {
+            task["session_id"] == sid && task["detached"] == true && task["status"] == "running"
+        }) {
+            return;
+        }
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
+        for line in io::BufReader::new(file).lines().map_while(Result::ok) {
+            if !line.contains("execute-completion:") {
+                continue;
+            }
+            if let Ok(record) = serde_json::from_str::<Value>(&line)
+                && record["type"] == "message"
+                && let Some(id) = execute_completion_id(&record["message"], &record["id"])
+            {
+                self.finish_background_command(sid, id, true);
+            }
+        }
+    }
+
+    fn finish_background_command(&mut self, sid: &str, id: &str, owns_view: bool) {
+        if let Some(task) = self.background_tasks.iter_mut().find(|task| {
+            task["session_id"] == sid
+                && task["id"] == id
+                && task["detached"] == true
+                && task["status"] == "running"
+        }) {
+            task["status"] = json!("settled_after_execution");
+            task.as_object_mut().unwrap().remove("output");
+            if owns_view {
+                let name = label(task, "name");
+                row(
+                    self,
+                    &format!("background:{id}"),
+                    format!("后台任务结束 · {name} · 执行完成"),
+                    &json!({"type":"tool_execution_phase_changed"}),
+                );
+            }
+        }
+    }
+
     fn remember_background_command(&mut self, sid: &str, id: &str, command: &str) {
         if let Some(task) = self
             .background_tasks

@@ -86,6 +86,7 @@ create_message 的 requestId 或 messageId 匹配才确认已进入原生记录�
 | `assistant_message_retracted` | 移除该原生消息的实时投影 |
 | `settings_updated` | 回读模型和强度；不修改日常配置文件 |
 | `session_token_usage_changed` / `agent_turn_completed` | Token 用量与结束原因；cancelled 为中断，认证等错误为失败 |
+| `droid_working_state_changed` | 同 SID 的思考、输出、工具执行、等待审批和压缩表示当前前台活动，包括原生自行发起的回合；回合结束或原生空闲清除活动 |
 | `error` | 可见原生错误；不把失败当成功 |
 | `permission_resolved` | 撤去已解决审批 |
 | `session_compacted` | 状态栏信息，不制造助手回复 |
@@ -190,7 +191,10 @@ macOS／Windows 采集器的真实 Droid 验收仍待相应节点安装 CLI；�
 
 DELTA：后台命令以 `droid.session_notification.params.sessionId` 和原生 `toolUseId`
 为归属。同一会话的 `tool_execution_heartbeat.detached:true` 建立后台命令记录，
-对应 `Execute` 工具提供可选命令正文，`settled_*` 核销当前运行项。原生
+对应 `Execute` 工具提供可选命令正文。`settled_*` 和同 SID、同工具 ID 的原生
+`execute-completion:<toolUseId>` 内部回执核销当前运行项。恢复旧检查点时，也从
+所属会话 JSONL 的同一回执核对仍标为运行中的命令。后台完成可能触发新的前台回合，
+以 Droid 的前台工作状态为准。原生
 `tool_progress_update.update.fullOutput` 到达后，按选中的原生任务返回最多
 64 KiB 的输出尾部，标明本地截断。输出读取只用已有观测。父连接若收到携带子 SID 的
 事件，只有原生目录已证实该子会话归属时才允许从父连接按子 SID 读取。

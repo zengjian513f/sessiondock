@@ -2,6 +2,7 @@
 """Droid native activity projection in Node and Hub Chromium."""
 import argparse
 import json
+import re
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
@@ -39,6 +40,111 @@ def check_retry(page, base, fixture, output):
     wait_snapshot(page, uid, lambda raw: not raw['running'])
     expect(status).to_have_attribute('data-state', 'ready')
     assert sum(frame.get('method') == 'droid.add_user_message' for frame in fixture.frames()) == 1
+
+
+def check_autonomous(page, base, fixture, output):
+    (fixture.root / 'auto-background').touch()
+    page.goto(base, wait_until='networkidle')
+    row = page.locator('#side .item[data-uid^="droid:"]').first
+    uid = row.get_attribute('data-uid')
+    open_sdk(page, fixture, expect, uid=uid)
+    send(page, 'run a native background command')
+
+    status = page.locator('.sdk-pane .sdk-status')
+    badge = row.locator('.item-status')
+    header = page.locator('#dlive')
+    task = page.get_by_role('button', name='后台任务 1', exact=True)
+    page.wait_for_function("NativeSdkView.raw?.status === 'idle' && NativeSdkView.raw.background_commands?.length")
+    raw = page.evaluate('NativeSdkView.raw')
+    assert not raw['running']
+    assert len(raw['background_commands']) == 1
+    expect(status).to_have_attribute('data-state', 'ready')
+    expect(status).to_have_text('前台就绪')
+    expect(task).to_be_visible()
+    for marker in (badge, header):
+        expect(marker).to_have_class(re.compile('turn-working'))
+        expect(marker).to_have_attribute('title', re.compile('后台运行'))
+    page.screenshot(path=str(output / 'background-ready.png'))
+    task.click()
+    dialog = page.get_by_role('dialog', name='后台输出')
+    expect(dialog.get_by_label('日志输出')).to_contain_text('Droid own tail')
+    dialog.get_by_role('button', name='关闭').click()
+
+    (fixture.root / 'start-autonomous-turn').touch()
+    page.wait_for_function("NativeSdkView.raw?.items?.some(item => item.native_id === 'auto-thought')")
+    raw = page.evaluate('NativeSdkView.raw')
+    assert raw['running'] and raw['last_turn'] is None and raw['status'] == 'thinking'
+    assert raw['background_commands'] == []
+    assert raw['background_tasks'][0]['status'] == 'settled_after_execution'
+    expect(status).to_have_attribute('data-state', 'working')
+    expect(header).to_have_attribute('title', re.compile('正在处理'))
+    expect(task).to_have_count(0)
+    expect(page.locator('#sdk-stop')).to_be_visible()
+    send(page, 'queue behind the native follow-up')
+    queued = page.locator('.sdk-queued').filter(has_text='queue behind the native follow-up')
+    expect(queued).to_be_visible()
+    assert sum(frame.get('method') == 'droid.add_user_message' for frame in fixture.frames()) == 1
+    queued.get_by_role('button', name='撤销', exact=True).click()
+    expect(queued).to_have_count(0)
+    page.reload(wait_until='domcontentloaded')
+    open_sdk(page, fixture, expect, uid=uid)
+    expect(status).to_have_attribute('data-state', 'working')
+    page.screenshot(path=str(output / 'autonomous-working.png'))
+
+    (fixture.root / 'compact-autonomous-turn').touch()
+    expect(status).to_have_attribute('data-state', 'maintenance')
+    page.screenshot(path=str(output / 'autonomous-compacting.png'))
+    (fixture.root / 'finish-autonomous-turn').touch()
+    page.wait_for_function("NativeSdkView.raw?.running === false && NativeSdkView.raw.last_turn?.status === 'completed'")
+    expect(status).to_have_attribute('data-state', 'ready')
+    expect(status).to_have_text('就绪')
+    expect(header).not_to_have_class(re.compile('turn-working'))
+    expect(task).to_have_count(0)
+    assert sum(frame.get('type') == 'spawn' for frame in fixture.frames()) == 1
+    assert sum(frame.get('method') == 'droid.add_user_message' for frame in fixture.frames()) == 1
+    page.screenshot(path=str(output / 'fully-ready.png'))
+
+
+def check_legacy_recovery(browser, binary):
+    with tempfile.TemporaryDirectory(prefix='sessiondock-droid-legacy-activity-') as directory:
+        fixture = DroidActivityFixture(Path(directory))
+        (fixture.root / 'auto-background').touch()
+        with fixture.server(binary, preserve_sdkhosts=True) as base:
+            page = browser.new_page(viewport={'width':1280,'height':900})
+            page.goto(base, wait_until='networkidle')
+            open_sdk(page, fixture, expect)
+            send(page, 'leave a command and resume natively')
+            page.wait_for_function("NativeSdkView.raw?.background_commands?.length")
+            (fixture.root / 'start-autonomous-turn').touch()
+            page.wait_for_function("NativeSdkView.raw?.items?.some(item => item.native_id === 'auto-thought')")
+            page.close()
+
+        # Represent the older adapter's checkpoint after it consumed these
+        # same SDK frames but before it projected their state and completion.
+        checkpoint, = (path for path in (fixture.root / 'state/sdk-adapters/droid').glob('*.json')
+                       if not path.name.endswith('-outbox.json'))
+        saved = json.loads(checkpoint.read_text())
+        saved.update(state_observed=False, native_running=False,
+                     last_turn={'status':'completed','reason':'completed','error':None})
+        for task in saved['background_tasks']:
+            if task['session_id'] == fixture.sid and task['id'] == 'bg1':
+                task['status'] = 'running'
+        checkpoint.write_text(json.dumps(saved))
+
+        with fixture.server(binary) as base:
+            page = browser.new_page(viewport={'width':1280,'height':900})
+            page.goto(base, wait_until='networkidle')
+            open_sdk(page, fixture, expect)
+            raw = page.evaluate('NativeSdkView.raw')
+            assert raw['running'] and raw['status'] == 'thinking' and raw['last_turn'] is None
+            assert not raw['background_commands'], raw['background_commands']
+            expect(page.locator('.sdk-pane .sdk-status')).to_have_attribute('data-state', 'working')
+            assert len(fixture.frames('spawn')) == 1
+            assert sum(frame.get('method') == 'droid.add_user_message' for frame in fixture.frames()) == 1
+            (fixture.root / 'compact-autonomous-turn').touch()
+            (fixture.root / 'finish-autonomous-turn').touch()
+            page.wait_for_function("NativeSdkView.raw?.running === false")
+            page.close()
 
 
 def check(page, base, fixture, output, hub=False):
@@ -131,10 +237,17 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--output', type=Path, default=Path('/tmp/sessiondock-droid-activity-browser'))
     args=parser.parse_args();args.output.mkdir(parents=True, exist_ok=True)
-    cases = [(DroidRetryFixture, False, 1280, 'light'), (DroidRetryFixture, False, 390, 'dark'),
-             (DroidRetryFixture, True, 1280, 'dark'), (DroidRetryFixture, True, 390, 'light'),
-             (DroidActivityFixture, False, 1280, 'light'), (DroidActivityFixture, True, 390, 'dark')]
-    for fixture_type, hub_mode, width, theme in cases:
+    cases = [(check_autonomous, DroidActivityFixture, False, 1280, 'light'),
+             (check_autonomous, DroidActivityFixture, False, 390, 'dark'),
+             (check_autonomous, DroidActivityFixture, True, 1280, 'dark'),
+             (check_autonomous, DroidActivityFixture, True, 390, 'light'),
+             (check_retry, DroidRetryFixture, False, 1280, 'light'),
+             (check_retry, DroidRetryFixture, False, 390, 'dark'),
+             (check_retry, DroidRetryFixture, True, 1280, 'dark'),
+             (check_retry, DroidRetryFixture, True, 390, 'light'),
+             (check, DroidActivityFixture, False, 1280, 'light'),
+             (check, DroidActivityFixture, True, 390, 'dark')]
+    for exercise, fixture_type, hub_mode, width, theme in cases:
         with tempfile.TemporaryDirectory(prefix='sessiondock-droid-activity-') as directory, ExitStack() as stack:
             root=Path(directory);fixture=fixture_type(root)
             port=free_port();extra=node_env(root,port,'127.0.0.0/8') if hub_mode else None
@@ -144,16 +257,18 @@ def main():
                 hub=Hub(args.binary.with_name('sessiondock-hub'),hub_root,[SimpleNamespace(name='DroidNode',port=port,token=TOKEN)])
                 hub.start();stack.callback(hub.stop);base=f'http://127.0.0.1:{hub.port}'
             mode='hub' if hub_mode else 'node'
-            output=args.output/(f'retry-{mode}-{width}-{theme}' if fixture_type is DroidRetryFixture else mode);output.mkdir(exist_ok=True)
+            output = args.output / f'{exercise.__name__}-{mode}-{width}-{theme}'
+            output.mkdir(exist_ok=True)
             with sync_playwright() as playwright:
                 browser=playwright.chromium.launch(headless=True)
                 viewport = {'width':width,'height':844 if width == 390 else 900}
                 page=browser.new_page(viewport=viewport,color_scheme=theme)
-                if fixture_type is DroidRetryFixture:
-                    check_retry(page,base,fixture,output)
-                else:
-                    check(page,base,fixture,output,hub_mode)
+                exercise(page, base, fixture, output)
                 browser.close()
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        check_legacy_recovery(browser, args.binary)
+        browser.close()
     print('Droid activity Chromium node + Hub: PASS')
 
 
