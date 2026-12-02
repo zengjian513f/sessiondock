@@ -98,16 +98,7 @@ pub fn source_name(source: Source) -> &'static str {
 }
 
 pub fn parse_source(text: &str) -> Option<Source> {
-    match text {
-        "claude" => Some(Source::Claude),
-        "codex" => Some(Source::Codex),
-        "grok" => Some(Source::Grok),
-        "opencode" => Some(Source::Opencode),
-        "agy" => Some(Source::Agy),
-        "kiro" => Some(Source::Kiro),
-        "codebuddy" => Some(Source::Codebuddy),
-        _ => None,
-    }
+    Source::parse(text).filter(|source| *source != Source::Shell)
 }
 
 /// One validated composer upload.

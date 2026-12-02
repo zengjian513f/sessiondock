@@ -29,7 +29,7 @@ acceptance settles the already-linked report draft even while the new rollout
 is becoming readable. An idle open editor follows that settlement and preserves
 new edits through the normal draft revision checks.
 
-Before the first task, all six SDK providers rename the native session to the
+Before the first task, SDK workers rename the native session to the
 report title through their ordinary rename API (Codex `thread/name/set`, or the
 provider's native rename operation). The title is not a model prompt or a local
 display alias. Naming failure retains the diagnostic draft and marks the report
@@ -57,6 +57,11 @@ transport and the lifecycle service (initialized ledger + launcher);
 otherwise the capability stays `false` and the route `501`.
 
 ### Which CLI the worker runs
+
+The report dialog shares the new-session client's choices for Codex, Kiro,
+CodeBuddy, Droid, Agy, Grok, Claude and OpenCode. Availability follows the
+chosen machine and the client's SDK or CLI preference. Droid supports both
+modes. CodeBuddy reports require CLI mode because its SDK lacks native rename.
 
 Agy is accepted by the current backend and legacy report-source picker. It
 reuses ordinary model selection, `new_pending`, native binding and composer
@@ -101,7 +106,7 @@ values retain the bug-report behavior. Internal report IDs and storage paths kee
 existing `BUG-…` format for both types; this identifier does not imply diagnostic capture.
 
 Body: `{report_type, description (required, ≤ 50000 chars), uid, page_id|_page_id,
-_trace_id, _build, source ∈ claude|codex|grok|opencode|agy (default codex), model, effort, service_tier, terminal_name,
+_trace_id, _build, source ∈ codex|kiro|codebuddy|droid|agy|grok|claude|opencode (default codex), model, effort, service_tier, terminal_name,
 snapshot (object), attachments: [{path, number, name, kind, mime, size,
 attachment_id}], cols (40–300), rows (12–120), origin ({node_id, node_name,
 uid}, optional), captured (object, optional)}`; unknown fields are ignored,

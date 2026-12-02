@@ -686,7 +686,12 @@ function syncBugReportAvailability() {
 }
 syncBugReportAvailability();
 
-const BUG_REPORT_SOURCES = { claude: 'Claude', codex: 'Codex', grok: 'Grok', opencode: 'OpenCode', agy: 'Agy', kiro: 'Kiro' };
+// 报告与新建会话共用客户端选项，两个表单各自保留选择。
+for (const input of document.querySelectorAll('#new-session-form input[name="new-source"]:not([value="shell"])')) {
+  const label = input.closest('label').cloneNode(true);
+  label.querySelector('input').name = 'bug-report-source';
+  $('#bug-report-source').append(label);
+}
 
 function bugReportSource() {
   return $('#bug-report-source input:checked')?.value || 'codex';
@@ -703,9 +708,12 @@ function syncBugReportSources() {
   const remembered = store.get('bugReportSource', 'codex');
   let checked = null;
   for (const input of $('#bug-report-source').querySelectorAll('input')) {
-    const missing = agentStartUnavailable(input.value, bugReportNode());
+    const missing = input.value === 'codebuddy' && agentStartMode(input.value) === 'sdk'
+      ? 'CodeBuddy SDK 不支持报告会话改名，请在设置中选择 CLI。'
+      : agentStartUnavailable(input.value, bugReportNode());
     input.disabled = !!missing;
     input.title = missing || '';
+    input.closest('label').title = missing || SOURCES[input.value].name;
     if (input.value === remembered && !missing) checked = input;
   }
   const fallback = checked || [...$('#bug-report-source').querySelectorAll('input')]
@@ -763,7 +771,7 @@ function showBugReportToast(report, worker, reportType = 'bug') {
   clearTimeout(bugReportToastTimer);
   toast.replaceChildren();
   const text = document.createElement('span');
-  const label = BUG_REPORT_SOURCES[worker?.source] || '处理';
+  const label = SOURCES[worker?.source]?.name || '处理';
   const where = worker?.node_name ? `到 ${worker.node_name}` : '';
   text.textContent = worker ? `${report} 已保存${where}，${label} 处理会话正在启动` : `${report} ${reportType === 'feature' ? '需求' : '诊断'}已保存`;
   const dismiss = () => {

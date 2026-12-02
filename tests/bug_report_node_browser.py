@@ -399,7 +399,7 @@ def check_report_layout(page):
       const spans = [...document.querySelectorAll('#bug-report-source label > span')]
         .map(e => { const r = e.getBoundingClientRect(); return [r.left, r.right]; });
       return {
-        titles: [...document.querySelectorAll('#bug-report-source label')].map(l => l.title),
+        labels: [...document.querySelectorAll('#bug-report-source .src-label')].map(l => l.textContent),
         tops: [select.top, sources.top, model.top, effort.top, refresh.top].map(Math.round),
         order: select.right <= sources.left + 1 && sources.right <= model.left + 1
           && model.right <= effort.left + 1 && effort.right <= refresh.left + 1,
@@ -411,9 +411,7 @@ def check_report_layout(page):
         send_align: Math.abs(send.right - refresh.right), inside: refresh.right <= row.right + 1,
       };
     }""")
-    assert wide["titles"] == ["Codex", "Kiro", "Agy", "Grok", "Claude", "OpenCode"], wide
-    # Preserve the restored 600px legacy dialog: five CLI icons put the
-    # model/effort/refresh controls on the next aligned row.
+    assert wide["labels"] == ["Codex", "Kiro", "CodeBuddy", "Droid", "Agy", "Grok", "Claude", "OpenCode"], wide
     assert wide["tops"][0] == wide["tops"][1] and wide["tops"][2] == wide["tops"][3] == wide["tops"][4], wide
     assert wide["order"] or wide["wrapped"], wide
     assert wide["joined"], wide
@@ -454,6 +452,41 @@ def check_report_layout(page):
     clear_report_draft(page)
     wait_drafts(page)
     page.set_viewport_size({"width": 1280, "height": 900})
+
+
+def check_report_client_choices(page, node):
+    from session_start_fixtures import choose_mode
+    node.set(term_sources={"claude": True, "codex": False, "codebuddy": True, "droid": True})
+    page.evaluate("loadTermList()")
+    page.wait_for_function(
+        ('Nodes.capabilities["' + NID["b"] + '"].sources.codex === false'))
+    open_report(page)
+    page.select_option("#bug-report-node", NID["b"])
+    sources = page.locator("#bug-report-source")
+    codex = sources.get_by_role("radio", name="Codex")
+    buddy = sources.get_by_role("radio", name="CodeBuddy")
+    droid = sources.get_by_role("radio", name="Droid")
+    expect(codex).to_be_disabled()
+    expect(codex).to_have_attribute("title", "本机找不到 codex 命令")
+    expect(sources.get_by_role("radio", name="Claude")).to_be_enabled()
+    expect(buddy).to_be_disabled()
+    expect(buddy).to_have_attribute("title", "CodeBuddy SDK 不支持报告会话改名，请在设置中选择 CLI。")
+    expect(droid).to_be_disabled()
+    page.locator("#bug-report-dialog .modal-close").click()
+    for source in ("codebuddy", "droid"):
+        choose_mode(page, source, "cli")
+        page.locator("#settings-dialog .modal-close").click()
+    open_report(page)
+    page.select_option("#bug-report-node", NID["b"])
+    buddy.locator("..").click()
+    expect(buddy).to_be_checked()
+    droid.locator("..").click()
+    expect(droid).to_be_checked()
+    page.select_option("#bug-report-node", NID["a"])
+    expect(codex).to_be_enabled()
+    expect(buddy).to_be_disabled()
+    expect(droid).to_be_disabled()
+    page.locator("#bug-report-dialog .modal-close").click()
 
 
 def check_shared_draft_recovery(page, boundary):
@@ -847,20 +880,7 @@ def main():
                     assert report["origin"]["node_name"] == "NodeA", report["origin"]
 
                     # 4. A source the chosen machine lacks is greyed out.
-                    nodes[1].set(term_sources={"claude": True, "codex": False})
-                    page.evaluate("loadTermList()")
-                    page.wait_for_function(
-                        ('Nodes.capabilities["' + NID["b"] + '"].sources.codex === false'))
-                    open_report(page)
-                    page.wait_for_selector("#bug-report-dialog[open]")
-                    page.select_option("#bug-report-node", NID["b"])
-                    assert page.evaluate("document.querySelector('#bug-report-source input[value=codex]').disabled")
-                    assert page.evaluate("document.querySelector('#bug-report-source input[value=codex]').title") \
-                        == "本机找不到 codex 命令"
-                    assert not page.evaluate("document.querySelector('#bug-report-source input[value=claude]').disabled")
-                    page.select_option("#bug-report-node", NID["a"])
-                    assert not page.evaluate("document.querySelector('#bug-report-source input[value=codex]').disabled")
-                    page.locator("#bug-report-dialog .modal-close").click()
+                    check_report_client_choices(page, nodes[1])
 
                     # Opening the picker retries an online node's failed observation.
                     nodes[0].set(term_error=True)
