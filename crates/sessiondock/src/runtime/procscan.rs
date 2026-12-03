@@ -1038,10 +1038,21 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
         {
             continue;
         }
-        if tree.is_sdkhost_descendant(pid) {
-            continue;
-        }
         let main = is_cli(&cmd);
+        if tree.is_sdkhost_descendant(pid) {
+            // A Droid exec launched by another CLI can own its own native
+            // session even when that parent CLI is hosted by sdkhost.
+            let nested_droid_exec = main
+                && cli_family(argv0) == Some("droid")
+                && cmd.split_ascii_whitespace().nth(1) == Some("exec")
+                && tree
+                    .parent(pid)
+                    .and_then(|parent| tree.cli_ancestor(parent.ppid))
+                    .is_some();
+            if !nested_droid_exec {
+                continue;
+            }
+        }
         // V3 chat (including first headless launches without --resume-id)
         // delegates native execution to an ACP child. Its own open log names
         // the session; attribute that evidence to the enclosing Kiro CLI only.

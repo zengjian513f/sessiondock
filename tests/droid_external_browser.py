@@ -6,6 +6,7 @@ from datetime import datetime, timezone, timedelta
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -19,6 +20,7 @@ from private_hosts import private_hosts
 from codebuddy_cli_browser import wait_start
 from node_auth_fixtures import node_env, free_port, TOKEN
 from hub_fixtures import Hub
+from spawned_by_fixtures import proc_pid
 
 
 def check(root, through_hub, screenshots):
@@ -121,14 +123,78 @@ def check(root, through_hub, screenshots):
             child.wait(timeout=8)
 
 
+def check_headless(root, through_hub, screenshots):
+    f = DroidFixture(root)
+    proc = f.root/'proc'
+    env = [('HOME', str(f.home))]
+    proc_pid(proc, 100, 'sdkhost', ['sdkhost'], 1)
+    proc_pid(proc, 200, 'agy', ['agy'], 100)
+    proc_pid(proc, 300, 'bash', ['bash'], 200)
+    proc_pid(proc, 400, 'droid', ['droid', 'exec', '-r', 'high', '-o', 'text'], 300,
+             cwd=f.cwd, env=env)
+    managed = f.path.with_name(str(uuid.uuid4())+'.jsonl')
+    managed.write_text(''.join(json.dumps(r)+'\n' for r in
+                               native_records(managed.stem, f.cwd, [('SDK prompt', 'SDK answer')])))
+    proc_pid(proc, 500, 'droid', ['droid', 'exec', '--input-format', 'stream-jsonrpc'], 100,
+             cwd=f.cwd, env=env, fds={4:managed})
+    logs = f.home/'.factory/logs'
+    logs.mkdir()
+    log = logs/'droid-log-single.log'
+    # No transcript descriptor or SID in argv. The exact PID/SID in the
+    # native exec log is the only positive identity for this old transcript.
+    def entry(pid, stamp, sid):
+        return f'[{stamp}] INFO: [Agent] Session | Context: '+json.dumps({
+            'process.pid':pid, 'tags':{'subcommand':'exec', 'sessionId':sid}})+'\n'
+    log.write_text(entry(400, '2026-11-09T01:05:00Z', f.sid)
+                   + entry(400, '2023-01-01T00:00:00Z', managed.stem)
+                   + entry(500, '2026-11-09T01:05:00Z', managed.stem))
+    with ExitStack() as stack:
+        port = free_port()
+        extra = node_env(f.root, port, '127.0.0.0/8') if through_hub else None
+        base = stack.enter_context(f.server(BINARY, extra))
+        if through_hub:
+            hubroot = f.root/'hub'; hubroot.mkdir()
+            hub = Hub(BINARY.with_name('sessiondock-hub'), hubroot,
+                      [SimpleNamespace(name='DroidNode', token=TOKEN, port=port)])
+            hub.start(); stack.callback(hub.stop)
+            base = f'http://127.0.0.1:{hub.port}'
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            page = browser.new_page(viewport={'width':390 if through_hub else 1280, 'height':900},
+                                    color_scheme='dark' if through_hub else 'light')
+            page.goto(base, wait_until='networkidle')
+            card = page.locator(f'#side .item[data-uid$="{f.uid.split(":", 1)[1]}"]')
+            managed_card = page.locator(f'#side .item[data-uid$="{native_uid(managed).split(":", 1)[1]}"]')
+            badge = card.locator('.item-status')
+            expect(badge).to_have_class(re.compile(r'\bvisible\b'))
+            expect(managed_card.locator('.item-status')).not_to_have_class(re.compile(r'\bvisible\b'))
+            card.click()
+            detail_badge = page.locator('#dlive')
+            expect(detail_badge).to_have_class(re.compile(r'\bvisible\b'))
+            expect(detail_badge).not_to_have_class(re.compile(r'\b(tmux|sdk)\b'))
+            if screenshots:
+                page.screenshot(path=str(screenshots/f'headless-live-{through_hub}.png'), full_page=True)
+            uid = card.get_attribute('data-uid')
+            denied = page.request.post(base+'/api/native-sdk/open', data={'uid':uid})
+            assert not denied.ok and 'droid_sdk_session_busy' in denied.text(), denied.text()
+            assert not f.frames('spawn')
+            shutil.rmtree(proc/'400')
+            expect(detail_badge).not_to_have_class(re.compile(r'\bvisible\b'), timeout=20_000)
+            expect(badge).not_to_have_class(re.compile(r'\bvisible\b'))
+            if screenshots:
+                page.screenshot(path=str(screenshots/f'headless-exited-{through_hub}.png'), full_page=True)
+            browser.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--screenshots', type=Path)
     args = parser.parse_args()
     if args.screenshots: args.screenshots.mkdir(parents=True, exist_ok=True)
     for hub in (False, True):
+        with tempfile.TemporaryDirectory(prefix='sd-droid-headless-') as root: check_headless(root, hub, args.screenshots)
         with tempfile.TemporaryDirectory(prefix='sd-droid-external-') as root: check(root, hub, args.screenshots)
-    print('PASS Droid external green, SDK conflict, cancel, terminate/resume and blue; node and Hub')
+    print('PASS Droid external green, headless exit, SDK conflict, cancel, terminate/resume and blue; node and Hub')
 
 
 if __name__=='__main__': main()
