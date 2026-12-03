@@ -563,7 +563,9 @@ def main():
                notice('Gemini 4 Argon (Medium)'),{**agy_call,'step_index':2},
                notice('Gemini 4 Hydrogen (Low)'),
                {'type':'USER_INPUT','status':'DONE','content':'<USER_REQUEST>\n'+notice('Gemini 4 Argon (High)')['content']+'\n</USER_REQUEST>'},
-               {**agy_call,'step_index':3})
+               {**agy_call,'step_index':3},
+               {**agy_call,'step_index':4,'model':'gemini-4-neon-high'},
+               notice('Gemini 4 Neon (XHigh)'),{**agy_call,'step_index':5})
         dump(root/'grok/project/sid/usage.json',{'sessionId':'sid','turns':[{'turnNumber':1,'endedAt':iso(now-60),'modelUsage':{'grok-4.6':{'inputTokens':100000,'cachedReadTokens':50000,'outputTokens':10000,'costUsdTicks':1850000000}}}]})
         dump(root/'droid/project/sid.settings.json',{'model':'claude-sonnet-5-5','tokenUsage':{'inputTokens':1000000,'outputTokens':100000}})
         logs=root/'logs';logs.mkdir();droid_log=logs/'droid-log-single.log'
@@ -584,7 +586,12 @@ def main():
         quotas(state,now,used=15)
         directory=state/'agent-usage';directory.mkdir()
         dump(directory/'settings.json',{'enabled':False,'interval_seconds':1,'sources':{}})
-        dump(directory/'config.json',{'directory':str(directory),'roots':roots,'quota_dir':str(state/'quotas'),'prices':str(REPO/'tools/agent_usage_prices.json'),'transfer_dir':str(state/'accounting-transfers'),'trash_dir':str(trash)})
+        old_prices=json.loads((REPO/'tools/agent_usage_prices.json').read_text())
+        old_prices['models'].pop('gemini-4-neon')
+        old_prices['aliases']={k:v for k,v in old_prices['aliases'].items() if v!='gemini-4-neon'}
+        dump(directory/'prices.json',old_prices)
+        dump(directory/'default-prices.json',old_prices)
+        dump(directory/'config.json',{'directory':str(directory),'roots':roots,'quota_dir':str(state/'quotas'),'prices':str(directory/'prices.json'),'transfer_dir':str(state/'accounting-transfers'),'trash_dir':str(trash)})
         command=[sys.executable,str(REPO/'tools/agent_usage.py'),'collect','--config',str(directory/'config.json')]
         subprocess.run(command,check=True,capture_output=True)
         first=json.loads((directory/'snapshot.json').read_text());assert first['metrics']['bytes_read']>0
@@ -622,9 +629,9 @@ def main():
             assert '14.5%' in current.get_attribute('title')
             assert '首次显示 15%' in current.get_attribute('title')
             expect(page.locator('[data-source="claude"] tbody .quota-api')).to_contain_text('$6.35')
-            agy_value = ('$8.80整轮 ≈ $58.67' if second['captured_at'] < '2026-12-01T00:00:00+00:00'
-                         else '$15.20整轮 ≈ $101.33')
-            expect(page.locator('[data-source="agy"] tbody .quota-api')).to_have_text(agy_value)
+            agy_cell=page.locator('[data-source="agy"] tbody .quota-api')
+            promo=second['captured_at'] < '2026-12-01T00:00:00+00:00'
+            expect(agy_cell).to_have_text('≥ $8.80记录不完整' if promo else '≥ $15.20记录不完整')
             droid_cell=page.locator('[data-source="droid"] tbody .quota-api')
             expect(droid_cell).to_have_text('$22.20–$28.20整轮 ≈ $148.00–$188.00')
             assert '5 分钟至 1 小时' in droid_cell.get_attribute('title')
@@ -665,6 +672,16 @@ def main():
                 wait_snapshot(lambda r:r.get('captured_at')!=before)
                 page.reload();expect(current).to_be_visible()
             refresh();expect(current).to_contain_text('$475.97')
+            # Refresh reprices the existing Neon calls, including a legacy display name.
+            for url,mode in ((base,'node'),(f'http://127.0.0.1:{hub.port}','hub')):
+                page.goto(url+'/quotas.html')
+                page.get_by_role('tab',name='Agy').click()
+                expect(agy_cell).to_have_text('$18.40整轮 ≈ $122.67' if promo else '$24.80整轮 ≈ $165.33')
+                for variant in ('high','xhigh'):
+                    assert f'gemini-4-neon-{variant}：$4.80，1 次调用' in agy_cell.get_attribute('title')
+                page.screenshot(path=str(args.output/f'{mode}-agy-neon.png'),full_page=True)
+            page.goto(base+'/quotas.html')
+            page.get_by_role('tab',name='Codex').click()
             expect(droid_cell).to_contain_text('$22.20–$28.20')
             with droid_log.open('a') as stream:
                 stream.write(log_line({**droid_row,'upstreamResponseId':'droid-r2','cacheWriteTtl':'1h'},now-50))

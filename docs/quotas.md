@@ -150,7 +150,7 @@ python3 tools/agent_usage.py rebuild --config CONFIG --agent claude
 | --- | --- | --- |
 | Codex | `token_usage_record.payload.usage`，按 response_id 去重，turn_context 提供模型；旧 token_count 用累计差分 | 缓存输入从总输入扣除；思考不再加到输出；旧计数缺期初基线、缓存写入 TTL 不明、多额度组归属不明时不估套餐 |
 | Claude Code | assistant message.usage 与原生消息 ID，包含子代理 | 同一消息修订不重复计费，输入／缓存分开，分别计 5m／1h 写入 |
-| Agy | 完整 transcript 的 PLANNER_RESPONSE，按原生会话与 step_index 去重 | input_tokens 与 cache_read_tokens 分列；旧步骤按此前原生 USER_SETTINGS_CHANGE 恢复型号，不采信用户正文中的同名片段；Carbon/Argon/Hydrogen 思考档位映射相应 API 价格 |
+| Agy | 完整 transcript 的 PLANNER_RESPONSE，按原生会话与 step_index 去重 | input_tokens 与 cache_read_tokens 分列；旧步骤按此前原生 USER_SETTINGS_CHANGE 恢复型号，不采信用户正文中的同名片段；Carbon、Argon、Hydrogen 和 Neon 各思考档按基础型号计价。已有 Neon 用量可按 [Gemini API 标准价](https://ai.google.dev/gemini-api/docs/pricing#gemini-4-neon) 直接重算 |
 | Grok | usage.json 的 turns[].modelUsage 与 endedAt | 不叠加 session 总量；没有官方额度百分比时仅显示费用；未知 CLI 模型别名不套近似价格；回合聚合超过长上下文价阶但无法拆回请求时不定价 |
 | CodeBuddy | providerData.rawUsage，按 messageId 与 stepSeq 去重 | message／function_call 中重复 usage 只计一次；缺价或缓存写入口径不明不估套餐 |
 | OpenCode | 只读 session_message 的已完成 assistant 记录 | 不叠加 session 累计；cache.write 缺 TTL 时不估完整费用 |
