@@ -353,6 +353,8 @@ const NativeSdkControls = {
     const queueSteer = view.running && view.capabilities.queue_steer && !SdkUI.agySteerBlocked(view);
     const signature=JSON.stringify([nativeRows,bridgeRows,steers,[...userDeliveries],queueSteer]);if(holder.dataset.state===signature)return;holder.dataset.state=signature;holder.replaceChildren();
     const generation=view.generation,uid=view.uid;
+    const agySteerWaiting='引导已接收 · 等待当前步骤结束';
+    const agySteerNote='引导仍在等待处理，不会立即中断当前工具；Agy 会在当前步骤结束后处理这条消息。';
     const labels={preparing:'准备输入',queued:'排队中',sending:'正在发送…',accepted:'原生已接收',failed:'发送失败',unknown:'处理结果待核对'};
     const unknownReason=item=>item.observed_consumed || item.consumption==='observed'
       ? '原生已读取这条输入，但执行结果尚未确认。'
@@ -389,9 +391,10 @@ const NativeSdkControls = {
     for(const item of bridgeRows){
       const delivery=item.delivery_id || (!item.attempts ? item.request_id : null);
       if(item.state==='accepted' || (item.state==='sending' && delivery && userDeliveries.has(delivery))){
-        const receipt=el('div','native-message-state',labels[item.state]);
+        const waiting=uid.startsWith('agy:') && item.operation==='steer' && item.state==='accepted';
+        const receipt=el('div','native-message-state',waiting?agySteerWaiting:labels[item.state]);
         receipt.dataset.queueId=item.id;receipt.dataset.queueOrigin='bridge';
-        receipt.title=item.state==='accepted'?'仅表示原生已接收输入，不表示已处理或已完成':'输入正文已展示，原生投递尚未确认';
+        receipt.title=waiting?agySteerNote:item.state==='accepted'?'仅表示原生已接收输入，不表示已处理或已完成':'输入正文已展示，原生投递尚未确认';
         holder.append(receipt);continue;
       }
       const ordinaryInput=['preparing','queued','sending'].includes(item.state);
@@ -412,8 +415,9 @@ const NativeSdkControls = {
     const composerSteer=view.uid.startsWith('droid:') || view.uid.startsWith('agy:');
     for(const item of steers){
       if(composerSteer && !['dispatching','native_queued'].includes(item.status))continue;
-      const id=item.request_id || item.id,title=steerLabels[item.status] || '引导回执';
-      const note='原生接收回执不能确认输入已被处理；临近任务结束时可能另开一轮。';
+      const waiting=uid.startsWith('agy:') && item.status==='native_queued';
+      const id=item.request_id || item.id,title=waiting?agySteerWaiting:steerLabels[item.status] || '引导回执';
+      const note=waiting?agySteerNote:'原生接收回执不能确认输入已被处理；临近任务结束时可能另开一轮。';
       if(composerSteer && id){
         if(bridgeRows.some(row=>row.request_id===id || row.delivery_id===id))continue;
         if(userDeliveries.has(id)){
