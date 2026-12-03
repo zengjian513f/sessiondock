@@ -124,11 +124,15 @@ def agy_model_notice(text):
             match = re.fullmatch(r'The user changed setting `Model Selection` from .*? to (.*?)\. No need to comment on this change.*',body.strip(),re.S)
             if match and match[1] != 'None':
                 found = match[1]
-    if found:
-        gemini = re.fullmatch(r'Gemini (\d+) (Carbon|Argon|Hydrogen)(?: \((Low|Medium|High|Extra)\))?',found)
-        if gemini:
-            return 'gemini-' + '-'.join(x.lower() for x in gemini.groups() if x)
     return found
+
+
+def agy_billing_model(model):
+    # Older ledgers may contain the display name from a native settings notice.
+    gemini = re.fullmatch(r'Gemini (\d+) (Carbon|Argon|Hydrogen|Neon)(?: \((Low|Medium|High|XHigh|Extra)\))?', model)
+    if gemini:
+        return 'gemini-' + '-'.join(x.lower() for x in gemini.groups() if x)
+    return model
 
 
 def droid_record(raw):
@@ -835,7 +839,8 @@ def summarize(ledger, config, settings, prices, statuses, now, ownership=None):
                 items = ledger.db.execute('select data from events e where source=? and (at is null or (at>=? and at<?)) and not exists (select 1 from excluded_events x where x.source=e.source and x.id=e.id)',
                                           (source, start, min(until + .000001, end)))
                 for raw, in items:
-                    item = json.loads(raw); model = item['model']
+                    item = json.loads(raw)
+                    model = agy_billing_model(item['model']) if source == 'agy' else item['model']
                     if source == 'codex' and item.get('meter') == 'request' and not item.get('reported') and item.get('sid') in counter_sessions:
                         continue
                     if not ownership.contains(source, item):
