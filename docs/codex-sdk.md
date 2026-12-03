@@ -79,6 +79,13 @@ browser ─HTTP/SSE─▶ SessionDock adapter ─local IPC─▶ sdkhost channel
   restore the removed subscription.
   Hosted listeners survive ordinary SessionDock restarts; observations and
   subscription recovery discover them without starting historical sessions.
+  DELTA (BUG-20261203-160101-49973d): on Linux, if the control socket is
+  unavailable and sdkhost's saved status predates the current system boot, the
+  Codex adapter can start a fresh provider listener on demand and open a fresh
+  channel. The new channel resumes the existing native thread and preserves
+  the former channel checkpoint and host output. Messages and approval replies
+  from that checkpoint are not sent again. A lost host from the current boot
+  without a saved exit still reports the connection failure.
   DELTA (BUG-20261125-093448-6d0632): an empty loaded thread has no rollout
   for native `thread/resume`. Its surviving sdkhost channel retains acknowledged
   subscription metadata and settings; after a fresh native read confirms the
