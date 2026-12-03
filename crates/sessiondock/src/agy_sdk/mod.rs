@@ -77,6 +77,12 @@ struct Data {
 }
 
 impl Data {
+    fn launch_change_pending(&self) -> bool {
+        self.active_launch.as_ref().is_some_and(|active| {
+            active.model != self.model || active.effort != self.effort || active.mode != self.mode
+        })
+    }
+
     fn foreground_request(&self) -> Option<&str> {
         self.active.as_deref().map(|active| {
             self.steers
@@ -164,6 +170,7 @@ impl LaunchSettings {
 }
 
 pub(crate) const FIFO_DEFERRED: &str = "agy_sdk_fifo_deferred";
+pub(crate) const STEER_DEFERRED: &str = "agy_sdk_steer_settings_pending";
 
 pub(crate) fn fifo_ready(raw: &Value, input: &Value) -> bool {
     let launch = &raw["fifo_continuation"];
@@ -218,11 +225,7 @@ fn log_step(live: &Live, turn: &Turn, native: &Native, step: &Value, idle: bool)
 
 enum Command {
     Turn(TurnRequest),
-    Steer(
-        Steer,
-        Option<LaunchSettings>,
-        oneshot::Sender<Result<Value, String>>,
-    ),
+    Steer(Steer, Option<Value>, oneshot::Sender<Result<Value, String>>),
     Interrupt(String, oneshot::Sender<Result<Value, String>>),
     Rename(String, oneshot::Sender<Result<Value, String>>),
     History(String, Value, oneshot::Sender<Result<Value, String>>),
@@ -408,6 +411,10 @@ impl Bridge {
                 if let Some(model)=choice(&input,"model") { data.model=Some(model); }
                 if input.get("effort").is_some() { data.effort=choice(&input,"effort"); }
                 live.publish(&mut data);
+                crate::log::transition("info", "agy.sdk.settings", json!({
+                    "session_id":live.sid,"request_id":input["request_id"],"active_delivery_id":data.active,
+                    "model":data.model,"effort":data.effort,"mode":data.mode,"pending_launch":data.launch_change_pending()
+                }));
                 Ok(json!({"settings":{"mode":data.mode,"model":data.model,"effort":data.effort},"applies":"next_turn"}))
             },
             "open" => {
@@ -462,17 +469,9 @@ impl Bridge {
                 if !fifo && content.trim().is_empty() {
                     return Err("agy_sdk_empty_steer: 引导内容不能为空".into());
                 }
-                let launch = {
-                    let data = live.data.lock().unwrap();
-                    if fifo {
-                        Some(LaunchSettings::requested(&data, &input))
-                    } else {
-                        if data.outstanding == 0 {
-                            return Err("agy_sdk_idle: 当前没有运行中的任务；请直接发送新回合。".into());
-                        }
-                        None
-                    }
-                };
+                if !fifo && live.data.lock().unwrap().outstanding == 0 {
+                    return Err("agy_sdk_idle: 当前没有运行中的任务；请直接发送新回合。".into());
+                }
                 let steer = Steer {
                     id: request,
                     text: content,
@@ -482,7 +481,7 @@ impl Bridge {
                 };
                 let (sender, receiver) = oneshot::channel();
                 live.commands
-                    .send(Command::Steer(steer, launch, sender))
+                    .send(Command::Steer(steer, fifo.then_some(input), sender))
                     .map_err(|_| "agy_sdk_shutdown")?;
                 receiver.await.map_err(|_| "agy_sdk_shutdown".to_owned())?
             }
@@ -818,6 +817,8 @@ impl Live {
         json!({"session_id":self.sid,"cwd":self.cwd,"running":data.outstanding>0 || waiting,
             "progress":data.active.as_ref().map(|id|json!({"request_id":id})),
             "foreground_idle":data.foreground_idle,"fifo_continuation":continuation,
+            "pending_launch":data.active_launch.as_ref().filter(|_| data.launch_change_pending()).map(|launch|
+                json!({"active_model":launch.model.as_ref().or(data.observed_model.as_ref())})),
             "compact_available":data.runtime.is_some(),
             "cancel_pending":data.cancel_pending,"cancel_requested":data.cancelling && !data.foreground_idle,
             "foreground_cancelled":data.cancelling && data.foreground_idle,"cancel_error":data.cancel_error,
@@ -937,6 +938,8 @@ async fn admit_turn(
     }
     let receipt = json!({"accepted":true,"sdkhost":process.host_dir.is_some(),"request_id":request,"session_id":live.sid,"capabilities":capabilities()});
     data.steers = carryover;
+    data.model = turn.model.clone();
+    data.effort = turn.effort.clone();
     data.items.push(json!({"id":format!("agy:request:{request}"),"role":"user","content":content,"request_id":request,"status":"queued","received_at":crate::sdk_message_time::now()}));
     data.receipts.insert(request, receipt.clone());
     data.outstanding += 1;
@@ -1148,8 +1151,6 @@ async fn actor(
                     data.error = None;
                     data.error_kind = None;
                     data.compact = Value::Null;
-                    data.model = turn.model.clone();
-                    data.effort = turn.effort.clone();
                     if let Some(item) = data
                         .items
                         .find_mut(|item| item["request_id"] == turn.id && item["role"] == "user")
@@ -1438,17 +1439,22 @@ async fn execute(
             _=live.stop.cancelled()=>{ native.terminate().await; return Err("agy_sdk_stopped".into()); }
             command=receiver.recv()=>match command {
                 Some(Command::Turn(turn))=>pending.push_back(turn),
-                Some(Command::Steer(mut steer,launch,reply))=>{
+                Some(Command::Steer(mut steer,fifo_input,reply))=>{
                     if let Some(existing)=live.data.lock().unwrap().steer_outcomes.get(&steer.id).cloned() {
                         let _=reply.send(existing);
                         continue;
                     }
-                    if let Some(launch)=launch {
+                    if let Some(input)=fifo_input {
                         let ready={
                             let data=live.data.lock().unwrap();
-                            data.foreground_idle && !data.cancel_pending && launch==LaunchSettings::for_turn(turn)
+                            data.foreground_idle && !data.cancel_pending
+                                && LaunchSettings::requested(&data,&input)==LaunchSettings::for_turn(turn)
                         };
-                        if !ready || !native.foreground_idle().await {
+                        if !ready {
+                            let _=reply.send(Err(FIFO_DEFERRED.into()));
+                            continue;
+                        }
+                        if !native.foreground_idle().await {
                             let mut data=live.data.lock().unwrap();
                             if data.foreground_idle {
                                 data.foreground_idle=false;
@@ -1457,11 +1463,20 @@ async fn execute(
                             let _=reply.send(Err(FIFO_DEFERRED.into()));
                             continue;
                         }
+                        // Settings may change while the foreground RPC is in flight.
+                        if LaunchSettings::requested(&live.data.lock().unwrap(),&input)!=LaunchSettings::for_turn(turn) {
+                            let _=reply.send(Err(FIFO_DEFERRED.into()));
+                            continue;
+                        }
                     } else {
-                        let (pending,cancelling,idle)={
+                        let (pending,cancelling,idle,settings_pending)={
                             let data=live.data.lock().unwrap();
-                            (data.cancel_pending,data.cancelling,data.foreground_idle)
+                            (data.cancel_pending,data.cancelling,data.foreground_idle,data.launch_change_pending())
                         };
+                        if settings_pending {
+                            let _=reply.send(Err(STEER_DEFERRED.into()));
+                            continue;
+                        }
                         if pending || (cancelling && (!idle || !native.foreground_idle().await)) {
                             let _=reply.send(Err("agy_sdk_cancelling: 当前回合正在停止，无法发送引导。".into()));
                             continue;

@@ -690,6 +690,7 @@ const NativeSdkView = {
       if (!this.current(generation)) return;
       this.models = nativeSdkModelCatalog(response.raw || response, '').models;
       this.paintPickers();
+      if (this.raw?.pending_launch) this.paintStatus();
     } catch { /* A failed catalog does not prevent sending with native settings. */ }
   },
 
@@ -1147,7 +1148,21 @@ const NativeSdkView = {
   paintStatus() {
     const raw=this.raw || {},pending=(raw.input_queue || []).find(item=>item.operation!=='steer');
     const agy = this.uid.startsWith('agy:');
-    if (agy) this.paintAgyQuestion();
+    if (agy) {
+      this.paintAgyQuestion();
+      const notice = this.pane.querySelector('[data-agy-next-launch]');
+      const label = id => {
+        const model = this.models.find(row => row.id === id);
+        return model?.displayName || model?.name || id;
+      };
+      const active = label(raw.pending_launch?.active_model);
+      const next = label(raw.model);
+      const text = !raw.pending_launch || this.stopped ? '' : active && next && active !== next
+        ? `当前回合使用 ${active}。新消息排队，下一回合使用 ${next}。`
+        : '新设置将在下一回合生效。新消息会排队等候。';
+      notice.hidden = !text;
+      if (notice.textContent !== text) notice.textContent = text;
+    }
     const readyLabel = this.uid.startsWith('droid:') && raw.background_commands?.length ? '前台就绪' : '就绪';
     const stop = this.pane.querySelector('#sdk-stop');
     const foregroundIdle = agy && raw.foreground_idle === true;
@@ -1464,7 +1479,7 @@ const NativeSdkView = {
         throw new Error(response.error || response.raw?.error || '这次提交未进入发送队列，请查看队列记录');
       if(this.current(generation))this.paintPickers();
       await CodexSdkCompose.sent(this,payload);
-      if(steer)browserAuditEvent('sdk.steer.finished',{source,outcome:'native_queued'},{uid:auditUid,requestId:request_id});
+      if(steer)browserAuditEvent('sdk.steer.finished',{source,outcome:response.state === 'queued' ? 'queued' : 'native_queued'},{uid:auditUid,requestId:request_id});
     } catch (error) {
       if(steer)browserAuditEvent('sdk.steer.finished',{source,outcome:'failed'},{uid:auditUid,requestId:request_id});
       if (this.current(generation)) {

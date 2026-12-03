@@ -103,6 +103,7 @@ const SdkUI = {
           </div></div>
         </div>
         <div class="sdk-input-feedback" role="status" hidden></div>
+        ${view.uid.startsWith('agy:') ? '<div class="sdk-input-feedback" data-agy-next-launch role="status" hidden></div>' : ''}
         <div class="composer-row">
           <div class="composer-input-wrap"><textarea id="sdk-input" rows="1" enterkeyhint="enter" aria-label="消息" placeholder="通过 ${esc(name)} SDK 发送"></textarea></div>
           <div class="cbtns"><button class="btn composer-icon-btn" id="sdk-stop" type="button" hidden title="中断当前回合">${uiIcon('stop')}<span class="visually-hidden">停止</span></button><button class="btn go composer-icon-btn" id="sdk-send" type="button" data-send-mode="send" title="发送消息">${uiIcon('send')}<span class="visually-hidden">发送</span></button></div>
@@ -296,7 +297,8 @@ const SdkUI = {
 
   agySteerBlocked(view) {
     return view.uid.startsWith('agy:') && (view.raw?.foreground_idle === true
-      || view.raw?.cancel_pending === true || view.raw?.cancel_requested === true || !!view.stopRequest);
+      || view.raw?.cancel_pending === true || view.raw?.cancel_requested === true
+      || !!view.raw?.pending_launch || !!view.stopRequest);
   },
 
   agyCanSend(view) {

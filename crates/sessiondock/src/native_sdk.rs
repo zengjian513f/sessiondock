@@ -1310,6 +1310,12 @@ impl NativeSdks {
                     row.result = Some(result);
                     row.state = "completed".into();
                 }
+                Err(error) if error == crate::agy_sdk::STEER_DEFERRED => {
+                    if row.state != "cancelled" {
+                        row.operation = "turn".into();
+                        row.state = "queued".into();
+                    }
+                }
                 Err(error) => {
                     let native_reject =
                         error.contains("code -32601") || error.contains("code -32602");
@@ -1326,6 +1332,9 @@ impl NativeSdks {
             }
             Ok(())
         })?;
+        if saved.operation == "turn" && saved.state == "queued" {
+            self.queue_wake.notify_one();
+        }
         Ok(Self::input_receipt(&saved))
     }
 
