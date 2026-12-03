@@ -581,8 +581,59 @@ def check_model_switch(page, base, fixture, uid, shots, label):
     capture(page, shots, f'{label}-model-switch-completed-narrow-dark')
 
 
+def check_waiting_steer(page, fixture, uid, shots, label):
+    (fixture.root / 'native-echo-store').touch()
+    gate = fixture.root / 'steer-consume-delay'
+    gate.touch()
+    send(page, 'hold:waiting-steer')
+    wait_snapshot(page, uid, lambda raw: raw['running'])
+    messages = page.locator('.sdk-msgs')
+    for entry in ('direct', 'promoted'):
+        text = f'等待当前步骤结束后处理这条补充要求 {entry} {label}'
+        if entry == 'direct':
+            page.locator('#sdk-input').fill(text)
+            with page.expect_response('**/api/native-sdk/steer') as response:
+                page.locator('#sdk-input').press('Control+Enter')
+        else:
+            send(page, text)
+            queued = page.locator('.sdk-queued').filter(has_text=text)
+            with page.expect_response('**/api/native-sdk/queue_steer') as response:
+                queued.get_by_role('button', name='立即引导', exact=True).click()
+        assert response.value.ok, response.value.text()
+        receipt = page.locator('.sdk-queue .native-message-state').filter(
+            has_text='引导已接收 · 等待当前步骤结束')
+        expect(receipt).to_have_count(1 if entry == 'direct' else 2)
+        expect(messages.get_by_text(text, exact=True)).to_have_count(1)
+        assert not any(item.get('content') == text and item.get('native_echo')
+                       for item in wait_snapshot(page, uid, lambda raw: raw['running'])['raw']['items'])
+        for width, theme in product((1280, 390), ('light', 'dark')):
+            resize_sdk(page, uid, width)
+            page.emulate_media(color_scheme=theme)
+            receipt.last.scroll_into_view_if_needed()
+            expect(receipt.last).to_be_visible()
+            expect(receipt.last).to_have_attribute('title', re.compile('不会立即中断当前工具'))
+            capture(page, shots, f'{label}-waiting-{entry}-{width}-{theme}')
+    page.reload(wait_until='domcontentloaded')
+    open_sdk(page, fixture, expect, uid=uid)
+    expect(receipt).to_have_count(2)
+    gate.unlink()
+    for entry in ('direct', 'promoted'):
+        text = f'等待当前步骤结束后处理这条补充要求 {entry} {label}'
+        expect(messages).to_contain_text('Agy steered: ' + text)
+        expect(messages.get_by_text(text, exact=True)).to_have_count(1)
+        assert len(fixture.steers(text)) == 1
+    expect(receipt).to_have_count(0)
+    fixture.release('waiting-steer')
+    wait_snapshot(page, uid, lambda raw: not raw['running'])
+    capture(page, shots, f'{label}-waiting-consumed')
+    (fixture.root / 'native-echo-store').unlink()
+    resize_sdk(page, uid, 1280)
+    page.emulate_media(color_scheme='light')
+
+
 def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
-          restart_server=None, stream_recovery_only=False, cancel_rewind_only=False, model_switch_only=False):
+          restart_server=None, stream_recovery_only=False, cancel_rewind_only=False, model_switch_only=False,
+          waiting_only=False):
     errors = []
     page.set_default_timeout(15000)
     page.on('pageerror', lambda error: (print('PAGEERROR', error, flush=True), errors.append(error.stack or str(error))))
@@ -598,6 +649,11 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
     button = page.locator('#sdk-send')
     messages = page.locator('.sdk-msgs')
     expect(button).to_have_text('发送')
+
+    if waiting_only:
+        check_waiting_steer(page, fixture, uid, shots, label)
+        assert not errors, errors
+        return
 
     if model_switch_only:
         check_model_switch(page, base, fixture, uid, shots, label)
@@ -620,6 +676,7 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
 
     if not stream_recovery_only:
         exercise_idle_send_gestures(page, 'agy', label, idle_done)
+        check_waiting_steer(page, fixture, uid, shots, label)
 
     send(page, 'hold:steer')
     wait_snapshot(page, uid, lambda raw: raw['running'])
@@ -918,6 +975,8 @@ def main():
                        help='Exercise FIFO cancellation and rewind while awaiting a native receipt')
     scope.add_argument('--model-switch-only', action='store_true',
                        help='Exercise a model change while a native turn is still running')
+    scope.add_argument('--waiting-only', action='store_true',
+                       help='Exercise pending Agy steer receipts and native consumption')
     args = parser.parse_args()
     os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', str(Path.home() / '.cache/ms-playwright'))
     if args.frontend:
@@ -933,7 +992,7 @@ def main():
             cases = (True, False)
             if args.model_switch_only:
                 cases = (True,)
-            elif args.stream_recovery_only or args.cancel_rewind_only:
+            elif args.stream_recovery_only or args.cancel_rewind_only or args.waiting_only:
                 cases = (False,)
             for model_switch, hub_mode in product(cases, (False, True)):
                 with tempfile.TemporaryDirectory(prefix='sessiondock-agy-steer-') as directory, ExitStack() as stack:
@@ -998,12 +1057,12 @@ def main():
                             shots.mkdir(parents=True, exist_ok=True)
                         check(context.new_page(), base, fixture, shots, label, restart_server=restart_cb,
                               stream_recovery_only=args.stream_recovery_only, cancel_rewind_only=args.cancel_rewind_only,
-                              model_switch_only=model_switch)
+                              model_switch_only=model_switch, waiting_only=args.waiting_only)
                     finally:
                         context.close()
         finally:
             browser.close()
-    scope_name = ('model switch' if args.model_switch_only else 'cancel and rewind' if args.cancel_rewind_only
+    scope_name = ('waiting receipt' if args.waiting_only else 'model switch' if args.model_switch_only else 'cancel and rewind' if args.cancel_rewind_only
                   else 'stalled SDK stream' if args.stream_recovery_only else 'steer')
     print(f"PASS Agy {scope_name} Chromium Node + Hub", flush=True)
 
