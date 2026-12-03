@@ -19,6 +19,8 @@ from sdk_selection_fixtures import snapshots
 from sdk_start_stop_fixtures import provider
 from sdkhost_fixtures import stop_private_sdkhosts
 
+PRICE_LINE = '每百万 Token 输入 $3、缓存读取 $0.15、输出 $15。'
+
 
 def history(index, count):
     rows = []
@@ -35,6 +37,7 @@ def history(index, count):
                      'phase': 'final', 'text': f'会话 {index} 的历史结论 {turn}\n\n'
                      '| 检查项 | 结果 |\n| --- | --- |\n' + '| 合成数据 | 保留完整记录 |\n' * 12})
         if turn == 0:
+            rows[-1]['text'] += '\n\n' + PRICE_LINE + '\n'
             rows[-1]['text'] += '\n公式 $x^2 + 1$\n\n```python\nprint("retained history")\n```'
     return rows
 
@@ -127,6 +130,8 @@ def exercise(browser, base, streams, shots, width, theme):
                     assert page.evaluate('uid=>savedHistories.get(uid)===SdkView.history.firstChild', uid), 'warm switch rebuilt unchanged history'
                     expect(page.locator('.sdk-history .katex').first).to_be_attached()
                     expect(page.locator('.sdk-history code.code-block[data-syntax-done]').first).to_be_attached()
+                price = page.locator('.sdk-history p').filter(has_text='每百万 Token 输入')
+                expect(price).to_have_text(PRICE_LINE)
         metrics = {'click_ms': timings.copy(), 'long_tasks_ms': page.evaluate('switchTasks'),
                    'layout': {key: value-before_layout[key] for key, value in layout_counts().items()}}
         (shots/f'{width}-{theme}-switches.json').write_text(json.dumps(metrics))
@@ -191,7 +196,8 @@ def exercise(browser, base, streams, shots, width, theme):
                                  'ts': '2026-11-05T08:03:49Z',
                                  'command': f'check {j}', 'status': 'completed',
                                  'aggregatedOutput': '检查结果\n' * 50} for j in range(600)]
-                raw['items'].append({'id': 'live-answer', 'type': 'agentMessage', 'text': f'实时会话 {i}: '})
+                raw['items'].append({'id': 'live-answer', 'type': 'agentMessage',
+                                     'text': f'实时会话 {i}: \n\n{PRICE_LINE}\n\n'})
             else:
                 raw['running'] = True
                 raw['items'] = [{'id': f'native-tool-{j}', 'role': 'tool', 'turn_id': f'live-{i}',
@@ -199,7 +205,7 @@ def exercise(browser, base, streams, shots, width, theme):
                                  'text': f'check {j}', 'status': 'completed',
                                  'result': {'role': 'tool_result', 'text': '合成输出\n' * 50}} for j in range(600)]
                 raw['items'] += [{'id': 'live-answer', 'role': 'assistant', 'turn_id': f'live-{i}',
-                                 'text': f'实时会话 {i}: '}]
+                                 'text': f'实时会话 {i}: \n\n{PRICE_LINE}\n\n'}]
             streams[i].publish()
         stopped = threading.Event()
         def push():
@@ -273,6 +279,7 @@ def exercise(browser, base, streams, shots, width, theme):
         for i, uid in enumerate(uids):
             select(uid)
             expect(page.locator('.sdk-live')).to_contain_text(streams[i].packet['raw']['items'][-1]['text'])
+            expect(page.locator('.sdk-live p').filter(has_text='每百万 Token 输入')).to_have_text(PRICE_LINE)
         reads = page.evaluate('hiddenComposerReads')
         stream_tasks = page.evaluate('switchTasks')
         print(f'STREAM SWITCHES {width}/{theme}: hidden composer height reads={reads}; '
@@ -282,6 +289,21 @@ def exercise(browser, base, streams, shots, width, theme):
         scans = page.evaluate('Math.max(0, ...tailScans.values())')
         print(f'PREVIEW SCANS {width}/{theme}: max full-page scans per frame={scans}', flush=True)
         assert scans <= 1, f'large snapshots repeatedly scanned output previews in one frame: {scans}'
+        for source in ('codex', 'agy'):
+            uid = next(uid for uid in uids if uid.startswith(source + ':'))
+            select(uid)
+            page.wait_for_function('uid => SdkView.uid === uid && SdkView.connected', arg=uid)
+            for section in ('history', 'live'):
+                container = page.locator(f'.sdk-{section}')
+                price = container.locator('p').filter(has_text='每百万 Token 输入')
+                expect(price).to_have_text(PRICE_LINE)
+                folded = container.locator('.turn-process.folded').filter(has_text=PRICE_LINE)
+                if folded.count():
+                    folded.locator('.fold-toggle').first.click()
+                price.scroll_into_view_if_needed()
+                page.screenshot(path=str(shots/f'{width}-{theme}-prices-{source}-{section}.png'))
+        select(uids[-1])
+        page.wait_for_function('SdkView.connected')
         page.screenshot(path=str(shots/f'{width}-{theme}-stream.png'), full_page=True)
         # The ordinary conversation is built lazily when actually selected.
         page.locator('#a-chat').click()
