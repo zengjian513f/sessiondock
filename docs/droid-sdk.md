@@ -136,9 +136,11 @@ Create 落盘，AskUser 选择答案后继续回复；实际模型由原生助�
 ## 外部 CLI 与接管
 
 DELTA：Linux 的 Droid 外部实例优先使用原生日志
-`.factory/logs/droid-log-single.log` 的 `process.pid`、`tags.sessionId` 和 TUI 标记
-关联当前会话。日志时间必须不早于该存活进程的启动时间；同进程使用最新的有效身份，
-忽略 PID 复用前的旧记录。日志路径取该进程的 `FACTORY_HOME_OVERRIDE` 或 HOME，
+`.factory/logs/droid-log-single.log` 的 `process.pid`、`tags.sessionId` 和 TUI 或
+`exec` 标记关联当前会话。其他 SDK 会话启动的独立 `droid exec` 也按外部进程识别，
+直接由 sdkhost 托管的 Droid SDK 仍由 SDK 状态标识。日志时间必须不早于该存活进程的
+启动时间；同进程使用最新的有效身份，忽略 PID 复用前的旧记录。
+日志路径取该进程的 `FACTORY_HOME_OVERRIDE` 或 HOME，
 不读取认证文件。无原生身份时，裸 `droid` 沿用 Claude 的同 cwd、创建时间相对进程
 启动 −5 至 +30 秒的识别规则；不能仅凭同目录认领所有历史会话。
 

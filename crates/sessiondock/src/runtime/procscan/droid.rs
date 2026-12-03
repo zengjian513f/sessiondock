@@ -1,5 +1,5 @@
 //! Droid closes its transcript between writes. Its native log still records
-//! the current TUI session with an explicit process PID and timestamp.
+//! the current TUI or exec session with an explicit process PID and timestamp.
 use super::{BareClaude, ProcTree, parse_created};
 use serde_json::Value;
 use std::{collections::BTreeMap, io::BufRead, path::PathBuf};
@@ -64,7 +64,9 @@ pub(super) fn identities(
                 continue;
             }
             let tags = &record["tags"];
-            if tags["clientMode"] != "tui" && tags["subcommand"] != "tui" {
+            if tags["clientMode"] != "tui"
+                && !matches!(tags["subcommand"].as_str(), Some("tui" | "exec"))
+            {
                 continue;
             }
             let Some(sid) = tags["sessionId"].as_str().filter(|s| !s.is_empty()) else {
