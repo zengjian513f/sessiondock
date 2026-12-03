@@ -609,8 +609,10 @@ def check_waiting_steer(page, fixture, uid, shots, label):
         for width, theme in product((1280, 390), ('light', 'dark')):
             resize_sdk(page, uid, width)
             page.emulate_media(color_scheme=theme)
-            receipt.last.scroll_into_view_if_needed()
+            expect(receipt).to_have_count(1 if entry == 'direct' else 2)
+            receipt.last.evaluate('node => node.scrollIntoView({block: "nearest"})')
             expect(receipt.last).to_be_visible()
+            expect(receipt.last).to_be_in_viewport()
             expect(receipt.last).to_have_attribute('title', re.compile('不会立即中断当前工具'))
             capture(page, shots, f'{label}-waiting-{entry}-{width}-{theme}')
     page.reload(wait_until='domcontentloaded')
