@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from itertools import product
 import json
 import os
 import re
@@ -578,9 +579,6 @@ def check_model_switch(page, base, fixture, uid, shots, label):
         (following, 'gemini-4-carbon-high'), (fallback, 'gemini-4-carbon-high')], rows
     assert rows[1]['pid'] != old['pid'] and rows[1]['pid'] == rows[2]['pid'] and not fixture.steers()
     capture(page, shots, f'{label}-model-switch-completed-narrow-dark')
-    page.emulate_media(color_scheme='light')
-    resize_sdk(page, uid, 1280)
-    choose(page, 'model', 'synthetic-agy')
 
 
 def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
@@ -601,9 +599,8 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
     messages = page.locator('.sdk-msgs')
     expect(button).to_have_text('发送')
 
-    if not (stream_recovery_only or cancel_rewind_only):
-        check_model_switch(page, base, fixture, uid, shots, label)
     if model_switch_only:
+        check_model_switch(page, base, fixture, uid, shots, label)
         assert not errors, errors
         return
 
@@ -933,15 +930,18 @@ def main():
             options['executable_path'] = os.environ['PLAYWRIGHT_CHROMIUM_EXECUTABLE']
         browser = pw.chromium.launch(**options)
         try:
-            for hub_mode in (False, True):
+            cases = (True, False)
+            if args.model_switch_only:
+                cases = (True,)
+            elif args.stream_recovery_only or args.cancel_rewind_only:
+                cases = (False,)
+            for model_switch, hub_mode in product(cases, (False, True)):
                 with tempfile.TemporaryDirectory(prefix='sessiondock-agy-steer-') as directory, ExitStack() as stack:
                     root = Path(directory).resolve()
                     stack.callback(stop_private_sdkhosts, root)
                     fixture = AgyFixture(root, ptyhost)
-                    if not (args.stream_recovery_only or args.cancel_rewind_only):
+                    if model_switch:
                         (root / 'models.tsv').write_text(
-                            'synthetic-agy-low\tSynthetic Agy (Low)\n'
-                            'synthetic-agy-high\tSynthetic Agy (High)\n'
                             'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n'
                             'gemini-4-carbon-high\tGemini 4 Carbon (High)\n')
                     corpus = Corpus(root)
@@ -998,7 +998,7 @@ def main():
                             shots.mkdir(parents=True, exist_ok=True)
                         check(context.new_page(), base, fixture, shots, label, restart_server=restart_cb,
                               stream_recovery_only=args.stream_recovery_only, cancel_rewind_only=args.cancel_rewind_only,
-                              model_switch_only=args.model_switch_only)
+                              model_switch_only=model_switch)
                     finally:
                         context.close()
         finally:
