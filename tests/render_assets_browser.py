@@ -23,8 +23,10 @@ LIST_CASES = (
      [('OL', 1, 1), ('OL', 3, 1)]),
 )
 
+PRICE_LINE = '每百万 Token 输入 $3、缓存读取 $0.15、输出 $15。'
 
-def check_lists(browser, base, corpus, screenshots):
+
+def check_markdown(browser, base, corpus, screenshots):
     # BUG-20261012-054602-f0bb43: native numbered items separated by blank
     # lines became separate <ol>s, each displaying 1. Open native fixtures
     # through the sidebar so projection and the real message renderer run.
@@ -53,9 +55,23 @@ def check_lists(browser, base, corpus, screenshots):
                         expect(message.locator('code')).to_have_text('2. Literal code')
                 page.reload()
                 expect(page.locator('#msgs ol').last).to_have_attribute('start', '3')
+                if width < 720:
+                    page.locator('.mobile-back').click()
+                page.locator(f'#side .item[data-uid="{corpus.uid("price")}"]').click()
+                paragraphs = page.locator('#msgs .msg[data-role="assistant"] .mb p')
+                expect(paragraphs.nth(1).locator('.katex')).to_have_count(5)
+                expect(paragraphs.nth(0)).to_have_text(PRICE_LINE)
+                expect(paragraphs.nth(1)).to_contain_text('Prices $5 and $10.')
+                assert paragraphs.nth(1).locator('.katex annotation').all_text_contents() == [
+                    '2x + 1', 'a+b', 'u', 'v', 'y^2']
+                expect(paragraphs.nth(2).locator('code')).to_have_text('$3 and $5')
+                expect(paragraphs.nth(3)).to_have_text(r'原价$5、续费$10。Escaped \$3 and \$5.')
+                if screenshots:
+                    page.screenshot(path=str(screenshots / f'prices-conversation-{width}-{theme}.png'))
             finally:
                 page.close()
     print('PASS Markdown lists: loose/compact, repeated markers, start, boundaries, reload, wide/narrow, light/dark')
+    print('PASS Markdown prices: literal dollars beside TeX, escaped dollars, code, wide/narrow, light/dark')
 
 
 def main():
@@ -79,6 +95,10 @@ def main():
         for sid, title, body in (
             ('plain', 'Plain rendering', 'No optional renderer is needed here.'),
             ('formula', 'Formula rendering', 'An equation: $$x^2 + y^2 = z^2$$'),
+            ('price', 'Dollar prices and equations', PRICE_LINE + '\n\n'
+                + r'Prices $5 and $10. Inline $2x + 1$, \(a+b\) and $u$$v$. Display \[y^2\]'
+                + '\n\n' + 'Literal `$3 and $5` in code.'
+                + '\n\n' + r'原价$5、续费$10。Escaped \$3 and \$5.'),
             ('mixed', 'Mixed code blocks', '```\n{"taxRate": 0.0010}\n```\n\n'
                 '```text\nplain <tag> & value\n```\n\n'
                 '```python\ndef example():\n    return """first\n<tag> & 星"""\n```'),
@@ -99,7 +119,7 @@ def main():
                 options['executable_path'] = os.environ['PLAYWRIGHT_CHROMIUM_EXECUTABLE']
             browser = p.chromium.launch(**options)
             try:
-                check_lists(browser, base, corpus, args.screenshots)
+                check_markdown(browser, base, corpus, args.screenshots)
                 page = browser.new_page(viewport={'width': 1280, 'height': 900})
                 requests, errors = [], []
                 page.on('request', lambda request: requests.append(request.url))

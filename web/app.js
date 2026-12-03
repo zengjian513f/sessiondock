@@ -10802,42 +10802,108 @@ document.addEventListener('click', event => {
 });
 
 let formulaLoading = null;
+let formulaReady = false;
 const formulaRoots = new Set();
+const formulaEnds = {'$$': '$$', '\\[': '\\]', '\\(': '\\)', '$': '$'};
+const formulaIgnoredTags = new Set(['SCRIPT', 'NOSCRIPT', 'STYLE', 'TEXTAREA', 'PRE', 'CODE']);
+
+function* formulaRanges(text) {
+  let open = null, depth = 0;
+  const tokens = /\\[\s\S]|\$\$?|[{}]/g;
+  let match;
+  while ((match = tokens.exec(text))) {
+    let [token] = match;
+    const {index} = match;
+    // Adjacent inline formulas can share a run of two dollar signs.
+    if (token === '$$' && open?.close === '$' && depth <= 0 && !/\s/.test(text[index - 1])) {
+      token = '$';
+      tokens.lastIndex = index + 1;
+    }
+    if (open && token === open.close && depth <= 0) {
+      const after = index + token.length;
+      // A single dollar cannot close before another amount or after a space.
+      // An invalid closer may be the start of the next formula.
+      if (token !== '$' || (!/\s/.test(text[index - 1]) && !/\d/.test(text[after]))) {
+        yield {...open, end: index, after};
+        open = null;
+        continue;
+      }
+      open = null;
+    }
+    const close = formulaEnds[token];
+    if (!open || (open.close === '$' && depth <= 0 && close && token !== '$')) {
+      if (close && (token !== '$' || (text[index + 1] && !/\s/.test(text[index + 1])))) {
+        open = {start: index, body: index + token.length, close, display: token === '$$' || token === '\\['};
+        depth = 0;
+      }
+    } else if (token === '{') depth++;
+    else if (token === '}') depth--;
+  }
+}
+
+function paintFormulaText(root) {
+  const macros = {};
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, node => {
+    if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+    if (formulaIgnoredTags.has(node.tagName) || node.classList.contains('katex') || node.classList.contains('katex-error'))
+      return NodeFilter.FILTER_REJECT;
+    return NodeFilter.FILTER_SKIP;
+  });
+  let next = walker.nextNode();
+  while (next) {
+    const first = next;
+    let last = first, text = first.data;
+    next = walker.nextNode();
+    while (next?.previousSibling === last) {
+      last = next;
+      text += last.data;
+      next = walker.nextNode();
+    }
+    let fragment, offset = 0;
+    for (const {start, body, end, after, display} of formulaRanges(text)) {
+      const span = document.createElement('span');
+      try {
+        katex.render(text.slice(body, end), span, {
+          displayMode: display, throwOnError: false, strict: 'ignore', trust: false, macros,
+        });
+      } catch { continue; }
+      fragment ||= document.createDocumentFragment();
+      fragment.append(text.slice(offset, start), span);
+      offset = after;
+    }
+    if (!fragment) continue;
+    fragment.append(text.slice(offset));
+    while (last !== first) {
+      const previous = last.previousSibling;
+      last.remove();
+      last = previous;
+    }
+    first.replaceWith(fragment);
+  }
+}
+
 function renderFormulae(root) {
   if (!/\$|\\[([]/.test(root.textContent || '')) return;
-  if (typeof renderMathInElement !== 'function') {
+  if (!formulaReady) {
     formulaRoots.add(root);
     if (!formulaLoading) {
       formulaLoading = Promise.all([
         SessionDockAssets.style('vendor/katex/katex.min.css'),
         SessionDockAssets.script('vendor/katex/katex.min.js'),
-      ]).then(() => SessionDockAssets.script('vendor/katex/auto-render.min.js'))
-        .then(() => {
-          const roots = [...formulaRoots];
-          formulaRoots.clear();
-          for (const pending of roots) {
-            if (pending.isConnected || pending.getRootNode().nodeType === Node.DOCUMENT_FRAGMENT_NODE)
-              renderFormulae(pending);
-          }
-        }).catch(() => { formulaRoots.clear(); })
+      ]).then(() => {
+        formulaReady = true;
+        const roots = [...formulaRoots];
+        formulaRoots.clear();
+        for (const pending of roots) {
+          if (pending.isConnected || pending.getRootNode().nodeType === Node.DOCUMENT_FRAGMENT_NODE)
+            paintFormulaText(pending);
+        }
+      }).catch(() => { formulaRoots.clear(); })
         .finally(() => { formulaLoading = null; });
     }
     return;
   }
-  try {
-    renderMathInElement(root, {
-      delimiters: [
-        { left: '$$', right: '$$', display: true },
-        { left: '\\[', right: '\\]', display: true },
-        { left: '\\(', right: '\\)', display: false },
-        { left: '$', right: '$', display: false },
-      ],
-      ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
-      throwOnError: false,
-      strict: 'ignore',
-      trust: false,
-    });
-  } catch { /* 单个坏公式按原文保留，不能拖垮整条消息 */ }
+  paintFormulaText(root);
 }
 
 function msgNode(m) {
