@@ -114,18 +114,54 @@ pub(crate) fn directory(root: &Path, identity: &std::ffi::OsStr) -> io::Result<P
     Ok(path)
 }
 
-/// Bind an explicitly requested runtime once; an unknown host is never replaced.
+/// A finished instance may be replaced by its caller. On Linux a saved status
+/// predating the current boot is also evidence when the control socket is gone.
+pub(crate) async fn attach_after_boot(dir: &Path, key: &str) -> io::Result<Option<Client>> {
+    match Client::attach(dir, key).await {
+        Ok(client) => Ok(Some(client)),
+        Err(error) => {
+            #[cfg(target_os = "linux")]
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) && status_before_boot(&dir.join(key)).await
+            {
+                return Ok(None);
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn status_before_boot(directory: &Path) -> bool {
+    let Ok(status) = tokio::fs::metadata(directory.join("status.json")).await else {
+        return false;
+    };
+    let Ok(written) = status.modified().and_then(|time| {
+        time.duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)
+    }) else {
+        return false;
+    };
+    crate::runtime::process::load_clock()
+        .await
+        .is_some_and(|clock| written.as_secs() < clock.boot_time)
+}
+
+/// Bind an explicitly requested Codex listener to one hosted process.
 pub(crate) async fn instance(
     root: &Path,
     directory: &Path,
     prefix: &str,
     command: &Command,
 ) -> io::Result<Client> {
-    instance_spec(
+    bind_instance(
         root,
         directory,
         prefix,
         sdkhost_client::LaunchSpec::from_command(command),
+        true,
     )
     .await
 }
@@ -135,6 +171,16 @@ pub(crate) async fn instance_spec(
     directory: &Path,
     prefix: &str,
     spec: sdkhost_client::LaunchSpec,
+) -> io::Result<Client> {
+    bind_instance(root, directory, prefix, spec, false).await
+}
+
+async fn bind_instance(
+    root: &Path,
+    directory: &Path,
+    prefix: &str,
+    spec: sdkhost_client::LaunchSpec,
+    replace_after_boot: bool,
 ) -> io::Result<Client> {
     super::private_dir(directory)?;
     let lock_path = directory.join("launch.lock");
@@ -154,8 +200,15 @@ pub(crate) async fn instance_spec(
     match std::fs::read(&path) {
         Ok(bytes) => {
             let key: String = serde_json::from_slice(&bytes)?;
-            let client = Client::attach(&root.join("sdkhost"), &key).await?;
-            if client.status().await?.exit.is_none() {
+            let host_dir = root.join("sdkhost");
+            let client = if replace_after_boot {
+                attach_after_boot(&host_dir, &key).await?
+            } else {
+                Some(Client::attach(&host_dir, &key).await?)
+            };
+            if let Some(client) = client
+                && client.status().await?.exit.is_none()
+            {
                 return Ok(client);
             }
         }

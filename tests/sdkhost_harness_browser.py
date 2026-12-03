@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -30,11 +31,16 @@ def hosts(root, prefix):
             if p.parent.name.startswith(prefix)}
 
 
-def open_sid(page, base, sid):
+def select_sid(page, base, sid):
     page.goto(base, wait_until='domcontentloaded')
     page.wait_for_function('sid => S.sessions.some(s=>s.sid===sid)', arg=sid)
     uid = page.evaluate('sid => S.sessions.find(s=>s.sid===sid).uid', sid)
     page.locator(f'#side .item[data-uid="{uid}"]').click()
+    return uid
+
+
+def open_sid(page, base, sid):
+    uid = select_sid(page, base, sid)
     start_sdk(page)
     expect(page.locator('#sdk-input')).to_be_enabled()
     return uid
@@ -78,7 +84,7 @@ def codex(browser, binary, screenshots):
                     assert len(owner_initializations(native)) == initialize_count, 'reinitialized existing native connection'
                     assert len(native.methods('turn/start')) == turn_count, 'replayed user input'
                     card.get_by_role('button', name='批准', exact=True).click()
-                    expect(page.locator('#detail')).to_contain_text('All done after approval', timeout=30000)
+                    expect(page.locator('.sdk-pane')).to_contain_text('All done after approval', timeout=30000)
                     page.reload(wait_until='domcontentloaded')
                     page.wait_for_function('CodexSdkView.connected')
                     expect(page.locator('.sdk-request')).to_have_count(0)
@@ -89,7 +95,7 @@ def codex(browser, binary, screenshots):
         finally: stop_private_sdkhosts(root)
 
 
-def codex_listener(browser, binary):
+def codex_listener(browser, binary, screenshots):
     with tempfile.TemporaryDirectory(prefix='sd-hosted-listener-') as tmp:
         root = Path(tmp); corpus = build(root); env = environment(root, binary)
         script = root/'listener.py'
@@ -130,11 +136,13 @@ with Peer(socket, Path(''' + repr(str(corpus.paths['sdk'])) + '), ' + repr(THREA
                 expect(page.locator('.sdk-request')).to_contain_text('Synthetic approval reason')
                 assert {k:v['pid'] for k,v in hosts(root, 'codex-listener-').items()} == {k:v['pid'] for k,v in original.items()}
                 page.locator('.sdk-request').get_by_role('button', name='批准', exact=True).click()
-                expect(page.locator('#detail')).to_contain_text('All done after approval', timeout=30000)
+                expect(page.locator('.sdk-pane')).to_contain_text('All done after approval', timeout=30000)
                 frames = [json.loads(line) for line in (root/'received.jsonl').read_text().splitlines()]
                 assert sum(frame.get('method')=='initialize' and frame['params']['clientInfo']['name']=='sessiondock' for frame in frames)==1
                 assert sum(frame.get('method')=='turn/start' for frame in frames)==1
             print('PASS Codex auto-start: sdkhost owns listener and channel; same native PID across service restart', flush=True)
+            if sys.platform == 'linux':
+                codex_listener_reboot(page, corpus, binary, env, screenshots)
         except Exception:
             print('Listener UI:', page.locator('.sdk-status').all_text_contents(), flush=True)
             for name in ('host.log','stderr'):
@@ -144,6 +152,68 @@ with Peer(socket, Path(''' + repr(str(corpus.paths['sdk'])) + '), ' + repr(THREA
         finally:
             page.close()
             stop_private_sdkhosts(root)
+
+
+def codex_listener_reboot(page, corpus, binary, env, screenshots):
+    root = corpus.root
+    state = root / 'state'
+    log = root / 'received.jsonl'
+    status_paths = list((state / 'sdkhost').glob('codex-*/status.json'))
+    assert len(status_paths) == 2, status_paths
+    running = {path: json.loads(path.read_text()) for path in status_paths}
+    assert all(status['exit'] is None for status in running.values())
+    checkpoint = next((state / 'sdk-adapters/codex-channels').rglob('channel.json'))
+    old_channel = json.loads(checkpoint.read_text())
+
+    # Test teardown stops only these private hosts. Restore the last running
+    # status to reproduce an abrupt shutdown with no durable exit receipt.
+    stop_private_sdkhosts(root)
+    for path, status in running.items():
+        path.write_text(json.dumps(status))
+    frame_count = len(log.read_text().splitlines())
+    with server(corpus, binary, '', env) as base:
+        select_sid(page, base, THREAD)
+        start = page.locator('.composer-run-action')
+        expect(start).to_have_text('启动')
+        with page.expect_response(lambda response: response.url.endswith('/api/codex-sdk/open')) as failed:
+            start.click()
+        assert failed.value.status == 503, failed.value.text()
+        assert len(log.read_text().splitlines()) == frame_count
+
+    boot = next(int(line.split()[1]) for line in Path('/proc/stat').read_text().splitlines()
+                if line.startswith('btime '))
+    for path in status_paths:
+        os.utime(path, (boot - 60, boot - 60))
+    with server(corpus, binary, '', env) as base:
+        select_sid(page, base, THREAD)
+        expect(page.locator('.sdk-history')).to_contain_text('earlier synthetic answer')
+        start = page.locator('.composer-run-action')
+        expect(start).to_have_text('启动')
+        with page.expect_response(lambda response: response.url.endswith('/api/codex-sdk/open')) as opened:
+            start.click()
+        assert opened.value.ok, opened.value.text()
+        expect(page.locator('#sdk-input')).to_be_enabled()
+        expect(page.locator('.sdk-request')).to_have_count(0)
+        frames = [json.loads(line) for line in log.read_text().splitlines()[frame_count:]]
+        assert any(frame.get('method') == 'thread/resume' and frame['params']['threadId'] == THREAD
+                   for frame in frames)
+        assert not any(frame.get('method') == 'turn/start' for frame in frames)
+        assert all('method' in frame for frame in frames), 'replayed an old approval response'
+        for prefix in ('codex-listener-', 'codex-channel-'):
+            assert len(hosts(root, prefix)) == 2, prefix
+        archived = state / 'sdkhost' / old_channel['key'] / 'channel.json'
+        assert json.loads(archived.read_text()) == old_channel
+        page.locator('#sdk-input').fill('approve a new turn after reboot')
+        expect(page.locator('#sdk-send')).to_be_enabled()
+        if screenshots:
+            page.screenshot(path=str(screenshots / 'codex-after-reboot.png'), full_page=True)
+        page.locator('#sdk-send').click()
+        expect(page.locator('.sdk-request')).to_contain_text('Synthetic approval reason')
+        page.locator('.sdk-request').get_by_role('button', name='批准', exact=True).click()
+        expect(page.locator('.sdk-request')).to_have_count(0)
+        frames = [json.loads(line) for line in log.read_text().splitlines()[frame_count:]]
+        assert sum(frame.get('method') == 'turn/start' for frame in frames) == 1
+    print('PASS Codex reboot: same-boot loss remains unavailable; prior-boot listener and channel replaced, same history resumed with no input or approval replay', flush=True)
 
 
 class DelayedOpenCode(FakeOpenCode):
@@ -270,7 +340,7 @@ def main():
         try:
             if args.only != 'ephemeral':
                 codex(browser, args.binary, args.screenshots)
-                codex_listener(browser, args.binary)
+                codex_listener(browser, args.binary, args.screenshots)
                 opencode(browser, args.binary, args.screenshots)
             if args.only != 'persistent':
                 for source in ('claude','codebuddy','droid','grok','agy','kiro'):

@@ -57,14 +57,19 @@ impl Channel {
         let host_dir = root.join("sdkhost");
         let mut attached = None;
         if let Some(record) = &existing {
-            let client = Client::attach(&host_dir, &record.key)
+            let client = crate::sdk_common::host::attach_after_boot(&host_dir, &record.key)
                 .await
                 .map_err(failure)?;
-            let status = client.status().await.map_err(failure)?;
-            if status.exit.is_none() {
-                attached = Some(client);
+            if let Some(client) = client {
+                if client.status().await.map_err(failure)?.exit.is_none() {
+                    attached = Some(client);
+                }
+            } else {
+                // Keep the old checkpoint and its outbox for diagnosis; never
+                // put its frames on the fresh native connection.
+                save_atomic(&host_dir.join(&record.key).join("channel.json"), record)
+                    .map_err(failure)?;
             }
-            // Only a confirmed channel exit permits a new connection. Host loss is unknown.
         }
         let record = if attached.is_some() {
             existing.unwrap()
