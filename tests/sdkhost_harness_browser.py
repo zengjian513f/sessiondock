@@ -279,7 +279,7 @@ def opencode(browser, binary, screenshots):
                 assert json.loads(base64.b64decode(found['result']['stdout'])) is not None
                 with service() as (base, _):
                     open_sid(page, base, SID)
-                    expect(page.locator('#detail')).to_contain_text('native reply completed: delayed-host-call', timeout=30000)
+                    expect(page.locator('.sdk-pane')).to_contain_text('native reply completed: delayed-host-call', timeout=30000)
                     assert len([r for r in native.received if r[0]=='POST' and r[1].endswith('/prompt')]) == 2
                     assert {k:v['pid'] for k,v in hosts(root, 'command-channel-').items()} == {k:v['pid'] for k,v in original.items()}
                 page.close()
