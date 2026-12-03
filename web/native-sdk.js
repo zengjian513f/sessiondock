@@ -55,6 +55,40 @@ function nativeSdkAgyStep(item) {
   return match ? Number(match[1]) : null;
 }
 
+function nativeSdkAgySkippedQuestion(view) {
+  if (!view.connected || view.readOnly || view.running || !view.capabilities.send
+      || view.raw.input_queue?.length) return null;
+  const user = view.raw.items?.findLast(item => item.role === 'user');
+  const messages = view.historyData?.messages || [];
+  const start = messages.findLastIndex(item => item.role === 'user');
+  // Only offer a follow-up for the latest turn observed by this SDK runtime.
+  if (!user || start < 0 || messages[start].native_step_index !== nativeSdkAgyStep(user)) return null;
+  const tail = messages.slice(start + 1);
+  const call = tail.findLast(item => item.role === 'tool' && item.name === 'ask_question');
+  if (!call?.call_id) return null;
+  const result = tail.findLast(item => item.role === 'tool_result' && item.call_id === call.call_id);
+  if (result?.native_type !== 'GENERIC' || result.native_step_status !== 'DONE' || result.error
+      || typeof result.text !== 'string') return null;
+  let questions;
+  try {
+    questions = JSON.parse(call.text).args?.questions;
+  } catch (_) {
+    return null;
+  }
+  if (!Array.isArray(questions) || !questions.length || !questions.every(q =>
+    typeof q?.question === 'string' && q.question.trim() && Array.isArray(q.options)
+    && q.options.every(option => typeof option === 'string' && option.trim()))) return null;
+  // Both native formats are complete tool results: older versions write empty
+  // answers and newer ones write "User Skipped" for every question.
+  const lines = result.text.replace(/^(?:Created At: [^\r\n]+\r?\nCompleted At: [^\r\n]+\r?\n)+/, '')
+    .trimEnd().split(/\r?\n/);
+  if (lines.length !== questions.length || !lines.every((line, index) => {
+    const prefix = `A${index + 1}:`;
+    return [prefix, `${prefix} User Skipped`].includes(line.trimEnd());
+  })) return null;
+  return {id: `agy-question:${call.call_id}`, questions};
+}
+
 function nativeSdkAgyJoinNotices(view, raw, step, cut) {
   const messages = view.historyData.messages, notices = new Map();
   const calls = new Map();
@@ -354,6 +388,7 @@ const NativeSdkView = {
     this.historyNotices = null;
     this.agyHistoryTools = []; this.historyRenderedTools = [];
     this.agyReplayTailComplete = null;
+    this.agyAnswer = null;
     this.nativeModel = this.nativeEffort = null;
     this.usageHistoryModel = undefined;
     const generation = ++this.generation;
@@ -1112,6 +1147,7 @@ const NativeSdkView = {
   paintStatus() {
     const raw=this.raw || {},pending=(raw.input_queue || []).find(item=>item.operation!=='steer');
     const agy = this.uid.startsWith('agy:');
+    if (agy) this.paintAgyQuestion();
     const readyLabel = this.uid.startsWith('droid:') && raw.background_commands?.length ? '前台就绪' : '就绪';
     const stop = this.pane.querySelector('#sdk-stop');
     const foregroundIdle = agy && raw.foreground_idle === true;
@@ -1273,6 +1309,61 @@ const NativeSdkView = {
     if (this.agyReplayTailComplete !== false || this.running || this.raw.requests?.length) return;
     this.agyReplayTailComplete = true;
     this.paintHistory();
+  },
+
+  paintAgyQuestion() {
+    const current = this.live.querySelector('[data-agy-question]');
+    const question = nativeSdkAgySkippedQuestion(this);
+    if (current && current.dataset.agyQuestion === question?.id) return;
+    current?.remove();
+    if (!question || this.agyAnswer === question.id) return;
+
+    const card = el('div', 'msg sdk-request');
+    card.dataset.agyQuestion = question.id;
+    card.dataset.role = 'question';
+    const form = el('form', 'mb');
+    card.append(form);
+    form.append(el('p', 'sdk-request-title', '回答 Agy 的问题'),
+      el('p', 'sdk-control-note', 'Agy 未收到这些答案。提交后会发送一条新消息。'));
+    const fields = question.questions.map(q => ({...q, multiple: q.is_multi_select === true}));
+    const readers = SdkUI.appendQuestionFields(form, fields, {
+      namePrefix: question.id,
+      formatAnswer: (_, _index, {picked, typed, multiple}) =>
+        multiple ? [...picked, ...(typed ? [typed] : [])] : typed ? [typed] : picked,
+    });
+    const actions = el('div', 'sdk-request-actions');
+    const send = el('button', 'btn', '发送回答');
+    send.type = 'submit';
+    actions.append(send);
+    form.append(actions);
+    const updateSend = () => { send.disabled = readers.some(read => !read().length); };
+    form.oninput = updateSend;
+    updateSend();
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (send.disabled || nativeSdkAgySkippedQuestion(this)?.id !== question.id) return;
+      const generation = this.generation;
+      const text = fields.map((field, index) =>
+        [field.question, ...readers[index]().map(answer => `• ${answer}`)].join('\n')).join('\n\n');
+      const controls = form.querySelectorAll('button,input');
+      controls.forEach(control => { control.disabled = true; });
+      try {
+        const response = await this.request('api/native-sdk/turn', {uid: this.uid, request_id: question.id, text});
+        if ((response.accepted ?? response.raw?.accepted) === false)
+          throw new Error(response.error || response.raw?.error || '请查看队列记录');
+        if (this.current(generation)) {
+          this.agyAnswer = question.id;
+          card.remove();
+        }
+      } catch (error) {
+        if (this.current(generation)) {
+          controls.forEach(control => { control.disabled = false; });
+          updateSend();
+          this.setFeedback(`发送回答失败：${error.message}`, true);
+        }
+      }
+    };
+    this.live.append(card);
   },
 
   requestCard(request) {

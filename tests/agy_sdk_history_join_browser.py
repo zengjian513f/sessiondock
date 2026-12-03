@@ -417,6 +417,7 @@ def exercise_transport(browser, base, peer, screenshots):
     assert not opens, ('re-entry must subscribe without reopening', opens)
     assert len(peer.inputs(text)) == 1
     exercise_native_tool_batch(page, peer, uid, text.split()[-1], screenshots)
+    exercise_skipped_question(page, peer, uid, text.split()[-1], screenshots)
     # Reproduce the report through the real bridge: cancel a turn, then send
     # new work and let native history advance past the bridge-only notice.
     expand_turns(page)
@@ -512,10 +513,80 @@ def exercise_transport(browser, base, peer, screenshots):
     print(text, 'PASS fake CLI transport: open, send, cancel, reconnect, delayed native echoes and identical independent steers', flush=True)
 
 
+def exercise_skipped_question(page, peer, uid, label, screenshots):
+    card = page.locator('[data-agy-question]')
+    send(page, '__QUESTIONS__ answered')
+    wait_snapshot(page, uid, lambda raw: not raw['running'])
+    page.wait_for_function("""() => NativeSdkView.historyData?.messages?.some(
+        item => item.role === 'tool_result' && item.text.includes('A1: 已确认'))""")
+    expect(card).to_have_count(0)
+
+    if label == 'hub':
+        resize_sdk(page, uid, 390)
+        page.emulate_media(color_scheme='dark')
+    send(page, '__QUESTIONS__ ' + ('skipped' if label == 'hub' else 'blank'))
+    expect(card).to_have_count(1)
+    expect(card).to_be_visible()
+    page.reload()
+    page.wait_for_function('T.listLoaded')
+    open_sdk(page, peer, expect, uid=uid)
+    expect(card).to_have_count(1)
+    editor = page.locator('#sdk-input')
+    editor.fill('后续补充草稿')
+    submit = card.get_by_role('button', name='发送回答')
+    expect(submit).to_be_disabled()
+    if screenshots:
+        card.get_by_text('回答 Agy 的问题', exact=True).scroll_into_view_if_needed()
+        page.screenshot(path=str(screenshots / f'{label}-agy-question-top.png'))
+    single = card.get_by_role('radio', name=re.compile('^共享随机抽取两个采样点'))
+    coverage = card.get_by_role('checkbox', name=re.compile('^样本覆盖率'))
+    time = card.get_by_role('checkbox', name=re.compile('^运行耗时'))
+    for option in (single, coverage, time):
+        option.check()
+    write_in = '保留原始采样编号' if label == 'node' else '保留原始样本标记'
+    card.get_by_role('textbox', name=re.compile('还要保留哪一项')).fill(write_in)
+    expect(submit).to_be_enabled()
+    if screenshots:
+        submit.scroll_into_view_if_needed()
+        page.screenshot(path=str(screenshots / f'{label}-agy-question.png'))
+        card.screenshot(path=str(screenshots / f'{label}-agy-question-card.png'))
+    with page.expect_response('**/api/native-sdk/turn') as sent:
+        submit.click()
+    assert sent.value.ok, sent.value.text()
+    text = sent.value.request.post_data_json['text']
+    assert re.search(r'\n• 共享随机抽取两个采样点[^\n]+\n\n[^\n]+'
+                     r'\n• 样本覆盖率[^\n]+\n• 运行耗时[^\n]+\n\n[^\n]+\n• ' + write_in + '$', text), text
+    reply = page.locator('.sdk-msgs [data-role=assistant]').filter(has_text=write_in)
+    expect(reply).to_contain_text('Synthetic Agy reply:')
+    wait_snapshot(page, uid, lambda raw: not raw['running'])
+    assert len(peer.inputs(text)) == 1, peer.inputs(text)
+    expect(editor).to_have_value('后续补充草稿')
+    expect(card).to_have_count(0)
+    editor.fill('')
+    resize_sdk(page, uid, 1280)
+    page.emulate_media(color_scheme='light')
+    print(f'PASS {label}: skipped Agy questions reopen and submit once via the ordinary FIFO; the draft is preserved', flush=True)
+
+
+def exercise_questions(browser, base, peer, label, screenshots):
+    (peer.root / 'native-echo-store').touch()
+    context = browser.new_context(viewport={'width': 1280, 'height': 900}, color_scheme='light')
+    try:
+        page = context.new_page()
+        page.goto(base)
+        page.wait_for_function('T.listLoaded')
+        uid = page.locator('#side .item[data-uid^="agy:"]').first.get_attribute('data-uid')
+        open_sdk(page, peer, expect, uid=uid)
+        exercise_skipped_question(page, peer, uid, label, screenshots)
+    finally:
+        context.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--screenshots', type=Path)
+    parser.add_argument('--questions-only', action='store_true', help='Validate Agy question recovery on node and Hub')
     args = parser.parse_args()
     if args.screenshots: args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sd-agy-history-join-') as tmp, sync_playwright() as pw:
@@ -523,20 +594,32 @@ def main():
         with provider('agy', root, args.binary) as (base, peer, extra):
             browser = pw.chromium.launch(headless=True)
             try:
-                exercise(browser, base, peer, 'node', args.screenshots)
-                exercise_idle_replay(browser, base, peer, 'node', args.screenshots)
-                exercise_tool_join(browser, base, peer, 'node', args.screenshots)
+                if args.questions_only:
+                    exercise_questions(browser, base, peer, 'node', args.screenshots)
+                else:
+                    exercise(browser, base, peer, 'node', args.screenshots)
+                    exercise_idle_replay(browser, base, peer, 'node', args.screenshots)
+                    exercise_tool_join(browser, base, peer, 'node', args.screenshots)
                 hub_root = root / 'hub'; hub_root.mkdir()
                 hub = Hub(args.binary.resolve().with_name('sessiondock-hub'), hub_root,
                           [SimpleNamespace(name='JoinNode', token=TOKEN,
                            port=int(extra['SESSIONDOCK_NODE_BIND'].rsplit(':', 1)[1]))])
                 hub.start()
                 try:
-                    exercise(browser, f'http://127.0.0.1:{hub.port}', peer, 'hub', args.screenshots)
-                    exercise_idle_replay(browser, f'http://127.0.0.1:{hub.port}', peer, 'hub', args.screenshots)
-                    exercise_tool_join(browser, f'http://127.0.0.1:{hub.port}', peer, 'hub', args.screenshots)
+                    hub_base = f'http://127.0.0.1:{hub.port}'
+                    if args.questions_only:
+                        exercise_questions(browser, hub_base, peer, 'hub', args.screenshots)
+                    else:
+                        exercise(browser, hub_base, peer, 'hub', args.screenshots)
+                        exercise_idle_replay(browser, hub_base, peer, 'hub', args.screenshots)
+                        exercise_tool_join(browser, hub_base, peer, 'hub', args.screenshots)
                 finally: hub.stop()
-            finally: browser.close()
+            finally:
+                browser.close()
+                if args.questions_only:
+                    stop_private_sdkhosts(root)
+        if args.questions_only:
+            return
         transport_root = root / 'transport'; transport_root.mkdir()
         with provider('agy', transport_root, args.binary) as (base, peer, extra):
             browser = pw.chromium.launch(headless=True)

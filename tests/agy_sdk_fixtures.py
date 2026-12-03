@@ -75,7 +75,7 @@ def varint(value):
     out.append(value);return bytes(out)
 def proto_field(number,value):
     return varint(number*8+2)+varint(len(value))+value
-def record_tool_batch(label):
+def record_tool_batch(label, question_result=None):
     def gate(stage):
         deadline=time.monotonic()+40
         while not (root/'release'/f'tool-batch-{label}-{stage}').exists():
@@ -94,6 +94,34 @@ def record_tool_batch(label):
                 created_at=f'2026-10-18T00:00:{second:02d}Z', **fields))+'\n')
     if 'metadata' not in {row[1] for row in connection.execute('PRAGMA table_info(steps)')}:
         connection.execute('ALTER TABLE steps ADD COLUMN metadata BLOB')
+    if question_result is not None:
+        args={'questions':[
+            {'question':'第一轮验证中每分钟使用多少个采样点，以及如何安排采样？','options':[
+                '共享随机抽取两个采样点（推荐）：每分钟跨样本使用同一组采样位置，并保留完整分钟数据作为对照，先用低成本配置验证结果的稳定性。',
+                '共享随机抽取四个采样点：增加每分钟覆盖范围，保留完整分钟对照，并按相同的统计口径比较不同采样密度的表现。',
+                '使用固定间隔采样：对不同日期采用一致的位置，保留完整分钟作为参照，方便对比重复运行结果。']},
+            {'question':'记录哪些诊断指标，方便核对第一轮验证与基准运行之间的差异？','options':[
+                '样本覆盖率：按日期汇总有效样本和缺失样本比例，再分别检查完整分钟与部分分钟的可用记录数。',
+                '截面误差：同时报告按分钟和按日期聚合的数值，保留原始误差信息以便后续独立核对结果。',
+                '运行耗时：记录准备、计算和导出三个阶段的用时，再汇总整轮耗时，方便比较不同配置。'],'is_multi_select':True},
+            {'question':'本次运行的结果导出后还要保留哪一项用于复查的附加信息？','options':[
+                '使用默认设置：保存本轮摘要、每组输入的采样范围和产物路径，记录生成时间，方便另一次浏览能定位到同一轮结果。',
+                '沿用上次的设置：保留运行摘要以及对应的配置版本，供后续核对。']},
+        ]}
+        call=proto_field(1,f'question-{label}-{index}'.encode())+proto_field(2,b'ask_question')+proto_field(3,json.dumps(args).encode())
+        put(15,3,metadata(3),proto_field(20,proto_field(7,call)))
+        transcript_row('PLANNER_RESPONSE',3,tool_calls=[dict(name='ask_question',args=args)])
+        step('agent_response',state='DONE');advance()
+        put(132,3,metadata(4,call))
+        header='Created At: 2026-10-18T00:00:04Z\nCompleted At: 2026-10-18T00:00:04Z\n'
+        transcript_row('GENERIC',4,header+question_result)
+        step('unknown',state='DONE');advance()
+        answer='请确认采样点、诊断指标和需要保留的信息。'
+        put(15,3,metadata(5))
+        transcript_row('PLANNER_RESPONSE',5,answer)
+        step('agent_response',state='DONE',text_delta=answer);advance()
+        result('SUCCESS',answer)
+        return
     args={'AbsolutePath':'/synthetic/verify.txt'}
     calls=[proto_field(1,f'fixture-{label}-{i}'.encode())+proto_field(2,b'view_file')
            +proto_field(3,json.dumps(args).encode()) for i in (1,2)]
@@ -309,6 +337,12 @@ for line in sys.stdin:
     first_input=False
     if text.startswith('__TOOL_BATCH__ '):
         record_tool_batch(text.split()[-1])
+        continue
+    if text.startswith('__QUESTIONS__ '):
+        result_lines={'blank':'A1: \nA2: \nA3: ', 'skipped':'A1: User Skipped\nA2: User Skipped\nA3: User Skipped',
+                      'answered':'A1: 已确认\nA2: User Skipped\nA3: User Skipped'}
+        variant=text.split()[-1]
+        record_tool_batch(variant,result_lines[variant])
         continue
     if text=='__TASK_NOTICES__':
         for task,code in [('task-196',0),('task-197',2)]:

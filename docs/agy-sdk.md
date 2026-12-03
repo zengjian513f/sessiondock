@@ -78,8 +78,13 @@ DELTA（BUG-20261115-155602-e82f81）：消息操作按原生步骤身份开放�
 官方 headless 文档的 Unsupported messages 明确说明，`control_request` 和
 `control_response` 会以 ERROR 结束进程。审批按 CLI 自己配置的策略执行；需要交互
 批准而无法取得的工具会被软拒绝。桥接不增加 `--dangerously-skip-permissions`，
-不改权限配置，不将工具目录里的 ask_permission/ask_question 冒充可回答的请求卡。
-`requests` 因此为空。已有 profile 的固定参数和原生权限配置仍由管理员负责。
+不改权限配置，`requests` 因此为空。已有 profile 的固定参数和原生权限配置仍由管理员负责。
+
+DELTA（BUG-20261203-065022-352c7d）：Agy headless 执行 `ask_question` 时可能立即
+返回空答案或 `User Skipped`，随后继续输出。SDK 页用原生调用 ID 核对本实例最近一轮
+的题目和已落盘结果。回合结束且所有答案为空或跳过时，显示可补答的选择卡。
+用户明确提交后，单选、多选和自填答案作为下一条普通消息进入同一会话的队列，保留编辑器草稿。
+见 [Agy SDK 浏览器验收](../tests/agy_sdk_history_join_browser.py) 的 `--questions-only`。
 
 DELTA（BUG-20261022-124950-cf8e22）：停止按钮只取消当前原生 invocation，
 保留同一进程、子代理与后台任务。此前 SIGINT 退出 CLI、随后 SIGKILL 清理的
