@@ -584,6 +584,12 @@ for line in sys.stdin:
             step('agent_response',state='ERROR');advance()
             result('CANCELED',error='synthetic native cancellation')
             continue
+        if token=='neon-capacity':
+            error='HTTP 503: No capacity available for model '+option('--model')
+            native_record('ERROR_MESSAGE',error,error=error)
+            step('error_message',state='DONE');advance()
+            result('ERROR',error=error)
+            continue
         if steered_seen:
             if token=='foreground':
                 answer=steer_reply

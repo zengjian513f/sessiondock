@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 sys.dont_write_bytecode = True
 from playwright.sync_api import expect, sync_playwright
+from agy_effort_browser import choose
 from agy_history_browser import execute, record, system_record, write_transcript
 from agy_sdk_browser import check_startup_interrupt, resize_sdk, send
 from agy_sdk_fixtures import AgyFixture, SID, TITLE
@@ -510,8 +511,80 @@ def check_cancelled_fifo(page, base, fixture, uid, shots, label, restart_server)
     return base
 
 
+def check_model_switch(page, base, fixture, uid, shots, label):
+    expect(page.locator('#sdk-model option[value="gemini-4-neon"]')).to_have_count(1)
+    choose(page, 'model', 'gemini-4-neon')
+    send(page, 'hold:neon-capacity')
+    expect(page.locator('.sdk-live')).to_contain_text('Agy running neon-capacity')
+    old = fixture.inputs('hold:neon-capacity')[0]
+    assert old['model'] == 'gemini-4-neon-xhigh'
+    choose(page, 'model', 'gemini-4-carbon')
+    expect(page.locator('#sdk-model')).to_have_value('gemini-4-carbon')
+
+    box = page.locator('#sdk-input')
+    button = page.locator('#sdk-send')
+    note = page.locator('[data-agy-next-launch]')
+    following = 'Continue with Carbon ' + label
+    box.fill(following)
+    with page.expect_response(lambda response: response.url.endswith(('/api/native-sdk/turn', '/api/native-sdk/steer'))) as sent:
+        box.press('Control+Enter')
+    assert sent.value.url.endswith('/api/native-sdk/turn'), sent.value.url
+    receipt = sent.value.json()['raw']
+    assert receipt['state'] == 'queued', receipt
+    expect(box).to_have_value('')
+    queued = page.locator('.sdk-queued').filter(has_text=following)
+    expect(queued).to_be_visible()
+    expect(queued.get_by_role('button', name='立即引导', exact=True)).to_have_count(0)
+    expect(note).to_have_text('当前回合使用 Gemini 4 Neon (XHigh)。新消息排队，下一回合使用 Gemini 4 Carbon (High)。')
+    capture(page, shots, f'{label}-model-switch-wide-light')
+
+    # An old page or other API client can still request native steering.
+    converted = page.request.post(base + '/api/native-sdk/queue_steer', data={
+        'uid': uid, 'id': receipt['queue_id'], 'request_id': 'stale-queue-promotion'})
+    assert converted.ok and converted.json()['raw']['state'] == 'queued', converted.text()
+    fallback = 'Continue from stale page ' + label
+    direct = page.request.post(base + '/api/native-sdk/steer', data={
+        'uid': uid, 'request_id': 'stale-steer', 'text': fallback})
+    assert direct.ok and direct.json()['raw']['state'] == 'queued', direct.text()
+    expect(page.locator('.sdk-queued').filter(has_text=fallback)).to_be_visible()
+    assert not fixture.steers() and fixture.inputs() == [old]
+
+    page.emulate_media(color_scheme='dark')
+    resize_sdk(page, uid, 390)
+    page.reload(wait_until='domcontentloaded')
+    open_sdk(page, fixture, expect, uid=uid)
+    expect(note).to_contain_text('下一回合使用 Gemini 4 Carbon (High)')
+    expect(button).to_have_text('排队')
+    expect(queued).to_be_visible()
+    capture(page, shots, f'{label}-model-switch-narrow-dark')
+
+    fixture.release('neon-capacity')
+    messages = page.locator('.sdk-msgs')
+    expect(messages).to_contain_text('Synthetic Agy reply: ' + fallback)
+    raw = wait_snapshot(page, uid, lambda raw: not raw['running'] and not raw.get('input_queue'))['raw']
+    assert raw['model'] == 'gemini-4-carbon-high' and raw['last_turn']['status'] == 'completed', raw['last_turn']
+    expect(note).to_be_hidden()
+    error = 'HTTP 503: No capacity available for model gemini-4-neon-xhigh'
+    assert any(error in (item.get('content') or '') for item in raw['items'])
+    expect(page.locator('.sdk-history')).to_contain_text('Synthetic Agy reply: ' + fallback)
+    failure = messages.locator('.turn-process').filter(has_text='调用报错')
+    failure.get_by_role('button', name='展开本轮过程', exact=True).click()
+    error_text = failure.locator('p:visible').filter(has_text=error).first
+    expect(error_text).to_be_visible()
+    error_text.scroll_into_view_if_needed()
+    rows = fixture.inputs()
+    assert [(row['text'], row['model']) for row in rows] == [
+        ('hold:neon-capacity', 'gemini-4-neon-xhigh'),
+        (following, 'gemini-4-carbon-high'), (fallback, 'gemini-4-carbon-high')], rows
+    assert rows[1]['pid'] != old['pid'] and rows[1]['pid'] == rows[2]['pid'] and not fixture.steers()
+    capture(page, shots, f'{label}-model-switch-completed-narrow-dark')
+    page.emulate_media(color_scheme='light')
+    resize_sdk(page, uid, 1280)
+    choose(page, 'model', 'synthetic-agy')
+
+
 def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
-          restart_server=None, stream_recovery_only=False, cancel_rewind_only=False):
+          restart_server=None, stream_recovery_only=False, cancel_rewind_only=False, model_switch_only=False):
     errors = []
     page.set_default_timeout(15000)
     page.on('pageerror', lambda error: (print('PAGEERROR', error, flush=True), errors.append(error.stack or str(error))))
@@ -527,6 +600,12 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
     button = page.locator('#sdk-send')
     messages = page.locator('.sdk-msgs')
     expect(button).to_have_text('发送')
+
+    if not (stream_recovery_only or cancel_rewind_only):
+        check_model_switch(page, base, fixture, uid, shots, label)
+    if model_switch_only:
+        assert not errors, errors
+        return
 
     if cancel_rewind_only:
         base = check_cancelled_fifo(page, base, fixture, uid, shots, label, restart_server)
@@ -840,6 +919,8 @@ def main():
                         help='Exercise a silent browser SDK stream during ordinary FIFO submission')
     scope.add_argument('--cancel-rewind-only', action='store_true',
                        help='Exercise FIFO cancellation and rewind while awaiting a native receipt')
+    scope.add_argument('--model-switch-only', action='store_true',
+                       help='Exercise a model change while a native turn is still running')
     args = parser.parse_args()
     os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', str(Path.home() / '.cache/ms-playwright'))
     if args.frontend:
@@ -857,6 +938,12 @@ def main():
                     root = Path(directory).resolve()
                     stack.callback(stop_private_sdkhosts, root)
                     fixture = AgyFixture(root, ptyhost)
+                    if not (args.stream_recovery_only or args.cancel_rewind_only):
+                        (root / 'models.tsv').write_text(
+                            'synthetic-agy-low\tSynthetic Agy (Low)\n'
+                            'synthetic-agy-high\tSynthetic Agy (High)\n'
+                            'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n'
+                            'gemini-4-carbon-high\tGemini 4 Carbon (High)\n')
                     corpus = Corpus(root)
                     corpus.put('navigation-history', 'claude', [
                         claude_row('navigation-history', 'user', 'navigation-user', None, '辅助导航会话。'),
@@ -910,12 +997,14 @@ def main():
                         if shots:
                             shots.mkdir(parents=True, exist_ok=True)
                         check(context.new_page(), base, fixture, shots, label, restart_server=restart_cb,
-                              stream_recovery_only=args.stream_recovery_only, cancel_rewind_only=args.cancel_rewind_only)
+                              stream_recovery_only=args.stream_recovery_only, cancel_rewind_only=args.cancel_rewind_only,
+                              model_switch_only=args.model_switch_only)
                     finally:
                         context.close()
         finally:
             browser.close()
-    scope_name = 'cancel and rewind' if args.cancel_rewind_only else 'stalled SDK stream' if args.stream_recovery_only else 'steer'
+    scope_name = ('model switch' if args.model_switch_only else 'cancel and rewind' if args.cancel_rewind_only
+                  else 'stalled SDK stream' if args.stream_recovery_only else 'steer')
     print(f"PASS Agy {scope_name} Chromium Node + Hub", flush=True)
 
 
