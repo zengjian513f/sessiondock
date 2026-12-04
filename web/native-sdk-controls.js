@@ -433,14 +433,19 @@ const NativeSdkControls = {
     const failed=!!(native.failedRestoreCount || native.failedDeleteCount);
     SdkUI.logOperation(view, `${failed?'回退部分失败':'回退完成'}：恢复 ${native.restoredCount ?? '未知'} 个文件，删除 ${native.deletedCount ?? '未知'} 个文件；恢复失败 ${native.failedRestoreCount ?? '未知'}，删除失败 ${native.failedDeleteCount ?? '未知'}。已在新会话中继续，原会话保留。`, failed);
   },
-  historyUnavailable(view) {
+  historyUnavailable(view, method) {
     if (!view.uid.startsWith('agy:') || view.readOnly) return '';
     if (!view.connected) return '请等 SDK 重新连上，再操作对话历史。';
     if (view.raw?.compact?.state === 'compacting') return '请等压缩完成，再操作对话历史。';
     if (!view.running) return '';
-    return view.raw?.foreground_idle || view.stopRequest || view.raw?.cancel_requested
-      ? '正在等待回合结束回执，收到后可以回退或分支。'
-      : '请等当前回合结束，再回退或分支。';
+    const idle = view.raw?.foreground_idle;
+    const stopping = view.stopRequest || view.raw?.cancel_pending || view.raw?.cancel_requested;
+    if (method === 'revert') {
+      if (view.raw?.revert_foreground === true && !stopping) return '';
+      if (idle) return '正在等待回合结束回执。';
+      return stopping ? '正在等待 Agy 确认前台空闲。' : '请等 Agy 前台空闲后再回退。';
+    }
+    return idle || stopping ? '正在等待回合结束回执，收到后可以分支。' : '请等当前回合结束，再操作对话历史。';
   },
   async explainHistoryUnavailable(view, method, reason) {
     if (method === 'revert') await appAlert(`暂时无法回退\n\n${reason}`);
@@ -448,12 +453,14 @@ const NativeSdkControls = {
   },
   paintHistoryAvailability(view) {
     const reason = this.historyUnavailable(view);
-    if (view.historyActionReason === reason) return;
+    const revertReason = this.historyUnavailable(view, 'revert');
+    if (view.historyActionReason === reason && view.historyRevertReason === revertReason) return;
     if (view.historyActionReason && view.pane.querySelector('.sdk-input-feedback').textContent === view.historyActionReason)
       view.setFeedback('');
     view.historyActionReason = reason;
+    view.historyRevertReason = revertReason;
     for (const button of view.pane.querySelectorAll('[data-sdk-history-action]'))
-      SdkUI.paintHistoryAction(button, reason);
+      SdkUI.paintHistoryAction(button, button.dataset.sdkHistoryMethod === 'revert' ? revertReason : reason);
   },
   async droidRewind(view,body) {
     const generation=view.generation;
@@ -514,9 +521,10 @@ const NativeSdkControls = {
     const agyCompact=method==='compact' && view.uid.startsWith('agy:');
     const agyRevert=method==='revert' && view.uid.startsWith('agy:');
     const trackPending=droid || agyCompact || agyRevert;
+    const reverting = '正在回退对话…';
     view.setFeedback('');
     if (['fork', 'revert', 'compact'].includes(method)) {
-      const unavailable = this.historyUnavailable(view);
+      const unavailable = this.historyUnavailable(view, method);
       if (unavailable) {
         await this.explainHistoryUnavailable(view, method, unavailable);
         return false;
@@ -598,6 +606,14 @@ const NativeSdkControls = {
       const boundary = rewindBefore == null ? undefined : {after: SdkUI.operationBoundary(view, rewindBefore)};
       const previousHistory = agyRevert ? [...(view.historyData?.messages || [])] : null;
       const previousLive = agyRevert ? [...(view.raw?.items || [])] : null;
+      if (agyRevert) {
+        const unavailable = this.historyUnavailable(view, method);
+        if (unavailable) {
+          await this.explainHistoryUnavailable(view, method, unavailable);
+          return false;
+        }
+        view.setFeedback(reverting);
+      }
       const response=await view.request(`api/native-sdk/${method}`,{uid:view.uid,...nativeBody,request_id:crypto.randomUUID()});
       if(!view.current(generation)){
         // Inventory can select a native continuation before its receipt arrives.
@@ -639,6 +655,8 @@ const NativeSdkControls = {
       }
       if(['revert','unrevert','revert_commit','rewind'].includes(method)){
         if(agyRevert){
+          if (view.pane.querySelector('.sdk-input-feedback')?.textContent === reverting)
+            view.setFeedback('');
           if(response.reverted!==true)throw new Error('Agy 尚未确认回退，请核对会话历史。');
           await this.syncAgyRevert(view,generation,Number(rewindBefore.slice(5)),previousHistory,previousLive);
           if(view.current(generation) && command_text && view.input?.value===command_text)view.input.value='';
@@ -668,7 +686,13 @@ const NativeSdkControls = {
     }catch(error){
       if(view.current(generation)){
         if(method==='compact' && !agyCompact && view.raw?.compact?.state==='compacting')view.raw={...view.raw,status:'idle',compact:{state:'failed',error:error.message}};
-        if(agyRevert)await appAlert(`回退失败\n\n${error.message}`);
+        if(agyRevert){
+          if (view.pane.querySelector('.sdk-input-feedback')?.textContent === reverting)
+            view.setFeedback('');
+          if(error.code==='agy_sdk_history_busy')
+            await this.explainHistoryUnavailable(view, method, error.message.replace(/^agy_sdk_history_busy:\s*/, ''));
+          else await appAlert(`回退失败\n\n${error.message}`);
+        }
         else view.setFeedback(`操作失败：${error.message}`,true);
       }
       return false;
@@ -791,7 +815,7 @@ const NativeSdkControls = {
       if(!view.capabilities[method] || method==='fork' && droid && !view.capabilities.fork_before)continue;
       items.push([label,async()=>{
         await this.action(view,method,{...(grok?{prompt_index:Number(identity.slice(7))}:method==='fork' || droid?{before:identity}:{message_id:identity}),restore_text:item.text || item.content || ''});
-      },tooltip,view.uid.startsWith('agy:') ? reason=>this.explainHistoryUnavailable(view,method,reason) : null]);
+      },tooltip,view.uid.startsWith('agy:') ? reason=>this.explainHistoryUnavailable(view,method,reason) : null,method]);
     }
     SdkUI.decorateUserBubble(view,node,items);
   },

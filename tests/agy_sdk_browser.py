@@ -885,9 +885,114 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
             page.wait_for_function('T.listLoaded')
             select_sdk(page, uid)
             expect(following_input).to_contain_text(prompt)
+        exercise_foreground_rewind(page, fixture, uid, screenshots, width, theme)
         print('Agy: rewind, reused stdin step, history join and reload verified', flush=True)
     finally:
         context.close()
+
+
+def exercise_foreground_rewind(page, fixture, uid, screenshots, width, theme):
+    mode = fixture.root / 'interrupt-mode'
+    status = fixture.root / 'foreground-status'
+    held = 'hold:rewind-foreground'
+    release = fixture.root / 'release' / 'rewind-foreground'
+    release.unlink(missing_ok=True)
+    mode.write_text('hold-result')
+    status.write_text('RUNNING')
+    try:
+        composer = page.locator('#sdk-input')
+        messages = page.locator('.sdk-msgs')
+        feedback = page.locator('.sdk-input-feedback').first
+        logs = page.locator('.sdk-operation-records li').filter(has_text='回退完成')
+        completed_before = logs.count()
+        message = messages.locator('.msg[data-role="user"]').filter(has_text=held)
+        revert = message.get_by_role('button', name='回退到此处之前', exact=True)
+        stop = page.locator('#sdk-stop')
+        foreground = send(page, held)['request_id']
+        expect(message).to_have_count(1)
+        page.wait_for_function('''() => NativeSdkView.raw.items.some(item => item.native_echo &&
+            item.content === 'hold:rewind-foreground')''')
+        with page.expect_response('**/api/native-sdk/interrupt') as stopped:
+            stop.click()
+        assert stopped.value.json()['interrupted']
+        status.write_text('IDLE,RUNNING,IDLE')
+        revert.click()
+        alert = page.get_by_role('dialog', name='暂时无法回退')
+        expect(alert).to_contain_text('前台空闲')
+        alert.get_by_role('button', name='知道了').click()
+        expect(composer).to_have_value('')
+        status.write_text('IDLE')
+        page.wait_for_function('''() => NativeSdkView.raw.running && NativeSdkView.raw.foreground_idle
+            && NativeSdkView.raw.foreground_cancelled''', timeout=12000)
+        assert not release.exists()
+        expect(revert).not_to_have_attribute('aria-description', re.compile('.+'))
+        fork = message.get_by_role('button', name='从此处之前分支', exact=True)
+        expect(fork).to_have_attribute('aria-description', re.compile('等待回合结束回执'))
+        if screenshots:
+            page.screenshot(path=str(screenshots / f'agy-foreground-ready-{width}-{theme}.png'), full_page=True)
+        confirm = page.locator('dialog.app-popup[open][data-popup-type="confirm"]')
+        if width >= 720:
+            revert.click()
+
+            def run_again_before_rpc(route):
+                status.write_text('IDLE,RUNNING,IDLE')
+                route.continue_()
+
+            page.route('**/api/native-sdk/revert', run_again_before_rpc, times=1)
+            with page.expect_response('**/api/native-sdk/revert') as busy:
+                confirm.get_by_role('button', name='回退', exact=True).click()
+            assert busy.value.status == 409 and busy.value.json()['code'] == 'agy_sdk_history_busy', busy.value.text()
+            expect(alert).to_be_visible()
+            expect(message).to_have_count(1)
+            expect(composer).to_have_value('')
+            alert.get_by_role('button', name='知道了').click()
+            status.write_text('IDLE')
+            page.wait_for_function('NativeSdkView.raw.revert_foreground === true', timeout=12000)
+        if width < 720:
+            composer.fill('/revert')
+            page.locator('#sdk-send').click()
+            page.get_by_role('combobox', name='回退消息').select_option(label=held)
+            modal = page.get_by_role('dialog', name='回退对话')
+        else:
+            revert.click()
+            modal = confirm
+        held_requests = []
+        page.route('**/api/native-sdk/revert', lambda route: held_requests.append(route), times=1)
+        with page.expect_response('**/api/native-sdk/revert') as reverted:
+            modal.get_by_role('button', name='回退', exact=True).click()
+            expect(feedback).to_have_text('正在回退对话…')
+            if screenshots:
+                page.screenshot(path=str(screenshots / f'agy-foreground-request-{width}-{theme}.png'), full_page=True)
+            held_requests.pop().continue_()
+        assert reverted.value.ok and reverted.value.json()['reverted'], reverted.value.text()
+        sid = reverted.value.json()['session_id']
+        binding = json.loads((fixture.root / 'state' / 'sdk-adapters' / 'agy' / f'{sid}.json').read_text())
+        assert binding['turn']['rewound_foreground'] == foreground
+        assert binding['steers'] == []
+        expect(message).to_have_count(0)
+        expect(composer).to_have_value(held)
+        expect(logs).to_have_count(completed_before + 1)
+        assert page.evaluate('NativeSdkView.raw.running && NativeSdkView.raw.foreground_idle')
+        assert not release.exists()
+        if screenshots:
+            page.screenshot(path=str(screenshots / f'agy-foreground-reverted-{width}-{theme}.png'), full_page=True)
+        page.reload(wait_until='domcontentloaded')
+        expect(composer).to_have_value(held)
+        expect(message).to_have_count(0)
+        watch(page, uid)
+        pid = fixture.inputs(held)[-1]['pid']
+        fixture.release('rewind-foreground')
+        page.wait_for_function('NativeSdkView.connected && !NativeSdkView.raw.running')
+        expect(messages).not_to_contain_text('已回退的迟到正文')
+        expect(composer).to_have_value(held)
+        send(page, '继续使用同一个 Agy 实例')
+        idle(page)
+        expect(messages).to_contain_text('Synthetic Agy reply: 继续使用同一个 Agy 实例')
+        assert fixture.inputs('继续使用同一个 Agy 实例')[-1]['pid'] == pid
+        assert not [row for row in fixture.events() if row['kind'] == 'signal' and row['pid'] == pid]
+    finally:
+        mode.unlink(missing_ok=True)
+        status.unlink(missing_ok=True)
 
 
 def diagnostic_events(fixture):

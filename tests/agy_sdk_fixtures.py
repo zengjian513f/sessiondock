@@ -338,7 +338,10 @@ for line in sys.stdin:
         content+='\n<USER_SETTINGS_CHANGE>\n'+(root/'model-notice').read_text()+'\n</USER_SETTINGS_CHANGE>'
     rewind_reply=text=='hold:rewind-echo' and (root/'rewind-reply-delay').exists()
     rewind_created='2026-10-18T00:01:00Z'
-    native_record('USER_INPUT',content,input_text=text,**({'created_at':rewind_created} if rewind_reply else {}))
+    after_rewind_clock = {'created_at':'2026-10-18T00:02:00Z'} if text in (
+        'hold:rewind-foreground','继续使用同一个 Agy 实例') else {}
+    native_record('USER_INPUT',content,input_text=text,
+                  **({'created_at':rewind_created} if rewind_reply else after_rewind_clock))
     # A reused index can be persisted without another headless notification.
     if index!=rewound_index and not (text=='hold:foreground' and (root/'omit-foreground-echo').exists()):
         step('user_input',state='DONE')
@@ -559,6 +562,7 @@ for line in sys.stdin:
         token=text.split(':',1)[1]
         assert Path(token).name==token
         progress='Agy running '+token+' '
+        held_step=index
         step('agent_response',state='ACTIVE',text_delta=progress)
         if token=='foreground':
             native_record('PLANNER_RESPONSE',progress)
@@ -567,11 +571,11 @@ for line in sys.stdin:
             step('agent_response',state='ACTIVE',text_delta='\n')
             step('agent_response',state='DONE',text_delta='\n');advance()
         steered_seen=False
-        deadline=time.monotonic()+(55 if token in ('foreground','cancel-fifo') else 25)
+        deadline=time.monotonic()+(55 if token in ('foreground','cancel-fifo','rewind-foreground') else 25)
         while not (root/'release'/token).exists() and not cancelled.is_set():
             if cancelled_with_result_pending.is_set():
                 cancelled_with_result_pending.clear()
-                native_record('ERROR_MESSAGE',stream_error,error=stream_error)
+                native_record('ERROR_MESSAGE',stream_error,error=stream_error,**after_rewind_clock)
                 step('error_message',state='DONE');advance()
             if not (root/'steer-echo-delay').exists() and delayed_steps:
                 for event in delayed_steps:emit(event)
@@ -603,6 +607,11 @@ for line in sys.stdin:
             step('error_message',state='DONE');advance()
             result('ERROR',error=error)
             continue
+        if token=='rewind-foreground':
+            emit({'event':'step_update','step_update':dict(conversation_id=sid,step_index=held_step,
+                step_type='agent_response',state='DONE',text='已回退的迟到正文')})
+            result('ERROR','已回退的迟到正文','synthetic native cancellation')
+            continue
         if steered_seen:
             if token=='foreground':
                 answer=steer_reply
@@ -633,7 +642,7 @@ for line in sys.stdin:
         step('agent_response',state='ACTIVE',text_delta='Synthetic Agy reply: ')
         step('agent_response',state='DONE',text_delta=text);advance()
         answer='Synthetic Agy reply: '+text
-    native_record('PLANNER_RESPONSE',answer,step_index=index-1)
+    native_record('PLANNER_RESPONSE',answer,step_index=index-1,**after_rewind_clock)
     with sqlite3.connect(native/'conversation_summaries.db') as catalog:
         catalog.execute('UPDATE conversation_summaries SET step_count=?,last_modified_time=? WHERE conversation_id=?',(index,'2026-10-18T00:00:01Z',sid))
     result('SUCCESS',answer)

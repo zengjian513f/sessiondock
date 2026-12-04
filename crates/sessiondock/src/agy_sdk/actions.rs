@@ -11,9 +11,11 @@ pub(super) fn history_busy(data: &Data) -> String {
 }
 
 impl Live {
-    fn check_history_idle(&self) -> Result<(), String> {
+    fn check_history_idle(&self, method: &str) -> Result<(), String> {
         let data = self.data.lock().unwrap();
-        if data.outstanding > 0 || data.compact["state"] == "compacting" {
+        if data.compact["state"] == "compacting"
+            || (data.outstanding > 0 && !(method == "revert" && data.can_revert_foreground()))
+        {
             return Err(history_busy(&data));
         }
         Ok(())
@@ -71,7 +73,7 @@ impl Bridge {
             None
         };
         self.process.check_available(live.sid.clone()).await?;
-        live.check_history_idle()?;
+        live.check_history_idle(method)?;
         actions.insert(key.clone(), json!({"input":input}));
         if let Some(path) = &path {
             crate::sdk_common::save_atomic(path, &*actions)
@@ -136,22 +138,12 @@ impl Bridge {
     }
 }
 
-pub(super) async fn execute(
-    process: &Arc<ProcessConfig>,
-    live: &Arc<Live>,
-    runtime: &mut Runtime,
+async fn history_step(
+    process: &ProcessConfig,
+    live: &Live,
     method: &str,
     input: &Value,
-    shutdown: CancellationToken,
-) -> Result<Value, String> {
-    live.check_history_idle()?;
-    if method == "compact" {
-        let native = runtime
-            .native
-            .as_mut()
-            .ok_or("agy_sdk_compact_unavailable: 此会话还没有 Agy SDK 运行实例。")?;
-        return compact(process, live, native, input).await;
-    }
+) -> Result<Option<i64>, String> {
     let before = input
         .get(if method == "fork" {
             "before"
@@ -184,6 +176,80 @@ pub(super) async fn execute(
             return Err("agy_sdk_step: 原生用户消息已不存在，请刷新历史。".into());
         }
     }
+    Ok(before)
+}
+
+async fn revert(native: &mut Native, sid: &str, before: i64) -> Result<Value, String> {
+    native
+        .history_action(
+            "RevertToCascadeStep",
+            json!({"cascadeId":sid,"stepIndex":before-1,"conversationOnly":true}),
+        )
+        .await
+        .map(|raw| json!({"reverted":true,"session_id":sid,"raw":raw}))
+}
+
+fn clear_reverted(data: &mut Data) {
+    data.items.clear();
+    data.steers.clear();
+    data.error = None;
+    data.error_kind = None;
+    data.last_turn = Value::Null;
+}
+
+pub(super) async fn revert_foreground(
+    process: &ProcessConfig,
+    live: &Live,
+    native: &mut Native,
+    turn: &mut Turn,
+    transcript: &mut transcript::Pending,
+    foreground: &str,
+    input: &Value,
+) -> Result<Value, String> {
+    live.check_history_idle("revert")?;
+    let before = history_step(process, live, "revert", input).await?.unwrap();
+    if !native.foreground_idle().await {
+        let mut data = live.data.lock().unwrap();
+        data.foreground_idle = false;
+        live.publish(&mut data);
+        return Err("agy_sdk_history_busy: Agy 前台尚未空闲，请稍候再回退。".into());
+    }
+    let receipt = revert(native, &live.sid, before).await?;
+    *transcript = transcript::Pending::default();
+    turn.rewound_foreground = Some(foreground.to_owned());
+    turn.stdout_offset = native.stdout_offset;
+    let saved = write_binding(
+        process.adapter_dir.as_deref(),
+        &live.sid,
+        &live.cwd,
+        turn,
+        &[],
+    );
+    let mut data = live.data.lock().unwrap();
+    clear_reverted(&mut data);
+    data.rewound_foreground = turn.rewound_foreground.clone();
+    live.publish(&mut data);
+    saved?;
+    Ok(receipt)
+}
+
+pub(super) async fn execute(
+    process: &Arc<ProcessConfig>,
+    live: &Arc<Live>,
+    runtime: &mut Runtime,
+    method: &str,
+    input: &Value,
+    shutdown: CancellationToken,
+) -> Result<Value, String> {
+    live.check_history_idle(method)?;
+    if method == "compact" {
+        let native = runtime
+            .native
+            .as_mut()
+            .ok_or("agy_sdk_compact_unavailable: 此会话还没有 Agy SDK 运行实例。")?;
+        return compact(process, live, native, input).await;
+    }
+    let before = history_step(process, live, method, input).await?;
     let (model, effort, mode) = {
         let data = live.data.lock().unwrap();
         (data.model.clone(), data.effort.clone(), data.mode.clone())
@@ -236,23 +302,12 @@ pub(super) async fn execute(
                 Ok(json!({"session_id":text(&raw,"newCascadeId")?,"cwd":live.cwd,"raw":raw}))
             })
     } else {
-        native
-            .history_action(
-                "RevertToCascadeStep",
-                json!({"cascadeId":live.sid,
-            "stepIndex":before.unwrap()-1,"conversationOnly":true}),
-            )
-            .await
-            .map(|raw| json!({"reverted":true,"session_id":live.sid,"raw":raw}))
+        revert(native, &live.sid, before.unwrap()).await
     };
     if result.is_ok() && method == "revert" {
         runtime.transcript = transcript::Pending::default();
         let mut data = live.data.lock().unwrap();
-        data.items.clear();
-        data.steers.clear();
-        data.error = None;
-        data.error_kind = None;
-        data.last_turn = Value::Null;
+        clear_reverted(&mut data);
         if let Some(turn) = &mut data.runtime {
             turn.stdout_offset = native.stdout_offset;
             turn.idle_checkpoint = true;
