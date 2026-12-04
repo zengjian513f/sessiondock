@@ -536,7 +536,8 @@ def check_model_switch(page, base, fixture, uid, shots, label):
     queued = page.locator('.sdk-queued').filter(has_text=following)
     expect(queued).to_be_visible()
     expect(queued.get_by_role('button', name='立即引导', exact=True)).to_have_count(0)
-    expect(note).to_have_text('当前回合使用 Gemini 4 Neon (XHigh)。新消息排队，下一回合使用 Gemini 4 Carbon (High)。')
+    expect(note.get_by_role('status')).to_have_text('当前回合使用 Gemini 4 Neon (XHigh)。新消息排队，下一回合使用 Gemini 4 Carbon (High)。')
+    expect(note.get_by_role('button', name='沿用当前设置', include_hidden=True)).to_be_hidden()
     capture(page, shots, f'{label}-model-switch-wide-light')
 
     # An old page or other API client can still request native steering.
@@ -579,6 +580,78 @@ def check_model_switch(page, base, fixture, uid, shots, label):
         (following, 'gemini-4-carbon-high'), (fallback, 'gemini-4-carbon-high')], rows
     assert rows[1]['pid'] != old['pid'] and rows[1]['pid'] == rows[2]['pid'] and not fixture.steers()
     capture(page, shots, f'{label}-model-switch-completed-narrow-dark')
+
+
+def check_settings_wait(page, base, fixture, uid, shots, label):
+    """An idle foreground can still await result forever behind background tasks."""
+    root = fixture.root
+    (root / 'native-echo-store').touch()
+    status = root / 'foreground-status'
+    status.write_text('RUNNING')
+    send(page, 'hold:settings-wait')
+    expect(page.locator('.sdk-msgs')).to_contain_text('Agy running settings-wait')
+    old = fixture.inputs('hold:settings-wait')[0]
+    expect(page.locator('#sdk-stop')).to_be_visible()
+    choose(page, 'model', 'gemini-4-neon')
+    text = 'Continue without ending background tasks ' + label
+    receipt = send(page, text)
+    queued = page.locator('.sdk-queued').filter(has_text=text)
+    expect(queued).to_be_visible()
+    box = page.locator('#sdk-input')
+    box.fill('Keep my later draft')
+    status.write_text('IDLE')
+    notice = page.locator('#sdk-composer .sdk-status')
+    expect(notice.get_by_role('status')).to_have_text('等待设置生效', timeout=20000)
+    note = page.locator('[data-agy-next-launch]')
+    restore = note.get_by_role('button', name='沿用当前设置', exact=True)
+    expect(restore).to_be_enabled()
+    expect(page.locator('#sdk-stop')).to_be_hidden()
+    assert not fixture.steers(text) and not fixture.inputs(text)
+    assert not (root / 'release/settings-wait').exists()
+    for width, theme in product((1280, 390), ('light', 'dark')):
+        resize_sdk(page, uid, width)
+        page.set_viewport_size({'width': width, 'height': 588 if width == 390 else 900})
+        page.emulate_media(color_scheme=theme)
+        expect(restore).to_be_in_viewport()
+        expect(note).to_contain_text('后台任务仍在等待回合结束')
+        expect(box).to_have_value('Keep my later draft')
+        capture(page, shots, f'{label}-settings-wait-{width}-{theme}')
+    # Failure leaves the selected settings, queue and later edits intact.
+    page.route('**/api/native-sdk/settings', lambda route: route.fulfill(
+        status=503, json={'error': 'Temporary settings failure'}), times=1)
+    restore.click()
+    expect(page.locator('.sdk-input-feedback').first).to_contain_text('Temporary settings failure')
+    expect(restore).to_be_enabled()
+    expect(queued).to_be_visible()
+    page.reload(wait_until='domcontentloaded')
+    open_sdk(page, fixture, expect, uid=uid)
+    expect(restore).to_be_enabled()
+    expect(box).to_have_value('Keep my later draft')
+    with page.expect_response('**/api/native-sdk/settings') as restored:
+        restore.click()
+    assert restored.value.ok, restored.value.text()
+    expect(note).to_be_hidden()
+    expect(queued).to_have_count(0)
+    expect(page.locator('.sdk-msgs')).to_contain_text('Agy steered: ' + text)
+    deliveries = fixture.steers(text)
+    assert len(deliveries) == 1 and deliveries[0]['pid'] == old['pid'], deliveries
+    assert deliveries[0]['request_id'] == receipt['request_id'], (deliveries, receipt)
+    assert not fixture.inputs(text)
+    expect(box).to_have_value('Keep my later draft')
+    raw = wait_snapshot(page, uid, lambda raw: not raw.get('pending_launch'))['raw']
+    assert raw['model'] == old['model'], raw['model']
+    status.write_text('RUNNING')
+    expect(page.locator('#sdk-stop')).to_be_visible(timeout=20000)
+    for width, theme in ((1280, 'light'), (390, 'dark')):
+        resize_sdk(page, uid, width)
+        page.emulate_media(color_scheme=theme)
+        capture(page, shots, f'{label}-settings-restored-{width}-{theme}')
+    assert not any(event['kind'] == 'signal' for event in fixture.events())
+    status.write_text('IDLE')
+    fixture.release('settings-wait')
+    wait_snapshot(page, uid, lambda raw: not raw['running'])
+    status.unlink()
+    (root / 'native-echo-store').unlink()
 
 
 def check_waiting_steer(page, fixture, uid, shots, label):
@@ -659,6 +732,7 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
 
     if model_switch_only:
         check_model_switch(page, base, fixture, uid, shots, label)
+        check_settings_wait(page, base, fixture, uid, shots, label)
         assert not errors, errors
         return
 

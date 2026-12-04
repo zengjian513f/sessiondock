@@ -1161,7 +1161,29 @@ const NativeSdkView = {
         ? `当前回合使用 ${active}。新消息排队，下一回合使用 ${next}。`
         : '新设置将在下一回合生效。新消息会排队等候。';
       notice.hidden = !text;
-      if (notice.textContent !== text) notice.textContent = text;
+      const waiting = text && raw.foreground_idle === true;
+      const explanation = waiting ? text + ' 后台任务仍在等待回合结束；沿用当前设置可继续发送。' : text;
+      const status = notice.querySelector('[role="status"]');
+      if (status.textContent !== explanation) status.textContent = explanation;
+      const restore = notice.querySelector('[data-agy-restore-settings]');
+      restore.hidden = !waiting || this.capabilities.restore_active_settings !== true;
+      restore.disabled = !this.connected || !!restore._pending || !!this.settingChoices.size;
+      restore.title = '取消待生效的设置切换，排队消息继续使用当前模型、强度和模式；保留后台任务和草稿';
+      restore.onclick = async () => {
+        if (restore.disabled) return;
+        const generation = this.generation;
+        this.setFeedback('');
+        restore._pending = restore.disabled = true;
+        try {
+          await this.request('api/native-sdk/settings', {uid: this.uid,
+            restore_active_settings: true, request_id: crypto.randomUUID()});
+        } catch (error) {
+          if (this.current(generation)) this.setFeedback(`设置失败：${error.message}`, true);
+        } finally {
+          restore._pending = false;
+          if (this.current(generation)) this.paintStatus();
+        }
+      };
     }
     const readyLabel = this.uid.startsWith('droid:') && raw.background_commands?.length ? '前台就绪' : '就绪';
     const stop = this.pane.querySelector('#sdk-stop');
@@ -1196,6 +1218,7 @@ const NativeSdkView = {
     const ended = this.turnTailComplete() && !pending;
     const stopped = agy && ended && raw.last_turn?.status === 'interrupted';
     const foregroundReady = awaitingResult || stopped;
+    const awaitingSettings = awaitingResult && !!raw.pending_launch;
     if (agy && !this.agent) this.paintAgyBackgroundStatus(awaitingResult, stopped);
     const incomplete = ended && ['interrupted','incomplete','unknown'].includes(previous);
     const failed = ended && previous === 'failed';
@@ -1219,7 +1242,7 @@ const NativeSdkView = {
     const awaitingCancel = agy && this.running && (raw.cancel_requested === true || this.stopRequest === 'accepted');
     const kind = requestingStop || stopping ? 'waiting' : scheduledRetry ? 'retrying' : error ? (warning ? 'warning' : 'blocked') : cancelError ? 'blocked' : this.requests.size ? 'waiting' : compacting ? 'maintenance'
       : raw.retry ? 'retrying' : awaitingInput || awaitingCancel ? 'waiting'
-      : foregroundReady ? 'ready' : this.running ? 'working' : paused ? 'warning' : pending ? 'waiting' : 'ready';
+      : awaitingSettings ? 'waiting' : foregroundReady ? 'ready' : this.running ? 'working' : paused ? 'warning' : pending ? 'waiting' : 'ready';
     if (kind === 'working' && this.running && this.connected && !raw.cancel_requested) {
       const progress = nativeSdkTurnProgress(raw, this.uid.split(':', 1)[0]);
       if (progress) {
@@ -1234,6 +1257,7 @@ const NativeSdkView = {
       : compacting ? '压缩中' : raw.retry ? `正在重试${raw.retry.attempt ? `（${raw.retry.attempt}）` : ''}${retryReason?`：${retryReason}`:''}`
       : awaitingInput ? '等待接收输入\nAgy 接收本轮输入后，SessionDock 会发送停止请求。'
       : awaitingCancel ? '停止已受理\n等待 Agy 确认前台空闲。子代理和后台任务会继续运行。收到回合结束回执前暂不能回退对话。'
+      : awaitingSettings ? '等待设置生效\n当前没有可停止的前台任务；后台任务仍在等待回合结束回执。新消息正在等待切换设置；可沿用当前设置继续发送。'
       : foregroundReady ? '就绪' : this.running ? (raw.cancel_requested ? '正在停止：已发送中断，等待原生结束当前回合；长时间无响应可停止SDK模式' : '处理中') : paused ? '队列暂停，请处理失败或待核对记录' : pending ? '等待发送'
       : failed ? `${readyLabel}\n上一回合失败：${raw.last_turn?.error || observed.activity?.error || raw.error || '原生执行失败'}`
       : incomplete ? `${readyLabel}\n上一回合：${outcome}` : readyLabel;
