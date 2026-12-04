@@ -1114,6 +1114,13 @@ async fn build_list_value(
                 let mut row = row.clone();
                 row["uid"] = json!(uid);
                 row["sid"] = row["declared_sid"].clone();
+                row["grid"] = response["hosts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|host| host["name"] == row["name"])
+                    .map(|host| host["grid"].clone())
+                    .unwrap_or(Value::Null);
                 Some(row)
             })
             .collect::<Vec<_>>();

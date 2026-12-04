@@ -115,7 +115,7 @@ def stopped(page, base, peer, node_id, screenshots, label):
     with page.expect_response(lambda reply: reply.url.endswith("/api/session/conversation")
                               and reply.request.method == "POST") as saved:
         page.locator("#sdk-input").fill("停止后保留的草稿")
-    assert saved.value.ok, saved.value.text()
+    assert saved.value.ok and saved.value.json()["draft"]["value"]["text"] == "停止后保留的草稿", saved.value.text()
     if not page.locator("#a-session-toggle").is_visible():
         page.locator("#a-more").click()
     with page.expect_response("**/api/native-sdk/stop"):
@@ -152,6 +152,8 @@ def stopped(page, base, peer, node_id, screenshots, label):
     rows = [json.loads(line) for line in native_path.read_text().splitlines()]
     assert sum(row.get("message", {}).get("content") == "first input in CLI" for row in rows) == 1
     assert all(row["sessionId"] == sid for row in rows)
+    draft = page.request.get(base + "/api/session/conversation", params={"uid": uid}).json()
+    assert draft["draft"]["value"]["text"] == "停止后保留的草稿", draft
     expect(page.locator("#cinput")).to_have_value("停止后保留的草稿")
     assert page.evaluate("S.sel") == uid
     page.wait_for_function("!ConsoleUI.busy.has(S.sel)")
