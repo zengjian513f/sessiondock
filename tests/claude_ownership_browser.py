@@ -154,7 +154,11 @@ def stopped(page, base, peer, node_id, screenshots, label):
     assert all(row["sessionId"] == sid for row in rows)
     draft = page.request.get(base + "/api/session/conversation", params={"uid": uid}).json()
     assert draft["draft"]["value"]["text"] == "停止后保留的草稿", draft
-    expect(page.locator("#cinput")).to_have_value("停止后保留的草稿")
+    try:
+        expect(page.locator("#cinput")).to_have_value("停止后保留的草稿")
+    except AssertionError:
+        print(page.evaluate("uid => ({composerUid, owner:composerDraftOwner(uid), text:composerDrafts.get(uid)?.text, mode:T.mode, kind:SessionContentView.kind})", uid), flush=True)
+        raise
     assert page.evaluate("S.sel") == uid
     page.wait_for_function("!ConsoleUI.busy.has(S.sel)")
     assert all(message.startswith("停止会话") for message in dialogs), dialogs
