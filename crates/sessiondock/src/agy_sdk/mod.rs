@@ -144,7 +144,7 @@ fn is_control_input(item: &Value) -> bool {
     item["steered"] == true || item["fifo_control"] == true
 }
 
-#[derive(PartialEq, serde::Serialize)]
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct LaunchSettings {
     model: Option<String>,
     effort: Option<String>,
@@ -407,18 +407,21 @@ impl Bridge {
             "usage" => { let live=self.open(&target).await?;context::refresh(&self.process, &live).await;let data=live.data.lock().unwrap();Ok(json!({"usage":data.usage,"step_usage":data.step_usage,"context_usage":data.context_usage,"usage_errors":data.usage_errors})) },
             "settings" => {
                 let live=self.open(&target).await?;let mut data=live.data.lock().unwrap();
+                let mut settings=LaunchSettings::requested(&data,&Value::Null);
                 if input["restore_active_settings"] == true {
                     // Cancel only a pending launch change. If the old turn has
                     // ended, a late click must not revert the new runtime.
                     if let Some(active)=data.active_launch.as_ref() {
                         let (model,effort,mode)=(active.model.clone(),active.effort.clone(),active.mode.clone());
-                        data.model=model;data.effort=effort;data.mode=mode;
+                        settings=LaunchSettings { model,effort,mode };
                     }
                 } else {
-                    if let Some(mode)=choice(&input,"mode") { data.mode=Some(mode); }
-                    if let Some(model)=choice(&input,"model") { data.model=Some(model); }
-                    if input.get("effort").is_some() { data.effort=choice(&input,"effort"); }
+                    if let Some(mode)=choice(&input,"mode") { settings.mode=Some(mode); }
+                    if let Some(model)=choice(&input,"model") { settings.model=Some(model); }
+                    if input.get("effort").is_some() { settings.effort=choice(&input,"effort"); }
                 }
+                write_settings(self.process.adapter_dir.as_deref(),&live.sid,&settings)?;
+                data.model=settings.model;data.effort=settings.effort;data.mode=settings.mode;
                 live.publish(&mut data);
                 crate::log::transition("info", "agy.sdk.settings", json!({
                     "session_id":live.sid,"request_id":input["request_id"],"active_delivery_id":data.active,
@@ -580,7 +583,15 @@ impl Bridge {
             );
         }
         let observed_model = transcript::model(&self.process, &sid).await;
-        let live = self.install(key, sid, cwd, None, None)?;
+        let settings = binding
+            .as_ref()
+            .map(|binding| LaunchSettings::for_turn(&binding.turn))
+            .unwrap_or(LaunchSettings {
+                model: None,
+                effort: None,
+                mode: None,
+            });
+        let live = self.install(key, sid, cwd, settings)?;
         live.observe_model(observed_model);
         if let Some(mut binding) = binding {
             let mut data = live.data.lock().unwrap();
@@ -588,9 +599,6 @@ impl Bridge {
             if !data.receipts.contains_key(&binding.turn.id) {
                 binding.turn.recovering = true;
                 let request = binding.turn.id.clone();
-                data.model = binding.turn.model.clone();
-                data.effort = binding.turn.effort.clone();
-                data.mode = binding.turn.mode.clone();
                 if !binding.turn.idle_checkpoint {
                     data.items.push(json!({"id":format!("agy:request:{request}"),"role":"user","content":binding.turn.text,"request_id":request,"status":"running"}));
                 }
@@ -637,8 +645,7 @@ impl Bridge {
         key: String,
         sid: String,
         cwd: String,
-        model: Option<String>,
-        effort: Option<String>,
+        mut settings: LaunchSettings,
     ) -> Result<Arc<Live>, String> {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(live) = sessions.native.get(&sid).cloned() {
@@ -647,6 +654,16 @@ impl Bridge {
             }
             sessions.keys.insert(key, live.clone());
             return Ok(live);
+        }
+        if let Some(dir) = &self.process.adapter_dir {
+            match std::fs::read(dir.join(format!("{sid}.settings.json"))) {
+                Ok(bytes) => {
+                    settings = serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("agy_sdk_settings: {e}"))?;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("agy_sdk_settings: {error}")),
+            }
         }
         let (commands, receiver) = mpsc::unbounded_channel();
         let events = crate::sdk_frames::Frames::new(256);
@@ -673,9 +690,9 @@ impl Bridge {
                 cancel_pending: false,
                 cancel_error: None,
                 cancelling: false,
-                model,
+                model: settings.model,
                 observed_model: None,
-                effort,
+                effort: settings.effort,
                 error: None,
                 error_kind: None,
                 last_turn: Value::Null,
@@ -684,7 +701,7 @@ impl Bridge {
                 step_usage: Value::Null,
                 context_usage: Value::Null,
                 usage_errors: json!({}),
-                mode: None,
+                mode: settings.mode,
                 runtime: None,
             }),
         });
@@ -749,7 +766,16 @@ impl Bridge {
         // It is determined by this native SID, without creating any mirror files here.
         let path = self.mirror.join("cli").join(&sid);
         let uid = crate::sessions::uid_for("agy", &path);
-        let live = self.install(uid.clone(), sid.clone(), native_cwd.clone(), model, effort)?;
+        let live = self.install(
+            uid.clone(),
+            sid.clone(),
+            native_cwd.clone(),
+            LaunchSettings {
+                model,
+                effort,
+                mode: None,
+            },
+        )?;
         live.observe_model(observed_model);
         live.diagnostic(diagnostics);
         let data = live.data.lock().unwrap();
@@ -931,6 +957,11 @@ async fn admit_turn(
             .cloned()
             .collect()
     };
+    write_settings(
+        process.adapter_dir.as_deref(),
+        &live.sid,
+        &LaunchSettings::for_turn(&turn),
+    )?;
     write_binding(
         process.adapter_dir.as_deref(),
         &live.sid,
@@ -949,6 +980,7 @@ async fn admit_turn(
     data.steers = carryover;
     data.model = turn.model.clone();
     data.effort = turn.effort.clone();
+    data.mode = turn.mode.clone();
     data.items.push(json!({"id":format!("agy:request:{request}"),"role":"user","content":content,"request_id":request,"status":"queued","received_at":crate::sdk_message_time::now()}));
     data.receipts.insert(request, receipt.clone());
     data.outstanding += 1;
@@ -1688,6 +1720,20 @@ fn insert_before_pending_users(items: &mut crate::sdk_frames::Rows, item: Value)
     index
 }
 
+fn write_settings(
+    adapter_dir: Option<&std::path::Path>,
+    sid: &str,
+    settings: &LaunchSettings,
+) -> Result<(), String> {
+    let Some(dir) = adapter_dir else {
+        return Ok(());
+    };
+    // Separate from the runtime checkpoint: background output must not
+    // overwrite the user's choices for the next launch.
+    write_adapter(&dir.join(format!("{sid}.settings.json")), settings)
+        .map_err(|e| format!("agy_sdk_settings: {e}"))
+}
+
 fn write_binding(
     adapter_dir: Option<&std::path::Path>,
     sid: &str,
@@ -1695,11 +1741,23 @@ fn write_binding(
     turn: &Turn,
     steers: &[Steer],
 ) -> Result<(), String> {
-    use std::io::Write;
     let Some(dir) = adapter_dir else {
         return Ok(());
     };
-    let path = dir.join(format!("{sid}.json"));
+    write_adapter(
+        &dir.join(format!("{sid}.json")),
+        &Binding {
+            sid: sid.to_owned(),
+            cwd: cwd.to_owned(),
+            turn: turn.clone(),
+            steers: steers.to_vec(),
+        },
+    )
+    .map_err(|e| format!("agy_sdk_binding: {e}"))
+}
+
+fn write_adapter(path: &std::path::Path, value: &impl serde::Serialize) -> io::Result<()> {
+    use std::io::Write;
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temporary = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
@@ -1714,19 +1772,14 @@ fn write_binding(
             options.mode(0o600);
         }
         let mut file = options.open(&temporary)?;
-        file.write_all(&serde_json::to_vec(&Binding {
-            sid: sid.to_owned(),
-            cwd: cwd.to_owned(),
-            turn: turn.clone(),
-            steers: steers.to_vec(),
-        })?)?;
+        file.write_all(&serde_json::to_vec(value)?)?;
         file.sync_all()?;
         std::fs::rename(&temporary, path)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
-    result.map_err(|e| format!("agy_sdk_binding: {e}"))
+    result
 }
 
 async fn project_frame(
