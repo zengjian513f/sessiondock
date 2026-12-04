@@ -274,7 +274,7 @@ fn capabilities() -> Value {
     json!({"send":true,"create":true,"resume":true,"stream":true,
         "rename":true,"interrupt":true,"steer":true,"respond":false,"approvals":false,"questions":false,
         "fork":true,"fork_before":true,"revert":true,"compact":true,
-        "models":true,"model_per_turn":true,"shared_tui":false,"usage":true,"settings":true,"mode":true,
+        "models":true,"model_per_turn":true,"shared_tui":false,"usage":true,"settings":true,"mode":true,"restore_active_settings":true,
         "limitations":["Agy headless 由原生策略允许或软拒绝审批；stream-json 不支持 control_request/control_response。",
         "独立 TUI 与 SDK 没有共享运行时；原生数据库被外部进程打开时拒绝恢复/发送。",
         "连续回合复用同一原生 headless 进程；显式更改模型、强度或模式在下一轮重建进程。"]})
@@ -407,9 +407,18 @@ impl Bridge {
             "usage" => { let live=self.open(&target).await?;context::refresh(&self.process, &live).await;let data=live.data.lock().unwrap();Ok(json!({"usage":data.usage,"step_usage":data.step_usage,"context_usage":data.context_usage,"usage_errors":data.usage_errors})) },
             "settings" => {
                 let live=self.open(&target).await?;let mut data=live.data.lock().unwrap();
-                if let Some(mode)=choice(&input,"mode") { data.mode=Some(mode); }
-                if let Some(model)=choice(&input,"model") { data.model=Some(model); }
-                if input.get("effort").is_some() { data.effort=choice(&input,"effort"); }
+                if input["restore_active_settings"] == true {
+                    // Cancel only a pending launch change. If the old turn has
+                    // ended, a late click must not revert the new runtime.
+                    if let Some(active)=data.active_launch.as_ref() {
+                        let (model,effort,mode)=(active.model.clone(),active.effort.clone(),active.mode.clone());
+                        data.model=model;data.effort=effort;data.mode=mode;
+                    }
+                } else {
+                    if let Some(mode)=choice(&input,"mode") { data.mode=Some(mode); }
+                    if let Some(model)=choice(&input,"model") { data.model=Some(model); }
+                    if input.get("effort").is_some() { data.effort=choice(&input,"effort"); }
+                }
                 live.publish(&mut data);
                 crate::log::transition("info", "agy.sdk.settings", json!({
                     "session_id":live.sid,"request_id":input["request_id"],"active_delivery_id":data.active,
