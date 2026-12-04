@@ -41,7 +41,10 @@ pub(super) async fn refresh(process: &ProcessConfig, live: &Live) {
             |active| data.consumed(active),
         );
         let pending = data.items.iter().any(|item| {
-            is_control_input(item) && item["native_id"].is_null() && item["status"] != "unknown"
+            is_control_input(item)
+                && (item["fifo_control"] == true || !data.cancelling)
+                && item["native_id"].is_null()
+                && item["status"] != "unknown"
         });
         let idle = foreground_idle && consumed && !pending && !data.cancel_pending;
         changed = data.foreground_idle != idle;

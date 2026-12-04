@@ -383,6 +383,7 @@ def check_cancelled_fifo(page, base, fixture, uid, shots, label, restart_server)
     pid = fixture.inputs('hold:cancel-fifo')[0]['pid']
     current = 'cancel this FIFO input ' + label
     follow_up = 'send before the headless result ' + label
+    pending_steer = 'accepted steer waiting when cancelled ' + label
     redirected = 'send with Ctrl+Enter after stops ' + label
     cancels_before = sum(event['kind'] == 'cancel' for event in fixture.events())
     consume.touch()
@@ -437,6 +438,14 @@ def check_cancelled_fifo(page, base, fixture, uid, shots, label, restart_server)
     wait_snapshot(page, uid, lambda raw: any(
         item.get('content') == follow_up and item.get('native_echo') for item in raw['items']))
     expect(stop).to_be_enabled()
+    consume.touch()
+    box = page.locator('#sdk-input')
+    box.fill(pending_steer)
+    with page.expect_response('**/api/native-sdk/steer') as steered:
+        box.press('Control+Enter')
+    assert steered.value.ok, steered.value.text()
+    wait_snapshot(page, uid, lambda raw: any(
+        item.get('content') == pending_steer and not item.get('native_echo') for item in raw['items']))
     held = []
     page.route('**/api/native-sdk/interrupt', lambda route: held.append(route), times=1)
     with page.expect_response('**/api/native-sdk/interrupt') as stopped:
@@ -456,18 +465,27 @@ def check_cancelled_fifo(page, base, fixture, uid, shots, label, restart_server)
     expect(notice).to_have_attribute('data-state', 'ready')
     expect(background).to_have_text('等待回执')
     expect(stop).to_be_hidden()
+    assert not fixture.inputs(pending_steer)
+    assert len(fixture.steers(pending_steer)) == 1
     background.click()
     details = page.locator('#sdk-background-status-menu')
     expect(details).to_contain_text('Agy 已停止当前前台任务')
     expect(details).to_contain_text('后台任务可以继续运行')
     page.keyboard.press('Escape')
     capture(page, shots, f'{label}-fifo-cancel-foreground-idle')
-    page.reload(wait_until='domcontentloaded')
+    if restart_server:
+        base = restart_server()
+        page.goto(base, wait_until='domcontentloaded')
+    else:
+        page.reload(wait_until='domcontentloaded')
     open_sdk(page, fixture, expect, uid=uid)
     expect(notice).to_have_text('就绪')
     expect(background).to_have_text('等待回执')
     expect(page.locator('#sdk-send')).to_have_text('发送')
     expect(stop).to_be_hidden()
+    wait_snapshot(page, uid, lambda raw: raw['foreground_idle'] and any(
+        item.get('content') == pending_steer and not item.get('native_echo')
+        and item.get('status') != 'unknown' for item in raw['items']))
     stopped_input = page.locator('.sdk-msgs .msg[data-role="user"]').filter(has_text=follow_up)
     expect(stopped_input).to_have_count(1)
     expect(stopped_input.get_by_role('button', name='回退到此处之前', exact=True)).not_to_have_attribute(
@@ -484,17 +502,27 @@ def check_cancelled_fifo(page, base, fixture, uid, shots, label, restart_server)
     with page.expect_response('**/api/native-sdk/turn') as sent:
         box.press('Control+Enter')
     assert sent.value.ok, sent.value.text()
+    wait_snapshot(page, uid, lambda raw: any(
+        item.get('content') == redirected and item.get('fifo_control') for item in raw['items']))
+    assert len(fixture.steers(redirected)) == 1
     status.write_text('RUNNING')
     consume.unlink()
     expect(page.locator('.sdk-msgs')).to_contain_text('Agy steered: ' + redirected)
+    expect(page.locator('.sdk-msgs')).to_contain_text('Agy steered: ' + pending_steer)
+    snapshot = wait_snapshot(page, uid, lambda raw: all(any(
+        item.get('content') == text and item.get('native_echo') for item in raw['items'])
+        for text in (pending_steer, redirected)))
+    users = [item['content'] for item in snapshot['raw']['items'] if item.get('role') == 'user']
+    assert users.index(pending_steer) < users.index(redirected), users
     assert not (root / 'release/cancel-fifo').exists()
 
-    for text in (current, follow_up, redirected):
+    for text in (current, follow_up, pending_steer, redirected):
         deliveries = fixture.steers(text)
         assert len(deliveries) == 1 and deliveries[0]['pid'] == pid
         assert not fixture.inputs(text)
     assert len(fixture.inputs('hold:cancel-fifo')) == 1
     assert not any(event['kind'] == 'signal' for event in fixture.events())
+    capture(page, shots, f'{label}-pending-steer-resumed')
     status.write_text('IDLE')
     fixture.release('cancel-fifo')
     snapshot = wait_snapshot(page, uid, lambda raw: not raw['running']
