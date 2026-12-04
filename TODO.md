@@ -5,7 +5,7 @@
 
 ## 部署待办
 
-2026-12-04 Agy 回退前端发布状态。前端按运行中的 `/api/meta.build` 核对，
+2026-12-04 Agy 等待设置恢复与持久化发布状态。前端按运行中的 `/api/meta.build` 核对，
 节点与 Hub 服务按二进制版本标记核对。宿主与资源代理列记录最近一次已知状态。
 
 | 目标 | 探测 | 前端 | 节点或 Hub 服务 | ptyhost | sdkhost | 资源代理 |
@@ -16,16 +16,17 @@
 | orion | SSH 超时 | 待补发 | 待补发 | 版本待核对 | 版本待核对 | — |
 | hub | active | 已同步 | 已同步 | — | — | — |
 | vela | running | 已同步 | 已同步 | 已交付 | 已交付 | — |
-| cetus | SSH 超时 | 待补发 | 上次已同步 | 已交付 | 版本待核对 | — |
+| cetus | SSH 超时 | 待补发 | 待补发 | 已交付 | 版本待核对 | — |
 | lyra-resources | active | — | — | — | — | 已同步 |
 | cygnus-resources | active | — | — | — | — | 已同步 |
 | pavo-resources | active | — | — | — | — | 已同步 |
 
-- Lyra、Cygnus、Pavo、Vela 和 Hub 的前端均为 `20261204T101021424444Z`（`0b7c52a3`）。
-  四台在线节点的服务为 `20261204T091234550801Z`，Hub 服务为 `20261203T072834082941Z`。
+- Lyra、Cygnus、Pavo、Vela 和 Hub 的前端及节点/Hub 服务均为
+  `20261204T122317812028Z`（`46d4b98b`），部署后健康。宿主进程保留。
+  本次未发布 ptyhost、sdkhost 或资源代理。
   三个资源代理最近确认的版本均为 `20261128T160555742626Z`（`c2b89f4`）。
-- Orion 和 Cetus SSH 连接超时，前端待补发 `0b7c52a3`。Orion 节点后端待补发
-  `47dc5067`，包含 Agy 模型切换、Codex 整机重启恢复及此前的节点修复。
+- Orion 和 Cetus 均已尝试部署，但 SSH 连接超时；前端与节点后端待补发 `46d4b98b`，
+  包含 Agy 等待设置恢复、选择持久化及此前的节点修复。
   Orion 和 Cetus 的 ptyhost 是否包含 Droid 接入 `b9159b17` 仍待核对。
   两台的 sdkhost 版本也待核对，`39616151` 的发布记录显示两台曾连接超时。
   见[宿主发布记录](docs/history-incidents.md#2026-11-15清理遗留测试宿主并按组件降低常驻开销)和[部署合同](docs/deployment.md)。
