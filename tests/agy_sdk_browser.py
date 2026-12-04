@@ -20,6 +20,7 @@ import sqlite3
 import sys
 import tempfile
 from types import SimpleNamespace
+from urllib.parse import quote
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
@@ -709,11 +710,69 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
         alert.get_by_role('button', name='知道了').click()
         expect(alert).to_be_hidden()
         rejection.unlink()
-        revert.click()
+        # Keep serving the pre-revert checkpoint after the real native ACK.
+        # Disable the ordinary idle poll so only rewind's own reads can catch up.
+        cursor = page.evaluate('''uid => {
+            S.lastSync = Date.now() + 60000;
+            const entry = cache.get(uid);
+            return {start: entry.end, head: entry.version.head, anchor: entry.anchor, window: 1};
+        }''', uid)
+        history_url = '/api/messages/' + quote(uid, safe='')
+        stale = page.request.get(base + history_url, params=cursor)
+        assert stale.ok and not stale.json()['reset'], stale.text()
+        checkpoint = re.compile(re.escape(history_url) + r'\?')
+        stale_reads = []
+
+        def old_history(route):
+            stale_reads.append(route.request.url)
+            route.fulfill(response=stale)
+
+        page.route(checkpoint, old_history)
+        existing = '保留已有草稿' if width >= 720 else '/revert'
+        composer.fill(existing)
+        page.evaluate('''text => {
+            window.__agyPrematureRestore = null;
+            function observe() {
+                const input = document.querySelector('#sdk-input');
+                const messages = document.querySelector('.sdk-msgs');
+                if (input?.value.includes(text)) {
+                    window.__agyPrematureRestore = messages?.textContent.includes(text);
+                    return;
+                }
+                requestAnimationFrame(observe);
+            }
+            requestAnimationFrame(observe);
+        }''', abandoned)
+        if width >= 720:
+            revert.click()
+            submit = confirm.get_by_role('button', name='回退', exact=True)
+        else:
+            page.locator('#sdk-send').click()
+            page.get_by_role('combobox', name='回退消息').select_option(label=abandoned)
+            submit = page.get_by_role('dialog', name='回退对话').get_by_role('button', name='回退', exact=True)
         with page.expect_response('**/api/native-sdk/revert') as reverted:
-            confirm.get_by_role('button', name='回退', exact=True).click()
+            submit.click()
         assert reverted.value.ok, reverted.value.text()
-        expect(composer).to_have_value(abandoned)
+        page.wait_for_function('''() => window.__agyPrematureRestore !== null ||
+            document.querySelector('.sdk-input-feedback').textContent.includes('正在同步对话历史')''')
+        assert page.evaluate('window.__agyPrematureRestore') is None, 'the input returned while history was stale'
+        expect(page.locator('.sdk-input-feedback').first).to_have_text('已回退，正在同步对话历史。')
+        expect(old).to_be_visible()
+        expect(composer).to_have_value(existing)
+        if screenshots:
+            page.screenshot(path=str(screenshots / f'agy-rewind-sync-{width}-{theme}.png'), full_page=True)
+        if width >= 720:
+            existing += '和同步期间的编辑'
+            composer.fill(existing)
+        with page.expect_response(lambda res: checkpoint.search(res.url) and res.ok, timeout=4000):
+            pass
+        assert len(stale_reads) >= 2, stale_reads
+        page.unroute(checkpoint)
+        restored = f'{existing}\n\n{abandoned}' if width >= 720 else abandoned
+        expect(composer).to_have_value(restored, timeout=4000)
+        page.wait_for_function('window.__agyPrematureRestore !== null')
+        assert not page.evaluate('window.__agyPrematureRestore')
+        page.evaluate('S.lastSync = Date.now()')
         expect(old).to_have_count(0)
         expect(live).not_to_contain_text(abandoned)
         footer = page.locator('#sdk-composer .sdk-status-row')

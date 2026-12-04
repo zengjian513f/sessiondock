@@ -483,6 +483,32 @@ const NativeSdkControls = {
     modal.form.onsubmit=e=>{e.preventDefault();modal.finish({...body,files_to_restore:selected.filter(x=>x.key==='files_to_restore' && x.input.checked).map(x=>x.file),files_to_delete:selected.filter(x=>x.key==='files_to_delete' && x.input.checked).map(x=>x.file)});};
     return modal.answer;
   },
+  async syncAgyRevert(view, generation, step, previousHistory, previousLive) {
+    const historyIndex = item => item.native_step_index
+      ?? Number(this.messageIdentity(view, item)?.slice(5) ?? -1);
+    // Agy reuses step indices after a rewind.
+    const historyIdentity = item => JSON.stringify([historyIndex(item), item.ts]);
+    const liveIdentity = item => JSON.stringify([item.id, item.request_id, item.ts]);
+    const abandonedHistory = new Set(previousHistory.filter(item => historyIndex(item) >= step).map(historyIdentity));
+    const abandonedLive = new Set(previousLive.map(liveIdentity));
+    const historyPending = () => !view.historyData || view.historyData.messages
+      .some(item => abandonedHistory.has(historyIdentity(item)));
+    const pending = () => historyPending() || view.snapshotBuild
+      || view.raw?.items?.some(item => abandonedLive.has(liveIdentity(item)));
+    const waiting = '已回退，正在同步对话历史。';
+    await view.refreshHistory(generation, true);
+    // The RPC can finish before the history mirror or SDK stream catches up.
+    // Retry the existing cursor read without waiting for the idle-view backoff.
+    if (view.current(generation) && pending()) view.setFeedback(waiting);
+    for (let delay = 250; view.current(generation) && pending(); delay = Math.min(1000, delay * 2)) {
+      await new Promise(resolve => setTimeout(resolve, delay));
+      if (!view.current(generation) || !historyPending()) continue;
+      if (cache.has(viewKey(view.uid, view.agent))) await syncSession(view.uid, view.agent);
+      else await view.refreshHistory(generation, true);
+    }
+    if (view.current(generation) && view.pane.querySelector('.sdk-input-feedback')?.textContent === waiting)
+      view.setFeedback('');
+  },
   async action(view,method,body={}) {
     const generation=view.generation,droid=view.uid.startsWith('droid:');
     const agyCompact=method==='compact' && view.uid.startsWith('agy:');
@@ -570,6 +596,8 @@ const NativeSdkControls = {
       const rewindBefore = method === 'revert' ? body.message_id
         : method === 'rewind' && !droid && body.prompt_index != null ? `prompt:${body.prompt_index}` : null;
       const boundary = rewindBefore == null ? undefined : {after: SdkUI.operationBoundary(view, rewindBefore)};
+      const previousHistory = agyRevert ? [...(view.historyData?.messages || [])] : null;
+      const previousLive = agyRevert ? [...(view.raw?.items || [])] : null;
       const response=await view.request(`api/native-sdk/${method}`,{uid:view.uid,...nativeBody,request_id:crypto.randomUUID()});
       if(!view.current(generation)){
         // Inventory can select a native continuation before its receipt arrives.
@@ -610,7 +638,11 @@ const NativeSdkControls = {
         return true;
       }
       if(['revert','unrevert','revert_commit','rewind'].includes(method)){
-        await view.refreshHistory(generation,true);
+        if(agyRevert){
+          if(response.reverted!==true)throw new Error('Agy 尚未确认回退，请核对会话历史。');
+          await this.syncAgyRevert(view,generation,Number(rewindBefore.slice(5)),previousHistory,previousLive);
+          if(view.current(generation) && command_text && view.input?.value===command_text)view.input.value='';
+        }else await view.refreshHistory(generation,true);
         if(body.restore_text && view.current(generation))await CodexSdkActions.restoreInput(view,body.restore_text);
         if(!view.current(generation))return true;
       }
@@ -670,7 +702,7 @@ const NativeSdkControls = {
       success=true;
     }else if(command==='compact' && arg && view.uid.startsWith('agy:')){
       view.setFeedback('用法：/compact（无需参数）',true);
-    }else if(['fork','compact','revert','rewind','shell'].includes(command))success=await this.action(view,command,{...(command==='shell'?{command:arg}:command==='fork'&&arg?(view.uid.startsWith('kiro:')?{messageId:arg}:{before:arg}):{}),...(view.uid.startsWith('droid:')?{command_text:text}:{})});
+    }else if(['fork','compact','revert','rewind','shell'].includes(command))success=await this.action(view,command,{...(command==='shell'?{command:arg}:command==='fork'&&arg?(view.uid.startsWith('kiro:')?{messageId:arg}:{before:arg}):{}),...(view.uid.startsWith('droid:') || command==='revert' && view.uid.startsWith('agy:')?{command_text:text}:{})});
     else view.setFeedback(`此网页尚未映射 /${command}，输入已保留。普通文字请去掉开头的 /。`,true);
     if(success && view.input?.value===text){view.input.value='';view.fitInput();CodexSdkCompose.input(view);}
     return true;
