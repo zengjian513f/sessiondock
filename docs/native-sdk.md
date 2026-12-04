@@ -49,6 +49,8 @@ DELTA：五种 SDK 的文件与图片统一沿用原版 SessionDock 附件逻辑
 已加载的原生 SDK 会话通过 `/api/live.sdk_uids` 标记为受管 SDK，沿用蓝色状态点。
 创建回执只保留会话身份；缺少明确 `running: true` 的回执不证明 SDK 仍运行，
 也不触发启动 CLI 时的 SDK 停止确认。停止后仍保留回执、历史与草稿。
+Claude 空 SDK 会话停止后可从同一行启动 CLI，沿用创建回执中的 UID、SID 和工作目录。
+首条 CLI 输入由 Claude 自己写入原生历史，网页草稿继续保留。
 模型目录来自原生接口，目录失败不妨碍沿用会话当前模型。现已接底栏用量、
 各来源可用设置、OpenCode inbox、Grok/OpenCode 会话动作和 Claude 压缩。
 持久队列、失败恢复与原生消费证据分开显示。已实现范围、可补齐遗漏与

@@ -172,7 +172,12 @@ pub enum Launch {
     Fixed,
     NewPending,
     NewAssigned,
-    Resume { sid: String, uid: String },
+    Resume {
+        sid: String,
+        uid: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        initialize: bool,
+    },
 }
 impl Launch {
     pub fn kind(&self) -> &'static str {
@@ -181,6 +186,16 @@ impl Launch {
             Self::NewPending => "new_pending",
             Self::NewAssigned => "new_assigned",
             Self::Resume { .. } => "resume",
+        }
+    }
+    pub fn initializes_claude(&self) -> bool {
+        matches!(self, Self::Resume { initialize: true, .. })
+    }
+
+    pub fn resume_identity(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Resume { sid, uid, .. } => Some((sid, uid)),
+            _ => None,
         }
     }
     fn validate(&self, source: Source) -> Result<(), Error> {
@@ -200,7 +215,9 @@ impl Launch {
                 source,
                 Source::Claude | Source::Grok | Source::Opencode | Source::Codebuddy
             ),
-            Self::Resume { sid, uid } => native_sid(sid) && native_uid(source, uid),
+            Self::Resume { sid, uid, initialize } => {
+                (!initialize || source == Source::Claude) && native_sid(sid) && native_uid(source, uid)
+            }
         };
         if ok { Ok(()) } else { Err(Error::InvalidSpec) }
     }
@@ -285,7 +302,12 @@ impl LaunchSpec {
         sid: String,
         uid: String,
     ) -> Result<Self, Error> {
-        Self::with_launch(source, adapter_id, cwd, Launch::Resume { sid, uid })
+        Self::with_launch(
+            source,
+            adapter_id,
+            cwd,
+            Launch::Resume { sid, uid, initialize: false },
+        )
     }
     pub fn with_launch(
         source: Source,

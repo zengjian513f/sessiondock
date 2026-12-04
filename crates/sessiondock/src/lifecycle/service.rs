@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     launcher::{self, Launcher},
     model::{
-        BindingMethod, BindingSpec, BindingState, Failure, Launch, LaunchSpec, Record, Source,
+        BindingMethod, BindingSpec, BindingState, Failure, LaunchSpec, Record, Source,
         State,
     },
     store::{
@@ -911,7 +911,7 @@ impl Core {
         id: &str,
         spec: &LaunchSpec,
     ) -> Result<Option<Record>, Error> {
-        let Launch::Resume { .. } = spec.launch() else {
+        let Some(identity) = spec.launch().resume_identity() else {
             return Ok(None);
         };
         let records = self
@@ -921,11 +921,11 @@ impl Core {
         for record in records {
             if record.request_id() == id
                 || record.spec().source() != spec.source()
-                || record.spec().launch() != spec.launch()
-                || record.cancel_requested()
+                || record.spec().launch().resume_identity() != Some(identity)
+                || (record.cancel_requested() && !record.spec().launch().initializes_claude())
                 || !matches!(
                     record.state(),
-                    State::Running | State::Uncertain | State::Starting
+                    State::Running | State::Uncertain | State::Starting | State::CancelRequested
                 )
             {
                 continue;
@@ -933,7 +933,7 @@ impl Core {
             let refreshed = self.refresh(record, deadline).await?;
             match refreshed.state() {
                 State::Running if !refreshed.cancel_requested() => return Ok(Some(refreshed)),
-                State::Uncertain | State::Starting => {
+                State::Running | State::Uncertain | State::Starting | State::CancelRequested => {
                     return Err(Error::Store(store::Error::Conflict));
                 }
                 _ => {}

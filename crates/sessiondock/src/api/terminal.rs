@@ -1102,6 +1102,21 @@ async fn build_list_value(
                 })
                 .collect::<Vec<_>>()
         );
+        let empty_claude = response["pending"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                if row["initializes_claude"] != true || row["running"] != true {
+                    return None;
+                }
+                let uid = row["declared_uid"].as_str()?;
+                let mut row = row.clone();
+                row["uid"] = json!(uid);
+                row["sid"] = row["declared_sid"].clone();
+                Some(row)
+            })
+            .collect::<Vec<_>>();
         if let Some(sessions) = response["sessions"].as_array_mut() {
             sessions.retain(|row| {
                 row["origin_launch_id"].is_null()
@@ -1118,6 +1133,11 @@ async fn build_list_value(
                             })
                     })
             });
+            for row in empty_claude {
+                if !sessions.iter().any(|bound| bound["instance_id"] == row["instance_id"]) {
+                    sessions.push(row);
+                }
+            }
         }
         let sources = [
             crate::lifecycle::model::Source::Claude,

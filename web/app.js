@@ -2434,6 +2434,7 @@ function sessionLiveStatus(uid) {
   const draft = typeof composerDrafts !== 'undefined'
     ? composerDrafts.get(composerDraftOwner(uid)) : null;
   const tmux = S.liveTmux.has(uid)
+    || (typeof T !== 'undefined' && T.list?.some(row => row.uid === uid && row.initializes_claude && !row.stale))
     || (draft?.cli?.instance?.running === true && typeof takenOver === 'function' && !!takenOver(uid));
   const sdk = S.liveSdk.has(uid) || (typeof SdkView !== 'undefined'
     && SdkView.uid === uid && !SdkView.agent && SdkView.connected === true);
@@ -2874,7 +2875,8 @@ function pendingTmuxSessions() {
     // A compact child catalog may omit that row. Its absence here is not
     // evidence that this confirmed launch is still waiting for history.
     const native = pendingNativeKey(t);
-    if (!SOURCES[t.source] || (native && (t.binding?.state === 'confirmed'
+    if (!SOURCES[t.source] || (t.initializes_claude && T.sdkSessions.some(row => pendingNativeKey(row) === native))
+        || (native && (t.binding?.state === 'confirmed'
         || indexedSessions().byNative.has(native)))) return [];
     const source = t.source;
     return [{
@@ -6501,6 +6503,13 @@ async function followSelectedTimeline(followFork = true, operation = null) {
   if (pending?.timelineUid === current.uid && pending !== operation) return false;
   // 手机停在列表页时不把人拽进详情；父会话已从列表消失，点开分支即可。
   if (MOBILE.matches && store.get('mobilePage', 'list') !== 'detail') return false;
+  const heading = $('#detail > .dhead');
+  if (heading?.dataset.uid === current.uid && heading.dataset.sdkPending === 'true'
+      && typeof T !== 'undefined'
+      && T.pending.some(row => row.initializes_claude && pendingNativeKey(row) === pendingNativeKey(current))) {
+    await openSession(current.uid, null, {exact: true, historyMode: 'none', follow: true});
+    return true;
+  }
   const continued = followContinuedSession(current.uid);
   const leaf = continued !== current.uid ? S.sessions.find(row => row.uid === continued)
     : followFork && hiddenForkParent(current) ? forkLeaf(current) : null;
@@ -8177,6 +8186,7 @@ function sessionHeaderIcon(source) {
 function head(m, total) {
   const h = el('div', 'dhead');
   h.dataset.uid = m.uid;
+  if (m.sdk_pending) h.dataset.sdkPending = 'true';
   const titleIcon = sessionHeaderIcon(m.source);
   const hasAgents = (m.agent_items || []).length > 0;
   const canToggleRun = !m.agent_id

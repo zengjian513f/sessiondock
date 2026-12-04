@@ -101,7 +101,8 @@ class Fake:
         self.inputs = []
         self.menu = None
         root = os.environ.get("SESSIONDOCK_TEST_CLAUDE_ROOT", "")
-        self.path = os.path.join(root, "project-history", f"{self.sid}.jsonl") if root and self.sid else ""
+        project = os.environ.get("SESSIONDOCK_TEST_CLAUDE_PROJECT", "project-history")
+        self.path = os.path.join(root, project, f"{self.sid}.jsonl") if root and self.sid else ""
         # A resumed session chains from the file's last record like the real
         # CLI does; a second root would be a separate branch the read model
         # never shows as the active timeline's new input.

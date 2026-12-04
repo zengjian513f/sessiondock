@@ -5,17 +5,19 @@ import json
 from pathlib import Path
 import re
 import shutil
+import sys
 import tempfile
 from types import SimpleNamespace
 
 from playwright.sync_api import expect, sync_playwright
-from claude_sdk_fixtures import native_uid
-from history_fixtures import BINARY
+from claude_sdk_fixtures import native_uid, project_key
+from history_fixtures import BINARY, REPO
 from hub_fixtures import Hub, scoped
 from new_session_model_browser import open_dialog
 from node_auth_fixtures import TOKEN
 from popups import on_popup
 from sdk_start_stop_fixtures import provider
+from send_browser import xterm_includes
 from spawned_by_fixtures import START, proc_pid
 
 
@@ -100,12 +102,20 @@ def stopped(page, base, peer, node_id, screenshots, label):
     if node_id:
         page.locator("#new-node").select_option(node_id)
     page.locator("#new-cwd").fill(str(peer.cwd))
-    with page.expect_response("**/api/native-sdk/create"):
+    with page.expect_response("**/api/native-sdk/create") as creation:
         page.locator("#new-session-go").click()
+    sid = creation.value.json()["session_id"]
+    native_path = peer.projects / project_key(peer.cwd) / f"{sid}.jsonl"
+    assert not native_path.exists()
     page.wait_for_function("SdkView.connected && !SdkView.discovering")
     uid = page.evaluate("S.sel")
     expect(page.locator("#sdk-send")).to_be_enabled()
-    page.locator("#sdk-input").fill("停止后保留的草稿")
+    busy = page.request.post(base + "/api/term/takeover", data={"uid": uid, "force": True})
+    assert busy.status == 409 and busy.json()["code"] == "sdk_session_busy", busy.text()
+    with page.expect_response(lambda reply: reply.url.endswith("/api/session/conversation")
+                              and reply.request.method == "POST") as saved:
+        page.locator("#sdk-input").fill("停止后保留的草稿")
+    assert saved.value.ok, saved.value.text()
     if not page.locator("#a-session-toggle").is_visible():
         page.locator("#a-more").click()
     with page.expect_response("**/api/native-sdk/stop"):
@@ -121,12 +131,33 @@ def stopped(page, base, peer, node_id, screenshots, label):
     page.screenshot(path=str(screenshots / f"{label}-stopped-menu.png"), full_page=True)
     with page.expect_response("**/api/term/takeover") as response:
         page.locator('#item-menu [data-act="start-cli"]').click()
-    assert response.value.status == 404, response.value.text()
+    result = response.value.json()
+    assert response.value.ok and result["running"] and result["declared_sid"] == sid, result
+    assert result["initializes_claude"], result
+    expect(page.locator("#termpane")).to_be_visible()
+    page.wait_for_function("T.ws?.readyState === WebSocket.OPEN")
+    xterm_includes(page, "❯" if page.viewport_size["width"] < 600 else f"FAKE_CLAUDE_READY sid=[{sid}]")
+    assert page.evaluate("S.sel") == uid and not native_path.exists()
+    retry = page.request.post(base + "/api/term/takeover", data={"uid": uid}).json()
+    assert retry["instance_id"] == result["instance_id"], retry
+    blocked = page.request.post(base + "/api/native-sdk/open", data={"uid": uid})
+    assert blocked.status == 409, blocked.text()
+    page.screenshot(path=str(screenshots / f"{label}-cli-connected.png"), full_page=True)
+    editor = page.locator("#termpane .xterm-helper-textarea")
+    editor.press_sequentially("first input in CLI")
+    editor.press("Enter")
+    xterm_includes(page, "> first input in CLI")
+    page.locator("#a-chat").click()
+    expect(page.locator("#msgs")).to_contain_text("OK: first input in CLI")
+    rows = [json.loads(line) for line in native_path.read_text().splitlines()]
+    assert sum(row.get("message", {}).get("content") == "first input in CLI" for row in rows) == 1
+    assert all(row["sessionId"] == sid for row in rows)
+    expect(page.locator("#cinput")).to_have_value("停止后保留的草稿")
+    assert page.evaluate("S.sel") == uid
     page.wait_for_function("!ConsoleUI.busy.has(S.sel)")
-    assert any("原生会话身份缺失" in message for message in dialogs), dialogs
-    assert not any("先停止当前SDK模式" in message for message in dialogs), dialogs
-    page.screenshot(path=str(screenshots / f"{label}-empty-native.png"), full_page=True)
-    print(f"PASS {label}: stopped empty SDK receipt keeps draft, no SDK-switch warning or second stop", flush=True)
+    assert all(message.startswith("停止会话") for message in dialogs), dialogs
+    page.screenshot(path=str(screenshots / f"{label}-cli-history.png"), full_page=True)
+    print(f"PASS {label}: stopped empty SDK opens CLI with original SID, draft and first input", flush=True)
 
 
 def main():
@@ -140,7 +171,12 @@ def main():
         root = Path(temporary)
         browser = playwright.chromium.launch(headless=True)
         try:
-            with provider("claude", root, args.binary, cli="shared") as (base, peer, extra):
+            pty_argv = ["/usr/bin/env", f"SESSIONDOCK_TEST_CLAUDE_ROOT={root / 'cli-home/.claude/projects'}",
+                        f"SESSIONDOCK_TEST_CLAUDE_PROJECT={project_key(root / 'workspace')}",
+                        sys.executable, str(REPO / "tests/fake_claude_cli.py"), "--reply"]
+            file_roots = {"SESSIONDOCK_FILE_ROOTS": str(root), "SESSIONDOCK_FILE_WRITE_ROOTS": str(root)}
+            with provider("claude", root, args.binary, cli="shared", pty_argv=pty_argv,
+                          extra_env=file_roots) as (base, peer, extra):
                 hub_root = root / "ownership-hub"
                 hub_root.mkdir()
                 hub = Hub(args.binary.resolve().with_name("sessiondock-hub"), hub_root,
@@ -150,14 +186,14 @@ def main():
                 try:
                     node_id = (root / "ids/node-id").read_text().strip()
                     for through_hub in (False, True):
-                        for width, theme in ((1280, "light"), (390, "dark")):
+                        for width, theme in ((1280, "light"), (390, "light"), (390, "dark")):
                             label = f'{"hub" if through_hub else "node"}-{width}-{theme}'
                             context = browser.new_context(viewport={"width": width, "height": 900},
                                                           color_scheme=theme, service_workers="block")
                             page = context.new_page()
                             page.set_default_timeout(15000)
                             errors = []
-                            page.on("pageerror", lambda error: errors.append(str(error)))
+                            page.on("pageerror", lambda error: errors.append(error.stack or str(error)))
                             url = f"http://127.0.0.1:{hub.port}" if through_hub else base
                             try:
                                 for name, test in (("external", external), ("stopped", stopped)):

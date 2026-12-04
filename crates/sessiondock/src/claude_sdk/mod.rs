@@ -476,6 +476,21 @@ impl Bridge {
         Ok((session.snapshot(&live), live.events.subscribe()))
     }
 
+    pub(crate) fn empty_creation_path(&self, uid: &str, sid: &str, cwd: &Path) -> Option<PathBuf> {
+        self.native_home().ok()?;
+        if cwd.canonicalize().ok()?.as_path() != cwd {
+            return None;
+        }
+        let path = self
+            .root
+            .join(project_key(cwd))
+            .join(format!("{sid}.jsonl"));
+        (crate::sessions::uid_for("claude", &path) == uid
+            && std::fs::symlink_metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+        .then_some(path)
+    }
+
     fn native_home(&self) -> Result<PathBuf, String> {
         let home = self
             .profile
