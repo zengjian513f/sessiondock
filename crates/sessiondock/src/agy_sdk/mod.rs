@@ -54,6 +54,7 @@ struct Data {
     steer_outcomes: HashMap<String, Result<Value, String>>,
     outstanding: usize,
     active: Option<String>,
+    rewound_foreground: Option<String>,
     active_launch: Option<LaunchSettings>,
     foreground_idle: bool,
     cancel_pending: bool,
@@ -77,6 +78,13 @@ struct Data {
 }
 
 impl Data {
+    fn can_revert_foreground(&self) -> bool {
+        self.outstanding == 1
+            && self.active.is_some()
+            && self.foreground_idle
+            && !self.cancel_pending
+    }
+
     fn launch_change_pending(&self) -> bool {
         self.active_launch.as_ref().is_some_and(|active| {
             active.model != self.model || active.effort != self.effort || active.mode != self.mode
@@ -88,14 +96,19 @@ impl Data {
             self.steers
                 .iter()
                 .rfind(|steer| steer.fifo || steer.after_cancel)
-                .map_or(active, |steer| steer.id.as_str())
+                .map(|steer| steer.id.as_str())
+                .or(self.rewound_foreground.as_deref())
+                .unwrap_or(active)
         })
     }
 
     fn consumed(&self, request: &str) -> bool {
-        self.items.iter().any(|item| {
-            item["role"] == "user" && item["request_id"] == request && item["native_echo"] == true
-        })
+        self.rewound_foreground.as_deref() == Some(request)
+            || self.items.iter().any(|item| {
+                item["role"] == "user"
+                    && item["request_id"] == request
+                    && item["native_echo"] == true
+            })
     }
 }
 
@@ -116,6 +129,8 @@ struct Turn {
     stdout_offset: u64,
     #[serde(default)]
     idle_checkpoint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rewound_foreground: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_native_step: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -615,7 +630,7 @@ impl Bridge {
             if !data.receipts.contains_key(&binding.turn.id) {
                 binding.turn.recovering = true;
                 let request = binding.turn.id.clone();
-                if !binding.turn.idle_checkpoint {
+                if !binding.turn.idle_checkpoint && binding.turn.rewound_foreground.is_none() {
                     data.items.push(json!({"id":format!("agy:request:{request}"),"role":"user","content":binding.turn.text,"request_id":request,"status":"running"}));
                 }
                 data.receipts.insert(request.clone(), json!({"accepted":true,"sdkhost":self.process.host_dir.is_some(),"request_id":request,"session_id":live.sid,"capabilities":capabilities()}));
@@ -700,6 +715,7 @@ impl Bridge {
                 steer_outcomes: HashMap::new(),
                 outstanding: 0,
                 active: None,
+                rewound_foreground: None,
                 active_launch: None,
                 foreground_idle: false,
                 compact: Value::Null,
@@ -868,6 +884,7 @@ impl Live {
         json!({"session_id":self.sid,"cwd":self.cwd,"running":data.outstanding>0 || waiting,
             "progress":data.active.as_ref().map(|id|json!({"request_id":id})),
             "foreground_idle":data.foreground_idle,"fifo_continuation":continuation,
+            "revert_foreground":data.can_revert_foreground(),
             "pending_launch":data.active_launch.as_ref().filter(|_| data.launch_change_pending()).map(|launch|
                 json!({"active_model":launch.model.as_ref().or(data.observed_model.as_ref()),
                     "waits_for_result":!LaunchSettings::requested(data,&Value::Null).can_continue_from(launch)})),
@@ -948,6 +965,7 @@ async fn admit_turn(
         runtime_id: request.clone(),
         stdout_offset: 0,
         idle_checkpoint: false,
+        rewound_foreground: None,
         first_native_step: None,
         continuation_launch: None,
     };
@@ -1036,7 +1054,8 @@ async fn actor(
                     match line {
                         Ok(Some(line))=>{
                             let turn=live.data.lock().unwrap().runtime.clone();
-                            if let Some(turn)=turn && let Ok(event)=serde_json::from_str::<Value>(&line)
+                            if let Some(turn)=turn && turn.rewound_foreground.is_none()
+                                && let Ok(event)=serde_json::from_str::<Value>(&line)
                                 && runtime.native.as_ref().unwrap().check_event(&event).is_ok()
                             {
                                 if event["event"]=="step_update" {
@@ -1204,6 +1223,7 @@ async fn actor(
                 {
                     let mut data = live.data.lock().unwrap();
                     data.active = Some(turn.id.clone());
+                    data.rewound_foreground = turn.rewound_foreground.clone();
                     data.active_launch = Some(LaunchSettings::active_for_turn(&turn));
                     data.foreground_idle = false;
                     data.cancelling = false;
@@ -1252,6 +1272,7 @@ async fn actor(
                     None
                 };
                 data.active = None;
+                data.rewound_foreground = None;
                 data.active_launch = None;
                 if !retained || runtime.native.is_none() {
                     data.foreground_idle = false;
@@ -1586,8 +1607,13 @@ async fn execute(
                     };
                     let _=reply.send(outcome);
                 }
-                Some(Command::History(_,_,reply))=>{
-                    let _=reply.send(Err(actions::history_busy(&live.data.lock().unwrap())));
+                Some(Command::History(method,input,reply))=>{
+                    let result = if method == "revert" {
+                        actions::revert_foreground(process,live,native,turn,transcript,&foreground,&input).await
+                    } else {
+                        Err(actions::history_busy(&live.data.lock().unwrap()))
+                    };
+                    let _=reply.send(result);
                 }
                 Some(Command::Rename(title,reply))=>{
                     let result=native.rename(&title).await.map(|()|json!({"renamed":true,"session_id":live.sid,"title":title}));
@@ -1627,16 +1653,26 @@ async fn execute(
                     Some("step_update")=>{
                         let step=&event["step_update"];
                         log_step(live,turn,native,step,false);
-                        saw_assistant |= project_frame(process,live,turn,step,native.received_at.clone()).await;
-                        transcript.observe(step);
-                        saw_assistant |= transcript.refresh(process,live,turn).await;
+                        if turn.rewound_foreground.is_none() {
+                            saw_assistant |= project_frame(process,live,turn,step,native.received_at.clone()).await;
+                            transcript.observe(step);
+                            saw_assistant |= transcript.refresh(process,live,turn).await;
+                        } else {
+                            // The old stream can still send abandoned bodies. New
+                            // input evidence and conversation text come from SQLite
+                            // and the native transcript until this stream ends.
+                            echo::refresh(process,live,turn).await;
+                        }
                     }
                     Some("result")=>{
                         echo::refresh(process,live,turn).await;
                         saw_assistant |= transcript.refresh(process,live,turn).await;
                         let value=&event["result"];
                         if value["usage"].is_object() { let mut data=live.data.lock().unwrap();data.usage=value["usage"].clone();live.publish(&mut data); }
-                        if !saw_assistant && value["response"].as_str().is_some_and(|text|!text.trim().is_empty()) {
+                        if turn.rewound_foreground.as_deref() == Some(&foreground) {
+                            return Ok(());
+                        }
+                        if turn.rewound_foreground.is_none() && !saw_assistant && value["response"].as_str().is_some_and(|text|!text.trim().is_empty()) {
                             let mut data=live.data.lock().unwrap();
                             insert_before_pending_users(&mut data.items,json!({"id":format!("agy:result:{}",turn.id),"role":"assistant","content":value["response"],"phase":"final","native":value,"received_at":native.received_at}));
                             live.publish(&mut data);
@@ -1646,7 +1682,7 @@ async fn execute(
                         // A delayed stream receipt can include output from
                         // several foreground invocations. Read its native
                         // evidence from the new input after a cancellation.
-                        let result_request=if cancelled.is_some() && !interrupted
+                        let result_request=if (cancelled.is_some() || turn.rewound_foreground.is_some()) && !interrupted
                             && live.data.lock().unwrap().consumed(&foreground) { &foreground } else { &turn.id };
                         let evidence=transcript::conflicting_result(process,live,result_request,value).await;
                         let conflict=!interrupted && evidence["conflict"]==true;
