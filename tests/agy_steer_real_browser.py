@@ -15,10 +15,13 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
+import sys
 import threading
 from urllib.parse import quote
 
 from playwright.sync_api import expect, sync_playwright
+from agy_effort_browser import choose
 from agy_real_browser import installed_agy
 from agy_sdk_browser import idle, send, watch
 from agy_tools_real_browser import MODEL, WIRE_MODEL
@@ -29,8 +32,8 @@ from send_browser import initialize
 
 
 @contextmanager
-def gateway(root: Path):
-    state = {'sid': None, 'stage': 0, 'errors': [], 'models': [], 'seen_user_texts': []}
+def gateway(root: Path, settings_only=False):
+    state = {'sid': None, 'stage': 0, 'errors': [], 'models': [], 'seen_user_texts': [], 'requests': []}
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_): pass
         def do_CONNECT(self): self.send_error(403)
@@ -45,19 +48,20 @@ def gateway(root: Path):
             delta, finish = {'role': 'assistant', 'content': 'PRIVATE_STEER_TITLE'}, 'stop'
             if sid and sid == state['sid']:
                 state['models'].append(request.get('model'))
-                if request.get('model') not in (MODEL, WIRE_MODEL):
+                if request.get('model') not in (SETTINGS_MODELS if settings_only else (MODEL, WIRE_MODEL)):
                     state['errors'].append(f"unexpected wire model: {request.get('model')}")
                     self.send_error(403)
                     return
                 user_blob = '\n'.join(str(m.get('content', '')) for m in messages if m.get('role') == 'user')
                 state['seen_user_texts'].append(user_blob)
+                state['requests'].append({'model':request.get('model'),'text':user_blob})
                 stage = state['stage']
                 state['stage'] += 1
                 if stage == 0:
                     assert 'run_command' in tools, list(tools)
                     args = {
-                        'CommandLine': 'python3 ' + shlex.quote(str(root / 'work/hold_tool.py')),
-                        'WaitMsBeforeAsync': 10000,
+                        'CommandLine': shlex.quote(sys.executable) + ' ' + shlex.quote(str(root / 'work/hold_tool.py')),
+                        'WaitMsBeforeAsync': 10 if settings_only else 10000,
                         'toolSummary': 'Hold active tool for real steer test',
                     }
                     delta = {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'steer_tool_0',
@@ -89,11 +93,48 @@ def gateway(root: Path):
         thread.join(timeout=5)
 
 
+SETTINGS_MODELS = ('sessiondock-fixture-high', 'sessiondock-fixture-xhigh')
+
+
+def check_ready_settings(page, root, state, uid, hosts, pid, shots):
+    page.wait_for_function('NativeSdkView.raw.foreground_idle === true', timeout=25000)
+    notice = page.locator('#sdk-composer .sdk-status').get_by_role('status')
+    expect(notice).to_have_text('就绪')
+    assert not (root / 'work/release-tool').exists()
+    assert page.evaluate('NativeSdkView.raw.running'), 'fixture must still await its background task'
+    choose(page, 'effort', 'xhigh')
+    expect(notice).to_have_text('就绪')
+    prompt = 'Use the newly selected effort while my background task keeps running'
+    before = len(state['requests'])
+    send(page, prompt)
+    deadline = time.monotonic() + 20
+    while not any(prompt in row['text'] for row in state['requests'][before:]):
+        assert time.monotonic() < deadline, state['requests']
+        page.wait_for_timeout(50)
+    seen = [row for row in state['requests'][before:] if prompt in row['text']]
+    assert len(seen) == 1 and seen[0]['model'] == SETTINGS_MODELS[1], seen
+    expect(page.locator('.sdk-queued').filter(has_text=prompt)).to_have_count(0)
+    page.wait_for_function('!NativeSdkView.raw.pending_launch')
+    assert json.loads(hosts[0].read_text())['pid'] == pid
+    assert not (root / 'work/release-tool').exists()
+    assert page.evaluate('NativeSdkView.raw.running'), 'background task must remain running'
+    if shots:
+        shots.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(shots / 'real-ready-effort-sent.png'), full_page=True)
+    (root / 'work/release-tool').touch()
+    idle(page)
+    assert not state['errors'], state['errors']
+    print('PASS real Agy ready -> effort change -> send: new wire model, same PID/SID, background task retained', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--agy', type=Path, default=installed_agy())
     parser.add_argument('--binary', type=Path, default=BINARY)
+    parser.add_argument('--settings-only', action='store_true')
+    parser.add_argument('--screenshots', type=Path)
     args = parser.parse_args()
+    models = SETTINGS_MODELS if args.settings_only else (MODEL,)
     with tempfile.TemporaryDirectory(prefix='sessiondock-agy-steer-real-') as tmp:
         root = Path(tmp).resolve()
         for name in ('home', 'work', 'state', 'host', 'ledger', 'mirror', 'claude', 'codex', 'grok', 'config', 'data', 'cache', 'tmp', 'proc'):
@@ -107,42 +148,42 @@ def main():
         settings.write_text(json.dumps({
             'models': {
                 'list': [
-                    {'modelId': MODEL, 'displayName': 'Private fixture', 'toolFormatterType': 'TOOL_FORMATTER_TYPE_NONE'},
+                    *({'modelId': model, 'displayName': model, 'toolFormatterType': 'TOOL_FORMATTER_TYPE_NONE'} for model in models),
                 ],
             },
         }))
         (root / 'work/hold_tool.py').write_text(
             "import time\nfrom pathlib import Path\np = Path(__file__).parent\n"
-            "(p / 'tool-running').write_text('1')\nend = time.monotonic() + 30\n"
+            "(p / 'tool-running').write_text('1')\nend = time.monotonic() + 120\n"
             "while time.monotonic() < end and not (p / 'release-tool').exists():\n    time.sleep(0.03)\n"
             "print('tool_released_ok')\n"
         )
-        with ExitStack() as cleanup, gateway(root) as (url, state):
+        with ExitStack() as cleanup, gateway(root, args.settings_only) as (url, state):
             cleanup.callback(stop_private_sdkhosts, root)
             cleanup.callback(lambda: (root / 'work/release-tool').touch())
             env = {
                 'HOME': str(root / 'home'), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'TERM': 'dumb',
                 'AGY_CLI_DISABLE_AUTO_UPDATE': '1', 'AGY_LLM_GATEWAY_URL': url + '/v1',
-                'AGY_LLM_GATEWAY_MODELS': MODEL,
+                'AGY_LLM_GATEWAY_MODELS': ','.join(models),
                 'AGY_LLM_GATEWAY_API_KEY': 'synthetic-local-fixture',
                 'AGY_LLM_GATEWAY_WIRE_PROTOCOL': 'openai',
                 'HTTP_PROXY': url, 'HTTPS_PROXY': url, 'ALL_PROXY': url, 'NO_PROXY': '127.0.0.1,localhost,::1',
             }
             for key, folder in [('XDG_CONFIG_HOME', 'config'), ('XDG_DATA_HOME', 'data'), ('XDG_CACHE_HOME', 'cache'), ('XDG_STATE_HOME', 'state'), ('TMPDIR', 'tmp')]:
                 env[key] = str(root / folder)
-            argv = [str(args.agy), '--model', MODEL, '--input-format', 'stream-json', '--output-format', 'stream-json']
+            argv = [str(args.agy), '--model', models[0], '--input-format', 'stream-json', '--output-format', 'stream-json']
             seed = subprocess.run(argv, input='', capture_output=True, text=True, cwd=root / 'work', env=env, timeout=20)
             assert seed.returncode == 0, seed.stderr
             init = json.loads(seed.stdout.splitlines()[0])
             sid = init['conversation_id']
             state['sid'] = sid
-            assert init['init']['model'] == MODEL
+            assert init['init']['model'] == models[0]
             launcher = root / 'launcher.json'
             launcher.write_text(json.dumps({
                 'schema': 2, 'host_binary': str(REPO / 'target/debug/ptyhost'),
                 'host_dir': str(root / 'host'), 'adapters': [],
                 'profiles': [{'id': 'agy-steer-real', 'source': 'agy', 'executable': str(args.agy),
-                    'args': ['--model', MODEL, '--dangerously-skip-permissions'], 'env': env}],
+                    'args': ['--model', models[0], '--dangerously-skip-permissions'], 'env': env}],
             }))
             initialize('--initialize-lifecycle', root / 'ledger', args.binary)
             extra = {'SESSIONDOCK_NATIVE_SDKS': 'auto', 'SESSIONDOCK_AGY_HOME': str(native), 'SESSIONDOCK_AGY_ROOT': str(root / 'mirror')}
@@ -166,6 +207,9 @@ def main():
                         assert deadline < 15000, 'real Agy tool never started'
                     hosts = list((root / 'state/sdkhost').glob('*/status.json'))
                     pid = json.loads(hosts[0].read_text())['pid']
+                    if args.settings_only:
+                        check_ready_settings(page, root, state, uid, hosts, pid, args.screenshots)
+                        return
 
                     # Ctrl hold switches #sdk-send from 排队 to 引导; Ctrl+Enter steers immediately.
                     expect(page.locator('#sdk-send')).to_have_text('排队')

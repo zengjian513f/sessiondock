@@ -222,6 +222,11 @@ class ControlHandler(BaseHTTPRequestHandler):
             threading.Event().wait(6)
             return
         payload=json.loads(body)
+        if self.path.endswith('/GetCascadeModelConfigData'):
+            assert self.headers.get('x-codeium-csrf-token')==option('--csrf_token')
+            models=(root/'models.tsv').read_text().splitlines()
+            rows=[{'modelId':row.split('\t')[0],'modelOrAlias':{'model':'MODEL_TEST_'+str(i)}} for i,row in enumerate(models)]
+            self.send_response(200);self.end_headers();self.wfile.write(json.dumps({'clientModelConfigs':rows}).encode());return
         if self.path.endswith('/RevertToCascadeStep'):
             global index,rewound_index
             assert self.headers.get('x-codeium-csrf-token')==option('--csrf_token')
@@ -264,10 +269,17 @@ class ControlHandler(BaseHTTPRequestHandler):
                     (root/'context-usage.json').write_text(json.dumps({
                         'estimatedTokensUsed':32000,'maxContextTokens':256000,'estimatedAfterCompaction':True}))
                 self.send_response(200);self.end_headers();self.wfile.write(b'{}');return
+            global control_model
+            if payload.get('cascadeConfig'):
+                planner=payload['cascadeConfig']['plannerConfig']
+                enum=planner['planModel']
+                assert planner['requestedModel']=={'model':enum},planner
+                model_index=int(enum.removeprefix('MODEL_TEST_'))
+                control_model=(root/'models.tsv').read_text().splitlines()[model_index].split('\t')[0]
             steer_text=payload['items'][0]['text']
             mode=(root/'steer-mode').read_text().strip() if (root/'steer-mode').exists() else ''
             record({'kind':'steer','sid':sid,'pid':os.getpid(),'text':steer_text,
-                    'request_id':payload['clientMessageId'],'delivery_strategy':payload['deliveryStrategy'],'mode':mode})
+                    'request_id':payload['clientMessageId'],'delivery_strategy':payload['deliveryStrategy'],'mode':mode,'model':control_model})
             while (root/'steer-delay').exists():threading.Event().wait(0.02)
             if steer_text=='reject steer' or mode=='reject':
                 self.send_response(503);self.end_headers();self.wfile.write(b'{}');return
@@ -285,6 +297,7 @@ class ControlHandler(BaseHTTPRequestHandler):
         if mode == 'hold-result': cancelled_with_result_pending.set()
         elif mode != 'pending': cancelled.set()
         self.send_response(200);self.end_headers();self.wfile.write(b'{}')
+control_model=option('--model')
 control=ThreadingHTTPServer(('127.0.0.1',0),ControlHandler)
 threading.Thread(target=control.serve_forever,daemon=True).start()
 if option('--log-file'):

@@ -134,19 +134,33 @@ impl Control {
         sid: &str,
         request_id: &str,
         text: &str,
+        model: Option<&str>,
     ) -> Result<(), String> {
-        self.request(
-            pid,
-            "SendUserCascadeMessage",
-            json!({
-                "cascadeId": sid,
-                "items": [{"text": text}],
-                "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
-                "clientMessageId": request_id,
-            }),
-        )
-        .await
-        .map(|_| ())
+        let mut body = json!({
+            "cascadeId": sid,
+            "items": [{"text": text}],
+            "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
+            "clientMessageId": request_id,
+        });
+        if let Some(model) = model {
+            // Resolve IDs in this runtime's catalog; never guess protobuf model enums.
+            let catalog = self
+                .request(pid, "GetCascadeModelConfigData", json!({}))
+                .await?;
+            let selected=catalog["clientModelConfigs"].as_array()
+                .and_then(|models| models.iter().find(|entry| entry["modelId"]==model))
+                .map(|entry| &entry["modelOrAlias"])
+                .filter(|entry| entry.is_object())
+                .ok_or_else(|| format!("agy_sdk_model_unavailable: 当前原生实例的模型目录没有 {model}；消息未发送。"))?;
+            let mut planner = json!({"requestedModel":selected});
+            if let Some(model) = selected.get("model") {
+                planner["planModel"] = model.clone();
+            }
+            body["cascadeConfig"] = json!({"plannerConfig":planner});
+        }
+        self.request(pid, "SendUserCascadeMessage", body)
+            .await
+            .map(|_| ())
     }
 
     pub async fn compact(&self, pid: u32, sid: &str, request_id: &str) -> Result<(), String> {
