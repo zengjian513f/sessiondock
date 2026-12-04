@@ -2476,3 +2476,15 @@ Cygnus 的 `claude_ownership_browser.py` 通过节点/Hub、宽屏明色/窄屏�
 菜单与草稿；截图已人工查看。旧二进制在新增绿灯断言失败。
 `process_activity_browser.py` 在新旧二进制均因侧栏目标未显示失败，未改动该套件。
 全包 fmt/clippy 仍有既有问题；本次新 Rust 文件格式检查、构建和文档检查通过。
+
+干净提交 `77f5c6f1` 的发布包 `20261204T161834809928Z` 再次通过同一专项的
+全部节点/Hub 宽窄屏路径，使用发布包的后端和前端，并通过 `SDKHOST` 指定已有
+私有测试宿主；截图已人工核对。旧回执逻辑的对照测试在停止成功后仍显示
+“停止SDK模式”，修正后显示启动。独立验证日志保存在该 stage 的
+`logs/independent-claude-ownership.log`；部署测试门为 `--test none`，不将 skipped
+算作验证通过。扩展 `sdk_start_stop_browser.py` 完成 Claude 四种组合与 Grok
+节点路径后，在 Hub/Grok 页面重载等待中阻塞并终止，未宣称整套通过。
+
+Lyra、Cygnus、Pavo 已更新后端和前端，Hub、Vela 仅更新前端，均通过健康检查，
+原宿主进程保留。Orion、Cetus 各有正式部署尝试，SSH 超时，待补发记录在 TODO。
+三个资源代理、ptyhost 和 sdkhost 均不在修改范围，没有发布。
