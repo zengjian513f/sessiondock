@@ -70,6 +70,7 @@ def exercise(browser, base, source, screenshots, label):
         page.route('**/api/session/runtime*', delayed_runtime)
         page.goto(base, wait_until='networkidle')
         page.wait_for_function('T.listLoaded')
+        expect(page).to_have_title('会话管理')
         if source == 'kiro':
             # The ACP catalog can arrive after the initial list.
             page.wait_for_function("""async () => {
@@ -106,12 +107,14 @@ def exercise(browser, base, source, screenshots, label):
             old = page.locator('#side .item').filter(has_text='NAVIGATION OLD SESSION')
             old.click()
             expect(old_history).to_contain_text('NAVIGATION OLD SESSION')
+            expect(page).to_have_title('NAVIGATION OLD SESSION')
             old_uid = old.get_attribute('data-uid')
             opening_count = len(opens)
             state['hold'] = True
             choose()
             page.wait_for_function("SdkView.selection?.mode === 'loading'")
             assert held, 'selection must actually be waiting for the ownership response'
+            expect(page).to_have_title(title)
             capture('cached-selection-wait' if cached else 'cold-selection-wait')
             expect(page.locator('#right')).not_to_contain_text('NAVIGATION OLD SESSION')
             # Cold history reads do not wait for runtime ownership (docs/sdk-ui.md).
@@ -180,6 +183,7 @@ def exercise(browser, base, source, screenshots, label):
             (runtime if '/api/session/runtime' in route.request.url else live)(route)
         held.clear()
         expect(page.locator('#detail .dhead h2')).to_have_text('NAVIGATION OLD SESSION')
+        expect(page).to_have_title('NAVIGATION OLD SESSION')
         assert page.evaluate('S.sel') == old_uid
         capture('superseded-selection')
         assert not errors, errors

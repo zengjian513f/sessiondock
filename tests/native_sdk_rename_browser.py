@@ -83,7 +83,7 @@ def exercise(browser,base,source,root,shots,label):
     assert not turns,'rename was submitted as a model turn'
     if source in ('kiro','agy'):
         send(page,'/rename reject rename')
-        expect(page.locator('.sdk-input-feedback')).to_contain_text('改名失败')
+        expect(page.locator('.sdk-input-feedback:not([data-agy-next-launch])')).to_contain_text('改名失败')
         expect(box).to_have_value('/rename reject rename')
         expect(page.locator('.dhead h2')).to_have_text(title+' dialog')
         if source=='kiro':

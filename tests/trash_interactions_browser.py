@@ -51,6 +51,7 @@ def main():
                     page.locator('#a-session-action').click();confirm(page,accept)
                     if accept:
                         expect(page.locator('#detail')).to_contain_text('已移入回收站')
+                        expect(page).to_have_title('会话管理')
                         assert not data.paths[f'trash-ui-{i}'].exists()
                     else:assert data.paths[f'trash-ui-{i}'].read_bytes()==native[f'trash-ui-{i}']
                 delete(0,False);delete(0)

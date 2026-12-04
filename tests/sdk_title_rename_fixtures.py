@@ -31,6 +31,7 @@ def exercise_title_rename(page, title, screenshots=None, label='sdk', layouts=No
         expect(dialog).to_be_hidden()
         expect(heading).to_be_enabled()
         expect(heading).to_have_text(title + ' · 标题编辑')
+        expect(page).to_have_title(title + ' · 标题编辑')
         page.wait_for_function('title => S.sessions.some(row => row.uid === S.sel && row.title === title)', arg=title + ' · 标题编辑')
         expect(box).to_have_value('/rename')
         if screenshots:
@@ -40,5 +41,6 @@ def exercise_title_rename(page, title, screenshots=None, label='sdk', layouts=No
         dialog.get_by_role('button', name='保存', exact=True).click()
         expect(heading).to_be_enabled()
         expect(heading).to_have_text(title)
+        expect(page).to_have_title(title)
         expect(box).to_have_value('/rename')
     box.fill('')

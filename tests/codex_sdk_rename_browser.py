@@ -88,6 +88,7 @@ def exercise(browser, base, corpus, fake, width, theme, screenshots):
     expect(box).to_have_value('')
     expect(row).to_contain_text(name)
     expect(page.locator('.dhead h2')).to_have_text(name)
+    expect(page).to_have_title(name)
     assert fake.methods('thread/name/set')[-1]['params'] == {'threadId': THREAD, 'name': name}
     page.wait_for_function('name => CodexSdkView.summary?.resume?.thread?.name === name', arg=name)
     if screenshots:
@@ -120,13 +121,11 @@ def exercise(browser, base, corpus, fake, width, theme, screenshots):
 
     fake.reject = True
     command('/rename rejected name')
-    expect(pane.locator('#sdk-status-menu')).to_contain_text('Synthetic rename rejected')
+    expect(pane.locator('.sdk-input-feedback')).to_contain_text('Synthetic rename rejected')
     expect(box).to_have_value('/rename rejected name')
     expect(row).to_contain_text('重命名后的会话 renamed conversation')
     if screenshots:
-        pane.locator('.sdk-status').click()
         page.screenshot(path=str(screenshots / (label + '-rejected.png')))
-        page.keyboard.press('Escape')
     fake.reject = False
 
     fake.hold = True
@@ -144,13 +143,14 @@ def exercise(browser, base, corpus, fake, width, theme, screenshots):
     box.fill('')
     page.reload(wait_until='domcontentloaded')
     expect(page.locator('.dhead h2')).to_have_text('saved while editing')
+    expect(page).to_have_title('saved while editing')
     expect(pane.locator('.sdk-history')).to_contain_text('earlier synthetic answer')
     # The retained live snapshot uses the actual notification's field.
     page.wait_for_function('CodexSdkView.summary?.resume?.thread?.name === "saved while editing"')
     command('/help')
-    expect(pane.locator('#sdk-status-menu')).to_contain_text('/rename [名称]')
+    expect(pane.locator('.sdk-input-feedback')).to_contain_text('/rename [名称]')
     command('/unknown-command')
-    expect(pane.locator('#sdk-status-menu')).to_contain_text('不支持的命令')
+    expect(pane.locator('.sdk-input-feedback')).to_contain_text('不支持的命令')
     expect(box).to_have_value('/unknown-command')
     assert len(fake.methods('turn/start')) == starts
 
@@ -167,8 +167,10 @@ def exercise(browser, base, corpus, fake, width, theme, screenshots):
     command('/rename 首轮之前 pending thread')
     expect(box).to_have_value('')
     expect(page.locator('.dhead h2')).to_have_text('首轮之前 pending thread')
+    expect(page).to_have_title('首轮之前 pending thread')
     page.reload(wait_until='domcontentloaded')
     expect(page.locator('.dhead h2')).to_have_text('首轮之前 pending thread')
+    expect(page).to_have_title('首轮之前 pending thread')
     expect(box).to_be_visible()
     assert not fake.rollout.exists() and len(fake.methods('turn/start')) == starts
     assert not errors, errors
@@ -208,6 +210,7 @@ def exercise_selector(browser, base, width, theme, screenshots, label):
         page.screenshot(path=str(screenshots / (label+'-title-agent-menu.png')), full_page=True)
     menu.locator(f'[data-agent="{CHILD}"]').click()
     expect(page.locator('.sdk-history')).to_contain_text('Child history sentinel')
+    expect(page).to_have_title(title.inner_text())
     expect(trigger).to_have_count(0)
     title.click()
     expect(menu).to_be_hidden()
@@ -215,6 +218,7 @@ def exercise_selector(browser, base, width, theme, screenshots, label):
     arrow.click()
     menu.locator('[data-agent=""]').click()
     expect(trigger).to_have_text(new_title)
+    expect(page).to_have_title(new_title)
     context.close()
 
 

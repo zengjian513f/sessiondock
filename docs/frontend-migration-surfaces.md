@@ -22,7 +22,7 @@
 
 ## 1. 页面壳、设置、机器
 
-主页面是 [`web/index.html`](../web/index.html)。标题是主机名加「会话管理」。语言 `zh-CN`。视口带 `interactive-widget=resizes-content`。首屏样式加载前就根据 `theme` 设置 `documentElement.dataset.theme`，避免闪色。窄屏（≤720px）若 URL 带 `sid`，或上次 `mobilePage === 'detail'` 且有 `sel`，则 `data-boot-page=detail`，直接从会话页起步；列表恢复失败再退回列表（`leaveBootDetail`）。
+主页面是 [`web/index.html`](../web/index.html)。标签页默认显示「会话管理」，选中会话或子代理后显示对应标题，重命名时同步更新。语言 `zh-CN`。视口带 `interactive-widget=resizes-content`。首屏样式加载前就根据 `theme` 设置 `documentElement.dataset.theme`，避免闪色。窄屏（≤720px）若 URL 带 `sid`，或上次 `mobilePage === 'detail'` 且有 `sel`，则 `data-boot-page=detail`，直接从会话页起步；列表恢复失败再退回列表（`leaveBootDetail`）。
 
 ### 顶栏
 

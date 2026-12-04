@@ -1,5 +1,11 @@
 'use strict';
 
+const sessionListTitle = document.title;
+function setSessionPageTitle(title) {
+  const next = title || sessionListTitle;
+  if (document.title !== next) document.title = next;
+}
+
 let transferFrozenUids = new Set();
 const transferFrozenReason = '会话正在迁移，已冻结修改操作';
 function sessionTransferFrozen(uid) { return transferFrozenUids.has(uid); }
@@ -1178,6 +1184,7 @@ function showMobileDetail() {
 }
 
 function showMobileList() {
+  if (!S.sel) setSessionPageTitle();
   SessionContentView.close();
   if (typeof T !== 'undefined' && !$('#termpane').classList.contains('hidden')) closeTermPane(true);
   document.body.classList.remove('mobile-detail');
@@ -6657,13 +6664,14 @@ async function openSelectedSession(uid, selectedAgent, {historyMode, follow, sid
   paintSidebarSelection(uid, selectedAgent);
   updateSessionUrl(uid, selectedAgent, historyMode);
 
+  const row = S.sessions.find(row => row.uid === uid);
+  const title = selectedAgent ? row?.agent_items?.find(item => item.id === selectedAgent)?.title : row?.title;
+  setSessionPageTitle(title);
   if (!follow) {
     // Retire the previous view before ownership discovery can yield, including
     // cache hits. Selection, visible title and actions must name the same view.
     disposeMessageObservers($('#msgs'));
     $('#detail').innerHTML = '<div class="spin">正在读取会话…</div>';
-    const row = S.sessions.find(row => row.uid === uid);
-    const title = selectedAgent ? row?.agent_items?.find(item => item.id === selectedAgent)?.title : row?.title;
     ensureConsolePlaceholder(title || '控制台');
     auditDetailRendered('loading');
   }
@@ -8174,6 +8182,7 @@ function head(m, total) {
   const canToggleRun = !m.agent_id
     || (SdkView.available(m.uid, m.agent_id) && !SdkView.historyOnlyReason(m.uid, m.agent_id));
   const displayTitle = m.title || (m.source === 'kiro' ? '新建 Kiro 会话' : '');
+  setSessionPageTitle(displayTitle);
   const viewSwitch = hasAgents ? `
     <button class="session-view-switch" id="a-view-switch" type="button"
       title="切换主会话/子代理" aria-label="切换主会话/子代理"
