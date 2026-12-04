@@ -34,6 +34,7 @@ import time
 from datetime import datetime
 
 from frontend_paths import frontend_dir
+from claude_browser_plan import OPERATIONS as CLAUDE_OPERATIONS, SUITE_ARGS as CLAUDE_ARGS
 
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_PY = {"run_validation.py"}
@@ -105,6 +106,9 @@ def suites(binary):
             argv += ["--binary", binary]
         item = {"name": path.stem, "argv": argv, "kind": "python", "timeout": 900,
                 "tags": ("python",), "serial": serial, "browser": browser,
+                "screenshots": has_flag(text, "--screenshots"),
+                "host_binary": has_flag(text, "--host-binary"),
+                "hub_binary": has_flag(text, "--hub-binary"),
                 "real": real, "binary": binary, "output_dir": has_flag(text, "--output") and path.stem != "terminal_rtt_browser"}
         items.append(item)
         if path.name == "lifecycle_browser.py":
@@ -190,6 +194,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--only", default="", help="NAME[,NAME…]")
     parser.add_argument("--skip", default="", help="NAME[,NAME…]")
+    parser.add_argument("--claude-code", action="store_true",
+                        help="run the synthetic browsers for Claude Code operations")
     parser.add_argument("--tags", default="rust,python")
     parser.add_argument("--list", action="store_true", help="print the resolved plan and exit")
     parser.add_argument("--log-dir", type=Path)
@@ -218,8 +224,15 @@ def main(argv=None):
     wanted = set(csv(args.tags))
     only = set(csv(args.only)) or None
     skipped = set(csv(args.skip))
+    discovered = suites(args.binary)
+    if args.claude_code:
+        named = {name for operations in CLAUDE_OPERATIONS.values() for name in operations}
+        missing = named - {suite["name"] for suite in discovered if not suite.get("real")}
+        if missing:
+            parser.error("missing synthetic Claude Code suites: " + ", ".join(sorted(missing)))
+        only = named if only is None else only & named
     plan = []
-    for suite in suites(args.binary):
+    for suite in discovered:
         if wanted.isdisjoint(suite["tags"]):
             continue
         if only is not None and suite["name"] not in only:
@@ -230,6 +243,17 @@ def main(argv=None):
             continue
         if args.real_only and not suite.get("real"):
             continue
+        if args.claude_code:
+            suite["argv"] += CLAUDE_ARGS.get(suite["name"], ())
+            if suite["host_binary"]:
+                host_binary = Path(args.binary).resolve().with_name("ptyhost")
+                if not host_binary.is_file():
+                    host_binary = ROOT / "target/debug/ptyhost"
+                suite["argv"] += ["--host-binary", str(host_binary)]
+            if suite["hub_binary"]:
+                hub_binary = Path(args.binary).resolve().with_name("sessiondock-hub")
+                if hub_binary.is_file():
+                    suite["argv"] += ["--hub-binary", str(hub_binary)]
         plan.append(suite)
 
     if args.rerun_failed:
@@ -239,22 +263,26 @@ def main(argv=None):
             print("no failed suites to rerun")
             return 0
 
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    log_dir = args.log_dir or (ROOT / "target/validation" / stamp)
+    for suite in plan:
+        if args.claude_code and suite["screenshots"]:
+            suite["argv"] += ["--screenshots", str((log_dir / (suite["name"] + "-screenshots")).resolve())]
+        if suite.get("output_dir"):
+            suite["argv"] += ["--output", str((log_dir / (suite["name"] + "-artifacts")).resolve())]
+
     if args.list:
         print(f"frontend: {selected_web}")
         for suite in plan:
             print(f"{suite['name']:<36} {suite['kind']:<7} {suite['timeout']:4d}s  {shlex.join(suite['argv'])}")
         print(f"{len(plan)} suites")
         if args.json:
-            dump_json(args.json, {"plan": [{"name": s["name"], "kind": s["kind"],
+            dump_json(args.json, {**({"operations": CLAUDE_OPERATIONS} if args.claude_code else {}),
+                                  "plan": [{"name": s["name"], "kind": s["kind"],
                                             "timeout": s["timeout"], "argv": s["argv"]} for s in plan]})
         return 0
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    log_dir = args.log_dir or (ROOT / "target/validation" / stamp)
     log_dir.mkdir(parents=True, exist_ok=True)
-    for suite in plan:
-        if suite.get("output_dir"):
-            suite["argv"] += ["--output", str((log_dir / (suite["name"] + "-artifacts")).resolve())]
     started = datetime.now().astimezone().isoformat()
     if args.json:
         dump_json(args.json, {"status": "running", "started": started,
@@ -357,6 +385,7 @@ def main(argv=None):
             "finished": datetime.now().astimezone().isoformat(),
             "log_dir": str(log_dir),
             "plan": [s["name"] for s in plan],
+            **({"operations": CLAUDE_OPERATIONS} if args.claude_code else {}),
             "results": [{"name": s["name"], "kind": s["kind"], "status": st, "elapsed_s": el,
                          "reason": rs, "log": str(log_dir / f"{s['name']}.log")}
                         for s, st, el, rs in results],

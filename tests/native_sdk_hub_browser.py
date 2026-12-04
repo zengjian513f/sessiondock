@@ -7,6 +7,7 @@ Wide/narrow, light/dark; all SEND, approvals and questions use browser controls.
 from __future__ import annotations
 import argparse
 from pathlib import Path
+import re
 import tempfile
 from types import SimpleNamespace
 
@@ -67,7 +68,8 @@ def exercise(browser, base, fixture, width, theme, screenshots):
     assert status.evaluate("e => getComputedStyle(e, '::before').animationName") == 'none'
     page.emulate_media(reduced_motion='no-preference')
     page.locator('#sdk-stop').click()
-    expect(status).to_have_text('已中断')
+    expect(status).to_have_text('就绪')
+    expect(status).to_have_attribute('title', re.compile('上一回合：已中断'))
     status_send('retry')
     capture_status('retrying')
     expect(status).to_have_text('就绪', timeout=15000)
@@ -83,16 +85,18 @@ def exercise(browser, base, fixture, width, theme, screenshots):
     page.wait_for_function('!NativeSdkView.running && NativeSdkView.raw.last_turn?.status === "completed"')
     expect(page.locator('.sdk-msgs')).not_to_contain_text('上下文已压缩')
     status_send('/unsupported-status-command')
-    capture_status('blocked')
+    expect(page.locator('.sdk-input-feedback')).to_contain_text('尚未映射')
+    expect(page.locator('#sdk-input')).to_have_value('/unsupported-status-command')
     status_send('/help')
-    capture_status('neutral')
+    expect(page.locator('.sdk-input-feedback')).to_contain_text('网页命令')
+    expect(status).to_have_attribute('data-state', 'ready')
     wait_for_async(page,"async uid => (await (await fetch('/api/live')).json()).sdk_uids.includes(uid)",arg=uid)
     page.locator('#sdk-input').fill('approval')
     page.locator('#sdk-send').click()
     card = page.locator('[data-sdk-request]').filter(has_text='printf synthetic')
     expect(card).to_be_visible()
     capture_status('waiting')
-    assert len({colors[key] for key in ('ready','working','waiting','maintenance','blocked','neutral')}) == 6, colors
+    assert len({colors[key] for key in ('ready','working','waiting','maintenance')}) == 4, colors
     assert colors['retrying'] == colors['waiting'], colors
     with page.expect_response(lambda response: '/api/session/conversation' in response.url and response.request.method=='POST' and response.ok):
         page.locator('#sdk-input').fill('Hub draft 中文 retained across refresh')

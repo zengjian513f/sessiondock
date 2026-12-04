@@ -54,6 +54,7 @@ def initialize(flag, directory, binary=BINARY):
 
 
 def create_claude(page, base, work, *, open_terminal=True):
+    page.evaluate("store.set('agentStartMode.claude', 'cli')")
     if not page.locator("#new-session").is_visible():
         page.locator("#header-more-btn").click()
     page.locator("#new-session").click()

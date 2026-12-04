@@ -2488,3 +2488,28 @@ Cygnus 的 `claude_ownership_browser.py` 通过节点/Hub、宽屏明色/窄屏�
 Lyra、Cygnus、Pavo 已更新后端和前端，Hub、Vela 仅更新前端，均通过健康检查，
 原宿主进程保留。Orion、Cetus 各有正式部署尝试，SSH 超时，待补发记录在 TODO。
 三个资源代理、ptyhost 和 sdkhost 均不在修改范围，没有发布。
+
+后续手机截图显示“打开控制台失败”。Lyra 浏览器审计记录 `16:29:35 UTC`
+同一 UID 的 `/api/term/takeover` 返回 404。第一次回归把这个错误当成预期，
+没有验收到终端连接和交互。空 Claude 的原生文件在首条输入前还不存在，
+续接入口只看原生目录，漏用服务端已经持有的创建回执。
+
+停止确认后，启动器用该回执的原 SID 和工作目录打开 CLI，通过确切的
+启动实例连接终端。首条输入由 Claude 写入自己的历史，页面继续使用原 UID，
+草稿归属保持在原 UID。回归改为要求 WebSocket 连通、实际键入后首条消息
+仅写入一次、切回对话显示原生回复、草稿内容一致，且两种模式不会同时启动。
+
+Cygnus 对干净发布包 `8bb45556` 运行了 Chromium。绿灯、进程退出熄灯、
+SDK 停止、同 SID 启动及键入通过节点和 Hub 的桌面与手机明暗色八组。
+保留历史的 SDK 视图启动 CLI 并键入通过节点和 Hub 的宽窄屏、明暗色八组，
+并人工核对截图。Lyra、Cygnus、Pavo、Vela 的节点服务和前端，以及 Hub
+前端已更新到该版本且健康。Orion、Cetus 正式部署尝试因 SSH 超时待补发。
+两套专项也用现网版本 `5eabb3cc` 的 Hub 二进制搭配新版节点和前端复跑通过。
+
+新增 `run_validation.py --claude-code`，按 [Claude 操作清单](../tests/claude_browser_plan.py)
+运行 52 套 Chromium 验收。全跑 46 套通过，额度恢复与审批写入两个夹具修正后通过，
+合计 48 套通过。进程活动、深链、回合状态和会话停止 4 套共享用例仍失败。
+前三套在旧发布包也复现，涉及 Codex 侧栏行、深链目录夹具和分离进程状态。
+会话停止套件已通过 Claude 续接会话停止原受管终端的路径，整套仍在多选/移动端菜单
+交互失败。发布包的 `logs/claude-final.json` 记录全跑结果，
+`logs/claude-acceptance-summary.json` 汇总全跑、复跑和对照结果。

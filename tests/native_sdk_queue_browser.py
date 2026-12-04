@@ -739,8 +739,8 @@ def restart_historical_result(browser, fixture, screenshots=None, *, persisted_s
             context.close()
 
 
-def check_recovery_logs(fixtures):
-    for source in ('grok', 'agy', 'claude'):
+def check_recovery_logs(fixtures, sources=('grok', 'agy', 'claude')):
+    for source in sources:
         records = [json.loads(line)
                    for path in (fixtures[source].root / 'state/runtime-logs').glob('*.jsonl')
                    for line in path.read_text().splitlines()]
@@ -760,6 +760,7 @@ def main():
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--host-binary', type=Path, help='ptyhost path (default: beside the server binary)')
     parser.add_argument('--screenshots', type=Path)
+    parser.add_argument('--claude-only', action='store_true')
     args = parser.parse_args()
     args.host_binary = args.host_binary or args.binary.resolve().with_name('ptyhost')
     if args.screenshots:
@@ -772,6 +773,14 @@ def main():
         fixtures = {}
         try:
             root = Path(temporary)
+            if args.claude_only:
+                fixture = fixtures['claude'] = NativeQueueFixture(root / 'claude', 'claude', args.binary, args.host_binary)
+                basic_queue(browser, fixture, args.screenshots)
+                restart_queue(browser, fixture, args.screenshots)
+                restart_approval(browser, fixture)
+                restart_idle_registry(browser, fixture)
+                check_recovery_logs(fixtures, ('claude',))
+                return
             for source in ('grok', 'agy', 'claude'):
                 fixtures[source] = NativeQueueFixture(root / source, source, args.binary, args.host_binary)
             fixtures['legacy-agy'] = NativeQueueFixture(root / 'legacy-agy', 'agy', args.binary, args.host_binary)

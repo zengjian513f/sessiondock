@@ -183,6 +183,8 @@ def main():
                     if urlsplit(request.url).path == '/api/term/send' else None)
             try:
                 page.goto(base, wait_until='networkidle')
+                page.evaluate("sources => sources.forEach(source => store.set('agentStartMode.' + source, 'cli'))",
+                              args.sources)
                 page.evaluate('''() => {
                     const probe = probeComposerInput;
                     const apply = applyCliState;

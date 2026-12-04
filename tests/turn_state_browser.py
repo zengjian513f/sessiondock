@@ -189,6 +189,7 @@ def main(binary=BINARY, interrupt_only=False):
                                      launcher_config=configuration, state_dir=root / "state", log_path=root / 'server.log') as (base, opener):
                     errors = []
                     context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+                    context.add_init_script("localStorage.setItem('sessiondock.childMode', JSON.stringify('flat'))")
                     context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(base + "/") else route.abort())
                     page = context.new_page()
                     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -571,9 +572,8 @@ def main(binary=BINARY, interrupt_only=False):
                     expect(badge(claude_uid)).not_to_have_class(TURN)
                     assert background_row() == ("idle", None)
 
-                    # ---- A subagent of the live session has no composer: the parent's
-                    # console button repaint must not bring back the parent's editor or its
-                    # CLI input notice.
+                    # Parent console repaint must keep the subagent editor read-only
+                    # and leave the parent's CLI input notice hidden.
                     if page.locator("#termpane").is_visible():
                         page.locator("#a-chat").click()
                     expect(page.locator("#composer")).to_be_visible()
@@ -583,7 +583,8 @@ def main(binary=BINARY, interrupt_only=False):
                     expect(page.locator("#a-term")).to_have_attribute("aria-disabled", "true")
                     expect(page.locator("#a-term")).to_have_attribute("aria-description", re.compile("子代理"))
                     page.evaluate("renderTakeoverBtn()")
-                    expect(page.locator("#composer")).to_be_hidden()
+                    expect(page.locator("#cinput")).to_be_disabled()
+                    expect(page.locator("#csend")).to_be_disabled()
                     expect(page.locator("#composer-input-status")).to_be_hidden()
                     page.locator(f'#side .item[data-uid="{claude_uid}"]:not(.agent)').click()
                     expect(page.locator("#composer")).to_be_visible()

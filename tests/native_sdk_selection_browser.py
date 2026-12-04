@@ -80,7 +80,7 @@ def exercise(browser, base, source, events, width, theme, screenshots):
             json={'ok':False,'error':'Synthetic setting rejected'}),times=1)
         if not control.is_visible():page.locator('#sdk-more').click()
         control.select_option(original)
-        expect(page.locator('#sdk-status-menu')).to_contain_text('Synthetic setting rejected')
+        expect(page.locator('.sdk-input-feedback')).to_contain_text('Synthetic setting rejected')
         expect(control).to_have_value(chosen);expect(control).to_be_enabled()
         page.keyboard.press('Escape')
     def send_text(text):
@@ -117,12 +117,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--screenshots', type=Path)
+    parser.add_argument('--sources', default='grok,agy,opencode,claude')
     args = parser.parse_args()
     if args.screenshots: args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sd-native-selections-') as temporary, sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
-            for source in ('grok', 'agy', 'opencode', 'claude'):
+            for source in args.sources.split(','):
                 root = Path(temporary) / source; root.mkdir()
                 with provider(source, root, args.binary) as base, snapshots() as events:
                     for width, theme in [(1280, 'light'), (390, 'dark')]:

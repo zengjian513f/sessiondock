@@ -256,3 +256,28 @@ MCP form/URL、refusal dialog、压缩、重试、限流和实验查询降级。
 共享 Hub 的真实审批/问题控件和草稿恢复
 见 [native_sdk_hub_browser.py](../tests/native_sdk_hub_browser.py)。
 验证命令见[验证清单](validation.md)；合成协议验收不扩大上述实机实验的证据范围。
+
+## Claude Code 浏览器验收
+
+在已安装 Chromium 的开发环境执行。沿用[验证前提](validation.md#prerequisites)中的本地构建产物。
+
+```sh
+python3 tests/run_validation.py --claude-code --list
+python3 tests/run_validation.py --claude-code --binary target/debug/sessiondock \
+  --keep-going --json target/validation/claude-code.json
+```
+
+[操作清单](../tests/claude_browser_plan.py)按 SessionDock 的操作组织浏览器套件。
+
+- 新建、选择启动模式、已有会话续接、CLI 与 SDK 启停互斥、外部 CLI 识别与接管。
+  专项验收直接启动 `claude`，并从停下的空白 SDK 会话实际打开 CLI、输入首条消息并核对原 SID、历史和草稿。
+- CLI 终端、普通对话发送、队列、退出、中断、附件、授权与提问菜单。
+- SDK 流式回复、工具、审批、问答、MCP 表单、压缩、分支、设置、额度、后台任务和恢复。
+- 原生历史分页、搜索、回退、迁移、回收站与恢复。
+
+套件默认使用假 CLI 和私有目录，通过真实节点及 Hub 的浏览器入口操作。
+日志与支持的截图写入验证报告目录，`--only` 可以缩小范围。
+验证单独的发布包时，`--web-dir` 指定同一包的前端。供夹具使用的
+`ptyhost`、`sdkhost`、`sessiondock-hub` 和 `sessiondock-transfer` 可与待测
+`sessiondock` 放在同一个私有测试目录内。默认调试产物仍由部分共享夹具使用。
+官方 CLI 与账号相关场景单独运行，参见[发布验收](release.md)。
