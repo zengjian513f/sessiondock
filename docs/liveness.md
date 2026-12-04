@@ -77,6 +77,14 @@ Per matching process:
    same one session rows use) counts as well. On the real machine the roots
    are exactly those homes, so this only widens synthetic trees.
 
+DELTA: Claude's native `sessions/<pid>.json` under the process's
+`CLAUDE_CONFIG_DIR` (or `$HOME/.claude`) supplies its current `sessionId` when
+the recorded PID and `procStart` match the live process. This identity takes
+precedence over launch arguments and inherited environment IDs, follows native
+session switches, and does not depend on when the first message was saved.
+Missing or stale records retain the existing discovery rules. The scan only
+reads the presence record, never its adjacent keys or messaging socket.
+
 "CLI main process" means argv0 (`claude`/`codex`/`grok`, `.exe` stripped,
 `codex-*`/`claude-*` prefixes); a
 runtime such as `node …/claude/cli.js --resume <id>` is not one (its `--resume`

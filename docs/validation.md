@@ -538,6 +538,11 @@ checks the preserved prompt, idempotent report replay and one bundle/launch.
 
 ## Adding a suite
 
+`tests/claude_ownership_browser.py` uses native presence records and private SDK
+creation receipts in node/Hub Chromium: bare-CLI identity and session switches,
+stale/reused/dead PIDs, and CLI startup after stopping an empty SDK session.
+`--screenshots DIR` captures desktop/light and mobile/dark states.
+
 `tests/sdkhost_install_browser.py` 用私有部署目录和假 Claude CLI，验证 Unix
 节点缺少 sdkhost 时发布在上传前失败，以及仅补装宿主后本机/Hub 新建模型目录
 可重试、选择模型与强度。覆盖宽屏明色、窄屏暗色；不创建原生模型回合。

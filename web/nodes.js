@@ -72,7 +72,7 @@ function sessionHasRunningSdk(uid) {
   if (!uid) return false;
   if (typeof S !== 'undefined' && S.liveSdk?.has(uid)) return true;
   return typeof T !== 'undefined' && Array.isArray(T.sdkSessions)
-    && T.sdkSessions.some(row => row.uid === uid && row.running !== false);
+    && T.sdkSessions.some(row => row.uid === uid && row.running === true);
 }
 function findTermForSession(uid) {
   if (!uid || typeof T === 'undefined') return null;
