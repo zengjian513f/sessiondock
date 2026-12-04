@@ -541,7 +541,9 @@ impl Conversations {
         } else if let Some(record) = &record {
             let launch_key = format!("launch:{}", record.record_id());
             let launch_canonical = self.store.canonical(&launch_key);
-            if native_key == bound_uid && launch_canonical != bound_uid {
+            if !record.spec().launch().initializes_claude()
+                && native_key == bound_uid && launch_canonical != bound_uid
+            {
                 self.store.link(bound_uid, &launch_canonical)?;
                 launch_canonical
             } else {

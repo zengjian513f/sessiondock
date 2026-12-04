@@ -30,7 +30,7 @@ def mixed_launcher(peer, root, extra, pty_argv=None):
     for index, profile in enumerate(config['profiles']):
         script = root/f'mixed-peer-{index}.py'
         script.write_text('import os, sys\n'
-            + f'if os.isatty(0): os.execv({argv[0]!r}, {argv!r})\n'
+            + f'if os.isatty(0): os.execv({argv[0]!r}, [*{argv!r}, *sys.argv[1:]])\n'
             + f'os.execv({profile["executable"]!r}, [{profile["executable"]!r}, *{profile.get("args", [])!r}, *sys.argv[1:]])\n')
         profile.update(executable=sys.executable, args=[str(script)])
     config.update(host_binary=str(REPO/'target/debug/ptyhost'), host_dir=str(root/'menu-host'))

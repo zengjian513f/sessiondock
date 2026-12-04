@@ -313,7 +313,7 @@ async function fetchTermList(node = '', force = false, observation) {
     const kept = new Map([...T.openViews].filter(([name, saved]) => {
       if (node && nodeOf(pendingUid(name)) !== node) return true;
       if (!valid.has(name)) return false;
-      const row = (saved.record_id ? T.pending : T.list).find(row => row.name === name);
+      const row = [...T.list, ...(saved.record_id ? T.pending : [])].find(row => row.name === name);
       return !!row && saved.uid === (row.uid || (row.record_id && pendingUid(row.name)))
         && saved.instance_id === row.instance_id && (!row.record_id || saved.record_id === row.record_id);
     }));

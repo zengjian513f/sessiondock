@@ -73,6 +73,11 @@ Profiles provide fixed `args`, optional legacy `new_args` and `resume_args`,
 missing identity templates no longer disable a source:
 
 - Claude new: `--session-id <generated UUID>`; resume: `--resume <sid>`.
+  A stopped, empty Claude SDK creation can start its CLI with `--session-id`
+  using the original UID, SID and directory from the server's creation receipt.
+  The exact lifecycle launch authorizes the PTY until native history can bind
+  the session. This path is limited to a verified creation receipt with no
+  native file and no active SDK binding. Existing history uses ordinary resume.
 - Codex new: no assigned SID; resume: `resume <sid>`.
 - Agy new: no assigned SID; default resume argv: `--conversation <sid>` (plus
   session-scoped `--settings {"model":"…"}` when the native session has a

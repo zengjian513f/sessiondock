@@ -264,40 +264,59 @@ impl NativeSdks {
 
     /// One UID gate shared by SDK admission, CLI launch and mode stop.
     pub(crate) fn kiro_mode_lock(&self, uid: &str) -> Arc<tokio::sync::Mutex<Submission>> {
+        self.mode_lock("kiro", uid)
+    }
+
+    pub(crate) fn mode_lock(&self, source: &str, uid: &str) -> Arc<tokio::sync::Mutex<Submission>> {
         self.submission(
-            &self.canonical_target(&json!({"source":"kiro","uid":uid})),
+            &self.canonical_target(&json!({"source":source,"uid":uid})),
             "kiro-mode",
         )
     }
 
-    async fn guard_kiro_cli(&self, source: &str, target: &Value) -> Result<(), String> {
-        if source != "kiro" {
-            return Ok(());
-        }
+    async fn guard_managed_cli(&self, source: &str, target: &Value) -> Result<(), String> {
+        use crate::lifecycle::model::{BindingState, Source, State};
+        let cli_source = match source {
+            "kiro" => Source::Kiro,
+            "claude" => Source::Claude,
+            _ => return Ok(()),
+        };
         let Some(uid) = target["uid"].as_str().filter(|uid| !uid.is_empty()) else {
             return Ok(());
         };
         let Some(service) = &self.lifecycle else {
             return Ok(());
         };
-        use crate::lifecycle::model::{BindingState, Source, State};
+        let (unavailable, uncertain, running) = if cli_source == Source::Kiro {
+            (
+                "kiro_sdk_session_busy: 无法核对受管 CLI 状态，请稍后重试",
+                "kiro_sdk_session_busy: 受管 CLI 状态尚未确认，请先核对或停止该终端",
+                "kiro_sdk_session_busy: 该 Kiro 会话正在 CLI 终端中运行，请先停止 CLI 终端再启动 SDK 模式。",
+            )
+        } else {
+            (
+                "native_sdk_session_busy: 无法核对受管 CLI 状态，请稍后重试",
+                "native_sdk_session_busy: 受管 CLI 状态尚未确认，请先核对或停止该终端",
+                "native_sdk_session_busy: 会话正在 CLI 终端中运行，请先停止 CLI 终端再启动 SDK 模式。",
+            )
+        };
         let records = service
             .list(0, usize::MAX)
             .await
-            .map_err(|_| "kiro_sdk_session_busy: 无法核对受管 CLI 状态，请稍后重试")?;
-        for record in records
-            .iter()
-            .filter(|record| record.spec().source() == Source::Kiro)
-        {
+            .map_err(|_| unavailable)?;
+        for record in records.iter().filter(|record| {
+            record.spec().source() == cli_source
+                && (cli_source != Source::Claude || record.spec().launch().initializes_claude())
+        }) {
             let owns = record.declared_uid() == Some(uid)
                 || record.binding().is_some_and(|binding| {
                     binding.state() == BindingState::Confirmed && binding.spec().uid() == uid
                 });
             if owns && !matches!(record.state(), State::Exited | State::Failed) {
                 return Err(if record.state() == State::Uncertain {
-                    "kiro_sdk_session_busy: 受管 CLI 状态尚未确认，请先核对或停止该终端"
+                    uncertain
                 } else {
-                    "kiro_sdk_session_busy: 该 Kiro 会话正在 CLI 终端中运行，请先停止 CLI 终端再启动 SDK 模式。"
+                    running
                 }.into());
             }
         }
@@ -316,8 +335,8 @@ impl NativeSdks {
         let target = &target;
         let source = target["source"].as_str().unwrap_or_default();
         let uid = target["uid"].as_str().ok_or("SDK 缺少 UID")?;
-        let _mode = if source == "kiro" {
-            Some(self.kiro_mode_lock(uid).lock_owned().await)
+        let _mode = if matches!(source, "kiro" | "claude") {
+            Some(self.mode_lock(source, uid).lock_owned().await)
         } else {
             None
         };
@@ -356,7 +375,7 @@ impl NativeSdks {
             .kiro_mode_lock(target["uid"].as_str().unwrap_or_default())
             .lock_owned()
             .await;
-        self.guard_kiro_cli(source, &target).await?;
+        self.guard_managed_cli(source, &target).await?;
         let provider = self
             .providers
             .get(source)
@@ -445,6 +464,29 @@ impl NativeSdks {
             .get(uid)
             .filter(|row| row["sdk_persisted"] != true && self.current_scope(row))
             .cloned()
+    }
+
+    pub(crate) fn empty_claude_creation(&self, uid: &str) -> Option<(Value, PathBuf)> {
+        let row = self.receipt(uid)?;
+        if row["source"] != "claude"
+            || row["sdk_operation"].as_str().unwrap_or("create") != "create"
+            || row["sdk_fork"].is_object()
+        {
+            return None;
+        }
+        let Provider::Claude(bridge) = self.providers.get("claude")? else {
+            return None;
+        };
+        let sid = row["sid"].as_str()?;
+        let cwd = std::path::Path::new(row["cwd"].as_str()?);
+        let path = bridge.empty_creation_path(uid, sid, cwd)?;
+        Some((row, path))
+    }
+
+    pub(crate) fn claude_sdk_bound(&self, uid: &str) -> bool {
+        self.bindings.lock().expect("SDK bindings").values().any(|target| {
+            target["source"] == "claude" && target["uid"] == uid
+        })
     }
 
     /// Kiro identity belongs to the official account catalog, not its mutable
@@ -584,25 +626,24 @@ impl NativeSdks {
         if source == "kiro" && method == "discard" {
             return self.discard_native(source, target).await;
         }
-        let mut _mode = if source == "kiro"
-            && !target["uid"].as_str().unwrap_or_default().is_empty()
-            && matches!(
+        let mut _mode = if !target["uid"].as_str().unwrap_or_default().is_empty()
+            && ((source == "kiro" && matches!(
                 method,
                 "open" | "turn" | "settings" | "compact" | "fork" | "stop" | "close" | "reattach"
-            ) {
+            )) || (source == "claude" && !matches!(method, "interrupt" | "respond")))
+        {
             Some(
-                self.kiro_mode_lock(target["uid"].as_str().unwrap())
+                self.mode_lock(source, target["uid"].as_str().unwrap())
                     .lock_owned()
                     .await,
             )
         } else {
             None
         };
-        if !matches!(
-            method,
-            "stop" | "close" | "models" | "usage" | "billing" | "rename"
-        ) {
-            self.guard_kiro_cli(source, &target).await?;
+        if (source == "claude" && matches!(method, "usage" | "rename"))
+            || !matches!(method, "stop" | "close" | "models" | "usage" | "billing" | "rename")
+        {
+            self.guard_managed_cli(source, &target).await?;
         }
         let scope = input_queue::scope(&target);
         if method == "open" {
@@ -1363,16 +1404,16 @@ impl NativeSdks {
         input: Value,
     ) -> Result<Value, String> {
         let target = self.canonical_target(&target);
-        let _mode = if source == "kiro" {
+        let _mode = if matches!(source, "kiro" | "claude") {
             Some(
-                self.kiro_mode_lock(target["uid"].as_str().unwrap_or_default())
+                self.mode_lock(source, target["uid"].as_str().unwrap_or_default())
                     .lock_owned()
                     .await,
             )
         } else {
             None
         };
-        self.guard_kiro_cli(source, &target).await?;
+        self.guard_managed_cli(source, &target).await?;
         if self
             .stopped
             .lock()

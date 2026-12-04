@@ -152,6 +152,7 @@ pub(super) fn project(record: &Record) -> Value {
         "launch_id":record.launch_id(),"instance_id":record.instance_id(),"state":record.state(),
         "pending":true,"waiting":true,"running":running,"stale":!running,
         "launch_kind":record.spec().launch().kind(),
+        "initializes_claude":record.spec().launch().initializes_claude(),
         "declared_sid":record.declared_sid(),"declared_uid":record.declared_uid(),
         "started":record.created_at(),"finished_at":record.finished_at(),"discarded":record.discarded(),
         "discardable":record.discardable(),
@@ -338,7 +339,11 @@ fn select_entry(
 }
 fn launch_for(entry: &Entry, resume: Option<(String, String)>) -> Launch {
     match resume {
-        Some((sid, uid)) => Launch::Resume { sid, uid },
+        Some((sid, uid)) => Launch::Resume {
+            sid,
+            uid,
+            initialize: false,
+        },
         None if !entry.profile || entry.source == Source::Shell => Launch::Fixed,
         None if !matches!(
             entry.source,
@@ -459,7 +464,13 @@ pub(super) async fn prepare_cwd(raw: String, create: bool) -> Result<PreparedCwd
 async fn resolve_resume(
     state: &AppState,
     uid: String,
-) -> Result<(crate::sessions::NativeScope, Option<String>, Option<String>), ApiError> {
+    allow_empty_claude: bool,
+) -> Result<(
+    crate::sessions::NativeScope,
+    Option<String>,
+    Option<String>,
+    Option<crate::runtime::procscan::SessionRow>,
+), ApiError> {
     if let Some(service) = &state.transfer
         && service
             .locked(&uid)
@@ -471,14 +482,28 @@ async fn resolve_resume(
             "会话正在复制或等待恢复",
         ));
     }
+    let native_sdks = state.native_sdks.clone();
     state
         .reader
         .run_wait(&state.shutdown, move |store| {
             let snapshot = store.search_snapshot()?;
-            let scope = snapshot
-                .native_catalog()
-                .verified_scope(&uid)
-                .map_err(|reason| crate::sessions::SessionError {
+            let scope = snapshot.native_catalog().verified_scope(&uid);
+            if allow_empty_claude
+                && matches!(scope, Err(crate::runtime::AssociationReason::NativeMissing))
+                && let Some((mut receipt, path)) = native_sdks.empty_claude_creation(&uid)
+            {
+                receipt["path"] = json!(path);
+                if let Some(row) = crate::runtime::procscan::SessionRow::from_value(&receipt) {
+                    let scope = crate::sessions::NativeScope {
+                        source: row.source.clone(),
+                        uid: row.uid.clone(),
+                        session_id: row.sid.clone(),
+                        agent_id: None,
+                    };
+                    return Ok((scope, row.cwd.clone(), None, Some(row)));
+                }
+            }
+            let scope = scope.map_err(|reason| crate::sessions::SessionError {
                     status: if reason == crate::runtime::AssociationReason::NativeMissing {
                         404
                     } else {
@@ -501,7 +526,7 @@ async fn resolve_resume(
                 .map(str::trim)
                 .filter(|model| !model.is_empty())
                 .map(str::to_owned);
-            Ok((scope, cwd, model))
+            Ok((scope, cwd, model, None))
         })
         .await
 }
@@ -518,11 +543,24 @@ struct ExternalProcesses {
 }
 
 async fn external_processes(state: &AppState, uid: &str) -> Result<ExternalProcesses, ApiError> {
+    external_processes_with_receipt(state, uid, None).await
+}
+
+async fn external_processes_with_receipt(
+    state: &AppState,
+    uid: &str,
+    receipt: Option<&crate::runtime::procscan::SessionRow>,
+) -> Result<ExternalProcesses, ApiError> {
     let document = state
         .reader
         .run_wait(&state.shutdown, |store| store.list_recent())
         .await?;
-    let sessions = crate::runtime::procscan::SessionRow::from_list(&document);
+    let mut sessions = crate::runtime::procscan::SessionRow::from_list(&document);
+    if let Some(receipt) = receipt
+        && !sessions.iter().any(|session| session.uid == uid)
+    {
+        sessions.push(receipt.clone());
+    }
     let target = sessions
         .iter()
         .find(|session| session.uid == uid)
@@ -650,7 +688,7 @@ pub async fn create(
     let mut resume_model = None;
     let resume = match body.resume_uid {
         Some(uid) => {
-            let (scope, _, native_model) = resolve_resume(&state, uid).await?;
+            let (scope, _, native_model, _) = resolve_resume(&state, uid, false).await?;
             if source_of(&scope) != Some(body.source) {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
@@ -878,6 +916,23 @@ pub async fn takeover(
     State(state): State<AppState>,
     body: Result<Json<TakeoverRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    // The operation owns admission through completion, even if its HTTP caller
+    // times out while the lifecycle coordinator is still starting the host.
+    tokio::spawn(async move { takeover_owned(state, body).await })
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lifecycle_operation_unknown",
+                "会话操作结果未知，请核对原会话状态",
+            )
+        })?
+}
+
+async fn takeover_owned(
+    state: AppState,
+    body: Result<Json<TakeoverRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
     let service = enabled(&state)?;
     let permit = admit(&state).await?;
     let body = parse_body(body)?;
@@ -888,7 +943,14 @@ pub async fn takeover(
     let request_id = crate::lifecycle::store::fresh_request_id()
         .map_err(|_| failure(ServiceError::Store(StoreError::RandomUnavailable)))?;
     crate::terminal::terminal_size(body.cols.unwrap_or(120), body.rows.unwrap_or(32))?;
-    let (scope, cwd, native_model) = resolve_resume(&state, body.uid).await?;
+    let _claude_mode = if body.uid.starts_with("claude:") {
+        Some(
+            state.native_sdks.mode_lock("claude", &body.uid).lock_owned().await,
+        )
+    } else {
+        None
+    };
+    let (scope, cwd, native_model, receipt) = resolve_resume(&state, body.uid, true).await?;
     let source = source_of(&scope).ok_or_else(invalid)?;
     let _kiro_mode = if source == Source::Kiro {
         Some(
@@ -914,7 +976,8 @@ pub async fn takeover(
     if matches!(
         source,
         Source::Claude | Source::Grok | Source::Agy | Source::Codebuddy | Source::Droid
-    ) && state.native_sdks.loaded_uids().contains(&scope.uid)
+    ) && (state.native_sdks.loaded_uids().contains(&scope.uid)
+        || (receipt.is_some() && state.native_sdks.claude_sdk_bound(&scope.uid)))
     {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -922,7 +985,7 @@ pub async fn takeover(
             "此会话正在 SDK 模式运行，请先停止会话，再启动 CLI",
         ));
     }
-    let processes = external_processes(&state, &scope.uid).await?;
+    let processes = external_processes_with_receipt(&state, &scope.uid, receipt.as_ref()).await?;
     if let Some((host, instance)) = &processes.managed_fork {
         let records = shared_records(&state, service, false).await?;
         let mut matches = records.iter().filter(|record| {
@@ -991,7 +1054,21 @@ pub async fn takeover(
             "该会话没有记录可用的工作目录；请通过创建接口明确指定目录续接",
         )
     })?;
-    let spec = build_spec(&entry, &cwd, Some((scope.session_id, scope.uid)))?;
+    let spec = if receipt.is_some() {
+        LaunchSpec::with_launch(
+            source,
+            entry.id.clone(),
+            std::path::Path::new(&cwd),
+            Launch::Resume {
+                sid: scope.session_id,
+                uid: scope.uid,
+                initialize: true,
+            },
+        )
+        .map_err(|_| invalid())?
+    } else {
+        build_spec(&entry, &cwd, Some((scope.session_id, scope.uid)))?
+    };
     let spec = if source == Source::Agy {
         spec.with_resume_model(
             native_model.filter(|m| crate::lifecycle::models::valid_resume_model(m)),
@@ -1296,6 +1373,22 @@ pub async fn stop(
             .await?
     };
     if !known {
+        if uid.starts_with("claude:") && body.mode.as_deref() == Some("cli") {
+            let _mode = state.native_sdks.mode_lock("claude", &uid).lock_owned().await;
+            let records = shared_records(&state, service, true).await?;
+            let mut matches = records.iter().filter(|record| {
+                record.declared_uid() == Some(uid.as_str())
+                    && record.spec().launch().initializes_claude()
+                    && !matches!(record.state(), LaunchState::Exited | LaunchState::Failed)
+            });
+            if let Some(record) = matches.next() && matches.next().is_none() {
+                let stopped = service.cancel(record.record_id().into(), record.instance_id().into())
+                    .await.map_err(failure)?;
+                let exited = stopped.state() == LaunchState::Exited;
+                return response(json!({"ok":true,"stopped":exited,
+                    "stage":if exited { "stopped" } else { "uncertain" }}), permit).await;
+            }
+        }
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "session_missing",

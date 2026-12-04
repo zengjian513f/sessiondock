@@ -710,6 +710,16 @@ impl Launcher {
                     SESSION_ID_PLACEHOLDER,
                     Some(record.session_id().ok_or(Error::InvalidSpec)?),
                 ),
+                Launch::Resume {
+                    sid,
+                    initialize: true,
+                    ..
+                } => (
+                    &profile.new_args,
+                    &["--session-id", SESSION_ID_PLACEHOLDER],
+                    SESSION_ID_PLACEHOLDER,
+                    Some(sid),
+                ),
                 Launch::Resume { sid, .. } => {
                     let defaults: &[&str] = match spec.source() {
                         Source::Codex => &["resume", SID_PLACEHOLDER],
