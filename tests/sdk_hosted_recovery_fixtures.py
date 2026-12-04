@@ -51,6 +51,9 @@ def fixture(source, binary, gate):
         port = reservation.getsockname()[1]
     worker = Worker(SimpleNamespace(source=source, binary=binary, web=frontend_dir(), driver=None, port=port))
     try:
+        for key in ('SESSIONDOCK_SDKHOST_BIN', 'SDKHOST'):
+            if os.environ.get(key):
+                worker.env[key] = os.environ[key]
         config = json.loads(worker.peer.launcher.read_text())
         profile = config['profiles'][0]
         profile['args'][:0] = [str(REPO / 'tests/sdk_hosted_recovery_fixtures.py')]

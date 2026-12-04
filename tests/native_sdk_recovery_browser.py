@@ -27,6 +27,12 @@ def exercise(browser, base, source, events, screenshots):
     context.route('**/api/native-sdk/events?*', lambda r: r.continue_(url=events.url))
     events.packet = {'type': 'snapshot', 'seq': 1, 'raw': {'running': True}}
 
+    def usage_reply(used):
+        limit = 10000
+        return {'ok': True, 'raw': {'usage': {'context': {
+            'used_tokens': used, 'max_tokens': limit, 'percent': used / limit * 100,
+        }}}}
+
     def usage(route):
         reads.append(time.monotonic())
         if state['hold']:
@@ -35,7 +41,7 @@ def exercise(browser, base, source, events, screenshots):
             state['failures'] -= 1
             route.fulfill(status=503, json={'ok': False, 'error': 'usage temporarily unavailable'})
         else:
-            route.fulfill(json={'ok': True, 'raw': {'usage': {'tokens': {'total_tokens': state['total']}}}})
+            route.fulfill(json=usage_reply(state['total']))
 
     def billing(route):
         if state['billing_failures']:
@@ -57,7 +63,7 @@ def exercise(browser, base, source, events, screenshots):
     start_sdk(page)
     # First read fails. Recovery must happen without a model turn or refresh click.
     page.wait_for_function('NativeSdkView.usageError?.includes("temporarily unavailable")')
-    page.wait_for_function('NativeSdkView.usageData?.usage?.tokens?.total_tokens === 4000')
+    page.wait_for_function('NativeSdkView.usageData?.usage?.context?.used_tokens === 4000')
     assert reads[1] - reads[0] >= .8, reads
     page.wait_for_function('!NativeSdkView.loadingUsage && !NativeSdkView.usageError')
     assert page.evaluate('NativeSdkView.usageRetryDelay') == 1000
@@ -74,7 +80,7 @@ def exercise(browser, base, source, events, screenshots):
     expect(detail).to_have_attribute('title', re.compile('4,000'))
     expect(page.locator('.native-sdk-pane .sdk-gauges')).to_have_attribute('title', re.compile('42.5%'))
     page.screenshot(path=str(screenshots/f'{source}-usage-failed-wide-light.png'))
-    page.wait_for_function('NativeSdkView.usageData?.usage?.tokens?.total_tokens === 4567')
+    page.wait_for_function('NativeSdkView.usageData?.usage?.context?.used_tokens === 4567')
     assert reads[start+1] - reads[start] >= .8, reads[start:]
     assert reads[start+2] - reads[start+1] >= 1.8, reads[start:]
     page.wait_for_function('!NativeSdkView.loadingUsage && !NativeSdkView.usageError')
@@ -139,17 +145,21 @@ def exercise(browser, base, source, events, screenshots):
     opens=[]
     context.route('**/api/native-sdk/open',lambda route: opens.append(route))
     page.locator('#a-sdk').click()
-    expect(page.locator('.native-sdk-pane .sdk-gauges')).to_contain_text('4,567')
+    expect(detail).to_have_attribute('title', re.compile('4,567'))
     expect(page.locator('.native-sdk-pane .sdk-gauges')).to_have_attribute('title',re.compile('42.5%'))
-    page.locator('#sdk-input').click()
+    if page.evaluate('NativeSdkView.readOnly'):
+        button = page.locator('#a-session-toggle')
+        if not button.is_visible():
+            page.locator('#a-more').click()
+        button.click()
     page.wait_for_function('!!NativeSdkView.openRead')
     assert opens
     opens[0].fulfill(json={'ok':True,'capabilities':{'models':False,'billing':True}})
-    page.wait_for_function('NativeSdkView.usageData?.usage?.tokens?.total_tokens === 9999')
+    page.wait_for_function('NativeSdkView.usageData?.usage?.context?.used_tokens === 9999')
     for route in held:
-        route.fulfill(json={'ok': True, 'raw': {'usage': {'tokens': {'total_tokens': 1}}}})
+        route.fulfill(json=usage_reply(1))
     page.wait_for_function('!NativeSdkView.loadingUsage')
-    assert page.evaluate('NativeSdkView.usageData.usage.tokens.total_tokens') == 9999
+    assert page.evaluate('NativeSdkView.usageData.usage.context.used_tokens') == 9999
 
     # Close with a scheduled retry and prove there is no background usage request.
     state['failures'] = 10
@@ -168,12 +178,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--screenshots', type=Path, required=True)
+    parser.add_argument('--sources', default='grok,agy,opencode,claude')
     args = parser.parse_args()
     args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sd-native-recovery-') as temporary, sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
-            for source in ('grok', 'agy', 'opencode', 'claude'):
+            for source in args.sources.split(','):
                 root = Path(temporary)/source
                 root.mkdir()
                 with provider(source, root, args.binary) as base, native_events() as events:

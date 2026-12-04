@@ -5,7 +5,7 @@
 
 ## 部署待办
 
-2026-12-05 Claude 进程识别与 SDK 停止状态发布后。前端按运行中的 `/api/meta.build` 核对，
+2026-12-05 Claude 停止空白 SDK 会话后续接 CLI 的修复发布后。前端按运行中的 `/api/meta.build` 核对，
 节点与 Hub 服务按二进制版本标记核对。宿主与资源代理列记录最近一次已知状态。
 
 | 目标 | 探测 | 前端 | 节点或 Hub 服务 | ptyhost | sdkhost | 资源代理 |
@@ -21,12 +21,11 @@
 | cygnus-resources | active | — | — | — | — | 已同步 |
 | pavo-resources | active | — | — | — | — | 已同步 |
 
-- Lyra、Cygnus、Pavo 的服务与五个在线目标的前端为 `20261204T161834809928Z`
-  （`77f5c6f1`），部署后健康。Hub、Vela 本次只更新前端，服务仍为
-  `20261204T155113309554Z`（`5eabb3cc`）。
+- Lyra、Cygnus、Pavo、Vela 的节点服务与五个在线目标的前端为
+  `20261204T164630369423Z`（`8bb45556`），部署后健康。Hub 本次只更新前端，
+  服务版本为 `20261204T155113309554Z`（`5eabb3cc`）。
   三个资源代理最近确认的版本均为 `20261128T160555742626Z`（`c2b89f4`）。
-- Orion 和 Cetus 均已尝试部署，SSH 连接超时，前端待补发 `77f5c6f1`；
-  Orion 后端也待补发 `77f5c6f1`，Cetus 后端保留此前的 `5eabb3cc` 待办。
+- Orion 和 Cetus 均已尝试部署，SSH 连接超时，前端和节点后端均待补发 `8bb45556`。
   Orion 和 Cetus 的 ptyhost 是否包含 Droid 接入 `b9159b17` 仍待核对。
   两台的 sdkhost 版本也待核对，`39616151` 的发布记录显示两台曾连接超时。
   见[宿主发布记录](docs/history-incidents.md#2026-11-15清理遗留测试宿主并按组件降低常驻开销)和[部署合同](docs/deployment.md)。
@@ -34,6 +33,12 @@
 - [ ] 部署测试门为 SDK／额度浏览器套件提供已构建的私有测试宿主，不依赖发布包携带未变化的 ptyhost。
 
 ## 会话与 SDK 调查
+
+- [ ] 核对 Claude 浏览器入口中仍失败的共享套件。`process_activity_browser` 的
+  Codex 侧栏行缺失，`session_deep_link_browser` 的目录夹具读取失败，
+  `turn_state_browser` 的 Codex 分离进程未显示处理中，均在旧发布包复现。
+  `session_stop_browser` 的共享多选／移动端菜单仍不稳定，Claude 续接停止路径已通过。
+  见 [Claude 缺陷复验](docs/history-incidents.md#bug-20261204-160942-a4a127claude-外部绿灯与停止后-sdk-提示)。
 
 - [ ] 核对两项既有发送回归断言。Grok 的 `send_readiness_browser.py` 要求显示内联提示时
   整个输入区的上边缘固定。Codex 的 `send_native_codex_browser.py` 要求上报事件中包含

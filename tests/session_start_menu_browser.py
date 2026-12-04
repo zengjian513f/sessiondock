@@ -59,7 +59,7 @@ def exercise(browser, base, source, shots, label):
         page.wait_for_function('T.listLoaded')
         from session_start_fixtures import choose_mode
         choose_mode(page, source, 'cli')
-        expect(page.locator('#agent-start-settings [data-agent-start-mode]')).to_have_count(7)
+        expect(page.locator('#agent-start-settings [data-agent-start-mode]')).to_have_count(8)
         assert page.locator('#agent-start-settings').evaluate("group => !!(document.querySelector('#setting-console-paste-files').compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING)")
         choices = page.locator('#agent-start-settings .setting-row')
         boxes = [choices.nth(i).bounding_box() for i in range(5)]
@@ -132,6 +132,6 @@ def main():
                     try: exercise(browser,f'http://127.0.0.1:{hub.port}',source,args.screenshots,'hub')
                     finally: hub.stop()
         finally: browser.close()
-    print('PASS five-source explicit CLI menu: node/Hub, wide/narrow, group submenu hover, launch, terminal and stop')
+    print(f'PASS explicit CLI menu for {args.sources}: node/Hub, wide/narrow, group submenu hover, launch, terminal and stop')
 
 if __name__=='__main__': main()

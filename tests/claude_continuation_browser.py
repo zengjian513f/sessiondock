@@ -14,7 +14,7 @@ import time
 import uuid
 from types import SimpleNamespace
 
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import TimeoutError, expect, sync_playwright
 from history_fixtures import BINARY, REPO, Corpus, claude_row, encoded, get_json, isolated_server
 from host_identity import request
 from hub_fixtures import Hub, free_port, scoped
@@ -132,7 +132,7 @@ def check(browser, binary, output, hub_mode, width, theme):
                                  extra_env=extra) as (base, opener):
                 if hub_mode:
                     (root/'hub').mkdir()
-                    hub = Hub(REPO/'target/debug/sessiondock-hub', root/'hub', [node])
+                    hub = Hub(binary.resolve().with_name('sessiondock-hub'), root/'hub', [node])
                     hub.start()
                     base = f'http://127.0.0.1:{hub.port}'
                 context = browser.new_context(viewport={'width':width,'height':900}, color_scheme=theme,
@@ -195,7 +195,19 @@ def check(browser, binary, output, hub_mode, width, theme):
                 page.reload(wait_until='networkidle')
                 expect(page.locator('#msgs')).to_contain_text('after-continuation')
                 page.locator('#a-term').click()
-                page.wait_for_function('T.ws?.readyState === WebSocket.OPEN')
+                try:
+                    page.wait_for_function('T.ws?.readyState === WebSocket.OPEN')
+                except TimeoutError:
+                    page.screenshot(path=str(output / (label+'-reopen-failed.png')))
+                    print(page.evaluate("""() => ({
+                        selected: S.sel, terminal: T.name, mode: T.mode, kind: SessionContentView.kind,
+                        links: (T.list || []).map(row => ({uid: row.uid, name: row.name})),
+                        paneVisible: !document.querySelector('#termpane').classList.contains('hidden'),
+                        button: document.querySelector('#a-term')?.outerHTML,
+                        claim: document.querySelector('#termclaim')?.textContent,
+                        errors: [...ConsoleUI.errors]
+                    })"""), flush=True)
+                    raise
                 assert page.evaluate('({name:T.name, instance:T.views.get(T.name).instanceId})') == initial
                 page.locator('#termpane .xterm-helper-textarea').press_sequentially('after-reload')
                 page.locator('#termpane .xterm-helper-textarea').press('Enter')

@@ -169,6 +169,9 @@ def main():
                         session_action(page).click()
                     resumed = taken.value.json()
                     assert taken.value.status == 200 and resumed["launch_kind"] == "resume", resumed
+                    expect(page.locator("#a-chat")).to_have_attribute("aria-pressed", "true")
+                    page.wait_for_function("uid => takenOver(uid) && !ConsoleUI.busy.has(uid)", arg=codex_uid)
+                    page.locator("#a-term").click()
                     expect(page.locator("#termpane")).to_be_visible()
                     page.wait_for_function("T.ws?.readyState === WebSocket.OPEN")
                     wait_xterm(page, "RS_SHELL_READY")
@@ -477,9 +480,9 @@ def main():
                     page.wait_for_function("uid => S.sel === uid", arg=claude_new_uid)
                     assert page.evaluate("uid => linkedTermSession(uid)?.name", claude_new_uid) == old_host['name']
                     continued.click(button="right")
-                    stop_item = page.locator('#item-menu [data-act="stop"]')
+                    stop_item = page.locator('#item-menu [data-act="stop-cli"]')
                     expect(stop_item).to_be_visible()
-                    expect(stop_item).to_have_text('停止会话')
+                    expect(stop_item).to_have_text('停止CLI模式')
                     expect(page.locator('#item-menu [data-act="delete"]')).to_have_attribute('aria-disabled', 'true')
                     if args.screenshots:
                         page.screenshot(path=str(args.screenshots / 'continued-stop-menu-dark.png'))
@@ -491,7 +494,7 @@ def main():
                     assert result['instance_id'] == old_host['instance_id'], result
                     page.wait_for_function("uid => !sessionStoppable(uid)", arg=claude_new_uid)
                     continued.click(button="right")
-                    expect(page.locator('#item-menu [data-act="stop"]')).to_have_text('启动会话')
+                    expect(page.locator('#item-menu [data-act="start-cli"]')).to_have_text('启动CLI模式')
                     expect(page.locator('#item-menu [data-act="delete"]')).not_to_have_attribute('aria-disabled', 'true')
                     if args.screenshots:
                         page.screenshot(path=str(args.screenshots / 'continued-stopped-menu-dark.png'))
@@ -505,15 +508,13 @@ def main():
                     page = watch(mobile)
                     mobile_item = page.locator(f'#side .item[data-uid="{codex_uid}"]')
                     mobile_item.scroll_into_view_if_needed()
-                    mobile_item.dispatch_event("contextmenu", {"bubbles": True})
-                    start_item=page.locator('#item-menu [data-act="stop"]')
-                    expect(start_item).to_have_text('启动会话')
+                    mobile_item.click(button="right")
+                    start_item = page.locator('#item-menu [data-act="start-cli"]')
+                    expect(start_item).to_be_visible()
+                    expect(start_item).to_have_text('启动CLI模式')
                     expect(start_item).not_to_have_attribute('aria-disabled','true')
                     with page.expect_response(lambda response: urlsplit(response.url).path == "/api/term/takeover") as taken:
-                        mobile_item.evaluate('''item => {
-                          item.dispatchEvent(new MouseEvent('contextmenu', {bubbles: true}));
-                          document.querySelector('#item-menu [data-act="stop"]').click();
-                        }''')
+                        start_item.click()
                     second = taken.value.json()
                     assert taken.value.status == 200 and second["action"] == "started", second
                     assert second["instance_id"] != resumed["instance_id"]
@@ -530,7 +531,7 @@ def main():
                     # click, so the next deliberate row click can open a session.
                     item.dispatch_event("pointerup", {"pointerType": "touch", "bubbles": True})
                     item.dispatch_event("click", {"bubbles": True})
-                    stop_item = menu.locator('[data-act="stop"]')
+                    stop_item = menu.locator('[data-act="stop-cli"]')
                     expect(stop_item).to_be_visible()
                     expect(stop_item).not_to_have_attribute('aria-disabled', 'true')
                     delete_item = menu.locator('[data-act="delete"]')
@@ -539,9 +540,8 @@ def main():
                     delete_item.click(force=True)
                     expect(menu).to_be_visible()
                     expect(menu.locator('[data-act="group"]')).to_be_visible()
-                    expect(menu.locator('[data-act="stop"]')).to_be_visible()
+                    expect(stop_item).to_be_visible()
                     expect(menu.locator('[data-act="delete"]')).to_be_visible()
-                    expect(menu.locator('button:visible').first).to_have_attribute('data-act','stop')
                     bounds = menu.bounding_box()
                     assert bounds and bounds["x"] >= 0 and bounds["x"] + bounds["width"] <= 391, bounds
                     if args.screenshots:
@@ -553,7 +553,7 @@ def main():
                         for (const row of T.list || []) if (row.uid === uid) row.stale = true;
                     }''', codex_uid)
                     assert page.evaluate('uid => !sessionStoppable(uid)', codex_uid)
-                    expect(stop_item).to_have_text('停止会话')
+                    expect(stop_item).to_have_text('停止CLI模式')
                     with page.expect_response(lambda response: urlsplit(response.url).path == "/api/session/stop") as stopped:
                         stop_item.click()
                     reply = stopped.value.json()

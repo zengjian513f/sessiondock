@@ -135,16 +135,18 @@ def lost_host(browser, binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
+    parser.add_argument('--claude-only', action='store_true')
     args = parser.parse_args()
     if sys.platform != 'linux':
         print('SKIP private Linux pipe fixture')
         return
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
-        for source in ('claude', 'codebuddy', 'droid'):
+        for source in ('claude',) if args.claude_only else ('claude', 'codebuddy', 'droid'):
             pressure(browser, source, args.binary.resolve())
-        pressure(browser, 'codebuddy', args.binary.resolve(), restart=True)
-        lost_host(browser, args.binary.resolve())
+        if not args.claude_only:
+            pressure(browser, 'codebuddy', args.binary.resolve(), restart=True)
+            lost_host(browser, args.binary.resolve())
         browser.close()
 
 

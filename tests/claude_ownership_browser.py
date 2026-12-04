@@ -192,7 +192,7 @@ def main():
                 try:
                     node_id = (root / "ids/node-id").read_text().strip()
                     for through_hub in (False, True):
-                        for width, theme in ((1280, "light"), (390, "light"), (390, "dark")):
+                        for width, theme in ((1280, "light"), (1280, "dark"), (390, "light"), (390, "dark")):
                             label = f'{"hub" if through_hub else "node"}-{width}-{theme}'
                             context = browser.new_context(viewport={"width": width, "height": 900},
                                                           color_scheme=theme, service_workers="block")

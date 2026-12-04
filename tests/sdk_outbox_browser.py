@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import tempfile
+import time
 
 from playwright.sync_api import expect, sync_playwright
 from claude_sdk_browser import open_sdk, send, snapshot, wait_snapshot
@@ -45,7 +46,16 @@ def main():
                         # Only the private outbox temporary path fails. Checkpoints
                         # and host pipes remain writable, exposing leaked entries.
                         blocked = outboxes[0].with_suffix('.tmp')
-                        blocked.mkdir()
+                        deadline = time.monotonic() + 5
+                        while True:
+                            try:
+                                blocked.mkdir()
+                                break
+                            except FileExistsError:
+                                if blocked.is_dir() or time.monotonic() >= deadline:
+                                    raise
+                                # The previous atomic write may still own this path.
+                                time.sleep(.025)
                         button = page.locator(f'[data-sdk-request="{key}"]').get_by_role('button', name='拒绝', exact=True)
                         with page.expect_response(lambda r: r.url.endswith('/api/native-sdk/respond')) as failed:
                             button.click()
