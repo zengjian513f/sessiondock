@@ -5029,6 +5029,7 @@ function renderComposer() {
   // Embedded views own the visible editor. Refreshing the covered CLI editor
   // hydrates drafts and forces layout of the newly inserted SDK history.
   if (SessionContentView.kind) {
+    composerUid = null;
     $('#composer').classList.add('hidden');
     $('#conversation-status')?.classList.add('hidden');
     return;
