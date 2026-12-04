@@ -582,7 +582,7 @@ def check_model_switch(page, base, fixture, uid, shots, label):
     capture(page, shots, f'{label}-model-switch-completed-narrow-dark')
 
 
-def check_settings_wait(page, base, fixture, uid, shots, label):
+def check_settings_wait(page, base, fixture, uid, shots, label, restart_server):
     """An idle foreground can still await result forever behind background tasks."""
     root = fixture.root
     (root / 'native-echo-store').touch()
@@ -593,6 +593,7 @@ def check_settings_wait(page, base, fixture, uid, shots, label):
     old = fixture.inputs('hold:settings-wait')[0]
     expect(page.locator('#sdk-stop')).to_be_visible()
     choose(page, 'model', 'gemini-4-neon')
+    selected = wait_snapshot(page, uid, lambda raw: bool(raw.get('pending_launch')))['raw']['model']
     text = 'Continue without ending background tasks ' + label
     receipt = send(page, text)
     queued = page.locator('.sdk-queued').filter(has_text=text)
@@ -623,9 +624,17 @@ def check_settings_wait(page, base, fixture, uid, shots, label):
     expect(page.locator('.sdk-input-feedback').first).to_contain_text('Temporary settings failure')
     expect(restore).to_be_enabled()
     expect(queued).to_be_visible()
-    page.reload(wait_until='domcontentloaded')
+    if restart_server:
+        base = restart_server()
+        page.goto(base, wait_until='domcontentloaded')
+    else:
+        page.reload(wait_until='domcontentloaded')
     open_sdk(page, fixture, expect, uid=uid)
-    expect(restore).to_be_enabled()
+    expect(restore).to_be_enabled(timeout=20000)
+    expect(queued).to_be_visible()
+    raw = wait_snapshot(page, uid, lambda raw: bool(raw.get('pending_launch')))['raw']
+    assert raw['model'] == selected, raw['model']
+    assert not fixture.steers(text) and not fixture.inputs(text)
     expect(box).to_have_value('Keep my later draft')
     with page.expect_response('**/api/native-sdk/settings') as restored:
         restore.click()
@@ -640,6 +649,14 @@ def check_settings_wait(page, base, fixture, uid, shots, label):
     expect(box).to_have_value('Keep my later draft')
     raw = wait_snapshot(page, uid, lambda raw: not raw.get('pending_launch'))['raw']
     assert raw['model'] == old['model'], raw['model']
+    if restart_server:
+        base = restart_server()
+        page.goto(base, wait_until='domcontentloaded')
+        open_sdk(page, fixture, expect, uid=uid)
+        raw = wait_snapshot(page, uid, lambda raw: raw.get('foreground_idle'))['raw']
+        assert raw['model'] == old['model'] and not raw.get('pending_launch'), raw
+        assert len(fixture.steers(text)) == 1
+        expect(box).to_have_value('Keep my later draft')
     status.write_text('RUNNING')
     expect(page.locator('#sdk-stop')).to_be_visible(timeout=20000)
     for width, theme in ((1280, 'light'), (390, 'dark')):
@@ -732,7 +749,7 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
 
     if model_switch_only:
         check_model_switch(page, base, fixture, uid, shots, label)
-        check_settings_wait(page, base, fixture, uid, shots, label)
+        check_settings_wait(page, base, fixture, uid, shots, label, restart_server)
         assert not errors, errors
         return
 
@@ -1086,6 +1103,7 @@ def main():
                     stack.enter_context(patch.dict(os.environ, fixture.env))
                     initialize('--initialize-lifecycle', root / 'ledger', binary)
                     node_port = free_port()
+                    web_port = free_port() if model_switch else None
                     extra_env = dict(fixture.extra_env)
                     if hub_mode:
                         extra_env.update(node_env(root, node_port, '127.0.0.0/8'))
@@ -1097,7 +1115,7 @@ def main():
                             host_dir=root / 'host', lifecycle_dir=root / 'ledger',
                             state_dir=root / 'state',
                             file_roots=(root,), file_write_roots=(fixture.work,),
-                            launcher_config=fixture.launcher, extra_env=extra_env,
+                            launcher_config=fixture.launcher, extra_env=extra_env, port=web_port,
                         )
                         base_url, _ = cm.__enter__()
                         server_box['cm'] = cm
@@ -1118,12 +1136,14 @@ def main():
                         hub.start()
                         stack.callback(hub.stop)
                         base = f'http://127.0.0.1:{hub.port}'
-                    else:
-                        def restart_cb(while_stopped=None):
-                            stop_node()
-                            if while_stopped:
-                                while_stopped()
-                            return start_node()
+                    def restart_cb(while_stopped=None):
+                        stop_node()
+                        if while_stopped:
+                            while_stopped()
+                        node_base = start_node()
+                        return f'http://127.0.0.1:{hub.port}' if hub_mode else node_base
+                    if hub_mode and not model_switch:
+                        restart_cb = None
 
                     context = browser.new_context(viewport={'width': 1280, 'height': 900}, color_scheme='light', service_workers='block')
                     try:

@@ -489,12 +489,13 @@ def build_corpus(root: Path) -> Corpus:
 
 
 @contextmanager
-def isolated_server(corpus: Corpus, executable: Path = BINARY, *, state_dir: Path | None = None, file_roots: tuple[Path, ...] = (), file_write_roots: tuple[Path, ...] = (), host_dir: Path | None = None, lifecycle_dir: Path | None = None, launcher_config: Path | None = None, audit_dir: Path | None = None, trash_dir: Path | None = None, extra_env: dict[str, str] | None = None, log_path: Path | None = None, stderr_sink=None):
+def isolated_server(corpus: Corpus, executable: Path = BINARY, *, state_dir: Path | None = None, file_roots: tuple[Path, ...] = (), file_write_roots: tuple[Path, ...] = (), host_dir: Path | None = None, lifecycle_dir: Path | None = None, launcher_config: Path | None = None, audit_dir: Path | None = None, trash_dir: Path | None = None, extra_env: dict[str, str] | None = None, log_path: Path | None = None, stderr_sink=None, port: int | None = None):
     executable = executable.resolve(strict=True)
     environment = {key: value for key, value in os.environ.items() if not key.startswith("SESSIONDOCK_")}
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
+    if port is None:
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
     base = f"http://127.0.0.1:{port}"
     environment.update({"SESSIONDOCK_BIND": f"127.0.0.1:{port}",
                         "SESSIONDOCK_CODEX_APP_SERVER": "off",

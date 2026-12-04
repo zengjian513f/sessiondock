@@ -106,8 +106,11 @@ impl Bridge {
                     uid.clone(),
                     sid.clone(),
                     live.cwd.clone(),
-                    model.clone(),
-                    effort,
+                    LaunchSettings {
+                        model: model.clone(),
+                        effort,
+                        mode: None,
+                    },
                 )?;
                 forked.observe_model(observed_model.clone());
                 result["uid"] = json!(uid);
