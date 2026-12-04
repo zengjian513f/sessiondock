@@ -46,6 +46,32 @@ pub(super) fn validate_sid(sid: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) async fn host_predates_boot(dir: &Path) -> bool {
+    use crate::runtime::process::ProcClock;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    // sdkhost creates its permanent PID marker once, before starting the CLI.
+    // Linux can reuse either recorded PID after reboot.
+    let Ok(stat) = tokio::fs::read_to_string("/proc/stat").await else {
+        return false;
+    };
+    let Some(boot) = ProcClock::parse_boot_time(&stat) else {
+        return false;
+    };
+    let Ok(marker) = tokio::fs::metadata(dir.join("host.pid")).await else {
+        return false;
+    };
+    marker
+        .modified()
+        .is_ok_and(|started| started < UNIX_EPOCH + Duration::from_secs(boot))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) async fn host_predates_boot(_: &Path) -> bool {
+    false
+}
+
 impl ProcessConfig {
     pub fn new(
         profile: CliProfile,
