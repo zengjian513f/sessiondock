@@ -347,13 +347,20 @@ binding still build their fresh native catalog; a display cache never grants
 authority.
 
 Agy 1.2.16 main-process fd identity has been checked against a real CLI in a
-private HOME with a loopback synthetic gateway. The scan resolves the explicit
-`SESSIONDOCK_AGY_HOME` and accepts a direct `conversations/<sid>.db` fd only
-for an Agy CLI main process, storing it as `agy:<lowercase sid>` so unrelated
-sources do not share the key. It does not use cwd as Agy identity or the text
-mirror as its native fd. Pending binding uses the same host-child ancestry
-evidence below. This establishes identity/liveness evidence, not Agy busy or
-turn semantics. A real CLI browser test also covers stopped-session resume ([Agy](agy.md)).
+private HOME with a loopback synthetic gateway, and Agy 1.5.24 additionally
+holds `presence/<sid>.lock` persistently while running. The scan resolves the
+explicit `SESSIONDOCK_AGY_HOME` and accepts direct `conversations/<sid>.db` or
+`presence/<sid>.lock` fds (as well as explicit `--conversation`/`--resume`/`-r`
+UUID flags before any positional prompt) for an Agy CLI main process, storing
+them as `agy:<lowercase sid>` so unrelated sources do not share the key. It
+does not use cwd as Agy identity or the text mirror as its native fd. Nested
+CLIs launched by another CLI inside `sdkhost` (for example `agy -p`, `droid
+exec`, `codex exec`, `claude -p`, `grok -p`, `kiro-cli`, `codebuddy`) are also
+scanned for their own native session identity, while direct `sdkhost`-hosted
+CLIs remain owned exclusively by their SDK adapters. Pending binding uses the
+same host-child ancestry evidence below. This establishes identity/liveness
+evidence, not Agy busy or turn semantics. A real CLI browser test also covers
+stopped-session resume ([Agy](agy.md)).
 
 ## Pending launches bound by process evidence
 
@@ -369,14 +376,16 @@ while such receipts exist.
 ## `spawned_by`
 
 Local process scans initialize the single `nest_parent` from observed launch
-ancestry, both during `/api/live` assembly and on a ten-second background tick.
-A newly created child's owned CLI process and its inherited identity/CLI ancestors
-supply the evidence; OpenCode instead pairs a new top-level session with the
-OpenCode processes running in its directory at birth, requiring unanimous
-initiator evidence. A shared directory alone, a native OpenCode subagent, a
-shared tmux server and a later resume do not supply that evidence. The first
-recorded parent persists after exit. Explicit attach/detach wins across scans
-and restart, as described in [metadata](metadata.md#sidebar-parent).
+ancestry during first list publication, `/api/live` assembly and a ten-second
+background tick. A newly created child's owned CLI process and its inherited
+identity/CLI ancestors (including verified `sdkhost` SDK process owners when a
+nested CLI runs beneath an SDK-hosted CLI) supply the evidence; OpenCode instead
+pairs a new top-level session with the OpenCode processes running in its
+directory at birth, requiring unanimous initiator evidence. A shared directory
+alone, a native OpenCode subagent, a shared tmux server and a later resume do
+not supply that evidence. The first recorded parent persists after exit.
+Explicit attach/detach wins across scans and restart, as described in
+[metadata](metadata.md#sidebar-parent).
 No `spawned_by` field is written. Verified SSH reports initialize the same
 `nest_parent`, preserving explicit decisions;
 native subagent relationships remain supplied by the CLI history.

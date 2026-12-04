@@ -73,10 +73,13 @@ fn newer_than_child(parent: &SessionRow, child: &SessionRow) -> bool {
 
 /// `{uid: {source, sid}}` without a per-scan memo
 /// for every owned session whose chain names another listed session.
+/// `sdk_owners` supplies verified `(uid, pid)` pairs for SDK-hosted CLIs so
+/// nested headless CLIs launched under `sdkhost` inherit their SDK parent.
 pub fn spawn_parents(
     scan: &Scan,
     sessions: &[SessionRow],
     owned: &IndexMap<String, Vec<i64>>,
+    sdk_owners: &[(String, u32)],
 ) -> BTreeMap<String, NestParent> {
     if !owned.values().any(|pids| pids.iter().any(|pid| *pid > 0)) && scan.opencode.is_empty() {
         return BTreeMap::new();
@@ -96,6 +99,11 @@ pub fn spawn_parents(
         })
         .collect();
     let mut pid_owner: HashMap<u32, String> = HashMap::new();
+    for (uid, pid) in sdk_owners {
+        if *pid > 0 {
+            pid_owner.insert(*pid, uid.clone());
+        }
+    }
     for (uid, pids) in owned {
         for pid in pids.iter().filter(|pid| **pid > 0) {
             pid_owner.insert(pid.unsigned_abs() as u32, uid.clone());
@@ -231,6 +239,30 @@ fn opencode_subagent(child: &SessionRow) -> bool {
         .is_some_and(|parent| !parent.is_empty())
 }
 
+pub fn has_sdkhost_child(scan: &Scan, owned: &IndexMap<String, Vec<i64>>) -> bool {
+    owned
+        .values()
+        .flatten()
+        .any(|pid| *pid > 0 && scan.tree.is_sdkhost_descendant(pid.unsigned_abs() as u32))
+}
+
+pub fn sdk_parent_owners(
+    handle: &tokio::runtime::Handle,
+    native_sdks: &crate::native_sdk::NativeSdks,
+    scan: &Scan,
+    sessions: &[SessionRow],
+    owned: &IndexMap<String, Vec<i64>>,
+) -> Vec<(String, u32)> {
+    if !has_sdkhost_child(scan, owned) {
+        return Vec::new();
+    }
+    handle
+        .block_on(native_sdks.resource_process_owners(sessions))
+        .into_iter()
+        .map(|(uid, process)| (uid, process.pid))
+        .collect()
+}
+
 /// Save only previously undecided attachments. The metadata lock rechecks the
 /// decision so a concurrent user detach cannot be overwritten by this scan.
 pub fn record(
@@ -238,6 +270,7 @@ pub fn record(
     scan: &Scan,
     sessions: &[SessionRow],
     owned: &IndexMap<String, Vec<i64>>,
+    sdk_owners: &[(String, u32)],
 ) -> Result<(), MetadataError> {
     let snapshot = metadata.snapshot();
     if snapshot.has_uninitialized_local_nest_parents() {
@@ -265,7 +298,9 @@ pub fn record(
             metadata.discard_invalid_initial_nest_parents(&invalid)?;
         }
     }
-    let found: Vec<_> = spawn_parents(scan, sessions, owned).into_iter().collect();
+    let found: Vec<_> = spawn_parents(scan, sessions, owned, sdk_owners)
+        .into_iter()
+        .collect();
     if !found.is_empty() && snapshot.needs_initial_nest_parents(&found)? {
         let identities = sessions
             .iter()
@@ -282,12 +317,15 @@ pub fn record(
 pub fn prepare_list(
     scanner: &super::procscan::ProcScanner,
     metadata: &MetadataStore,
+    native_sdks: &crate::native_sdk::NativeSdks,
+    handle: &tokio::runtime::Handle,
     rows: &[serde_json::Value],
 ) -> Result<(), MetadataError> {
     let sessions: Vec<_> = rows.iter().filter_map(SessionRow::from_value).collect();
     let scan = scanner.scan_blocking();
     let active = scan.active_processes(&sessions);
-    record(metadata, &scan, &sessions, &active.owned)
+    let sdk_owners = sdk_parent_owners(handle, native_sdks, &scan, &sessions, &active.owned);
+    record(metadata, &scan, &sessions, &active.owned, &sdk_owners)
 }
 
 async fn tick(state: &AppState) -> Result<(), String> {
@@ -313,9 +351,14 @@ async fn tick(state: &AppState) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     let metadata = metadata.clone();
+    let native_sdks = state.native_sdks.clone();
+    let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let active = snapshot.scan.active_processes(&sessions);
-        record(&metadata, &snapshot.scan, &sessions, &active.owned).map_err(|error| error.message)
+        let sdk_owners =
+            sdk_parent_owners(&handle, &native_sdks, &snapshot.scan, &sessions, &active.owned);
+        record(&metadata, &snapshot.scan, &sessions, &active.owned, &sdk_owners)
+            .map_err(|error| error.message)
     })
     .await
     .map_err(|_| "nest discovery failed".to_owned())?

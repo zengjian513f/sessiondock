@@ -66,6 +66,7 @@ pub async fn list(
     let scanner = state.proc_scan.clone();
     let metadata = state.metadata.clone();
     let native_sdks = state.native_sdks.clone();
+    let handle = tokio::runtime::Handle::current();
     let project = crate::project_scope::ProjectScope::parse(&query.project);
     state
         .reader
@@ -83,12 +84,17 @@ pub async fn list(
                             message,
                         })?;
                     if let (Some(scanner), Some(metadata)) = (&scanner, &metadata) {
-                        crate::runtime::spawn::prepare_list(scanner, metadata, rows).map_err(
-                            |error| SessionError {
-                                status: error.status,
-                                message: error.message,
-                            },
-                        )?;
+                        crate::runtime::spawn::prepare_list(
+                            scanner,
+                            metadata,
+                            &native_sdks,
+                            &handle,
+                            rows,
+                        )
+                        .map_err(|error| SessionError {
+                            status: error.status,
+                            message: error.message,
+                        })?;
                     }
                     Ok(())
                 },

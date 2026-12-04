@@ -123,24 +123,24 @@ impl SessionRoots {
         }
     }
 
-    /// Agy holds the native conversation SQLite file, not its text projection.
+    /// Agy holds the native conversation SQLite file (1.2+) or presence lock
+    /// file (1.5+), not its text projection.
     pub fn with_agy_home(mut self, home: Option<PathBuf>) -> Self {
         self.agy_home = home;
         self
     }
 
-    fn agy_conversations(&self) -> Option<PathBuf> {
-        Some(
-            self.agy_home
-                .as_ref()?
-                .canonicalize()
-                .ok()?
-                .join("conversations"),
-        )
+    fn agy_dirs(&self) -> Option<(PathBuf, PathBuf)> {
+        let home = self.agy_home.as_ref()?.canonicalize().ok()?;
+        Some((home.join("conversations"), home.join("presence")))
     }
 
-    fn agy_sid_in(directory: &Path, target: &Path) -> Option<String> {
-        if target.parent()? != directory || target.extension()? != "db" {
+    fn agy_sid_in(conversations: &Path, presence: &Path, target: &Path) -> Option<String> {
+        let parent = target.parent()?;
+        let ext = target.extension()?;
+        let matches = (parent == conversations && ext == "db")
+            || (parent == presence && ext == "lock");
+        if !matches {
             return None;
         }
         target
@@ -309,6 +309,49 @@ pub fn command_sids(cmd: &str) -> BTreeSet<String> {
         })
         .map(|found| found.as_str().to_ascii_lowercase())
         .collect()
+}
+
+/// Only explicit Agy CLI resume flags before any positional prompt establish
+/// native conversation identity; avoids matching UUIDs mentioned in prompt text.
+fn agy_command_sids(cmd: &str) -> BTreeSet<String> {
+    let mut args = cmd.split_ascii_whitespace();
+    let _ = args.next(); // argv0
+    let mut result = BTreeSet::new();
+    while let Some(arg) = args.next() {
+        if arg == "--" || !arg.starts_with('-') {
+            break;
+        }
+        let sid = if matches!(arg, "--conversation" | "--resume" | "-r") {
+            args.next()
+        } else {
+            arg.strip_prefix("--conversation=")
+                .or_else(|| arg.strip_prefix("--resume="))
+                .or_else(|| arg.strip_prefix("-r="))
+        };
+        if let Some(sid) = sid {
+            result.extend(command_sids(&format!("--session-id={sid}")));
+            continue;
+        }
+        if matches!(
+            arg,
+            "--add-dir"
+                | "--agent"
+                | "--csrf_token"
+                | "--effort"
+                | "--input-format"
+                | "--json-schema"
+                | "--log-file"
+                | "--mode"
+                | "--model"
+                | "--output-format"
+                | "--print-timeout"
+                | "--project"
+                | "--settings"
+        ) {
+            let _ = args.next();
+        }
+    }
+    result
 }
 
 /// Only an explicit interactive Kiro resume argument establishes native identity.
@@ -673,7 +716,9 @@ impl ProcTree {
             } else {
                 cli_comm(&parent.name)
                     || self.cmdline(current).is_some_and(|cmd| {
-                        cli_family(argv0_of(&cmd)) == Some("kiro") && !is_kiro_acp_cmd(&cmd)
+                        let family = cli_family(argv0_of(&cmd));
+                        (family == Some("kiro") && !is_kiro_acp_cmd(&cmd))
+                            || family == Some("codebuddy")
                     })
             };
             if is_main {
@@ -1040,16 +1085,17 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
         }
         let main = is_cli(&cmd);
         if tree.is_sdkhost_descendant(pid) {
-            // A Droid exec launched by another CLI can own its own native
-            // session even when that parent CLI is hosted by sdkhost.
-            let nested_droid_exec = main
-                && cli_family(argv0) == Some("droid")
-                && cmd.split_ascii_whitespace().nth(1) == Some("exec")
+            // A CLI launched by another CLI (such as `agy -p`, `droid exec`,
+            // `codex exec`, `claude -p`, `grok -p`, `kiro-cli`, `codebuddy`)
+            // can own its own native session even when the parent CLI is hosted
+            // by sdkhost. Direct sdkhost-hosted CLIs have no CLI ancestor below
+            // sdkhost and remain owned exclusively by their SDK adapter.
+            let nested_cli = (main || is_kiro_acp_cmd(&cmd))
                 && tree
                     .parent(pid)
                     .and_then(|parent| tree.cli_ancestor(parent.ppid))
                     .is_some();
-            if !nested_droid_exec {
+            if !nested_cli {
                 continue;
             }
         }
@@ -1094,6 +1140,7 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
         // an inherited `CLAUDE_CODE_SESSION_ID` from an older session must not
         // mark both sessions live.
         let kiro = main && cli_family(argv0) == Some("kiro");
+        let agy = main && cli_family(argv0) == Some("agy");
         let cmd_sids = if kiro {
             let explicit = kiro_resume_sids(&cmd);
             if explicit.is_empty() {
@@ -1106,6 +1153,8 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
             } else {
                 explicit
             }
+        } else if agy {
+            agy_command_sids(&cmd)
         } else {
             command_sids(&cmd)
         };
@@ -1119,6 +1168,8 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
             };
             let key = if kiro {
                 format!("kiro:{sid}")
+            } else if agy {
+                format!("agy:{sid}")
             } else {
                 sid.clone()
             };
@@ -1169,15 +1220,15 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
         let Ok(fds) = std::fs::read_dir(directory.join("fd")) else {
             continue;
         };
-        let agy_conversations = (main && cli_family(argv0) == Some("agy"))
-            .then(|| roots.agy_conversations())
+        let agy_dirs = (main && cli_family(argv0) == Some("agy"))
+            .then(|| roots.agy_dirs())
             .flatten();
         for entry in fds.flatten() {
             let Ok(target) = std::fs::read_link(entry.path()) else {
                 continue;
             };
-            if let Some(directory) = agy_conversations.as_deref()
-                && let Some(sid) = SessionRoots::agy_sid_in(directory, &target)
+            if let Some((conversations, presence)) = agy_dirs.as_ref()
+                && let Some(sid) = SessionRoots::agy_sid_in(conversations, presence, &target)
             {
                 sids.entry(format!("agy:{}", sid.to_ascii_lowercase()))
                     .or_default()
