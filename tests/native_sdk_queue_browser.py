@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 from storage_tiering_fixtures import read_inputs, legacy_inputs
 import signal
+import sys
 import tempfile
 import time
 
@@ -398,6 +399,63 @@ def restart_output(browser, fixture):
             context.close()
 
 
+def restart_after_agy_reboot(browser, fixture):
+    text = 'completed before the reboot'
+    with fixture.server() as base:
+        context, page, uid = open_page(browser, base, fixture)
+        try:
+            completed = send(page, text)
+            settled(page, fixture, completed['request_id'])
+            page.wait_for_function('NativeSdkView.raw?.running === false')
+            pid = fixture.native_pid()
+            launches = fixture.initialization_count()
+            state_dir = fixture.root / 'state'
+            binding = json.loads((state_dir / f'sdk-adapters/agy/{fixture.sid}.json').read_text())
+            key = f"agy:{fixture.sid}:{binding['turn']['runtime_id']}".encode().hex()
+            host = state_dir / 'sdkhost' / key
+            reply = f'Synthetic Agy reply: {text}'
+            expect(page.locator('.native-sdk-pane')).to_contain_text(reply)
+        finally:
+            context.close()
+
+    # Stop the private host first so neither process can record a clean exit.
+    marker = host / 'host.pid'
+    host_pid = int(marker.read_text())
+    assert fixture.host_rpc(host / 'control.sock', 'Status')['pid'] == pid
+    os.kill(host_pid, signal.SIGKILL)
+    fixture.wait_exited(host_pid)
+    if fixture.alive(pid):
+        os.kill(pid, signal.SIGKILL)
+        fixture.wait_exited(pid)
+    assert json.loads((host / 'status.json').read_text())['exit'] is None
+    boot = next(int(line.split()[1]) for line in Path('/proc/stat').read_text().splitlines()
+                if line.startswith('btime '))
+    os.utime(marker, (boot - 1, boot - 1))
+
+    with fixture.server() as base:
+        context, page, reopened_uid = open_page(browser, base, fixture)
+        try:
+            assert reopened_uid == uid
+            assert fixture.initialization_count() == launches
+            assert fixture.inputs() == [text]
+            expect(page.locator('.native-sdk-pane')).to_contain_text(reply)
+            assert replay(page, base, 'turn', completed)['state'] == 'completed'
+            assert fixture.inputs() == [text]
+            next_text = 'continue after the reboot'
+            continued = send(page, next_text)
+            settled(page, fixture, continued['request_id'])
+            expect(page.locator('.native-sdk-pane')).to_contain_text(f'Synthetic Agy reply: {next_text}')
+            assert fixture.native_pid() != pid and fixture.initialization_count() == launches + 1
+            assert fixture.inputs() == [text, next_text]
+            resume = next(row for row in fixture.peer.events()
+                          if row['kind'] == 'launch' and row['pid'] == fixture.native_pid())
+            assert resume['argv'][resume['argv'].index('--conversation') + 1] == fixture.sid
+            assert (host / 'receipts.jsonl').is_file()
+        finally:
+            context.close()
+    print('PASS Agy: reopen after host reboot, preserve history and delivery receipt, continue on the same SID')
+
+
 def legacy_unknown(browser, fixture, screenshots, original_state='unknown'):
     """A pre-sdkhost receipt cannot be recovered or resent by opening a page."""
     with fixture.server() as base:
@@ -760,7 +818,9 @@ def main():
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--host-binary', type=Path, help='ptyhost path (default: beside the server binary)')
     parser.add_argument('--screenshots', type=Path)
-    parser.add_argument('--claude-only', action='store_true')
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument('--claude-only', action='store_true')
+    scope.add_argument('--agy-reboot-only', action='store_true')
     args = parser.parse_args()
     args.host_binary = args.host_binary or args.binary.resolve().with_name('ptyhost')
     if args.screenshots:
@@ -773,6 +833,11 @@ def main():
         fixtures = {}
         try:
             root = Path(temporary)
+            if sys.platform == 'linux' and not args.claude_only:
+                fixtures['reboot-agy'] = NativeQueueFixture(root / 'reboot-agy', 'agy', args.binary, args.host_binary)
+                restart_after_agy_reboot(browser, fixtures['reboot-agy'])
+            if args.agy_reboot_only:
+                return
             if args.claude_only:
                 fixture = fixtures['claude'] = NativeQueueFixture(root / 'claude', 'claude', args.binary, args.host_binary)
                 basic_queue(browser, fixture, args.screenshots)

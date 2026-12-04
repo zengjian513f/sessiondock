@@ -471,12 +471,10 @@ impl Bridge {
                 Ok(Value::Null)
             }
             "reattach" => {
-                let sid = text(&target, "session_id")?;
-                if self.process.host_dir.is_none() || self.read_binding(&sid)?.is_none() {
-                    return Ok(json!({"attached":false}));
+                match self.open_session(&target, true).await? {
+                    Some(live) => Ok(json!({"attached":true,"session_id":live.sid})),
+                    None => Ok(json!({"attached":false})),
                 }
-                let live = self.open(&target).await?;
-                Ok(json!({"attached":true,"session_id":live.sid}))
             }
             "recover" => {
                 let live = self.open(&target).await?;
@@ -573,6 +571,16 @@ impl Bridge {
     }
 
     async fn open(self: &Arc<Self>, target: &Value) -> Result<Arc<Live>, String> {
+        self.open_session(target, false)
+            .await?
+            .ok_or_else(|| "agy_sdk_not_open".into())
+    }
+
+    async fn open_session(
+        self: &Arc<Self>,
+        target: &Value,
+        reattach_only: bool,
+    ) -> Result<Option<Arc<Live>>, String> {
         let key = key(target)?;
         let sid = text(target, "session_id")?;
         let cwd = text(target, "cwd")?;
@@ -581,9 +589,10 @@ impl Bridge {
             if live.sid != sid || live.cwd != cwd {
                 return Err("agy_sdk_identity_changed".into());
             }
-            return Ok(live);
+            return Ok(Some(live));
         }
         let binding = self.read_binding(&sid)?;
+        let mut recover = false;
         if let Some(binding) = &binding {
             if binding.sid != sid || binding.cwd != cwd {
                 return Err("agy_sdk_identity_changed".into());
@@ -594,17 +603,32 @@ impl Bridge {
                 } else {
                     &binding.turn.runtime_id
                 };
-                let host = sdkhost_client::Client::attach(dir, &host_key(&sid, runtime))
-                    .await
-                    .map_err(|e| format!("agy_sdk_recovery_missing: {e}"))?;
-                let status = host
-                    .status()
-                    .await
-                    .map_err(|e| format!("agy_sdk_recovery: {e}"))?;
-                if status.exit.is_none() {
-                    self.process.adopt(status.pid);
+                let key = host_key(&sid, runtime);
+                match sdkhost_client::Client::attach(dir, &key).await {
+                    Ok(host) => {
+                        let status = host
+                            .status()
+                            .await
+                            .map_err(|e| format!("agy_sdk_recovery: {e}"))?;
+                        if status.exit.is_none() {
+                            self.process.adopt(status.pid);
+                        }
+                        recover = true;
+                    }
+                    Err(error) => {
+                        if error.kind() != io::ErrorKind::ConnectionRefused
+                            || !transport::host_predates_boot(&dir.join(key)).await
+                        {
+                            return Err(format!("agy_sdk_recovery_missing: {error}"));
+                        }
+                        // Keep the original checkpoint and receipts as evidence.
+                        // The next explicit turn will use a new runtime key.
+                    }
                 }
             }
+        }
+        if reattach_only && !recover {
+            return Ok(None);
         }
         self.process.check_available(sid.clone()).await?;
         if !self.process.native_path(&sid).is_file() {
@@ -624,7 +648,7 @@ impl Bridge {
             });
         let live = self.install(key, sid, cwd, settings)?;
         live.observe_model(observed_model);
-        if let Some(mut binding) = binding {
+        if let Some(mut binding) = binding.filter(|_| recover) {
             let mut data = live.data.lock().unwrap();
             // Concurrent opens share the installed actor and its receipt.
             if !data.receipts.contains_key(&binding.turn.id) {
@@ -648,7 +672,7 @@ impl Bridge {
                 live.publish(&mut data);
             }
         }
-        Ok(live)
+        Ok(Some(live))
     }
 
     fn binding_path(&self, sid: &str) -> Option<PathBuf> {
