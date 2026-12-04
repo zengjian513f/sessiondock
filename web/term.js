@@ -2009,11 +2009,12 @@ function showNewSessionStage(info, {historyMode = 'push'} = {}) {
   selectPendingSidebarRow(S.sel, added);
   showSessionCount(sidebarSessions().length);
   const src = SOURCES[info.source];
-  const pendingTitle = info.title || `新建 ${src.name} 会话`;
+  const title = pendingTitle(info);
+  setSessionPageTitle(title);
   disposeMessageObservers($('#msgs'));
   $('#detail').innerHTML = `<div class="dhead" data-uid="${esc(S.sel)}"><div class="dtitle">
     <button class="mobile-back" title="返回会话列表" aria-label="返回会话列表">←</button>
-    <h2>${sessionHeaderIcon(info.source)}<span>${esc(pendingTitle)}</span></h2>
+    <h2>${sessionHeaderIcon(info.source)}<span>${esc(title)}</span></h2>
     <div class="dhead-actions" aria-label="会话操作">
       ${consoleButtonMarkup()}
       ${sessionActionsMarkup(`

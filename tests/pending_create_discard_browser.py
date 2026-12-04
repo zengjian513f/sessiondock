@@ -198,6 +198,7 @@ def assert_pending_stop_disabled(page, context, base, receipt, uid, width):
 
 def run_source(page, context, base, source, work, screenshots):
     receipt, pending_uid = create_source(page, source, work)
+    expect(page).to_have_title(page.locator('#detail .dhead h2').inner_text())
     passed(f"{source}: created running launch_kind={receipt.get('launch_kind')}")
 
     composer = page.locator("#composer")
@@ -339,6 +340,8 @@ def run_source(page, context, base, source, work, screenshots):
     else:
         fail(f"{source} discard", "still present after header action", last)
     assert_gone(context, base, page, receipt, pending_uid, native_uid, f"{source} after discard")
+    if not native_uid:
+        expect(page).to_have_title('会话管理')
     passed(f"{source}: header action removed pending, drafts and native files")
 
     page.reload(wait_until="networkidle")
