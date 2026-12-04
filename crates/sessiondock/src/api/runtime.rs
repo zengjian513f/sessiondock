@@ -447,18 +447,32 @@ async fn assemble(
             let scan = snapshot.scan.clone();
             let sessions = key.rows.clone();
             let metadata = state.metadata.clone();
+            let native_sdks = state.native_sdks.clone();
+            let handle = tokio::runtime::Handle::current();
             let remote = crate::runtime::process_links::remote_bindings(state).await;
             // Pairing and ancestry walks read the process table: off the reactor.
             let merged = tokio::task::spawn_blocking(move || {
                 let active = scan.active_processes(&sessions);
-                if let Some(metadata) = metadata
-                    && let Err(error) =
-                        crate::runtime::spawn::record(&metadata, &scan, &sessions, &active.owned)
-                {
-                    crate::log::warn(
-                        "runtime.nest_discovery_failed",
-                        serde_json::json!({"error": error.to_string()}),
+                if let Some(metadata) = metadata {
+                    let sdk_owners = crate::runtime::spawn::sdk_parent_owners(
+                        &handle,
+                        &native_sdks,
+                        &scan,
+                        &sessions,
+                        &active.owned,
                     );
+                    if let Err(error) = crate::runtime::spawn::record(
+                        &metadata,
+                        &scan,
+                        &sessions,
+                        &active.owned,
+                        &sdk_owners,
+                    ) {
+                        crate::log::warn(
+                            "runtime.nest_discovery_failed",
+                            serde_json::json!({"error": error.to_string()}),
+                        );
+                    }
                 }
                 let by_uid: HashMap<&str, &SessionRow> = sessions
                     .iter()

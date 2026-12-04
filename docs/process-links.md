@@ -68,7 +68,7 @@ retain their native argv/file-descriptor scan path.
 | Claude | Native resume/file identity; exact SDK host binding | `CLAUDE_CODE_SESSION_ID` on native tool processes |
 | Codex | Native rollout identity; shared app-server excluded | `CODEX_THREAD_ID`, companion/session identity on tool processes |
 | Grok | Native resume/file identity; exact SDK host binding | `GROK_SESSION_ID` on native tool processes |
-| Agy | Native conversation DB descriptor; exact SDK runtime binding | Inherited verified process ancestry |
+| Agy | Native conversation DB or presence lock descriptor, explicit resume flags; exact SDK runtime binding | Inherited verified process ancestry |
 | Kiro | Native CLI resume identity; unique live CLI/internal ACP log identity; catalog SDK host binding; independently observed ACP owner | Inherited verified process ancestry |
 | OpenCode | Exact CLI `--session`, `--session=`, or `-s` identity | Native `OPENCODE_SESSION_ID` on tool processes |
 

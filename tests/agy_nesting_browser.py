@@ -394,9 +394,175 @@ def run(binary, screenshots):
             browser.close()
 
 
+def run_sdkhost_print_nesting(binary, screenshots):
+    """Nested `agy -p` launched by an sdkhost-hosted Agy session nests under it via presence lock."""
+    import re
+    import shutil
+    from agy_sdk_fixtures import AgyFixture, SID as SDK_PARENT
+    from sdkhost_fixtures import stop_private_sdkhosts
+    from spawned_by_fixtures import BTIME, START, proc_pid as raw_proc_pid
+
+    PRINT_CHILD = 'a6000000-0000-4000-8000-000000000099'
+    screenshots.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='sessiondock-agy-sdkhost-print-') as tmp, sync_playwright() as pw:
+        root = Path(tmp)
+        try:
+            fixture = AgyFixture(root, (REPO / 'target/debug/ptyhost').resolve())
+            initialize('--initialize-lifecycle', root / 'ledger', binary.resolve())
+            node_port = free_port()
+            extra = {**fixture.extra_env, **node_env(root, node_port, '127.0.0.0/8'),
+                     'SESSIONDOCK_LAUNCHER_CONFIG': str(fixture.launcher),
+                     'SESSIONDOCK_LIFECYCLE_DIR': str(root / 'ledger')}
+            sibling_sdkhost = binary.resolve().with_name('sdkhost')
+            if not sibling_sdkhost.exists():
+                extra['SESSIONDOCK_SDKHOST_BIN'] = str((REPO / 'target/debug/sdkhost').resolve())
+            with isolated_server(Corpus(root), binary, state_dir=root / 'state',
+                                 host_dir=root / 'host', extra_env=extra) as (base, opener):
+                rows = get_json(opener, base, '/api/sessions?force=1')['sessions']
+                parent_row = next(row for row in rows if row['sid'] == SDK_PARENT)
+                parent_uid = parent_row['uid']
+                # Start the real sdkhost-hosted Agy runtime with a held turn so its PID stays alive.
+                req = {'uid': parent_uid, 'request_id': 'sdk-parent-hold', 'text': 'hold:nestchild'}
+                from urllib.request import Request
+                opener.open(Request(base + '/api/native-sdk/turn',
+                                    data=json.dumps(req).encode(),
+                                    headers={'Content-Type': 'application/json'})).read()
+                deadline = os.times().elapsed + 20
+                sdk_pid = None
+                while os.times().elapsed < deadline:
+                    launches = [e for e in fixture.events() if e.get('kind') == 'launch' and '--conversation' in e.get('argv', [])]
+                    if launches:
+                        sdk_pid = int(launches[-1]['pid'])
+                        break
+                    import time; time.sleep(0.05)
+                assert sdk_pid, 'sdkhost-hosted Agy process did not start'
+                # Mirror real sdkhost -> agy process incarnations into synthetic /proc so
+                # resource_process_owners() verifies the exact hosted PID/start_ticks.
+                real_stat = Path(f'/proc/{sdk_pid}/stat').read_text()
+                rparen = real_stat.rfind(')')
+                fields = real_stat[rparen + 2:].split()
+                host_pid = int(fields[1])
+                sdk_start = int(fields[19])
+                host_stat = Path(f'/proc/{host_pid}/stat').read_text()
+                host_fields = host_stat[host_stat.rfind(')') + 2:].split()
+                host_start = int(host_fields[19])
+                btime = int(next(line.split()[1] for line in Path('/proc/stat').read_text().splitlines()
+                                 if line.startswith('btime ')))
+                (fixture.proc / 'stat').write_text(f'btime {btime}\n')
+                START[host_pid] = host_start
+                raw_proc_pid(fixture.proc, host_pid, 'sdkhost', ['sdkhost'], 1)
+                START[sdk_pid] = sdk_start
+                raw_proc_pid(fixture.proc, sdk_pid, 'agy',
+                             ['agy', '--input-format', 'stream-json', '--output-format', 'stream-json',
+                              '--conversation', SDK_PARENT], host_pid, cwd=str(fixture.work))
+                # Create a brand-new `agy -p` child session holding only presence/<sid>.lock (Agy 1.5+).
+                child_created = datetime.now(timezone.utc)
+                child_stamp = child_created.isoformat()
+                with sqlite3.connect(fixture.native / 'conversations' / f'{PRINT_CHILD}.db') as conn:
+                    conn.execute('CREATE TABLE fixture_steps (next_index INTEGER)')
+                    conn.execute('INSERT INTO fixture_steps VALUES (1)')
+                write_transcript(fixture.native, PRINT_CHILD, [
+                    {**history_record(0, 'PLANNER_RESPONSE', 'Print child analysis'), 'created_at': child_stamp}])
+                presence_dir = fixture.native / 'presence'
+                presence_dir.mkdir(exist_ok=True)
+                lock_file = presence_dir / f'{PRINT_CHILD}.lock'
+                lock_file.touch()
+                bash_pid = 999001
+                child_pid = 999002
+                child_ticks = max(1, int((child_created.timestamp() - btime) * 100) - 50)
+                START[bash_pid] = child_ticks
+                START[child_pid] = child_ticks
+                raw_proc_pid(fixture.proc, bash_pid, 'bash', ['bash', '-c', 'agy -p'], sdk_pid, cwd=str(fixture.work))
+                raw_proc_pid(fixture.proc, child_pid, 'agy',
+                             ['agy', '-p', '--model', 'gemini-4-carbon-high', '--mode', 'auto',
+                              '--output-format', 'stream-json'], bash_pid,
+                             cwd=str(fixture.work), fds={42: lock_file})
+                with sqlite3.connect(fixture.native / 'conversation_summaries.db') as catalog:
+                    catalog.execute('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)',
+                        (PRINT_CHILD, 'L3 Researcher via agy -p', child_stamp,
+                         json.dumps([fixture.work.as_uri()]), '', 'CASCADE_RUN_STATUS_RUNNING', 1, ''))
+
+                # Wait for Agy mirror to surface PRINT_CHILD; its very first list publication
+                # must already attach nest_parent to the SDK-hosted Agy parent.
+                import time
+                child_row = None
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    first = get_json(opener, base, '/api/sessions?force=1')['sessions']
+                    by_sid = {r['sid']: r for r in first}
+                    if PRINT_CHILD in by_sid:
+                        child_row = by_sid[PRINT_CHILD]
+                        break
+                    time.sleep(0.2)
+                assert child_row is not None, 'PRINT_CHILD did not appear in /api/sessions'
+                assert child_row.get('nest_parent') == {'source': 'agy', 'sid': SDK_PARENT}, child_row
+                child_uid = child_row['uid']
+
+                # Open through Chromium on both node and Hub.
+                options = {'headless': True}
+                if os.environ.get('PLAYWRIGHT_CHROMIUM_EXECUTABLE'):
+                    options['executable_path'] = os.environ['PLAYWRIGHT_CHROMIUM_EXECUTABLE']
+                browser = pw.chromium.launch(**options)
+                try:
+                    hub_root = root / 'hub'
+                    hub_root.mkdir()
+                    hub = Hub(binary.resolve().with_name('sessiondock-hub'), hub_root,
+                              [SimpleNamespace(name='AgyNode', token=TOKEN, port=node_port)])
+                    hub.start()
+                    try:
+                        for label, target_base in [('node', base), ('hub', f'http://127.0.0.1:{hub.port}')]:
+                            context = browser.new_context(viewport={'width': 1280, 'height': 900}, service_workers='block')
+                            page = context.new_page()
+                            page.set_default_timeout(15000)
+                            page.goto(target_base, wait_until='networkidle')
+                            if not page.evaluate('S.nest'):
+                                page.locator('#nest-toggle').click()
+                            parent_sel = f'#side .item[data-uid$="{parent_uid.split(":", 1)[1]}"]'
+                            child_sel = f'#side .item[data-uid$="{child_uid.split(":", 1)[1]}"]'
+                            expect(page.locator(parent_sel)).to_be_visible()
+                            child_item = page.locator(child_sel)
+                            if not child_item.is_visible():
+                                page.locator(f'{parent_sel} .nest-caret').click()
+                            expect(child_item).to_be_visible()
+                            expect(child_item).to_have_attribute('data-depth', '1')
+                            expect(child_item.locator('.item-status')).to_have_class(re.compile(r'\bvisible\b'))
+                            child_item.click()
+                            page.locator('#a-chat').click()
+                            expect(page.locator('#msgs')).to_contain_text('Print child analysis')
+                            page.screenshot(path=str(screenshots / f'sdkhost-print-{label}.png'))
+                            if label == 'node':
+                                denied = page.request.post(base + '/api/native-sdk/open', data={'uid': child_uid})
+                                assert not denied.ok and 'agy_sdk_session_busy' in denied.text(), denied.text()
+                            context.close()
+                        # Remove nested `agy -p` process; liveness clears while nest_parent persists.
+                        shutil.rmtree(fixture.proc / str(child_pid))
+                        context = browser.new_context(viewport={'width': 1280, 'height': 900}, service_workers='block')
+                        page = context.new_page()
+                        page.set_default_timeout(15000)
+                        page.goto(base, wait_until='networkidle')
+                        parent_item = page.locator(f'#side .item[data-uid="{parent_uid}"]')
+                        expect(parent_item).to_be_visible()
+                        child_item = page.locator(f'#side .item[data-uid="{child_uid}"]')
+                        if not child_item.is_visible():
+                            parent_item.locator('.nest-caret').click()
+                        expect(child_item).to_be_visible()
+                        expect(child_item).to_have_attribute('data-depth', '1')
+                        expect(child_item.locator('.item-status')).not_to_have_class(re.compile(r'\bvisible\b'), timeout=15000)
+                        context.close()
+                    finally:
+                        hub.stop()
+                finally:
+                    fixture.release('nestchild')
+                    browser.close()
+        finally:
+            stop_private_sdkhosts(root)
+    print('PASS sdkhost Agy parent nests agy -p child via presence lock on node and Hub', flush=True)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--screenshots', type=Path, default=Path('/tmp/sessiondock-agy-nesting-review'))
     args = parser.parse_args()
     run(args.binary, args.screenshots)
+    run_sdkhost_print_nesting(args.binary, args.screenshots)

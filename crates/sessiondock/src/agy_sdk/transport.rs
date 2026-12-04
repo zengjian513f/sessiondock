@@ -112,6 +112,10 @@ impl ProcessConfig {
         self.home.join("conversations").join(format!("{sid}.db"))
     }
 
+    pub fn presence_path(&self, sid: &str) -> PathBuf {
+        self.home.join("presence").join(format!("{sid}.lock"))
+    }
+
     pub fn transcript_path(&self, sid: &str) -> PathBuf {
         self.home
             .join("brain")
@@ -171,10 +175,21 @@ impl ProcessConfig {
         {
             use std::os::unix::fs::MetadataExt;
             let native = self.native_path(sid);
-            let canonical = native.canonicalize().unwrap_or_else(|_| native.clone());
-            let identity = std::fs::metadata(&native)
-                .ok()
-                .map(|meta| (meta.dev(), meta.ino()));
+            let presence = self.presence_path(sid);
+            let mut watched = vec![native];
+            if presence.exists() {
+                watched.push(presence);
+            }
+            let targets: Vec<_> = watched
+                .into_iter()
+                .map(|path| {
+                    let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    let identity = std::fs::metadata(&path)
+                        .ok()
+                        .map(|meta| (meta.dev(), meta.ino()));
+                    (path, canonical, identity)
+                })
+                .collect();
             let entries = std::fs::read_dir(&self.proc_root)
                 .map_err(|error| format!("agy_sdk_process_scan: {error}"))?;
             for entry in entries.flatten() {
@@ -206,14 +221,14 @@ impl ProcessConfig {
                 for fd in fds.flatten() {
                     let link = fd.path();
                     let target = std::fs::read_link(&link).ok();
-                    let same_path = target
-                        .as_ref()
-                        .is_some_and(|path| path == &native || path == &canonical);
-                    let same_inode = identity.is_some_and(|identity| {
-                        std::fs::metadata(&link)
-                            .is_ok_and(|meta| (meta.dev(), meta.ino()) == identity)
+                    let link_identity = std::fs::metadata(&link)
+                        .ok()
+                        .map(|meta| (meta.dev(), meta.ino()));
+                    let matched = targets.iter().any(|(path, canonical, identity)| {
+                        target.as_ref().is_some_and(|t| t == path || t == canonical)
+                            || (identity.is_some() && link_identity == *identity)
                     });
-                    if same_path || same_inode {
+                    if matched {
                         crate::log::transition(
                             "info",
                             "agy.sdk.writer_conflict",
@@ -228,15 +243,17 @@ impl ProcessConfig {
         #[cfg(not(target_os = "linux"))]
         {
             let native = self.native_path(sid);
-            let snapshot = crate::sdk_common::writers::snapshot(
-                &self.proc_root,
-                std::slice::from_ref(&native),
-            )
-            .map_err(|error| format!("agy_sdk_process_scan: {error}"))?;
+            let presence = self.presence_path(sid);
+            let mut watched = vec![native];
+            if presence.exists() {
+                watched.push(presence);
+            }
+            let snapshot = crate::sdk_common::writers::snapshot(&self.proc_root, &watched)
+                .map_err(|error| format!("agy_sdk_process_scan: {error}"))?;
             let owned = self.owned.lock().unwrap().iter().copied().collect();
             if let Some(holder) = snapshot.processes.iter().find(|process| {
                 process.pid != std::process::id()
-                    && process.holds(&native)
+                    && watched.iter().any(|path| process.holds(path))
                     && !snapshot.owns(process.pid, &owned)
             }) {
                 crate::log::transition(
