@@ -1157,11 +1157,14 @@ const NativeSdkView = {
       };
       const active = label(raw.pending_launch?.active_model);
       const next = label(raw.model);
+      const inPlace = raw.pending_launch?.waits_for_result === false;
       const text = !raw.pending_launch || this.stopped ? '' : active && next && active !== next
-        ? `当前回合使用 ${active}。新消息排队，下一回合使用 ${next}。`
+        ? inPlace && raw.foreground_idle === true
+          ? `当前会话使用 ${active}。下一条消息使用 ${next}。`
+          : `当前回合使用 ${active}。新消息排队，下一回合使用 ${next}。`
         : '新设置将在下一回合生效。新消息会排队等候。';
       notice.hidden = !text;
-      const waiting = text && raw.foreground_idle === true;
+      const waiting = text && raw.foreground_idle === true && !inPlace;
       const explanation = waiting ? text + ' 后台任务仍在等待回合结束；沿用当前设置可继续发送。' : text;
       const status = notice.querySelector('[role="status"]');
       if (status.textContent !== explanation) status.textContent = explanation;
@@ -1218,7 +1221,7 @@ const NativeSdkView = {
     const ended = this.turnTailComplete() && !pending;
     const stopped = agy && ended && raw.last_turn?.status === 'interrupted';
     const foregroundReady = awaitingResult || stopped;
-    const awaitingSettings = awaitingResult && !!raw.pending_launch;
+    const awaitingSettings = awaitingResult && !!raw.pending_launch && raw.pending_launch.waits_for_result !== false;
     if (agy && !this.agent) this.paintAgyBackgroundStatus(awaitingResult, stopped);
     const incomplete = ended && ['interrupted','incomplete','unknown'].includes(previous);
     const failed = ended && previous === 'failed';

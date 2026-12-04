@@ -515,6 +515,7 @@ def check_cancelled_fifo(page, base, fixture, uid, shots, label, restart_server)
 def check_model_switch(page, base, fixture, uid, shots, label):
     expect(page.locator('#sdk-model option[value="gemini-4-neon"]')).to_have_count(1)
     choose(page, 'model', 'gemini-4-neon')
+    choose(page, 'effort', 'xhigh')
     send(page, 'hold:neon-capacity')
     expect(page.locator('.sdk-live')).to_contain_text('Agy running neon-capacity')
     old = fixture.inputs('hold:neon-capacity')[0]
@@ -583,89 +584,72 @@ def check_model_switch(page, base, fixture, uid, shots, label):
 
 
 def check_settings_wait(page, base, fixture, uid, shots, label, restart_server):
-    """An idle foreground can still await result forever behind background tasks."""
+    """Ready -> change effort -> Send must not wait for background tasks."""
     root = fixture.root
     (root / 'native-echo-store').touch()
     status = root / 'foreground-status'
     status.write_text('RUNNING')
+    choose(page, 'model', 'gemini-4-neon')
+    choose(page, 'effort', 'high')
     send(page, 'hold:settings-wait')
     expect(page.locator('.sdk-msgs')).to_contain_text('Agy running settings-wait')
     old = fixture.inputs('hold:settings-wait')[0]
-    expect(page.locator('#sdk-stop')).to_be_visible()
-    choose(page, 'model', 'gemini-4-neon')
-    selected = wait_snapshot(page, uid, lambda raw: bool(raw.get('pending_launch')))['raw']['model']
-    text = 'Continue without ending background tasks ' + label
-    receipt = send(page, text)
-    queued = page.locator('.sdk-queued').filter(has_text=text)
-    expect(queued).to_be_visible()
+    assert old['model'] == 'gemini-4-neon-high'
+    status.write_text('IDLE')
+    notice = page.locator('#sdk-composer .sdk-status').get_by_role('status')
+    expect(notice).to_have_text('就绪', timeout=20000)
+    choose(page, 'effort', 'xhigh')
+    expect(notice).to_have_text('就绪')
+    note = page.locator('[data-agy-next-launch]')
+    expect(note).to_contain_text('下一条消息使用 Gemini 4 Neon (XHigh)')
+    expect(note.get_by_role('button', name='沿用当前设置', include_hidden=True)).to_be_hidden()
     box = page.locator('#sdk-input')
     box.fill('Keep my later draft')
-    status.write_text('IDLE')
-    notice = page.locator('#sdk-composer .sdk-status')
-    expect(notice.get_by_role('status')).to_have_text('等待设置生效', timeout=20000)
-    note = page.locator('[data-agy-next-launch]')
-    restore = note.get_by_role('button', name='沿用当前设置', exact=True)
-    expect(restore).to_be_enabled()
-    expect(page.locator('#sdk-stop')).to_be_hidden()
-    assert not fixture.steers(text) and not fixture.inputs(text)
-    assert not (root / 'release/settings-wait').exists()
     for width, theme in product((1280, 390), ('light', 'dark')):
         resize_sdk(page, uid, width)
         page.set_viewport_size({'width': width, 'height': 588 if width == 390 else 900})
         page.emulate_media(color_scheme=theme)
-        expect(restore).to_be_in_viewport()
-        bounds = restore.bounding_box()
-        parent = note.bounding_box()
-        assert bounds['y'] + bounds['height'] <= parent['y'] + parent['height'] + 1, (bounds, parent)
-        expect(note).to_contain_text('后台任务仍在等待回合结束')
-        expect(box).to_have_value('Keep my later draft')
-        capture(page, shots, f'{label}-settings-wait-{width}-{theme}')
-    # Failure leaves the selected settings, queue and later edits intact.
-    page.route('**/api/native-sdk/settings', lambda route: route.fulfill(
-        status=503, json={'error': 'Temporary settings failure'}), times=1)
-    restore.click()
-    expect(page.locator('.sdk-input-feedback').first).to_contain_text('Temporary settings failure')
-    expect(restore).to_be_enabled()
-    expect(queued).to_be_visible()
-    if restart_server:
-        base = restart_server()
-        page.goto(base, wait_until='domcontentloaded')
-    else:
-        page.reload(wait_until='domcontentloaded')
-    open_sdk(page, fixture, expect, uid=uid)
-    expect(restore).to_be_enabled(timeout=20000)
-    expect(queued).to_be_visible()
-    raw = wait_snapshot(page, uid, lambda raw: bool(raw.get('pending_launch')))['raw']
-    assert raw['model'] == selected, raw['model']
-    assert not fixture.steers(text) and not fixture.inputs(text)
-    expect(box).to_have_value('Keep my later draft')
-    with page.expect_response('**/api/native-sdk/settings') as restored:
-        restore.click()
-    assert restored.value.ok, restored.value.text()
-    expect(note).to_be_hidden()
-    expect(queued).to_have_count(0)
-    expect(page.locator('.sdk-msgs')).to_contain_text('Agy steered: ' + text)
-    deliveries = fixture.steers(text)
-    assert len(deliveries) == 1 and deliveries[0]['pid'] == old['pid'], deliveries
-    assert deliveries[0]['request_id'] == receipt['request_id'], (deliveries, receipt)
-    assert not fixture.inputs(text)
-    expect(box).to_have_value('Keep my later draft')
-    raw = wait_snapshot(page, uid, lambda raw: not raw.get('pending_launch'))['raw']
-    assert raw['model'] == old['model'], raw['model']
+        expect(notice).to_have_text('就绪')
+        expect(box).to_be_in_viewport()
+        capture(page, shots, f'{label}-settings-ready-{width}-{theme}')
     if restart_server:
         base = restart_server()
         page.goto(base, wait_until='domcontentloaded')
         open_sdk(page, fixture, expect, uid=uid)
-        raw = wait_snapshot(page, uid, lambda raw: raw.get('foreground_idle'))['raw']
-        assert raw['model'] == old['model'] and not raw.get('pending_launch'), raw
-        assert len(fixture.steers(text)) == 1
+        expect(notice).to_have_text('就绪', timeout=20000)
+        expect(page.locator('#sdk-effort')).to_have_value('xhigh')
         expect(box).to_have_value('Keep my later draft')
-    status.write_text('RUNNING')
-    expect(page.locator('#sdk-stop')).to_be_visible(timeout=20000)
-    for width, theme in ((1280, 'light'), (390, 'dark')):
-        resize_sdk(page, uid, width)
-        page.emulate_media(color_scheme=theme)
-        capture(page, shots, f'{label}-settings-restored-{width}-{theme}')
+    for effort in ('xhigh', 'high'):
+        if effort == 'high':
+            status.write_text('IDLE')
+            expect(notice).to_have_text('就绪', timeout=20000)
+            if restart_server:
+                base = restart_server()
+                page.goto(base, wait_until='domcontentloaded')
+                open_sdk(page, fixture, expect, uid=uid)
+                expect(notice).to_have_text('就绪', timeout=20000)
+                raw = wait_snapshot(page, uid, lambda raw: raw.get('foreground_idle'))['raw']
+                assert not raw.get('pending_launch'), raw.get('pending_launch')
+            choose(page, 'effort', effort)
+        text = f'Continue with {effort} while background runs {label}'
+        receipt = send(page, text)
+        box.fill('Keep my later draft')
+        expect(page.locator('.sdk-msgs')).to_contain_text('Agy steered: ' + text)
+        deliveries = fixture.steers(text)
+        assert len(deliveries) == 1 and deliveries[0]['pid'] == old['pid'], deliveries
+        assert deliveries[0]['request_id'] == receipt['request_id'], (deliveries, receipt)
+        assert deliveries[0]['model'] == 'gemini-4-neon-' + effort, deliveries
+        assert not fixture.inputs(text)
+        expect(page.locator('.sdk-queued').filter(has_text=text)).to_have_count(0)
+        expect(note).to_be_hidden()
+        expect(box).to_have_value('Keep my later draft')
+        assert not (root / 'release/settings-wait').exists()
+        status.write_text('RUNNING')
+        expect(page.locator('#sdk-stop')).to_be_visible(timeout=20000)
+        for width, theme in ((1280, 'light'), (390, 'dark')):
+            resize_sdk(page, uid, width)
+            page.emulate_media(color_scheme=theme)
+            capture(page, shots, f'{label}-settings-sent-{effort}-{width}-{theme}')
     assert not any(event['kind'] == 'signal' for event in fixture.events())
     status.write_text('IDLE')
     fixture.release('settings-wait')
@@ -1098,6 +1082,7 @@ def main():
                     if model_switch:
                         (root / 'models.tsv').write_text(
                             'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n'
+                            'gemini-4-neon-high\tGemini 4 Neon (High)\n'
                             'gemini-4-carbon-high\tGemini 4 Carbon (High)\n')
                     corpus = Corpus(root)
                     corpus.put('navigation-history', 'claude', [

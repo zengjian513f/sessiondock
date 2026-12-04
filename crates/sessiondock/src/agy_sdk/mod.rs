@@ -118,6 +118,8 @@ struct Turn {
     idle_checkpoint: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_native_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuation_launch: Option<LaunchSettings>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -144,7 +146,7 @@ fn is_control_input(item: &Value) -> bool {
     item["steered"] == true || item["fifo_control"] == true
 }
 
-#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct LaunchSettings {
     model: Option<String>,
     effort: Option<String>,
@@ -152,6 +154,18 @@ struct LaunchSettings {
 }
 
 impl LaunchSettings {
+    fn active_for_turn(turn: &Turn) -> Self {
+        turn.continuation_launch
+            .clone()
+            .unwrap_or_else(|| Self::for_turn(turn))
+    }
+
+    fn can_continue_from(&self, active: &Self) -> bool {
+        self.mode == active.mode
+            && self.effort == active.effort
+            && (self.model == active.model || self.model.is_some())
+    }
+
     fn for_turn(turn: &Turn) -> Self {
         Self {
             model: turn.model.clone(),
@@ -174,14 +188,16 @@ pub(crate) const STEER_DEFERRED: &str = "agy_sdk_steer_settings_pending";
 
 pub(crate) fn fifo_ready(raw: &Value, input: &Value) -> bool {
     let launch = &raw["fifo_continuation"];
-    launch.is_object()
-        && ["model", "effort", "mode"].into_iter().all(|field| {
-            input[field]
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .or_else(|| launch["defaults"][field].as_str())
-                == launch["active"][field].as_str()
-        })
+    let Ok(active) = serde_json::from_value::<LaunchSettings>(launch["active"].clone()) else {
+        return false;
+    };
+    let selected = |field| choice(input, field).or_else(|| choice(&launch["defaults"], field));
+    LaunchSettings {
+        model: selected("model"),
+        effort: selected("effort"),
+        mode: selected("mode"),
+    }
+    .can_continue_from(&active)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -277,7 +293,7 @@ fn capabilities() -> Value {
         "models":true,"model_per_turn":true,"shared_tui":false,"usage":true,"settings":true,"mode":true,"restore_active_settings":true,
         "limitations":["Agy headless 由原生策略允许或软拒绝审批；stream-json 不支持 control_request/control_response。",
         "独立 TUI 与 SDK 没有共享运行时；原生数据库被外部进程打开时拒绝恢复/发送。",
-        "连续回合复用同一原生 headless 进程；显式更改模型、强度或模式在下一轮重建进程。"]})
+        "前台空闲时，目录中的模型及强度档位可在原进程切换；权限模式变更仍在完整回合结束后重建进程。"]})
 }
 
 fn text(value: &Value, field: &str) -> Result<String, String> {
@@ -585,7 +601,7 @@ impl Bridge {
         let observed_model = transcript::model(&self.process, &sid).await;
         let settings = binding
             .as_ref()
-            .map(|binding| LaunchSettings::for_turn(&binding.turn))
+            .map(|binding| LaunchSettings::active_for_turn(&binding.turn))
             .unwrap_or(LaunchSettings {
                 model: None,
                 effort: None,
@@ -853,7 +869,8 @@ impl Live {
             "progress":data.active.as_ref().map(|id|json!({"request_id":id})),
             "foreground_idle":data.foreground_idle,"fifo_continuation":continuation,
             "pending_launch":data.active_launch.as_ref().filter(|_| data.launch_change_pending()).map(|launch|
-                json!({"active_model":launch.model.as_ref().or(data.observed_model.as_ref())})),
+                json!({"active_model":launch.model.as_ref().or(data.observed_model.as_ref()),
+                    "waits_for_result":!LaunchSettings::requested(data,&Value::Null).can_continue_from(launch)})),
             "compact_available":data.runtime.is_some(),
             "cancel_pending":data.cancel_pending,"cancel_requested":data.cancelling && !data.foreground_idle,
             "foreground_cancelled":data.cancelling && data.foreground_idle,"cancel_error":data.cancel_error,
@@ -932,6 +949,7 @@ async fn admit_turn(
         stdout_offset: 0,
         idle_checkpoint: false,
         first_native_step: None,
+        continuation_launch: None,
     };
     if let Some(runtime) = &data.runtime
         && runtime.model == turn.model
@@ -1186,7 +1204,7 @@ async fn actor(
                 {
                     let mut data = live.data.lock().unwrap();
                     data.active = Some(turn.id.clone());
-                    data.active_launch = Some(LaunchSettings::for_turn(&turn));
+                    data.active_launch = Some(LaunchSettings::active_for_turn(&turn));
                     data.foreground_idle = false;
                     data.cancelling = false;
                     data.error = None;
@@ -1485,11 +1503,12 @@ async fn execute(
                         let _=reply.send(existing);
                         continue;
                     }
+                    let mut continuation_launch = None;
                     if let Some(input)=fifo_input {
                         let ready={
                             let data=live.data.lock().unwrap();
                             data.foreground_idle && !data.cancel_pending
-                                && LaunchSettings::requested(&data,&input)==LaunchSettings::for_turn(turn)
+                                && LaunchSettings::requested(&data,&input).can_continue_from(&LaunchSettings::active_for_turn(turn))
                         };
                         if !ready {
                             let _=reply.send(Err(FIFO_DEFERRED.into()));
@@ -1505,10 +1524,12 @@ async fn execute(
                             continue;
                         }
                         // Settings may change while the foreground RPC is in flight.
-                        if LaunchSettings::requested(&live.data.lock().unwrap(),&input)!=LaunchSettings::for_turn(turn) {
+                        let selected=LaunchSettings::requested(&live.data.lock().unwrap(),&input);
+                        if !selected.can_continue_from(&LaunchSettings::active_for_turn(turn)) {
                             let _=reply.send(Err(FIFO_DEFERRED.into()));
                             continue;
                         }
+                        continuation_launch=Some(selected);
                     } else {
                         let (pending,cancelling,idle,settings_pending)={
                             let data=live.data.lock().unwrap();
@@ -1524,17 +1545,23 @@ async fn execute(
                         }
                         steer.after_cancel=cancelling;
                     }
-                    let answer=native.steer(&steer.id,&steer.text).await;
+                    let active_launch=LaunchSettings::active_for_turn(turn);
+                    let model_change=continuation_launch.as_ref().filter(|selected| selected.model!=active_launch.model);
+                    let answer=native.steer(&steer.id,&steer.text,model_change.and_then(|selected| selected.model.as_deref())).await;
                     log_turn(if answer.is_ok() {"info"} else {"warn"},"agy.sdk.steer",live,turn,json!({
                         "native_pid":native.pid(),"steer_id":steer.id,"method":"SendUserCascadeMessage",
                         "sent":answer.is_ok(),"fifo":steer.fifo,"stdout_offset":native.stdout_offset,"input_bytes":steer.text.len()}));
                     let outcome=match answer {
                         Ok(())=>{
+                            if let Some(selected)=continuation_launch {
+                                turn.continuation_launch=Some(selected);
+                            }
                             let receipt=json!({"accepted":true,"queued":true,"sdkhost":process.host_dir.is_some(),
                                 "request_id":steer.id,"session_id":live.sid,"consumption":"unverified","capabilities":capabilities()});
                             let steers_snapshot={
                                 let mut data=live.data.lock().unwrap();
                                 data.foreground_idle=false;
+                                data.active_launch=Some(LaunchSettings::active_for_turn(turn));
                                 if steer.fifo || steer.after_cancel {
                                     foreground=steer.id.clone();
                                     data.cancelling=false;

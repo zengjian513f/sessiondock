@@ -722,11 +722,18 @@ impl Native {
         control.cancel(self.pid, &self.sid, turn, request).await
     }
 
-    pub async fn steer(&mut self, request_id: &str, text: &str) -> Result<(), String> {
+    pub async fn steer(
+        &mut self,
+        request_id: &str,
+        text: &str,
+        model: Option<&str>,
+    ) -> Result<(), String> {
         let control = self.control.as_ref().ok_or(
             "agy_sdk_steer_unavailable: 此旧运行实例没有原生管理接口授权；请待任务完成后重新启动 SDK。",
         )?;
-        control.steer(self.pid, &self.sid, request_id, text).await
+        control
+            .steer(self.pid, &self.sid, request_id, text, model)
+            .await
     }
 
     pub(super) async fn foreground_idle(&mut self) -> bool {
