@@ -35,6 +35,7 @@ use serde_json::Value;
 
 use super::process::ProcClock;
 mod activity;
+mod claude;
 mod droid;
 mod kiro;
 
@@ -1153,6 +1154,10 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
             } else {
                 explicit
             }
+        } else if main && cli_family(argv0) == Some("claude") {
+            claude::session_id(&tree, pid)
+                .map(|sid| BTreeSet::from([sid]))
+                .unwrap_or_else(|| command_sids(&cmd))
         } else if agy {
             agy_command_sids(&cmd)
         } else {
