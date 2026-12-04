@@ -11,7 +11,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -69,6 +69,78 @@ pub(crate) struct Catalog {
     // Serialize all projection writers while keeping identity reads independent of file I/O.
     writes: Mutex<PendingWrites>,
     native_observed: Mutex<BTreeMap<PathBuf, native::Version>>,
+}
+
+// A catalog probe is disposable on service exit. Use the existing host lease
+// to bound its lifetime even if SessionDock is killed before it can clean up.
+const CATALOG_HOST_LIFETIME: Duration = Duration::from_secs(600);
+const CATALOG_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct CatalogConnection {
+    stdout: crate::sdk_common::host::Lines,
+    sequence: u64,
+    started: Instant,
+    capabilities: Value,
+}
+
+impl CatalogConnection {
+    async fn rpc(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        tokio::time::timeout(CATALOG_RPC_TIMEOUT, self.exchange(method, params))
+            .await
+            .map_err(|_| "Kiro catalog request timeout".to_owned())?
+    }
+
+    async fn exchange(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        self.sequence += 1;
+        let id = self.sequence;
+        let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let receipt = self
+            .stdout
+            .client
+            .write(&format!("rpc-{id}"), format!("{frame}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        if receipt.state != "written" {
+            return Err("Kiro catalog write unknown".into());
+        }
+        while let Some(line) = self.stdout.next().await.map_err(|e| e.to_string())? {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if message.get("method").is_some() && message.get("id").is_some() {
+                let response = json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"Read-only catalog client does not implement this request"}});
+                self.sequence += 1;
+                let receipt = self
+                    .stdout
+                    .client
+                    .write(
+                        &format!("reply-{}", self.sequence),
+                        format!("{response}\n").as_bytes(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if receipt.state != "written" {
+                    return Err("Kiro catalog reply unknown".into());
+                }
+            } else if message["id"] == id {
+                if let Some(error) = message.get("error") {
+                    return Err(error.to_string());
+                }
+                return Ok(message["result"].clone());
+            }
+        }
+        Err("Kiro ACP exited before response; authentication or transport unavailable".into())
+    }
+
+    async fn close(self) {
+        let client = self.stdout.client;
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let _ = client.signal(9).await;
+            let _ = client.wait().await;
+            let _ = client.remove().await;
+        })
+        .await;
+    }
 }
 
 pub(crate) fn digest(value: &str) -> String {
@@ -258,13 +330,17 @@ impl Catalog {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut connection = None;
             loop {
                 tokio::select! {
                     _ = catalog_shutdown.cancelled() => break,
                     _ = interval.tick() => {
-                        if let Err(error) = worker.refresh().await { crate::log::warn("kiro.catalog_unavailable", json!({"error":error})); }
+                        if let Err(error) = worker.refresh(&mut connection).await { crate::log::warn("kiro.catalog_unavailable", json!({"error":error})); }
                     }
                 }
+            }
+            if let Some(connection) = connection {
+                connection.close().await;
             }
         });
         let observer = catalog.clone();
@@ -711,8 +787,16 @@ impl Catalog {
         }
         save(&summary, &value)
     }
-    async fn refresh(self: &Arc<Self>) -> Result<(), String> {
-        let batch = self.fetch_list().await;
+    async fn refresh(
+        self: &Arc<Self>,
+        connection: &mut Option<CatalogConnection>,
+    ) -> Result<(), String> {
+        let batch = self.fetch_list(connection).await;
+        if batch.is_err()
+            && let Some(connection) = connection.take()
+        {
+            connection.close().await;
+        }
         let catalog = self.clone();
         tokio::task::spawn_blocking(move || match batch {
             Ok((rows, caps)) => catalog.merge_batch(
@@ -733,7 +817,10 @@ impl Catalog {
         .map_err(|e| e.to_string())?
     }
 
-    async fn fetch_list(self: &Arc<Self>) -> Result<(Vec<Value>, Value), String> {
+    async fn fetch_list(
+        self: &Arc<Self>,
+        connection: &mut Option<CatalogConnection>,
+    ) -> Result<(Vec<Value>, Value), String> {
         let catalog = self.clone();
         let cwd = tokio::task::spawn_blocking(move || {
             // There is one list worker. Only renames published after this point
@@ -745,10 +832,21 @@ impl Catalog {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
+        if connection
+            .as_ref()
+            .is_some_and(|c| c.started.elapsed() >= CATALOG_HOST_LIFETIME - CATALOG_RPC_TIMEOUT)
+            && let Some(expiring) = connection.take()
+        {
+            expiring.close().await;
+        }
+        if connection.is_none() {
+            *connection = Some(self.open_catalog_connection(&cwd).await?);
+        }
+        let connection = connection.as_mut().expect("catalog connection initialized");
         let mut params = json!({});
         let mut batch = Vec::new();
-        let capabilities = loop {
-            let (caps, mut result) = self.request_list_page(&cwd, &params).await?;
+        loop {
+            let mut result = connection.rpc("session/list", &params).await?;
             let Some(Value::Array(mut rows)) = result.get_mut("sessions").map(Value::take) else {
                 return Err("Kiro session/list 未返回 sessions".into());
             };
@@ -756,87 +854,43 @@ impl Catalog {
             let cursor = result
                 .get("nextCursor")
                 .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()));
-            let Some(cursor) = cursor else { break caps };
+            let Some(cursor) = cursor else { break };
             params["cursor"] = cursor.clone();
-        };
-        Ok((batch, capabilities))
+        }
+        Ok((batch, connection.capabilities.clone()))
     }
-    /// A short-lived protocol connection; it never calls session/new or load.
-    async fn request_list_page(
-        &self,
-        cwd: &Path,
-        params: &Value,
-    ) -> Result<(Value, Value), String> {
-        let command = self.command(&cwd.to_string_lossy());
+    /// Only the background catalog uses this connection. Interactive sessions
+    /// keep their own command and update policy.
+    async fn open_catalog_connection(&self, cwd: &Path) -> Result<CatalogConnection, String> {
+        let mut command = self.command(&cwd.to_string_lossy());
+        command.env("KIRO_NO_AUTO_UPDATE", "1");
         let mut spec = sdkhost_client::LaunchSpec::from_command(&command);
-        spec.lifetime_ms = Some(30_000);
+        spec.lifetime_ms = Some(CATALOG_HOST_LIFETIME.as_millis() as u64);
         let key = format!("kiro-catalog-{}", random_key()?);
+        let started = Instant::now();
         let client =
             sdkhost_client::Client::launch_spec(&self.host_state.join("sdkhost"), &key, spec)
                 .await
                 .map_err(|e| e.to_string())?;
-        let mut stdout = crate::sdk_common::host::Lines::new(client.clone());
-        let operation = async {
-            async fn rpc(
-                stdout: &mut crate::sdk_common::host::Lines,
-                id: u64,
-                method: &str,
-                params: &Value,
-            ) -> Result<Value, String> {
-                let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-                let receipt = stdout
-                    .client
-                    .write(&format!("rpc-{id}"), format!("{frame}\n").as_bytes())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if receipt.state != "written" {
-                    return Err("Kiro catalog write unknown".into());
-                }
-                while let Some(line) = stdout.next().await.map_err(|e| e.to_string())? {
-                    let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                        continue;
-                    };
-                    if message.get("method").is_some() && message.get("id").is_some() {
-                        let response = json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"Read-only catalog client does not implement this request"}});
-                        let receipt = stdout
-                            .client
-                            .write(
-                                &format!("reply:{}", message["id"]),
-                                format!("{response}\n").as_bytes(),
-                            )
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        if receipt.state != "written" {
-                            return Err("Kiro catalog reply unknown".into());
-                        }
-                    } else if message["id"] == id {
-                        if let Some(error) = message.get("error") {
-                            return Err(error.to_string());
-                        }
-                        return Ok(message["result"].clone());
-                    }
-                }
-                Err(
-                    "Kiro ACP exited before response; authentication or transport unavailable"
-                        .into(),
-                )
-            }
-            let init = rpc(&mut stdout, 1, "initialize", &json!({"protocolVersion":1,"clientInfo":{"name":"sessiondock-catalog","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{}})).await?;
-            let caps = init["agentCapabilities"].clone();
-            if !caps["sessionCapabilities"]["list"].is_object() {
-                return Err("Kiro 未广告 session/list 能力".into());
-            }
-            let page = rpc(&mut stdout, 2, "session/list", params).await?;
-            Ok((caps, page))
+        let mut connection = CatalogConnection {
+            stdout: crate::sdk_common::host::Lines::new(client),
+            sequence: 0,
+            started,
+            capabilities: Value::Null,
         };
-        let result = tokio::time::timeout(Duration::from_secs(30), operation)
-            .await
-            .map_err(|_| "Kiro catalog request timeout".to_owned())
-            .and_then(|r| r);
-        let _ = client.signal(9).await;
-        let _ = client.wait().await;
-        let _ = client.remove().await;
-        result
+        let initialized = connection.rpc("initialize", &json!({"protocolVersion":1,"clientInfo":{"name":"sessiondock-catalog","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{}})).await;
+        let error = match initialized {
+            Ok(mut init)
+                if init["agentCapabilities"]["sessionCapabilities"]["list"].is_object() =>
+            {
+                connection.capabilities = init["agentCapabilities"].take();
+                return Ok(connection);
+            }
+            Ok(_) => "Kiro 未广告 session/list 能力".into(),
+            Err(error) => error,
+        };
+        connection.close().await;
+        Err(error)
     }
 }
 

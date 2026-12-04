@@ -85,6 +85,10 @@ def exercise_refresh(account, peer, root, uid, deleted_uid, projection):
                    and row.get('sid') == peer.empty_sid
                    for row in runtime_rows(root / 'state/runtime-logs'))
 
+    def catalog_initializations():
+        return sum(request.get('params', {}).get('clientInfo', {}).get('name') == 'sessiondock-catalog'
+                   for request in peer.received('initialize'))
+
     def wait_for_title(page, sid, title, timeout=15000):
         wait_for_async(page, """async ({sid,title})=>{
           await loadSessions(true);
@@ -103,9 +107,11 @@ def exercise_refresh(account, peer, root, uid, deleted_uid, projection):
     change_title(peer.v3_dir, new_title)
     hold.touch()
     fail.touch()
+    initializations = catalog_initializations()
     try:
         with account(peer) as page:
             wait_for(waiting.exists, 'Kiro did not request the second page')
+            assert catalog_initializations() == initializations + 1, 'Pagination launched another Kiro process'
             assert entries()[peer.sid]['metadata']['title'] == old_title
             expect(page.locator(f'#side .item[data-uid="{uid}"]')).to_contain_text(old_title)
             errors = refresh_errors()
@@ -160,8 +166,10 @@ def exercise_refresh(account, peer, root, uid, deleted_uid, projection):
             assert not page.locator(f'#side .item[data-uid="{deleted_uid}"]').count()
             assert empty_summary.is_dir()
             api(page, 'stop', {'uid':uid})
+            initializations = catalog_initializations()
             change_title(peer.v3_dir, later_title)
             wait_for_title(page, peer.sid, later_title, timeout=45000)
+            assert catalog_initializations() == initializations, 'Successful refresh discarded a healthy connection'
             assert entries()[peer.sid]['metadata']['title'] == later_title
             assert empty_summary.is_dir()
     finally:
