@@ -187,7 +187,9 @@ const SdkUI = {
       try { this.operationLogs = new Map(JSON.parse(sessionStorage.getItem('sessiondock.sdkOperationLogs') || '[]')); }
       catch { this.operationLogs = new Map(); }
     }
-    return this.operationLogs.get(viewKey(view.uid, view.agent)) || [];
+    const entries = this.operationLogs.get(viewKey(view.uid, view.agent)) || [];
+    // Older Codex tabs stored compaction without its native timeline position.
+    return view === CodexSdkView ? entries.filter(entry => entry.text !== '压缩完成。') : entries;
   },
   operationInputs(view) {
     return [...view.box.querySelectorAll(
@@ -805,14 +807,24 @@ const SdkUI = {
   },
 
   paintHistory(view, messages, {tailComplete = true, decorate, actions = '', keepToolGroups = false,
-    partial = view.historyData.partial} = {}) {
+    partial = view.historyData.partial, showCompaction = false} = {}) {
     const split = partial ? Math.min(partial.head, messages.length) : 0;
-    const visible = message => message.event_kind !== 'compact';
+    const historyPlan = (rows, options) => {
+      if (!showCompaction) return planTurns(rows.filter(message => message.event_kind !== 'compact'), options);
+      const plan = [];
+      let start = 0;
+      for (const [index, message] of rows.entries()) {
+        if (message.event_kind !== 'compact') continue;
+        plan.push(...planTurns(rows.slice(start, index), {foldTail: true}), {m: message});
+        start = index + 1;
+      }
+      return plan.concat(planTurns(rows.slice(start), options));
+    };
     const plan = partial
-      ? [...planTurns(messages.slice(0, split).filter(visible), {tailComplete: false, foldTail: true}),
+      ? [...historyPlan(messages.slice(0, split), {tailComplete: false, foldTail: true}),
          {gap: {uid: view.uid, agent: view.agent, omitted: partial.omitted}},
-         ...planTurns(messages.slice(split).filter(visible), {tailComplete, openTail: !tailComplete})]
-      : planTurns(messages.filter(visible), {tailComplete, openTail: !tailComplete});
+         ...historyPlan(messages.slice(split), {tailComplete, openTail: !tailComplete})]
+      : historyPlan(messages, {tailComplete, openTail: !tailComplete});
     const choiceKeys = this.processChoiceKeys(view, plan);
     // History appends and native replay joins usually leave the older turns
     // untouched. Reuse their nodes, including text selections and disclosures.

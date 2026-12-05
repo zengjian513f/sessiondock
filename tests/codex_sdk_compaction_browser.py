@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 from contextlib import ExitStack
@@ -13,12 +14,17 @@ from playwright.sync_api import expect, sync_playwright
 from codex_sdk_queue_browser import QueueServer
 from codex_sdk_browser import THREAD, build, server
 from codex_sdk_actions_browser import environment
-from history_fixtures import BINARY, codex_row
+from history_fixtures import BINARY, codex_message, codex_row, encoded
 from codex_ledger_fixtures import queue_rows, legacy_queue
 from sdk_ui_fixtures import start_sdk
 
 
 class CompactionServer(QueueServer):
+    def append_native(self, row):
+        row['timestamp'] = datetime.now(timezone.utc).isoformat()
+        with self.rollout.open('ab') as native:
+            native.write(encoded(row))
+
     async def _handle(self, writer, message):
         if message.get('method') == 'turn/steer' and getattr(self, 'defer_steer', False):
             await self.send(writer, {'id': message['id'], 'result': {'turnId': self.turn}})
@@ -59,6 +65,25 @@ class CompactionServer(QueueServer):
             await self._user_item(self.turn, self.current_text)
         asyncio.run_coroutine_threadsafe(finish(), self.loop).result(timeout=5)
 
+    def compact_running_turn(self):
+        async def finish():
+            item = {'id': f'{self.turn}-compact', 'type': 'contextCompaction'}
+            await self.notify('item/started', {'turnId': self.turn, 'item': item})
+            self.append_native(codex_row('compacted', {}))
+            await self.notify('item/completed', {'turnId': self.turn, 'item': item})
+            self.append_native(codex_row('event_msg', {'type': 'item_completed', 'turn_id': self.turn,
+                'item': {'type': 'ContextCompaction', 'id': item['id']}}))
+            await self.notify('item/completed', {'turnId': self.turn, 'item': item})
+        asyncio.run_coroutine_threadsafe(finish(), self.loop).result(timeout=5)
+
+    def turn_reply(self, text, phase):
+        item = {'id': f'{self.turn}-{phase}', 'type': 'agentMessage', 'phase': phase, 'text': text}
+        row = codex_message('assistant', text)
+        row['payload'].update({'id': item['id'], 'turn_id': self.turn, 'phase': phase})
+        self.append_native(row)
+        asyncio.run_coroutine_threadsafe(self.notify('item/completed', {'turnId': self.turn, 'item': item}),
+                                         self.loop).result(timeout=5)
+
 
 def open_page(browser, base, width, theme):
     context = browser.new_context(viewport={'width': width, 'height': 844},
@@ -74,6 +99,67 @@ def open_page(browser, base, width, theme):
     page.locator('#sdk-input').click()
     page.wait_for_function('CodexSdkView.connected')
     return context, page
+
+
+def exercise_checkpoint(page, fake, tag, screenshots):
+    prompt = f'先检查已有结果，再继续处理 · {tag}'
+    earlier = f'压缩前的进展 · {tag}'
+    later = f'压缩后的最终答复 · {tag}'
+    page.locator('#sdk-input').fill(prompt)
+    page.locator('#sdk-send').click()
+    live = page.locator('.sdk-live')
+    expect(live.get_by_text(prompt, exact=True)).to_be_visible()
+    fake.append_native(codex_row('event_msg', {'type': 'task_started', 'turn_id': fake.turn}))
+    row = codex_message('user', prompt)
+    # Codex assigns distinct item IDs to the same input on the two paths.
+    row['payload'].update({'id': f'rollout-{fake.turn}-user', 'turn_id': fake.turn})
+    fake.append_native(row)
+    fake.turn_reply(earlier, 'commentary')
+    expect(live.get_by_text(earlier, exact=True)).to_be_visible()
+    previous_checkpoints = page.evaluate('CodexSdkView.historyData.messages.filter(m => m.event_kind === "compact").length')
+    fake.compact_running_turn()
+    fake.turn_reply(later, 'final_answer')
+
+    def assert_order(scope):
+        checkpoint = scope.locator('.timeline-event.compact').last
+        reply = scope.get_by_text(later, exact=True)
+        expect(checkpoint).to_have_text('上下文已压缩')
+        expect(reply).to_be_visible()
+        assert checkpoint.evaluate('(node, reply) => !!(node.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING)',
+                                   reply.element_handle()), 'continued reply rendered above the compaction checkpoint'
+        return checkpoint
+
+    page.wait_for_function('count => CodexSdkView.historyData?.messages.filter(m => m.event_kind === "compact").length > count',
+                           arg=previous_checkpoints)
+    page.reload(wait_until='networkidle')
+    checkpoint = assert_order(live)
+    earlier_reply = live.get_by_text(earlier, exact=True)
+    expect(earlier_reply).to_be_visible()
+    assert checkpoint.evaluate('(node, reply) => !!(node.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_PRECEDING)',
+                               earlier_reply.element_handle())
+    expect(page.locator('.sdk-msgs .timeline-event.compact')).to_have_count(previous_checkpoints + 1)
+    if screenshots:
+        checkpoint.scroll_into_view_if_needed()
+        page.screenshot(path=str(screenshots / f'checkpoint-live-{tag}.png'))
+    fake.append_native(codex_row('event_msg', {'type': 'task_complete', 'turn_id': fake.turn}))
+    fake.complete()
+    history = page.locator('.sdk-history')
+    checkpoint = assert_order(history)
+    expect(live.locator('.timeline-event.compact')).to_have_count(0)
+    page.reload(wait_until='networkidle')
+    checkpoint = assert_order(history)
+    expect(page.locator('.sdk-msgs .timeline-event.compact')).to_have_count(previous_checkpoints + 1)
+    followup = f'继续下一轮 · {tag}'
+    page.locator('#sdk-input').fill(followup)
+    page.locator('#sdk-send').click()
+    next_input = live.get_by_text(followup, exact=True)
+    expect(next_input).to_be_visible()
+    assert checkpoint.evaluate('(node, input) => !!(node.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING)',
+                               next_input.element_handle())
+    if screenshots:
+        checkpoint.scroll_into_view_if_needed()
+        page.screenshot(path=str(screenshots / f'checkpoint-history-{tag}.png'))
+    fake.complete()
 
 
 def main():
@@ -213,6 +299,8 @@ def main():
                         expect(next_receipt).to_have_count(0)
                         fake.complete()
                         fake.defer_steer = False
+                        expect(page.locator('#sdk-send')).to_have_text('发送')
+                        exercise_checkpoint(page, fake, f'{mode}-{width}', args.screenshots)
                         context.close()
                         print(f'PASS {mode} {width} {theme}: automatic compaction, interrupt, next turn retires the old notice, reload without replay', flush=True)
                     for status in ('completed', 'failed'):
