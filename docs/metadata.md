@@ -130,6 +130,9 @@ with independently verified launch evidence can be attached through `/api/sessio
 For OpenCode, which exposes no per-session file handle, a new
 top-level row is paired with the OpenCode processes already running in its
 directory at birth; every matching process must identify the same initiator.
+DELTA (BUG-20261205-055254-85a645): this pairing checks the verified SDK owner
+in the process ancestry even when the OpenCode launch has no SID on its command
+line. Matching launches can be attached while those processes are still observable.
 An ambiguous directory, a native OpenCode subagent or a session older than
 the process is not inferred this way. Resuming a session created before the
 process does not attach it.

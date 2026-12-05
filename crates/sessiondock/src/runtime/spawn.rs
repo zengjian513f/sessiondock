@@ -239,11 +239,17 @@ fn opencode_subagent(child: &SessionRow) -> bool {
         .is_some_and(|parent| !parent.is_empty())
 }
 
-pub fn has_sdkhost_child(scan: &Scan, owned: &IndexMap<String, Vec<i64>>) -> bool {
-    owned
+fn has_sdkhost_child(scan: &Scan, owned: &IndexMap<String, Vec<i64>>) -> bool {
+    let owned_pids = owned
         .values()
         .flatten()
-        .any(|pid| *pid > 0 && scan.tree.is_sdkhost_descendant(pid.unsigned_abs() as u32))
+        .filter(|pid| **pid > 0)
+        .map(|pid| pid.unsigned_abs() as u32);
+    // OpenCode runs without a SID enter spawn discovery through cwd and birth
+    // time, so their ancestry needs SDK ownership even without an owned PID.
+    owned_pids
+        .chain(scan.opencode.keys().copied())
+        .any(|pid| scan.tree.is_sdkhost_descendant(pid))
 }
 
 pub fn sdk_parent_owners(

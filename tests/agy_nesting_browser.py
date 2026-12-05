@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 sys.dont_write_bytecode = True
 from playwright.sync_api import expect, sync_playwright
@@ -394,25 +395,32 @@ def run(binary, screenshots):
             browser.close()
 
 
-def run_sdkhost_print_nesting(binary, screenshots):
-    """Nested `agy -p` launched by an sdkhost-hosted Agy session nests under it via presence lock."""
+def run_sdkhost_nesting(binary, screenshots):
+    """A hosted Agy session starts both SID-less OpenCode runs and an Agy CLI."""
     import re
     import shutil
+    from fake_opencode_composer import MODEL, SCHEMA as OPENCODE_SCHEMA
     from agy_sdk_fixtures import AgyFixture, SID as SDK_PARENT
     from sdkhost_fixtures import stop_private_sdkhosts
-    from spawned_by_fixtures import BTIME, START, proc_pid as raw_proc_pid
+    from spawned_by_fixtures import START, proc_pid as raw_proc_pid
 
     PRINT_CHILD = 'a6000000-0000-4000-8000-000000000099'
+    opencode_sids = [f'ses_0f0000000000hostedAgyRun{i}' for i in range(2)]
     screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sessiondock-agy-sdkhost-print-') as tmp, sync_playwright() as pw:
         root = Path(tmp)
         try:
             fixture = AgyFixture(root, (REPO / 'target/debug/ptyhost').resolve())
+            opencode_db = root / 'opencode.db'
+            with sqlite3.connect(opencode_db) as db:
+                db.executescript(OPENCODE_SCHEMA)
             initialize('--initialize-lifecycle', root / 'ledger', binary.resolve())
             node_port = free_port()
             extra = {**fixture.extra_env, **node_env(root, node_port, '127.0.0.0/8'),
                      'SESSIONDOCK_LAUNCHER_CONFIG': str(fixture.launcher),
-                     'SESSIONDOCK_LIFECYCLE_DIR': str(root / 'ledger')}
+                     'SESSIONDOCK_LIFECYCLE_DIR': str(root / 'ledger'),
+                     'SESSIONDOCK_OPENCODE_DB': str(opencode_db),
+                     'SESSIONDOCK_OPENCODE_ROOT': str(root / 'opencode-mirror')}
             sibling_sdkhost = binary.resolve().with_name('sdkhost')
             if not sibling_sdkhost.exists():
                 extra['SESSIONDOCK_SDKHOST_BIN'] = str((REPO / 'target/debug/sdkhost').resolve())
@@ -434,7 +442,7 @@ def run_sdkhost_print_nesting(binary, screenshots):
                     if launches:
                         sdk_pid = int(launches[-1]['pid'])
                         break
-                    import time; time.sleep(0.05)
+                    time.sleep(0.05)
                 assert sdk_pid, 'sdkhost-hosted Agy process did not start'
                 # Mirror real sdkhost -> agy process incarnations into synthetic /proc so
                 # resource_process_owners() verifies the exact hosted PID/start_ticks.
@@ -455,6 +463,49 @@ def run_sdkhost_print_nesting(binary, screenshots):
                 raw_proc_pid(fixture.proc, sdk_pid, 'agy',
                              ['agy', '--input-format', 'stream-json', '--output-format', 'stream-json',
                               '--conversation', SDK_PARENT], host_pid, cwd=str(fixture.work))
+                # First exercise the OpenCode-only launch path, before any child
+                # with an attributable SID can trigger the SDK ownership lookup.
+                birth = datetime.now(timezone.utc).timestamp()
+                dispatcher = 999010
+                START[dispatcher] = int((birth - btime - 2) * 100)
+                raw_proc_pid(fixture.proc, dispatcher, 'python', ['python', 'dispatch.py'],
+                             sdk_pid, cwd=str(fixture.work))
+                created = int(birth * 1000)
+                with sqlite3.connect(opencode_db) as db:
+                    db.execute("INSERT INTO project VALUES (?, ?, ?, ?, '[]')",
+                               ('opencode-project', str(fixture.work), created, created))
+                    for index, sid in enumerate(opencode_sids):
+                        run_pid = dispatcher + 1 + 2 * index
+                        serve_pid = run_pid + 1
+                        START[run_pid] = START[serve_pid] = START[dispatcher]
+                        raw_proc_pid(fixture.proc, run_pid, 'opencode',
+                                     ['opencode', 'run', '--standalone', '--auto', 'Review launch'],
+                                     dispatcher, cwd=str(fixture.work))
+                        raw_proc_pid(fixture.proc, serve_pid, 'opencode',
+                                     ['opencode', 'serve', '--stdio', '--port', '0'],
+                                     run_pid, cwd=str(fixture.work))
+                        db.execute(
+                            "INSERT INTO session_v2 (id, project_id, slug, directory, title, version, agent,"
+                            " model, time_created, time_updated) VALUES (?, ?, 'slug', ?, ?, '2.4.3',"
+                            " 'plan', ?, ?, ?)",
+                            (sid, 'opencode-project', str(fixture.work), f'OpenCode review {index + 1}',
+                             json.dumps(MODEL), created, created + index))
+                        db.execute("INSERT INTO session_message VALUES (?, ?, 'user', 1, ?, ?, ?)",
+                                   (f'msg_{sid}', sid, created, created,
+                                    json.dumps({'time': {'created': created},
+                                                'text': f'OpenCode review prompt {index + 1}'})))
+                deadline = time.monotonic() + 15
+                while True:
+                    rows = get_json(opener, base, '/api/sessions?force=1')['sessions']
+                    opencode_rows = {r['sid']: r for r in rows if r['sid'] in opencode_sids}
+                    for row in opencode_rows.values():
+                        assert row.get('nest_parent') == {'source': 'agy', 'sid': SDK_PARENT}, row
+                    if len(opencode_rows) == len(opencode_sids):
+                        break
+                    assert time.monotonic() < deadline, 'OpenCode sessions did not reach the mirror'
+                    time.sleep(0.1)
+                for pid in range(dispatcher, dispatcher + 1 + 2 * len(opencode_sids)):
+                    shutil.rmtree(fixture.proc / str(pid))
                 # Create a brand-new `agy -p` child session holding only presence/<sid>.lock (Agy 1.5+).
                 child_created = datetime.now(timezone.utc)
                 child_stamp = child_created.isoformat()
@@ -484,7 +535,6 @@ def run_sdkhost_print_nesting(binary, screenshots):
 
                 # Wait for Agy mirror to surface PRINT_CHILD; its very first list publication
                 # must already attach nest_parent to the SDK-hosted Agy parent.
-                import time
                 child_row = None
                 deadline = time.monotonic() + 15
                 while time.monotonic() < deadline:
@@ -517,12 +567,18 @@ def run_sdkhost_print_nesting(binary, screenshots):
                             page.goto(target_base, wait_until='networkidle')
                             if not page.evaluate('S.nest'):
                                 page.locator('#nest-toggle').click()
+                            page.wait_for_function(
+                                'ids => ids.every(sid => S.sessions.some(row => row.sid === sid))',
+                                arg=[PRINT_CHILD, *opencode_sids])
                             parent_sel = f'#side .item[data-uid$="{parent_uid.split(":", 1)[1]}"]'
                             child_sel = f'#side .item[data-uid$="{child_uid.split(":", 1)[1]}"]'
                             expect(page.locator(parent_sel)).to_be_visible()
+                            caret = page.locator(f'{parent_sel} .nest-caret')
+                            if caret.get_attribute('aria-expanded') == 'true':
+                                caret.click()
+                            expect(caret).to_have_attribute('aria-expanded', 'false')
+                            caret.click()
                             child_item = page.locator(child_sel)
-                            if not child_item.is_visible():
-                                page.locator(f'{parent_sel} .nest-caret').click()
                             expect(child_item).to_be_visible()
                             expect(child_item).to_have_attribute('data-depth', '1')
                             expect(child_item.locator('.item-status')).to_have_class(re.compile(r'\bvisible\b'))
@@ -533,6 +589,14 @@ def run_sdkhost_print_nesting(binary, screenshots):
                             if label == 'node':
                                 denied = page.request.post(base + '/api/native-sdk/open', data={'uid': child_uid})
                                 assert not denied.ok and 'agy_sdk_session_busy' in denied.text(), denied.text()
+                            for index, sid in enumerate(opencode_sids):
+                                suffix = opencode_rows[sid]['uid'].split(':', 1)[1]
+                                review = page.locator(f'#side .item[data-uid$="{suffix}"]')
+                                expect(review).to_have_attribute('data-depth', '1')
+                                review.click()
+                                page.locator('#a-chat').click()
+                                expect(page.locator('#msgs')).to_contain_text(f'OpenCode review prompt {index + 1}')
+                            page.screenshot(path=str(screenshots / f'sdkhost-opencode-{label}.png'))
                             context.close()
                         # Remove nested `agy -p` process; liveness clears while nest_parent persists.
                         shutil.rmtree(fixture.proc / str(child_pid))
@@ -556,7 +620,7 @@ def run_sdkhost_print_nesting(binary, screenshots):
                     browser.close()
         finally:
             stop_private_sdkhosts(root)
-    print('PASS sdkhost Agy parent nests agy -p child via presence lock on node and Hub', flush=True)
+    print('PASS sdkhost Agy parent nests OpenCode fan-out and agy -p on node and Hub', flush=True)
 
 
 if __name__ == '__main__':
@@ -565,4 +629,4 @@ if __name__ == '__main__':
     parser.add_argument('--screenshots', type=Path, default=Path('/tmp/sessiondock-agy-nesting-review'))
     args = parser.parse_args()
     run(args.binary, args.screenshots)
-    run_sdkhost_print_nesting(args.binary, args.screenshots)
+    run_sdkhost_nesting(args.binary, args.screenshots)
