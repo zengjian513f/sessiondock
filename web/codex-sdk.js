@@ -562,16 +562,25 @@ const CodexSdkView = {
     let messages = data?.messages || [];
     let tailComplete = this.turnTailComplete();
     const turnId = this.turn?.id;
-    const replayUser = turnId && [...this.items.values()].find(item => item.type === 'userMessage');
+    const items = turnId ? [...this.items.values()] : [];
+    const replayUser = items.find(item => item.type === 'userMessage');
+    // Compaction can precede the first user item, including in a manual turn
+    // with no user item at all. The rollout checkpoint has no turn id.
+    const activity = data.activity;
+    const compactStart = activity?.turn_id === turnId && items.some(item => item.type === 'contextCompaction')
+      ? Date.parse(activity.state === 'working' ? activity.ts : this.turn.ts || this.turn.received_at) : NaN;
+    const inTurn = message => message.turn_id === turnId
+      || (message.event_kind === 'compact' && Date.parse(message.ts) >= compactStart);
     const nativeStart = turnId ? messages.findIndex(message =>
-      message.turn_id === turnId && (replayUser || message.role !== 'user')) : -1;
+      inTurn(message) && (replayUser || message.role !== 'user')) : -1;
     const partial = data.partial;
     const tailStart = partial?.head || 0;
     const firstTailItem = partial && turnId
-      ? messages.slice(tailStart).find(message => message.turn_id === turnId) : null;
+      ? messages.slice(tailStart).find(inTurn) : null;
     // Codex can assign different IDs to the same input in the SDK and rollout.
-    // A preceding turn in the loaded tail proves this user starts after the gap.
-    const startsInTail = firstTailItem?.role === 'user' && firstTailItem === messages[nativeStart]
+    // A preceding turn in the loaded tail proves the turn starts after the gap.
+    const startsInTail = (firstTailItem?.role === 'user' || firstTailItem?.event_kind === 'compact')
+      && firstTailItem === messages[nativeStart]
       && nativeStart > tailStart && messages.slice(tailStart, nativeStart).some(message =>
         message.turn_id && message.turn_id !== turnId);
     const crossesGap = firstTailItem && !startsInTail && (nativeStart < tailStart || firstTailItem.role !== 'user'
@@ -582,7 +591,6 @@ const CodexSdkView = {
       // A turn can span hours and the omitted middle. Turn identity alone does
       // not locate its replay relative to the history gap. Join at an actual
       // native item in the loaded tail, retaining all history before that item.
-      const items = [...this.items.values()];
       const indices = new Map(items.map((item, index) => [item.id, index]));
       const start = crossesGap ? tailStart : 0;
       let joined = false;
@@ -604,7 +612,7 @@ const CodexSdkView = {
       messages = messages.slice(0, nativeStart);
       tailComplete = true;
     }
-    SdkUI.paintHistory(this, messages, {tailComplete,
+    SdkUI.paintHistory(this, messages, {tailComplete, showCompaction: true,
       decorate: (node, message) => CodexSdkActions.decorate(this, node, message)});
     SdkUI.refreshMessageTimes(this);
     SdkUI.ungroupTools(this);
@@ -848,20 +856,18 @@ const CodexSdkView = {
         return;
     }
     const item = raw.item;
-    if (method === 'item/completed' && item?.type === 'contextCompaction' && this.items.get(item.id)?.status !== 'completed')
-      SdkUI.logOperation(this, '压缩完成。');
     if (method === 'item/started' || method === 'item/completed') {
       if (item) {
         item.sdk_active = method === 'item/started';
         item.sdk_turn_id ??= raw.turnId;
+        if (item.type === 'contextCompaction')
+          item.status = method === 'item/started' ? 'inProgress' : 'completed';
       }
       const old = item?.id ? this.nodes.get(item.id) : null;
       const preview = !item?.id || this.replayOmitted?.has(item.id) || item.questions?.length ? null : itemMessage(item);
       if (!old || (preview && old.dataset.role === preview.role
           && (old._updateMessage || item.type === 'commandExecution'))) {
         if (this.summary) this.summary.retry_error = null;
-        if (item?.type === 'contextCompaction')
-          item.status = method === 'item/started' ? 'inProgress' : 'completed';
         if (item?.id) {
           this.items.set(item.id, item);
           if (preview) {
@@ -918,8 +924,6 @@ const CodexSdkView = {
         break;
       case 'item/started': case 'item/completed':
         if (this.summary) this.summary.retry_error = null;
-        if (item?.type === 'contextCompaction')
-          item.status = method === 'item/started' ? 'inProgress' : 'completed';
         if (item?.id) { this.items.set(item.id, item); this.paintItem(item); }
         break;
       case 'serverRequest/resolved': {
@@ -1399,7 +1403,8 @@ function itemMessage(item) {
     case 'imageView': return {role: 'tool', name: 'view_image', summary: `查看图片 ${item.path || ''}`, text: item.path || ''};
     case 'enteredReviewMode': return {role: 'assistant', text: `开始审查：${item.review || ''}`};
     case 'exitedReviewMode': return item.review ? {role: 'assistant', text: item.review} : null;
-    case 'contextCompaction': return null;
+    case 'contextCompaction': return item.status === 'completed' || item.completedAtMs > 0
+      ? {role: 'event', event_kind: 'compact', counted: false, text: '已压缩'} : null;
     case 'functionCallOutput':
       return {role: 'tool_result', name: item.name, text: SDK_JSON(item.output)};
     default: return {role: 'tool', name: item.type, summary: item.type, text: SDK_JSON(item)};

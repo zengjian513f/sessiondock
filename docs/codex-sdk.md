@@ -880,10 +880,11 @@ reload; the fork-chain menu can still hide the parent manually.
 A `thread/reverted` notification clears obsolete live items
 and reloads history for all attached pages. Compaction items use the native
 `item/started` / `item/completed` phase, retained in reconnect snapshots:
-DELTA: progress appears only in the status line with a purple breathing dot,
-and completion turns green. SDK live/history areas do not add duplicate
-compaction bubbles. Native compaction supplies no percentage, so the UI does
-not invent one. The mode
+DELTA: progress appears in the status line with a purple breathing dot.
+The completion appears once at its native position in the timeline. Continued
+output follows it even within the same turn. The rollout checkpoint takes over
+from the live item when history catches up and stays visible after reload.
+Native compaction supplies no percentage. The mode
 selector changes 执行模式 /
 计划模式; approval/sandbox choices apply directly from checked ⋯ submenus. The Goal icon follows compact and opens an upward settings popover. Direct shell
 commands are entered in the composer only. Actual settings notifications from

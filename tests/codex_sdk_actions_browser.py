@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from codex_sdk_browser import THREAD, server
@@ -26,6 +27,8 @@ from node_auth_fixtures import TOKEN, node_env
 FORK = "01a1sdk0-0000-7000-8000-000000000099"
 TURN1 = "01a1a000-0000-7000-8000-000000000001"
 TURN2 = "01a1a000-0000-7000-8000-000000000002"
+COMPACT_TURN = "compact-turn"
+COMPACT_ITEM = {"id": "compact-item", "type": "contextCompaction"}
 
 
 def build(root):
@@ -69,6 +72,20 @@ class ActionsServer(FakeAppServer):
         self.source_path = rollout
         self.paths = {THREAD: rollout}
 
+    def compact_record(self, kind, payload):
+        row = codex_row(kind, payload)
+        row['timestamp'] = datetime.now(timezone.utc).isoformat()
+        with self.rollout.open('ab') as native:
+            native.write(encoded(row))
+
+    async def finish_compaction(self):
+        self.compact_record('compacted', {})
+        await self.notify('item/completed', {'turnId': COMPACT_TURN, 'item': COMPACT_ITEM})
+
+    async def finish_compaction_turn(self):
+        self.compact_record('event_msg', {'type': 'task_complete', 'turn_id': COMPACT_TURN})
+        await self.notify('turn/completed', {'turn': {'id': COMPACT_TURN, 'status': 'completed', 'items': []}})
+
     async def _handle(self, writer, message):
         method, mid, params = message.get("method"), message.get("id"), message.get("params") or {}
         if method not in {"thread/fork", "thread/revert", "thread/turns/list", "thread/compact/start", "review/start", "turn/start"}:
@@ -107,8 +124,9 @@ class ActionsServer(FakeAppServer):
                          "model": "fake-sol", "reasoningEffort": "high"})
         elif method == "thread/compact/start":
             await reply({})
-            await self.notify("item/started", {"turnId": "compact-turn", "item": {
-                "id": "compact-item", "type": "contextCompaction"}})
+            self.compact_record('event_msg', {'type': 'task_started', 'turn_id': COMPACT_TURN})
+            await self.notify('turn/started', {'turn': {'id': COMPACT_TURN, 'status': 'inProgress', 'items': []}})
+            await self.notify('item/started', {'turnId': COMPACT_TURN, 'item': COMPACT_ITEM})
         elif method == "review/start":
             assert params["delivery"] == "inline", params
             await reply({"turn": {"id": "review-turn", "status": "inProgress", "items": []}, "reviewThreadId": THREAD})
@@ -142,8 +160,8 @@ def exercise(browser, base, corpus, fake, width, theme, screenshots, mode="node"
     pane = page.locator("#session-content-view.sdk-pane")
     expect(pane.locator('[data-sdk-action="compact"]')).to_be_enabled()
     expect(pane.locator(".sdk-history")).to_contain_text("remove this answer")
-    expect(pane.locator('.sdk-history')).not_to_contain_text('已压缩')
-    assert page.evaluate('CodexSdkView.historyData.messages.some(m => m.event_kind === "compact")'), 'native compaction record must remain available'
+    checkpoint = pane.locator('.sdk-history .timeline-event.compact')
+    expect(checkpoint).to_have_text('上下文已压缩')
     box, send = pane.locator("#sdk-input"), pane.locator("#sdk-send")
 
     def choose_action(action):
@@ -224,19 +242,33 @@ def exercise(browser, base, corpus, fake, width, theme, screenshots, mode="node"
         page.screenshot(path=str(screenshots / f"actions-{label}-compacting.png"))
     page.reload(wait_until="networkidle")
     expect(pane.locator('.sdk-status')).to_have_text('压缩中')
-    expect(pane.locator(".sdk-live")).not_to_contain_text("上下文已压缩")
-    asyncio.run_coroutine_threadsafe(fake.notify("item/completed", {
-        "turnId": "compact-turn", "item": {"id": "compact-item", "type": "contextCompaction"}
-    }), fake.loop).result(5)
-    expect(pane.locator('.sdk-operation-log')).to_contain_text('压缩完成')
+    expect(pane.locator('.sdk-live .timeline-event.compact')).to_have_count(0)
+    asyncio.run_coroutine_threadsafe(fake.finish_compaction(), fake.loop).result(5)
+    expect(pane.locator('.sdk-live .timeline-event.compact')).to_have_count(1)
+    page.wait_for_function('CodexSdkView.historyData.messages.filter(m => m.event_kind === "compact").length === 2')
+    expect(pane.locator('.sdk-msgs .timeline-event.compact')).to_have_count(2)
+    asyncio.run_coroutine_threadsafe(fake.finish_compaction_turn(), fake.loop).result(5)
+    expect(checkpoint).to_have_count(2)
     expect(pane.locator('.sdk-status')).to_have_text('就绪')
     expect(pane.locator('.sdk-status')).to_have_attribute('data-state', 'ready')
-    expect(pane.locator(".sdk-live")).not_to_contain_text("上下文已压缩")
+    expect(pane.locator('.sdk-live .timeline-event.compact')).to_have_count(0)
     expect(progress).to_have_count(0)
+    page.evaluate('''() => {
+        const key = 'sessiondock.sdkOperationLogs';
+        const logs = new Map(JSON.parse(sessionStorage.getItem(key) || '[]'));
+        const session = viewKey(CodexSdkView.uid, CodexSdkView.agent);
+        logs.set(session, [...(logs.get(session) || []), {text: '压缩完成。', at: Date.now()}]);
+        sessionStorage.setItem(key, JSON.stringify([...logs]));
+    }''')
     page.reload(wait_until="networkidle")
     expect(pane.locator('.sdk-status')).to_have_text('就绪')
-    expect(pane.locator('.sdk-operation-log')).to_contain_text('压缩完成')
-    expect(pane.locator(".sdk-live")).not_to_contain_text("上下文已压缩")
+    expect(checkpoint).to_have_count(2)
+    expect(pane.locator('.sdk-operation-log').filter(has_text='压缩完成')).to_have_count(0)
+    expect(pane.locator('.sdk-operation-log').filter(has_text='回退完成')).to_have_count(1)
+    expect(pane.locator('.sdk-live .timeline-event.compact')).to_have_count(0)
+    if screenshots:
+        checkpoint.last.scroll_into_view_if_needed()
+        page.screenshot(path=str(screenshots / f'actions-{label}-compacted.png'))
     expect(progress).to_have_count(0)
     assert fake.methods("thread/compact/start")[-1]["params"] == {"threadId": THREAD}
     box.fill("/compact extra")
