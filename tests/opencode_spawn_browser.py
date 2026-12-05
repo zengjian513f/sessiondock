@@ -198,7 +198,9 @@ def main():
             with server_with_env(corpus, env, args.binary) as (base, opener):
                 get_json(opener, base, "/api/live?force=1")
                 rows = {r["sid"]: r for r in get_json(opener, base, "/api/sessions?force=1")["sessions"]}
-                assert rows[SPAWNED]['nest_parent'] == {'source': 'codex', 'sid': CODEX_PARENT}
+                assert rows[SPAWNED]['nest_parent'] == {
+                    'source': 'codex', 'sid': CODEX_PARENT, 'binding': {'kind': 'local'}
+                }, rows[SPAWNED]
                 assert 'nest_parent' not in rows[CODEX_RUNS[0]]
                 assert all(rows[sid]['nest_parent'] == {'source': 'codex', 'sid': CODEX_PARENT}
                            for sid in CODEX_RUNS[1:])
