@@ -12539,8 +12539,8 @@ const RE_REFERENCE = /(?<![A-Za-z0-9_@/\\:.-])(?:(?:https?:\/\/|www\.)[^\s<>"'`\
 // and Chinese prose delimiters outside the destination.
 const RE_WEB_REFERENCE = /(?<![A-Za-z0-9_@/\\:.-])(?:https?:\/\/|www\.)[^\s<>"'`*\u0000，。；、！？（）【】“”‘’：]+/gi;
 const labdeskBase = SessionDockCapabilities.integration('labdesk');
-const labdeskExperimentProjects = new Map([['M1', 'm1.05pq'], ['M2', 'm2'], ['N15', 'n15.05pq']]);
-const experimentIdPattern = String.raw`(${[...labdeskExperimentProjects.keys()].join('|')})-E\d+(?:/S\d+)?`;
+const labdeskExperimentProjects = new Map([['M1', 'm1.05pq'], ['M2', 'm2'], ['N15', 'n15.05pq'], ['N16', 'n16']]);
+const experimentIdPattern = String.raw`((${[...labdeskExperimentProjects.keys()].join('|')})-E\d+)(?:[ \t]*/[ \t]*(S\d+))?`;
 const RE_EXPERIMENT_ID = new RegExp(`^${experimentIdPattern}$`, 'i');
 const RE_EXPERIMENT_REFERENCE = new RegExp(String.raw`(?<![\w@/\\:.#?&=%-])${experimentIdPattern}(?![\w@/\\#-]|\.\w|:\d)`, 'gi');
 
@@ -12548,11 +12548,11 @@ function labdeskExperimentUrl(ref) {
   if (!labdeskBase) return '';
   const match = ref.match(RE_EXPERIMENT_ID);
   if (!match) return '';
-  const project = labdeskExperimentProjects.get(match[1].toUpperCase());
-  const [eid, step] = ref.toUpperCase().split('/');
+  const [, eid, prefix, step] = match;
+  const project = labdeskExperimentProjects.get(prefix.toUpperCase());
   const url = new URL('experiments', labdeskBase);
-  url.search = new URLSearchParams({eid, project});
-  if (step) url.searchParams.set('step', step);
+  url.search = new URLSearchParams({eid: eid.toUpperCase(), project});
+  if (step) url.searchParams.set('step', step.toUpperCase());
   return url.href;
 }
 

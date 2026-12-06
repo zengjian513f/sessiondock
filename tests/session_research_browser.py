@@ -21,6 +21,8 @@ SID = '15badaae-951a-4fa2-b3fc-d6a7790c95ff'
 MOVED = '15badaae-951a-4fa2-b3fc-d6a7790c9600'
 REFERENCES = '''请先看M2-E014，再打开（M2-E014/S002）。也可查 `N15-E21/S003` 和 **M1-E01**。
 
+也可查看 N16-E006，打开 `n16-e006 / s001` 和 N16-E006/S002。
+
 现有链接 [M2-E014](https://example.test/research/M2-E014) 与 https://example.test/?eid=M2-E014。
 保留文件 `M2-E014/notes.md`、`M2-E014.json`，以及 xM2-E014、M2-E014/S002/tmp、M2-E014/S002a、ZZ-E014。
 
@@ -82,10 +84,15 @@ def conversation_links(page, messages, shot, label):
     body = messages.locator('.msg[data-role="assistant"] .mb')
     expect(body).to_contain_text('请先看M2-E014，再打开（M2-E014/S002）。')
     research = body.locator('a[href*="/research-ledger/experiments?"]')
-    assert research.all_text_contents() == ['M2-E014', 'M2-E014/S002', 'N15-E21/S003', 'M1-E01']
+    assert research.all_text_contents() == [
+        'M2-E014', 'M2-E014/S002', 'N15-E21/S003', 'M1-E01',
+        'N16-E006', 'n16-e006 / s001', 'N16-E006/S002',
+    ]
     for link, (project, experiment, step) in zip(research.all(), [
             ('m2', 'M2-E014', None), ('m2', 'M2-E014', 'S002'),
-            ('n15.05pq', 'N15-E21', 'S003'), ('m1.05pq', 'M1-E01', None)], strict=True):
+            ('n15.05pq', 'N15-E21', 'S003'), ('m1.05pq', 'M1-E01', None),
+            ('n16', 'N16-E006', None), ('n16', 'N16-E006', 'S001'),
+            ('n16', 'N16-E006', 'S002')], strict=True):
         with page.expect_popup() as pop:
             link.click()
         popup = pop.value

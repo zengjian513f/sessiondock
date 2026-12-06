@@ -387,6 +387,8 @@ header.header-fold-nodes #node-chips button { min-width: 28px; padding-inline: 6
   background: var(--panel); color: var(--text); box-shadow: 0 24px 70px rgba(0, 0, 0, .28);
 }
 #new-session-dialog::backdrop, .app-dialog::backdrop { background: rgba(10, 14, 22, .48); backdrop-filter: blur(2px); }
+/* Keep text edits from recompositing a blurred, full-viewport conversation. */
+#bug-report-dialog::backdrop { backdrop-filter: none; }
 #new-session-form { display: flex; flex-direction: column; gap: 8px; padding: 14px; max-height: inherit; overflow-y: auto; overscroll-behavior-y: contain; }
 #new-session-form > * { flex-shrink: 0; }
 #continue-session-composer[hidden], #new-session-form .new-source label[hidden] { display: none; }
