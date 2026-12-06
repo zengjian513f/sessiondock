@@ -766,7 +766,18 @@ impl Parser<'_> {
                     other => other,
                 };
                 let text = if native_role == "user" {
-                    visible_text(&envelopes::codex_title_content(&payload["content"]))
+                    let native_content = &payload["content"];
+                    let content = envelopes::codex_title_content(native_content);
+                    // Codex can persist a user-role record made entirely of
+                    // injected context before the actual first user input.
+                    if content.as_array().is_some_and(Vec::is_empty)
+                        && native_content
+                            .as_array()
+                            .is_some_and(|parts| !parts.is_empty())
+                    {
+                        return Ok(());
+                    }
+                    visible_text(&content)
                 } else {
                     visible_text(&payload["content"])
                 };
