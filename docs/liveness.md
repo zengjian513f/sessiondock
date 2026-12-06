@@ -9,9 +9,9 @@ frontend expects (`capabilities.live: true`).
 
 - `SESSIONDOCK_PROC_ROOT=<dir>` (default `/proc`) is the process table to read;
   tests point it at a synthetic tree.
-- Grok's active-sessions file defaults to
-  `~/.grok/active_sessions.json`; `SESSIONDOCK_GROK_ACTIVE=<file>` provides a
-  test override. Entries without a PID remain display-only hints. Entries with a recorded
+- When the configured Grok root ends in `sessions`, its parent supplies
+  `active_sessions.json`. Other configurations default to `~/.grok/active_sessions.json`.
+  `SESSIONDOCK_GROK_ACTIVE=<file>` overrides this path. Entries without a PID remain display-only hints. Entries with a recorded
   PID count only while that process exists and is not a zombie. The registry
   never supplies PIDs for stopping or taking over a session.
 - On a target without native process discovery, `/api/live` reports
@@ -76,6 +76,13 @@ Per matching process:
    `CODEX_ROOT` / `GROK_ROOT`, prefix match on the configured spelling, the
    same one session rows use) counts as well. On the real machine the roots
    are exactly those homes, so this only widens synthetic trees.
+
+**DELTA for Grok Unified.** The versioned `agent-host` foreground process holds
+an open descriptor for `GROK_HOME/agent-host/session-leases/<sid>.lock`. This
+links its PID to the indexed Grok session for liveness, automatic PTY binding,
+and the SDK's external-writer check. A lease file left on disk carries no PID
+evidence. The shared Node daemon can hold the session SQLite database and its
+writer lock on behalf of either interface, so those files grant no ownership.
 
 DELTA: Claude's native `sessions/<pid>.json` under the process's
 `CLAUDE_CONFIG_DIR` (or `$HOME/.claude`) supplies its current `sessionId` when

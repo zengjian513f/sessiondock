@@ -205,6 +205,7 @@ impl TrashService {
                 claude: freeze(roots.claude),
                 codex: freeze(roots.codex),
                 grok: freeze(roots.grok),
+                grok_unified: roots.grok_unified,
                 opencode: freeze(roots.opencode),
                 agy: freeze(roots.agy),
                 kiro: freeze(roots.kiro),
@@ -593,8 +594,20 @@ impl TrashService {
         }
     }
 
+    fn check_manifest_projection(&self, manifest: &Manifest) -> Result<(), TrashError> {
+        if manifest.source == "grok" || manifest.sessions.iter().any(|row| row["source"] == "grok")
+        {
+            Plan::check_projection(&self.roots, &manifest.origin)?;
+            for file in &manifest.files {
+                Plan::check_projection(&self.roots, &file.origin)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Restore to the recorded paths when those paths are available.
     fn restorable(&self, manifest: &Manifest) -> Result<(), TrashError> {
+        self.check_manifest_projection(manifest)?;
         if manifest.source == "kiro" || manifest.sessions.iter().any(|row| row["source"] == "kiro")
         {
             return Err(TrashError::new(

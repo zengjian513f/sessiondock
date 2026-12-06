@@ -137,6 +137,7 @@ pub struct AgentMeta {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrokMeta {
+    pub unified: bool,
     pub chat_exists: bool,
 }
 

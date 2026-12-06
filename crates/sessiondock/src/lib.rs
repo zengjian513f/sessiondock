@@ -410,9 +410,18 @@ fn build_app(
     // Native CLI liveness is always discovered on supported platforms.
     // Explicit proc paths remain injectable for isolated tests.
     let proc_scan = runtime::procscan::ProcScanner::supported().then(|| {
-        let grok_active = config.grok_active.clone().or_else(|| {
-            lifecycle::model::expand_user(std::path::Path::new("~/.grok/active_sessions.json"))
-        });
+        let grok_active = config
+            .grok_active
+            .clone()
+            .or_else(|| {
+                config
+                    .roots
+                    .grok_home()
+                    .map(|home| home.join("active_sessions.json"))
+            })
+            .or_else(|| {
+                lifecycle::model::expand_user(std::path::Path::new("~/.grok/active_sessions.json"))
+            });
         Arc::new(runtime::procscan::ProcScanner::new(
             config.proc_root.clone(),
             grok_active,
@@ -427,7 +436,8 @@ fn build_app(
                 .flatten()
                 .map(std::path::PathBuf::as_path),
             )
-            .with_agy_home(config.agy_home.clone()),
+            .with_agy_home(config.agy_home.clone())
+            .with_grok_home(config.roots.grok_home()),
         ))
     });
     capabilities["live"] = serde_json::json!(proc_scan.is_some());
@@ -514,6 +524,10 @@ fn build_app(
     let pools = config.pools.clone();
     if !sessions::budgets::configure(pools.caches()) {
         log::warn("cache.budgets_already_fixed", serde_json::Value::Null);
+    }
+    if let (Some(home), Some(root)) = (config.roots.grok_home(), &config.roots.grok_unified) {
+        sessions::grok_unified::Mirror::new(home.to_path_buf(), root.clone())
+            .spawn(shutdown.clone())?;
     }
     // OpenCode keeps sessions in SQLite. Its mirror directory must exist
     // before the index freezes its roots; the mirror runs until shutdown.

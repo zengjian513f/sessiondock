@@ -261,6 +261,9 @@ def main():
             parity(corpus, cases, base, opener)
             browser_check(corpus, cases, base)
         assert all(path.read_bytes() == old for path, old in unchanged.items()), "reads modified synthetic native history"
+    from grok_unified_history_fixtures import exercise_history
+    with tempfile.TemporaryDirectory(prefix="sd-grok-unified-") as temporary:
+        exercise_history(Path(temporary), args.binary)
     print("PASS Grok synthetic metadata: summary-only/empty, UID, timestamps/title/cwd/model, large valid summary, incremental cursor, corruption/recovery, in-flight user_query envelopes"
           + ", desktop/mobile Chromium and existence/title/body SSE")
 

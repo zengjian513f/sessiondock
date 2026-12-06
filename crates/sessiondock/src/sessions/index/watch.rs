@@ -479,7 +479,7 @@ impl DiscoveryCache {
 
             if !self.initialized {
                 self.roots.clear();
-                for (source, path) in configured_roots(configured) {
+                for (source, path) in configured.discovery_roots() {
                     if let Some(root) = path {
                         self.roots.push(RootState {
                             source,
@@ -608,19 +608,6 @@ impl DiscoveryCache {
             Ok((self.published.clone(), self.generation))
         }
     }
-}
-
-fn configured_roots(roots: &SessionRoots) -> [(&'static str, &Option<PathBuf>); 8] {
-    [
-        ("claude", &roots.claude),
-        ("codex", &roots.codex),
-        ("grok", &roots.grok),
-        ("opencode", &roots.opencode),
-        ("agy", &roots.agy),
-        ("kiro", &roots.kiro),
-        ("codebuddy", &roots.codebuddy),
-        ("droid", &roots.droid),
-    ]
 }
 
 fn same_discovered(a: &[Discovered], b: &[Discovered]) -> bool {

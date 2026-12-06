@@ -13,6 +13,7 @@ mod history;
 pub(crate) mod index;
 pub(crate) use index::codex_rollout_id;
 pub mod agy;
+pub(crate) mod grok_unified;
 pub(crate) mod kiro;
 mod native_input;
 mod native_media;
@@ -175,6 +176,8 @@ pub struct SessionRoots {
     pub claude: Option<PathBuf>,
     pub codex: Option<PathBuf>,
     pub grok: Option<PathBuf>,
+    /// Private projection of Grok's agent-host SQLite sessions, alongside legacy Grok files.
+    pub grok_unified: Option<PathBuf>,
     /// SessionDock's OpenCode mirror (`sessions::opencode`), not OpenCode's
     /// own data directory.
     pub opencode: Option<PathBuf>,
@@ -190,6 +193,27 @@ pub struct SessionRoots {
 impl SessionRoots {
     pub fn from_config(config: &crate::config::Config) -> Self {
         config.roots.clone()
+    }
+
+    pub(crate) fn grok_home(&self) -> Option<&Path> {
+        self.grok
+            .as_deref()
+            .filter(|root| root.ends_with("sessions"))
+            .and_then(Path::parent)
+    }
+
+    fn discovery_roots(&self) -> [(&'static str, &Option<PathBuf>); 9] {
+        [
+            ("claude", &self.claude),
+            ("codex", &self.codex),
+            ("grok", &self.grok),
+            ("grok", &self.grok_unified),
+            ("opencode", &self.opencode),
+            ("agy", &self.agy),
+            ("kiro", &self.kiro),
+            ("codebuddy", &self.codebuddy),
+            ("droid", &self.droid),
+        ]
     }
 }
 

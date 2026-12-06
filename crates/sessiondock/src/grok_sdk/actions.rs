@@ -271,7 +271,7 @@ impl Bridge {
             if cwd != session.cwd {
                 return Err("grok_sdk_native_cwd_mismatch".into());
             }
-            let path = self.native_path(sid)?;
+            let path = self.native_path(sid).await?;
             let uid = crate::sessions::uid_for("grok", &path);
             return Ok(json!({"uid":uid,"session_id":sid,"cwd":cwd,"native":result,
                 "session":{"uid":uid,"source":"grok","session_id":sid,"sid":sid,"cwd":cwd,

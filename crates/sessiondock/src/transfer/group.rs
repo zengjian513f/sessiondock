@@ -32,6 +32,8 @@ pub struct Member {
     pub title: String,
     pub cwd: String,
     pub agent: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grok_unified: bool,
     pub path: std::path::PathBuf,
     pub root: std::path::PathBuf,
     pub rollout_id: Option<String>,
@@ -44,12 +46,39 @@ pub struct Blocker {
     pub message: String,
 }
 
+impl Blocker {
+    fn grok_projection(uid: &str) -> Self {
+        let error = super::grok_projection_error();
+        Self {
+            uid: uid.to_owned(),
+            code: error.code,
+            message: error.message,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Group {
     pub selected: String,
     pub members: Vec<Member>,
     pub edges: Vec<Edge>,
     pub blockers: Vec<Blocker>,
+}
+
+impl Group {
+    /// The configured discovery root also identifies projections whose summary
+    /// is unreadable or no longer declares its format.
+    pub fn with_grok_projection(mut self, root: Option<&std::path::Path>) -> Self {
+        if let Some(root) = root {
+            for member in &mut self.members {
+                if member.source == "grok" && !member.grok_unified && member.root == root {
+                    member.grok_unified = true;
+                    self.blockers.push(Blocker::grok_projection(&member.uid));
+                }
+            }
+        }
+        self
+    }
 }
 
 pub fn derive(snapshot: &SessionSnapshot, selected: &str) -> Result<Group, TransferError> {
@@ -230,6 +259,9 @@ fn build_links(
                 message: reason.clone(),
             });
         }
+        if e.summary.grok.as_ref().is_some_and(|g| g.unified) {
+            blockers.push(Blocker::grok_projection(&e.uid));
+        }
         if !matches!(e.source, "claude" | "codex" | "grok" | "droid") {
             blockers.push(Blocker {
                 uid: e.uid.clone(),
@@ -381,6 +413,7 @@ fn build_links(
                         .to_owned(),
                     cwd: e.summary.cwd.clone(),
                     agent: e.is_agent(),
+                    grok_unified: e.summary.grok.as_ref().is_some_and(|g| g.unified),
                     path: e.data.clone(),
                     root: e.root.clone(),
                     rollout_id: e.codex_rollout_id().map(str::to_owned),

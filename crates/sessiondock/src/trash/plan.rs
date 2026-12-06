@@ -42,6 +42,20 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub(super) fn check_projection(
+        roots: &SessionRoots,
+        path: &std::path::Path,
+    ) -> Result<(), TrashError> {
+        if crate::transfer::grok_projection_path(roots, path) {
+            return Err(TrashError::new(
+                409,
+                "grok_unified_read_only",
+                crate::transfer::GROK_PROJECTION_READ_ONLY,
+            ));
+        }
+        Ok(())
+    }
+
     pub fn bytes(&self) -> u64 {
         self.files.iter().map(|file| file.stamp.size).sum()
     }
@@ -71,6 +85,9 @@ impl Plan {
                 "path_missing",
                 "索引行没有记录原生路径",
             ));
+        }
+        if source == "grok" {
+            Self::check_projection(roots, &origin)?;
         }
         let root = match source.as_str() {
             "claude" => roots.claude.as_ref(),

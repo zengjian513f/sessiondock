@@ -11,12 +11,14 @@ import re
 import base64
 import json
 from pathlib import Path
+import shutil
+import sqlite3
 import tempfile
 from types import SimpleNamespace
 
 from playwright.sync_api import expect, sync_playwright
 from sdk_usage_fixtures import assert_inline_usage, assert_usage_outside_menu, close_more, refresh_usage, reveal
-from sdk_ui_fixtures import start_sdk
+from sdk_ui_fixtures import reveal_sdk_tool, start_sdk
 
 from codex_sdk_browser import server
 from grok_sdk_fixtures import GrokFixture
@@ -257,8 +259,9 @@ def exercise(browser, base, fixture, screenshots):
     # Read the native process ledger and account billing through the toolbar.
     refresh_usage(page)
     footer = page.locator(".native-sdk-pane .sdk-status-row > .sdk-gauges")
-    expect(footer).to_have_attribute("title",re.compile("1,500"))
+    expect(footer).to_have_attribute("title",re.compile("32,000 / 128,000"))
     expect(footer).to_have_attribute("title",re.compile("42.5"))
+    assert snapshot(page,uid)['usage']['totalTokens'] == 1500
     assert_usage_outside_menu(page)
     assert fixture.received("x.ai/session/usage") and fixture.received("x.ai/billing")
     capture_state(page,screenshots,"usage")
@@ -294,10 +297,16 @@ def exercise(browser, base, fixture, screenshots):
     reveal(page,'[data-sdk-action="shell"]').click()
     page.get_by_role("textbox",name="命令",exact=True).fill("printf direct-native-shell")
     page.get_by_role("button",name="运行",exact=True).click()
-    expect(page.locator(".sdk-live")).to_contain_text("Grok direct shell output")
+    shell_id = page.wait_for_function('''() => {
+        const raw = window.__grokSnapshot;
+        return !raw?.running && raw?.items.find(item => item.tool_result?.output === 'Grok direct shell output')?.id;
+    }''').json_value()
+    tool = page.locator(f'.sdk-live [data-sdk-item="{shell_id}"]')
+    expect(tool).to_be_attached()
+    reveal_sdk_tool(tool)
+    expect(tool.locator('.tool-out')).to_contain_text('Grok direct shell output')
     shell = fixture.received("session/prompt")[-1]["params"]["prompt"][0]
     assert shell["_meta"] == {"bash_command":"printf direct-native-shell"}
-    page.wait_for_function("window.__grokSnapshot && !window.__grokSnapshot.running")
 
     # Only native rewind points are selectable via /rewind; file rewind is never requested.
     page.locator("#sdk-input").fill("/rewind")
@@ -452,6 +461,87 @@ def exercise(browser, base, fixture, screenshots):
     context.close()
 
 
+def exercise_layouts(browser, base, fixture, binary):
+    from grok_projection_management_fixtures import check_projection_management
+
+    legacy_sid = '019a0000-0000-7000-8000-000000000081'
+    unified_sid = '019a0000-0000-7000-8000-000000000082'
+    duplicate_sid = '019a0000-0000-7000-8000-000000000083'
+
+    def add_legacy(sid):
+        path = fixture.path.parent / sid
+        path.mkdir()
+        fixture.write_summary(path, sid, str(fixture.work), 'Legacy layout '+sid)
+        return path
+
+    def add_unified(sid):
+        path = fixture.home / 'agent-host' / 'sessions' / sid
+        path.mkdir(parents=True)
+        created = 1796567918685
+        (path / 'meta.json').write_text(json.dumps({'schemaVersion': 1, 'sessionId': sid,
+            'createdAtMs': created, 'workspacePaths': [str(fixture.work)], 'isArchived': False}))
+        # Grok publishes the empty root blob under this native content address.
+        empty = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+        manifest = {'sessionId': sid, 'manifestVersion': 1, 'createdAtMs': created, 'latestRootBlobIdHex': empty}
+        with sqlite3.connect(path / 'session.sqlite') as db:
+            db.execute('CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)')
+            db.execute('CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB)')
+            db.execute('INSERT INTO ItemTable VALUES (?, ?)', ('agentHost:sessionManifest', json.dumps(manifest)))
+            db.execute('INSERT INTO cursorDiskKV VALUES (?, ?)', ('agentKv:blob:' + empty, b''))
+
+    legacy = add_legacy(legacy_sid)
+    add_unified(unified_sid)
+    add_legacy(duplicate_sid)
+    add_unified(duplicate_sid)
+    projected = fixture.root / 'state' / 'grok-unified' / 'sessions'
+    with browser.new_context(service_workers='block') as context:
+        context.route('**/*', lambda route: route.continue_() if route.request.url.startswith(base+'/') else route.abort())
+        page = context.new_page()
+        page.goto(base, wait_until='domcontentloaded')
+        wait_for_async(page, '''async ([legacy, unified, duplicate]) => {
+          const {sessions} = await (await fetch('/api/sessions?force=1')).json();
+          return sessions.some(s => s.sid === legacy) && sessions.some(s => s.sid === unified)
+            && sessions.filter(s => s.sid === duplicate).length === 2;
+        }''', arg=[legacy_sid, unified_sid, duplicate_sid], timeout=20000, polling=150)
+        page.reload(wait_until='domcontentloaded')
+        page.wait_for_function('T.listLoaded')
+        rows = [row for row in page.evaluate('S.sessions') if row['source'] == 'grok']
+        by_path = {row['path']: row for row in rows}
+        legacy_uid, unified_uid = (by_path[str(path)]['uid'] for path in (legacy, projected / unified_sid))
+        assert legacy_uid != unified_uid
+        check_projection_management(page, base, unified_uid, legacy_uid, binary)
+
+        # Grok's shared Node daemon holds the SQLite database. The foreground
+        # TUI's own lease fd, including when argv carries no SID, proves its owner.
+        host = fixture.home / 'agent-host'
+        lease = host / 'session-leases' / (unified_sid + '.lock')
+        lease.parent.mkdir(exist_ok=True)
+        lease.touch()
+        def process(pid, comm, argv, held):
+            directory = fixture.proc / str(pid)
+            (directory / 'fd').mkdir(parents=True)
+            (directory / 'stat').write_text(f'{pid} ({comm}) S 1 ' + '0 ' * 30 + '\n')
+            (directory / 'cmdline').write_bytes(b'\0'.join(arg.encode() for arg in argv) + b'\0')
+            (directory / 'fd' / '9').symlink_to(held)
+            return directory
+        process(987656, 'node', ['node', '/fixture/grok/server.js'], host / 'sessions' / unified_sid / 'session.sqlite')
+        tui = process(987655, 'agent-host', ['/fixture/agent-host-2.0.13-linux-x86_64'], lease)
+        blocked = context.request.post(base + '/api/native-sdk/open', data={'uid': unified_uid})
+        assert not blocked.ok and 'grok_sdk_session_busy' in blocked.text(), blocked.text()
+        shutil.rmtree(tui)
+        for uid, sid in ((legacy_uid, legacy_sid), (unified_uid, unified_sid)):
+            select(page, uid)
+            expect(page.locator('#sdk-input')).to_be_visible()
+            assert api(page, 'open', {'uid': uid})['session_id'] == sid
+            assert any(call['params']['sessionId'] == sid for call in fixture.received('session/load'))
+        loads = len(fixture.received('session/load'))
+        for row in [row for row in rows if row['sid'] == duplicate_sid]:
+            blocked = context.request.post(base + '/api/native-sdk/open', data={'uid': row['uid']})
+            assert not blocked.ok and 'grok_sdk_ambiguous_native_session' in blocked.text(), blocked.text()
+        assert len(fixture.received('session/load')) == loads
+    print('PASS Grok legacy and unified discovery, SDK UID selection and duplicate SID rejection', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
@@ -468,13 +558,15 @@ def main():
         extra = {**fixture.env, 'SESSIONDOCK_NATIVE_SDKS':'auto',
             'SESSIONDOCK_LIFECYCLE_DIR':str(root/'ledger'),
             'SESSIONDOCK_PTYHOST_DIR':str(root/'unused-host'),
-            'SESSIONDOCK_STATE_DIR':str(root/'state')}
+            'SESSIONDOCK_STATE_DIR':str(root/'state'), 'SESSIONDOCK_TRASH_DIR':str(root/'trash')}
         (root/'state').mkdir()
+        (root/'trash').mkdir(mode=0o700)
         try:
             with server(SimpleNamespace(root=root), args.binary, "off", extra) as base:
                 with sync_playwright() as playwright:
                     browser = playwright.chromium.launch(headless=True)
                     exercise(browser, base, fixture, args.screenshots)
+                    exercise_layouts(browser, base, fixture, args.binary.resolve())
                     browser.close()
         finally:
             stop_private_sdkhosts(root)

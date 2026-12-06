@@ -480,7 +480,7 @@ impl TransferService {
             "transfer.relationships",
             serde_json::json!({"ms": started.elapsed().as_millis()}),
         );
-        result
+        result.map(|group| group.with_grok_projection(self.roots.grok_unified.as_deref()))
     }
     pub(crate) fn any_locked(
         &self,
@@ -524,6 +524,16 @@ impl TransferService {
         }
         self.plan_group(selected, false, group, Some(selection))
     }
+    pub(super) fn check_projection(&self, group: &group::Group) -> Result<(), TransferError> {
+        if group.members.iter().any(|m| {
+            m.grok_unified
+                || (m.source == "grok" && super::grok_projection_path(&self.roots, &m.path))
+        }) {
+            return Err(super::grok_projection_error());
+        }
+        Ok(())
+    }
+
     fn plan_group(
         &self,
         selected: &str,
@@ -531,6 +541,7 @@ impl TransferService {
         group: group::Group,
         selection: Option<super::selection::Selection>,
     ) -> Result<Operation, TransferError> {
+        self.check_projection(&group)?;
         for member in &group.members {
             if self.locked(&member.uid)? {
                 return Err(TransferError::new(
@@ -710,6 +721,7 @@ impl TransferService {
     /// Persist only complete staging; interrupted preparation is rebuilt from
     /// the same confirmed identity map on retry.
     pub(super) fn prepare(&self, op: &mut Operation) -> Result<(), TransferError> {
+        self.check_projection(op.group())?;
         if op.staged.is_some() {
             return Ok(());
         }

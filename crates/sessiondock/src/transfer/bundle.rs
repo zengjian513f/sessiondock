@@ -125,6 +125,7 @@ impl TransferService {
         &self,
         op: &Operation<N>,
     ) -> Result<BTreeMap<String, PathBuf>, TransferError> {
+        self.check_projection(op.group())?;
         let mut roots = BTreeMap::new();
         for member in &op.group().members {
             let root = match member.source.as_str() {

@@ -302,6 +302,7 @@ fn parse_context<'a>(
     for note in lineage.iter().flat_map(|lineage| &lineage.warnings) {
         parser.skipped.warn(note.clone());
     }
+    let unified_grok = summary.is_some_and(|s| s["format"] == super::grok_unified::FORMAT);
     for (record, end) in records {
         if let Some(active) = &buddy_lineage
             && let Some(id) = record["id"].as_str()
@@ -333,7 +334,7 @@ fn parse_context<'a>(
         let result = match source {
             "claude" => claude::record(&mut parser, record, *end, options.agent, branch),
             "codex" => parser.codex(record, *end),
-            "grok" => parser.grok(record, *end),
+            "grok" => parser.grok(record, *end, unified_grok),
             "opencode" => parser.opencode(record, *end),
             "agy" => parser.agy(record, *end, summary),
             "kiro" => parser.kiro(record, *end),
@@ -899,7 +900,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn grok(&mut self, record: &Value, end: u64) -> Result<(), String> {
+    fn grok(&mut self, record: &Value, end: u64, unified: bool) -> Result<(), String> {
         let kind = record["type"].as_str().unwrap_or("");
         let ts = normalized(&record["timestamp"]);
         match kind {
@@ -922,8 +923,8 @@ impl Parser<'_> {
                     self.media.as_ref(),
                     &mut self.skipped,
                 )?;
-                let mut user_query = false;
-                if kind == "user" {
+                let mut user_query = unified;
+                if kind == "user" && !unified {
                     let unwrapped = strip_grok_user_query(&text);
                     user_query = unwrapped != text;
                     text = unwrapped;

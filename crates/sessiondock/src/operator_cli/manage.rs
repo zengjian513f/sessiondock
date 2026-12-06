@@ -791,6 +791,9 @@ async fn delete_session(args: &Args, client: &Client, uid: &str) -> Result<Value
         let info = client
             .get_global("/api/session/info", &[("uid", uid)])
             .await?;
+        if info["session"]["grok_unified"] == true {
+            return Err(crate::transfer::grok_projection_error().into());
+        }
         let kind = match info["session"]["source"].as_str() {
             Some("opencode") => "permanent_with_native_children",
             Some("agy" | "kiro") => "permanent",

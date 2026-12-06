@@ -270,6 +270,7 @@ impl Default for Config {
                 claude: None,
                 codex: None,
                 grok: None,
+                grok_unified: None,
                 opencode: None,
                 agy: None,
                 kiro: None,
@@ -500,6 +501,7 @@ impl Config {
             claude,
             codex,
             grok,
+            grok_unified: None,
             opencode,
             agy,
             kiro,
@@ -508,6 +510,12 @@ impl Config {
         };
         config.ptyhost_dir = root("SESSIONDOCK_PTYHOST_DIR", false)?;
         config.state_dir = root("SESSIONDOCK_STATE_DIR", false)?;
+        if config.roots.grok_home().is_some() {
+            config.roots.grok_unified = config
+                .state_dir
+                .as_ref()
+                .map(|dir| dir.join("grok-unified"));
+        }
         config.kiro_native_root = config.roots.kiro.take();
         if config.kiro_native_root.is_some() {
             config.roots.kiro = env::var_os("SESSIONDOCK_KIRO_PROJECTION_ROOT")
