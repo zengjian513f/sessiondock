@@ -17,3 +17,6 @@ __pycache__/
 /deploy/voice.local.json
 /voice.local.json
 **/*.local.json
+
+# Local scratch: delegated worktree copies and throwaway prototypes
+/work/
