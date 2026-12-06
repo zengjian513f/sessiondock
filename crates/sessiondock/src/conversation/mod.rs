@@ -438,13 +438,13 @@ impl Conversations {
                 resolved: None,
             });
         }
-        let records = self
-            .lifecycle
-            .list(0, usize::MAX)
-            .await
-            .map_err(|_| Failure::new(503, "lifecycle_unavailable", "会话身份读取失败"))?;
+        let lifecycle_error = |_| Failure::new(503, "lifecycle_unavailable", "会话身份读取失败");
         if let Some(name) = uid.strip_prefix("tmux:") {
-            let record = records
+            let record = self
+                .lifecycle
+                .list(0, usize::MAX)
+                .await
+                .map_err(lifecycle_error)?
                 .into_iter()
                 .find(|r| r.host_name() == name)
                 .ok_or_else(|| Failure::new(404, "session_error", "会话不存在"))?;
@@ -501,17 +501,17 @@ impl Conversations {
                 .await
                 .map_err(|e| Failure::new(e.status.as_u16(), e.code, e.message))?
         };
-        let confirmed_record = |bound_uid: &str| {
-            records.iter().find(|r| {
-                r.binding().is_some_and(|b| {
-                    b.state() == BindingState::Confirmed && b.spec().uid() == bound_uid
-                })
-            })
-        };
         // A non-fork Codex rollout with no confirmed launch binding can only
         // use its own draft (including a previously persisted alias). A TUI
         // currently displaying it may still be bound to an unrelated thread.
-        if !needs_terminal && independent_codex && confirmed_record(&native.uid).is_none() {
+        if !needs_terminal
+            && independent_codex
+            && !self
+                .lifecycle
+                .has_confirmed_binding(native.uid.clone())
+                .await
+                .map_err(lifecycle_error)?
+        {
             return Ok(Identity {
                 key: self.store.canonical(&native.uid),
                 uid: native.uid,
@@ -522,6 +522,11 @@ impl Conversations {
                 resolved: None,
             });
         }
+        let records = self
+            .lifecycle
+            .list(0, usize::MAX)
+            .await
+            .map_err(lifecycle_error)?;
         let resolution = self.resolver.resolve(&native.uid).await;
         let resolved = resolution.as_ref().ok();
         let bound_uid = resolved
@@ -535,7 +540,13 @@ impl Conversations {
                     .as_ref()
                     .is_some_and(|target| r.instance_id() == target.instance_id)
             })
-            .or_else(|| confirmed_record(bound_uid))
+            .or_else(|| {
+                records.iter().find(|r| {
+                    r.binding().is_some_and(|b| {
+                        b.state() == BindingState::Confirmed && b.spec().uid() == bound_uid
+                    })
+                })
+            })
             .cloned();
         // Sharing a TUI after /new is not sharing a draft. Only the existing
         // fork relationship may carry the ancestor's conversation identity.

@@ -294,6 +294,7 @@ struct Request {
 
 pub struct LifecycleService {
     tx: mpsc::Sender<Request>,
+    store: Arc<Mutex<LifecycleStore>>,
     admission: Arc<Semaphore>,
     stop: CancellationToken,
     done: watch::Receiver<Option<Result<(), Error>>>,
@@ -356,8 +357,9 @@ impl LifecycleService {
         let (done_tx, done) = watch::channel(None);
         let launcher = Arc::new(launcher);
         let generation = Arc::new(AtomicU64::new(1));
+        let store = Arc::new(Mutex::new(store));
         let core = Core {
-            store: Arc::new(Mutex::new(store)),
+            store: store.clone(),
             launcher: launcher.clone(),
             client,
             terminal,
@@ -379,6 +381,7 @@ impl LifecycleService {
         tokio::spawn(probe_clis(launcher.clone(), stop.clone()));
         Ok(Self {
             tx,
+            store,
             admission,
             stop,
             done,
@@ -567,6 +570,22 @@ impl LifecycleService {
             Answer::Records(records) => Ok(records),
             _ => Err(Error::WorkerFailed),
         }
+    }
+    /// A durable association check for draft storage. Never refresh host
+    /// liveness or queue behind lifecycle commands waiting on the host.
+    pub async fn has_confirmed_binding(&self, uid: String) -> Result<bool, Error> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut store = store.lock().map_err(|_| Error::WorkerFailed)?;
+            let records = store.list(0, usize::MAX).map_err(Error::Store)?;
+            Ok(records.iter().any(|record| {
+                record.binding().is_some_and(|binding| {
+                    binding.state() == BindingState::Confirmed && binding.spec().uid() == uid
+                })
+            }))
+        })
+        .await
+        .map_err(|_| Error::WorkerFailed)?
     }
     pub async fn target(&self, record_id: String) -> Result<Arc<LaunchTarget>, Error> {
         match self.ask(Command::Target(record_id)).await? {
