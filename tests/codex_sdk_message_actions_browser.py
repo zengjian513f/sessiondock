@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 from playwright.sync_api import expect, sync_playwright
-from codex_sdk_actions_browser import ActionsServer, THREAD, TURN2, build, environment
+from codex_sdk_actions_browser import ActionsServer, THREAD, TURN1, TURN2, build, environment
 from codex_sdk_browser import server
 from codex_sdk_compose_browser import saved
 from history_fixtures import BINARY, codex_row, encoded
@@ -19,6 +19,8 @@ from sdk_ui_fixtures import start_sdk
 TURN3 = '01a1a000-0000-7000-8000-000000000003'
 LATER_QUESTION = '第三轮：这是分支点之后的对话，不能进入新分支'
 LATER_ANSWER = '第三轮回答 Later conversation must remain only in the source'
+STEER = '执行中追加：继续检查，但保留前面的对话'
+BEFORE_STEER = '追加前的进度'
 
 TEXT = ('[报告链接](https://example.test/report?x=1&y=2#section) · [源码](/synthetic/project/main.rs:42)\n'
         '第二轮 remove this question · 请检查真实长度的项目路径 /workspace/projects/sessiondock/long-project-name\n保留中文、换行及 `quoted code`，重新编辑后发送。'
@@ -114,6 +116,23 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     page.wait_for_function('CodexSdkView.connected && !!CodexSdkView.historyData')
     source = page.evaluate('S.sel')
     source_title = page.locator('.dhead h2').inner_text()
+    context.grant_permissions(['clipboard-read', 'clipboard-write'])
+
+    def check_steer():
+        initial = page.locator('.sdk-history .msg[data-role="user"]').filter(has_text='第一轮 retained question')
+        steer = page.locator('.sdk-history .msg[data-role="user"]').filter(has_text=STEER)
+        aligned(initial)
+        expect(initial.locator('.sdk-bubble-menu')).to_be_visible()
+        steer.get_by_role('button', name='复制消息原文').hover()
+        expect(steer.locator('.sdk-bubble-menu')).to_have_count(0)
+        steer.get_by_role('button', name='复制消息原文').click()
+        assert page.evaluate('navigator.clipboard.readText()') == STEER
+        expect(page.locator('.sdk-history .msg[data-role="assistant"]').filter(has_text=BEFORE_STEER)
+               .get_by_role('button', name='从此处创建分支', exact=True)).to_have_count(0)
+        if screenshots: page.screenshot(path=str(screenshots/f'{label}-steer.png'))
+    check_steer()
+    page.reload(wait_until='networkidle')
+    check_steer()
     def bubble():
         return page.locator('.sdk-history .msg[data-role="user"]').filter(has_text='第二轮 remove this question')
     def menu():
@@ -121,7 +140,6 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
         actions = bubble().locator('.sdk-bubble-menu')
         expect(actions).to_be_visible()
         return actions
-    context.grant_permissions(['clipboard-read', 'clipboard-write'])
     bubble().get_by_role('button', name='复制消息原文').click()
     assert page.evaluate('navigator.clipboard.readText()') == TEXT
     expect(bubble().locator('time')).to_have_attribute('datetime', '2026-09-11T10:00:00.000Z')
@@ -216,7 +234,14 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     # The explicit fork remains the visible leaf while its parent is hidden;
     # its inherited sidebar title must agree with the selected parent's title.
     expect(page.locator('#side .item .t').first).to_have_text(source_title)
+    expect(page.locator('.sdk-history')).to_contain_text('retained answer')
+    expect(page.locator('.sdk-history')).to_contain_text(STEER)
     expect(page.locator('.sdk-history')).not_to_contain_text('remove this answer')
+    page.wait_for_function("""() => {
+      const last = [...document.querySelectorAll('.sdk-history .msg[data-role="assistant"]')].at(-1);
+      const receipt = document.querySelector('.sdk-operation-log');
+      return last && receipt && (last.compareDocumentPosition(receipt) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }""")
     expect(page.locator('#sdk-input')).to_be_focused()
     editor = page.locator('#sdk-input').element_handle()
     page.locator('#sdk-input').press('End')
@@ -256,11 +281,16 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
         await fake.notify('turn/started', {'threadId': THREAD, 'turn': {'id': 'alignment-live', 'status': 'inProgress', 'items': []}})
         await fake.notify('item/completed', {'threadId': THREAD, 'turnId': 'alignment-live', 'item': {
             'id': 'alignment-user', 'type': 'userMessage', 'content': [{'type': 'text', 'text': '实时绿气泡 Live message'}]}})
+        await fake.notify('item/completed', {'threadId': THREAD, 'turnId': 'alignment-live', 'item': {
+            'id': 'alignment-steer', 'type': 'userMessage', 'content': [{'type': 'text', 'text': STEER}]}})
     asyncio.run_coroutine_threadsafe(live_message(), fake.loop).result(timeout=5)
-    live = page.locator('.sdk-live .msg[data-role="user"]')
+    live = page.locator('.sdk-live .msg[data-role="user"]').filter(has_text='实时绿气泡')
     expect(live).to_contain_text('实时绿气泡')
     aligned(live)
     expect(live.locator('.sdk-bubble-menu')).to_be_visible()
+    live_steer = page.locator('.sdk-live .msg[data-role="user"]').filter(has_text=STEER)
+    live_steer.get_by_role('button', name='复制消息原文').hover()
+    expect(live_steer.locator('.sdk-bubble-menu')).to_have_count(0)
     if screenshots: page.screenshot(path=str(screenshots/f'{label}-live.png'))
     assert branch != source and not errors, errors
     context.close()
@@ -290,6 +320,13 @@ def main():
                     if row.get('payload', {}).get('role') == 'user' and turn:
                         for part in row['payload']['content']:
                             if part.get('text') == '第二轮 remove this question': part['text'] = TEXT
+                rows[4:4] = [
+                    codex_row('response_item', {'type': 'message', 'role': 'assistant', 'turn_id': TURN1,
+                        'content': [{'type': 'output_text', 'text': BEFORE_STEER}]}),
+                    codex_row('response_item', {'type': 'message', 'role': 'user',
+                        'internal_chat_message_metadata_passthrough': {'turn_id': TURN1},
+                        'content': [{'type': 'input_text', 'text': STEER}]}),
+                ]
                 rows += [codex_row('turn_context', {'turn_id': TURN3}),
                          codex_row('response_item', {'type': 'message', 'role': 'user', 'turn_id': TURN3,
                              'content': [{'type': 'input_text', 'text': LATER_QUESTION}]}),

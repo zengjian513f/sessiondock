@@ -998,7 +998,14 @@ const CodexSdkView = {
     if (!message) { old?.remove(); this.nodes.delete(item.id); return; }
     message = SdkUI.messageTime(this, {...message, id: item.id, turn_id: this.turn?.id,
       ts: item.ts || item.timestamp, received_at: item.received_at});
-    const decoratedMessage = {...message, turn_id: this.turn?.id};
+    let firstInput;
+    if (message.role === 'user' && this.turn?.id) {
+      // Recovery can report the earlier inputs on the turn before the
+      // browser sees new live items. Keep their native order.
+      const isInput = candidate => candidate.type === 'userMessage';
+      firstInput = this.turn.items?.find(isInput) || [...this.items.values()].find(isInput);
+    }
+    const decoratedMessage = {...message, codex_turn_start: firstInput?.id === item.id};
     if (old?._updateMessage && old.dataset.role === message.role) {
       old._updateMessage(message);
       old._sdkMessage = decoratedMessage;

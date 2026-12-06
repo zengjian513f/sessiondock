@@ -15,7 +15,7 @@ mod tools;
 pub(super) use agy::{AppendProjection, ProjectionPrefix, parse_append as parse_agy_append};
 
 use super::records::native_images::{MediaContext, Sidecar};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -603,6 +603,10 @@ struct Parser<'a> {
     turn: String,
     previous_title: String,
     codex_meta_seen: bool,
+    codex_inherits_history: bool,
+    codex_active_turn: String,
+    codex_local_turns: HashSet<String>,
+    codex_user_turns: HashSet<String>,
     unretained: bool,
     source: String,
     media: Option<MediaContext<'a>>,
@@ -666,9 +670,14 @@ impl Parser<'_> {
                 );
             }
             self.codex_meta_seen = true;
+            self.codex_inherits_history = payload["history_base"].is_object();
             return Ok(());
         }
         if kind == "turn_context" {
+            if let Some(turn) = payload["turn_id"].as_str().filter(|id| !id.is_empty()) {
+                self.codex_local_turns.insert(turn.to_owned());
+                turn.clone_into(&mut self.codex_active_turn);
+            }
             return Ok(());
         }
         if kind == "compacted" {
@@ -700,7 +709,13 @@ impl Parser<'_> {
         self.turn = native_turn;
         if kind == "event_msg" {
             match payload["type"].as_str().unwrap_or("") {
-                "task_started" => self.status(end, "working", &ts, json!({})),
+                "task_started" => {
+                    if !self.turn.is_empty() {
+                        self.codex_local_turns.insert(self.turn.clone());
+                    }
+                    self.codex_active_turn.clone_from(&self.turn);
+                    self.status(end, "working", &ts, json!({}));
+                }
                 "task_complete" => self.status(
                     end,
                     if truthy(&payload["error"]) {
@@ -769,6 +784,25 @@ impl Parser<'_> {
                     _ => None,
                 };
                 let mut extra = json!({});
+                // A steer is a separate user bubble with the same native turn
+                // ID. Compute this before paging so a hidden prefix cannot
+                // make a later input look like the start of a turn.
+                if native_role == "user" {
+                    // An older input can lack its own ID. Count it within the
+                    // observed turn without publishing an inferred ID.
+                    let turn = if self.turn.is_empty() {
+                        &self.codex_active_turn
+                    } else {
+                        &self.turn
+                    };
+                    if !turn.is_empty()
+                        && self.codex_user_turns.insert(turn.clone())
+                        && !self.turn.is_empty()
+                        && (!self.codex_inherits_history || self.codex_local_turns.contains(turn))
+                    {
+                        extra["codex_turn_start"] = json!(true);
+                    }
+                }
                 if let Some(phase) = phase {
                     extra["phase"] = json!(phase)
                 }
