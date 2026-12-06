@@ -1,0 +1,167 @@
+"""Read the actual arguments and first PTY input of an isolated launcher process."""
+
+# run_validation: skip
+
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+
+def recorder(work, source):
+    return [sys.executable, __file__, "--observe", source, str(work)]
+
+
+def _draw(source, draft):
+    from cli_chat_fixtures import screen
+    from fake_grok_composer import COMPOSER
+    from fake_opencode_composer import composer
+
+    if source in ("kiro", "droid", "codebuddy"):
+        frame = screen(source, "draft" if draft else "ready", draft)
+    elif source == "grok":
+        frame = COMPOSER.replace("│ ❯ ", "│ ❯ " + draft) + "\x1b[2;7H"
+    elif source == "opencode":
+        rows, (row, column) = composer(draft, [])
+        frame = "\n".join(rows) + f"\x1b[{row + 1};{column + 1}H"
+    elif source == "codex":
+        prompt = draft if draft else "\x1b[2mExplain this codebase\x1b[0m"
+        frame = (
+            "Temporary Codex\n\n› "
+            + prompt
+            + "\n\ngpt-6-luna low · /tmp\x1b[3;"
+            + str(3 + len(draft))
+            + "H"
+        )
+    else:
+        rule = "─" * 48
+        prompt = "❯ " if source == "claude" else "> "
+        frame = (
+            rule
+            + "\n"
+            + prompt
+            + draft
+            + "\n"
+            + rule
+            + "\n? for shortcuts     Fixture model · low\x1b[2;"
+            + str(3 + len(draft))
+            + "H"
+        )
+    os.write(1, ("\x1b[2J\x1b[H" + frame.replace("\n", "\r\n")).encode())
+
+
+def _observe(source, work, argv):
+    import tty
+
+    tty.setraw(0)
+    with (work / "created-argv.jsonl").open("a") as output:
+        output.write(json.dumps({"args": argv, "cwd": os.getcwd(), "tty": os.isatty(0)}) + "\n")
+    draft = ""
+    _draw(source, draft)
+    with (work / "created-input.bin").open("ab", buffering=0) as received:
+        while data := os.read(0, 8192):
+            received.write(data)
+            text = data.replace(b"\x1b[200~", b"").replace(b"\x1b[201~", b"").decode(errors="replace")
+            draft = "" if "\r" in text or "\n" in text else draft + text
+            _draw(source, draft)
+
+
+def check_create_cli(cmd, source, work, peer, owner, cwd, existing_uid):
+    models = {
+        "claude": "claude-haiku-5-5",
+        "grok": "grok-4.7",
+        "codex": "gpt-6-luna",
+        "kiro": "claude-haiku-5.5",
+        "agy": "fixture-agy",
+        "codebuddy": "fixture-buddy",
+        "opencode": "fake/fake-model",
+        "droid": "fixture-droid",
+    }
+    model = models[source]
+    prompt = "Check first PTY input for " + source
+    start = [
+        "create",
+        "cli",
+        "--node",
+        owner,
+        "--source",
+        source,
+        "--cwd",
+        cwd,
+        "--no-parent",
+        "--model",
+        model,
+        "--request-id",
+        "catalog-first-prompt",
+        "--prompt",
+        prompt,
+    ]
+    if source == "opencode":
+        error = cmd(*start, "--effort", "low", error=True)
+        assert "effort" in error and not (work / "created-argv.jsonl").exists(), error
+    else:
+        start += ["--effort", "low"]
+    created = cmd(*start)
+    assert created["uid"] != existing_uid and created["instance_id"], created
+    assert created["submission"] and created["submission"].get("ok", True), created
+    argv_log = work / "created-argv.jsonl"
+    first_input = work / "created-input.bin"
+    deadline = time.monotonic() + 12
+    while not (argv_log.exists() and first_input.exists() and prompt.encode() in first_input.read_bytes()):
+        assert time.monotonic() < deadline, (
+            source,
+            created,
+            argv_log.exists(),
+            first_input.read_bytes() if first_input.exists() else None,
+        )
+        time.sleep(0.1)
+    records = [json.loads(line) for line in argv_log.read_text().splitlines()]
+    assert len(records) == 1 and records[0]["tty"] and records[0]["cwd"] == str(cwd), records
+    argv = records[0]["args"]
+    if source == "droid":
+        overlay = json.loads(Path(argv[argv.index("--settings") + 1]).read_text())
+        assert overlay["model"] == model and overlay["reasoningEffort"] == "low", overlay
+    elif source == "kiro":
+        sid = argv[argv.index("--resume-id") + 1]
+        native = json.loads((peer.sessions / "bucket_v3" / sid / "session.json").read_text())
+        launched = peer.received("session/new")[-1]["params"]
+        assert native["modelId"] == model and native["effortLevel"] == "low", (native, launched)
+        assert (
+            launched["_meta"]["kiro"]["modelId"] == model
+            and launched["_meta"]["kiro"]["effortLevel"] == "low"
+        ), launched
+    elif source == "opencode":
+        sid = created["declared_sid"]
+        api = json.loads((work / "opencode-created.json").read_text())
+        payload = json.loads(api[api.index("--data") + 1])
+        assert (
+            payload["model"] == {"providerID": "fake", "id": "fake-model"} and payload["id"] == sid
+        ), payload
+        assert sid in argv, argv
+    else:
+        flag = "-m" if source in ("grok", "codex") else "--model"
+        assert argv[argv.index(flag) + 1] == model, argv
+        if source == "codex":
+            assert any(
+                a == "-c" and b == 'model_reasoning_effort="low"' for a, b in zip(argv, argv[1:])
+            ), argv
+        else:
+            flag = "--reasoning-effort" if source == "grok" else "--effort"
+            assert argv[argv.index(flag) + 1] == "low", argv
+    replay = cmd(*start)
+    assert (
+        replay["record_id"] == created["record_id"] and replay["instance_id"] == created["instance_id"]
+    ), replay
+    received = first_input.read_bytes()
+    _, pasted, after_prompt = received.partition(prompt.encode())
+    assert pasted and (b"\r" in after_prompt or b"\n" in after_prompt), (source, received)
+    assert received.count(prompt.encode()) == 1 and len(argv_log.read_text().splitlines()) == 1
+    print(
+        f"PASS {source} create cli sent its model settings and first prompt to the new PTY once", flush=True
+    )
+
+
+if __name__ == "__main__":
+    assert sys.argv[1] == "--observe"
+    _observe(sys.argv[2], Path(sys.argv[3]), sys.argv[4:])

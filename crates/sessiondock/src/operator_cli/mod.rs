@@ -5,6 +5,7 @@ mod help;
 mod manage;
 mod origin;
 mod session;
+mod source_support;
 mod terminal;
 mod wait;
 mod watch;
@@ -38,6 +39,7 @@ pub const HELP: &str = r#"sessiondock [--hub URL] [--node NAME|ID] [--json] COMM
 创建模式    sessiondock create sdk --help / create cli --help / create exec --help
 运行能力    steer、队列、审批、中断和历史编辑走 SDK，具体能力取决于来源。
             terminal、freeze、thaw 需要受控终端。exec 作业用 status / wait --job-id JOB_REF。
+选项取值    以 -- 开头的字面值使用 --prompt=--text 等带等号的写法。
 公共选项    --hub URL  --node NAME|ID  --json  -h, --help
 连接        --hub 默认取 SESSIONDOCK_URL，未设置时使用 http://127.0.0.1:8742/。
             认证代理可用 SESSIONDOCK_AUTHORIZATION 或 SESSIONDOCK_COOKIE。
@@ -102,11 +104,19 @@ async fn catalog(args: &Args, client: &Client) -> Result<Value> {
     match args.cmd.as_str() {
         "nodes" => {
             args.max_pos(0)?;
-            client.get_global("/api/nodes", &[]).await
+            let mut catalog = client.get_global("/api/nodes", &[]).await?;
+            if let Some(node) = &client.node {
+                let rows = catalog["nodes"]
+                    .as_array_mut()
+                    .ok_or("节点清单缺少 nodes")?;
+                rows.retain(|row| row["id"] == *node);
+            }
+            Ok(catalog)
         }
         "models" => {
             args.max_pos(0)?;
             let source = args.option("source")?;
+            source_support::model_source(source)?;
             match args.value("mode").unwrap_or("sdk") {
                 "cli" => client.get("/api/term/models", &[("source", source)]).await,
                 "sdk" if source == "codex" => client.get("/api/codex-sdk/models", &[]).await,
@@ -211,6 +221,13 @@ async fn query(args: &Args, client: &Client) -> Result<Value> {
     }
     args.max_pos(1)?;
     let uid = client.resolve(args.required(0, "UID")?).await?;
+    if args.flag("agent") {
+        if args.cmd == "history" {
+            source_support::agent_selector(&uid)?;
+        } else {
+            source_support::sdk_agent_selector(&uid)?;
+        }
+    }
     match args.cmd.as_str() {
         "status" if !args.flag("request-id") => {
             if let Some(name) = uid.strip_prefix("tmux:") {
@@ -259,13 +276,14 @@ async fn query(args: &Args, client: &Client) -> Result<Value> {
         "history" => {
             let mut path = format!("/api/messages/{}", route_segment(&uid)?);
             let mut query = vec![];
-            if args.flag("cursor") {
+            if args.flag("cursor") || args.flag("limit") {
+                if args.flag("start") {
+                    return Err("--start 与分页 --cursor/--limit 不能同时指定".into());
+                }
                 path.push_str("/page");
-            } else if args.flag("limit") {
-                return Err("--limit 需要与分页 --cursor 一起使用".into());
-            }
-            if args.flag("start") && args.flag("cursor") {
-                return Err("--start 与 --cursor 不能同时指定".into());
+                if !args.flag("cursor") {
+                    query.push(("cursor", "first"));
+                }
             }
             for opt in ["cursor", "limit", "agent", "start"] {
                 if let Some(v) = args.value(opt) {
@@ -315,6 +333,10 @@ pub async fn run(arguments: &[OsString]) -> std::result::Result<(), Box<dyn std:
     .iter()
     .any(|row| {
         row["ok"] == false
+            || (matches!(
+                args.cmd.as_str(),
+                "send" | "steer" | "create" | "continue" | "resume"
+            ) && row["accepted"] == false)
             || matches!(
                 row["status"].as_str(),
                 Some("failed" | "interrupted" | "cancelled")

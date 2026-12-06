@@ -357,6 +357,18 @@ pub async fn history_page(
     query: Result<Query<PageQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     page_response(state, query, move |store, resources, query| {
+        let options = crate::sessions::HistoryPageOptions {
+            backward: query.direction.as_deref() == Some("backward"),
+            limit: query.limit,
+        };
+        if query.cursor == "first" {
+            return store.snapshot(&uid, &query.agent)?.first_history_page_body(
+                &resources.media,
+                resources.files.as_deref(),
+                &resources.pages,
+                &options,
+            );
+        }
         let grant = resources.pages.lookup_or_resume(
             &query.cursor,
             &uid,
@@ -370,10 +382,7 @@ pub async fn history_page(
             &resources.media,
             resources.files.as_deref(),
             &resources.pages,
-            &crate::sessions::HistoryPageOptions {
-                backward: query.direction.as_deref() == Some("backward"),
-                limit: query.limit,
-            },
+            &options,
         )
     })
     .await

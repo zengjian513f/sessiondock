@@ -304,6 +304,9 @@ pub struct CreateRequest {
     resume_uid: Option<String>,
     #[serde(default)]
     create_cwd: bool,
+    /// The operator requested an explicit choice. Fixed launcher entries cannot apply it.
+    #[serde(default)]
+    require_model_options: bool,
     /// Picker model and effort for a new session; empty is the CLI default.
     #[serde(default)]
     model: Option<String>,
@@ -721,6 +724,13 @@ async fn create_owned(
     let request_id = request_id(body.request_id, true)?;
     crate::terminal::terminal_size(body.cols.unwrap_or(120), body.rows.unwrap_or(32))?;
     let entry = select_entry(service, body.source, body.resume_uid.is_some())?.clone();
+    if body.require_model_options && (!entry.profile || entry.source == Source::Shell) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "launch_model",
+            "此 PTY 启动器使用固定命令，不接受 --model 或 --effort",
+        ));
+    }
     let mut _mode = None;
     let mut resume_model = None;
     let resume = match body.resume_uid {

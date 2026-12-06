@@ -1,4 +1,4 @@
-use super::{Args, Client, Result};
+use super::{Args, Client, Result, source_support};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -13,6 +13,20 @@ pub(super) async fn run(cmd: &str, args: &Args, client: &Client) -> Result<Value
     };
     args.max_pos(max)?;
     let uid = client.resolve(args.required(0, "UID")?).await?;
+    if matches!(
+        cmd,
+        "queue"
+            | "requests"
+            | "respond"
+            | "interrupt"
+            | "usage"
+            | "rename"
+            | "fork"
+            | "rewind"
+            | "compact"
+    ) {
+        source_support::management(cmd, args, &uid)?;
+    }
     match cmd {
         "queue" => queue(args, client, &uid).await,
         "requests" => {
@@ -22,23 +36,9 @@ pub(super) async fn run(cmd: &str, args: &Args, client: &Client) -> Result<Value
         "respond" => {
             let key = args.required(1, "KEY")?;
             let result: Value = serde_json::from_str(args.option("result")?)?;
-            sdk(
-                client,
-                &uid,
-                "respond",
-                json!({"key":key,"result":result,"request_id":args.request_id()?}),
-            )
-            .await
+            sdk(client, &uid, "respond", json!({"key":key,"result":result})).await
         }
-        "interrupt" => {
-            sdk(
-                client,
-                &uid,
-                "interrupt",
-                json!({"request_id":args.request_id()?}),
-            )
-            .await
-        }
+        "interrupt" => sdk(client, &uid, "interrupt", json!({})).await,
         "freeze" | "thaw" => freeze(args, client, &uid, cmd == "freeze").await,
         "stop" if args.flag("tree") => stop_tree(args, client, &uid).await,
         "stop" => {
@@ -155,7 +155,7 @@ async fn queue(args: &Args, client: &Client, uid: &str) -> Result<Value> {
 }
 
 async fn history_action(cmd: &str, args: &Args, client: &Client, uid: &str) -> Result<Value> {
-    let source = uid.split(':').next().unwrap_or("");
+    let source = source_support::provider(uid);
     let mut method = cmd;
     let mut body = json!({"request_id":args.request_id()?});
     match cmd {
@@ -169,7 +169,7 @@ async fn history_action(cmd: &str, args: &Args, client: &Client, uid: &str) -> R
                         body["last_turn_id"] = json!(before);
                         body["before_turn_id"] = json!(before);
                     }
-                    "grok" => body["prompt_index"] = json!(before.parse::<u64>()?),
+                    "grok" => body["prompt_index"] = json!(grok_prompt_index(before)?),
                     "kiro" => body["messageId"] = json!(before),
                     _ => body["before"] = json!(before),
                 }
@@ -182,7 +182,7 @@ async fn history_action(cmd: &str, args: &Args, client: &Client, uid: &str) -> R
                     method = "revert";
                     body["before_turn_id"] = json!(before);
                 }
-                "grok" => body["prompt_index"] = json!(before.parse::<u64>()?),
+                "grok" => body["prompt_index"] = json!(grok_prompt_index(before)?),
                 "droid" => {
                     body["before"] = json!(before);
                     body["files_to_restore"] = json!([]);
@@ -230,10 +230,21 @@ async fn history_action(cmd: &str, args: &Args, client: &Client, uid: &str) -> R
             .await
         {
             Ok(result) => receipt["visibility"] = result,
-            Err(err) => receipt["visibility_error"] = json!(err.to_string()),
+            Err(err) => {
+                receipt["ok"] = json!(false);
+                receipt["visibility_error"] = json!(err.to_string());
+            }
         }
     }
     Ok(receipt)
+}
+
+fn grok_prompt_index(before: &str) -> Result<u64> {
+    before
+        .strip_prefix("prompt:")
+        .unwrap_or(before)
+        .parse()
+        .map_err(|_| "Grok --before 需要原生 prompt_index（例如 2 或 prompt:2）".into())
 }
 
 async fn metadata(cmd: &str, args: &Args, client: &Client, uid: &str) -> Result<Value> {

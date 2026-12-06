@@ -351,13 +351,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--screenshots', type=Path, default=Path(tempfile.gettempdir())/'sessiondock-sdk-start-stop')
-    parser.add_argument('--sources', default='codex,claude,grok,agy,opencode')
+    parser.add_argument('--sources', help='Comma-separated SDK sources')
+    parser.add_argument('--cli-matrix', action='store_true', help='Exercise the CLI against the private provider protocols')
     args = parser.parse_args()
-    args.screenshots.mkdir(parents=True, exist_ok=True)
+    from session_cli_sdk_matrix_fixtures import SOURCES, check_source
+    sources = args.sources.split(',') if args.sources else SOURCES
+    browser_sources = sources if args.sources else ('codex', 'claude', 'grok', 'agy', 'opencode')
+    if not args.cli_matrix:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sd-sdk-start-stop-') as tmp, sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
-            for source in args.sources.split(','):
+            for source in sources:
+                check_source(browser, args.binary.resolve(), Path(tmp)/('cli-'+source), source)
+            if args.cli_matrix:
+                return
+            for source in browser_sources:
                 root = Path(tmp)/source; root.mkdir()
                 with provider(source, root, args.binary) as (base, peer, extra):
                     exercise(browser, base, source, args.screenshots, 'node')
@@ -368,11 +377,11 @@ def main():
                     hub.start()
                     try: exercise(browser, f'http://127.0.0.1:{hub.port}', source, args.screenshots, 'hub')
                     finally: hub.stop()
-            if 'codex' in args.sources.split(','):
+            if 'codex' in browser_sources:
                 root = Path(tmp)/'child'; root.mkdir()
                 child_check(browser, root, args.binary, args.screenshots)
         finally: browser.close()
-    print('PASS explicit SDK start/stop: five sources, node/Hub, cold/reload/view switch, two tabs, stop/restart')
+    print('PASS explicit SDK start/stop through node and Hub for '+', '.join(browser_sources))
 
 
 if __name__ == '__main__':
