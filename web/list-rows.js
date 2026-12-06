@@ -5,20 +5,54 @@ globalThis.SessionDockListRows = (() => {
   const rowKey = (row, key) => `${row.node_id || ''}\n${row[key]}`;
 
   function expandRows(baseline, patch) {
-    const old = new Map(baseline.map(row => [rowKey(row, patch.key), row]));
-    const removed = new Set(patch.remove);
-    const replaced = new Set(patch.upsert.map(item => item.id ?? rowKey(item.row, patch.key)));
-    let rows = baseline.filter(row => !removed.has(rowKey(row, patch.key)) && !replaced.has(rowKey(row, patch.key)));
+    if (!patch.remove.length && !patch.upsert.length && !patch.order) return baseline.slice();
+    const removed = patch.remove.length ? new Set(patch.remove) : null;
+    const neededOld = new Set();
+    const replaced = new Set();
     for (const item of patch.upsert) {
-      if (!Number.isInteger(item.index) || item.index < 0 || item.index > rows.length) throw new Error('列表增量顺序无效');
-      let row = item.row;
-      if (item.id !== undefined) {
-        if (!old.has(item.id)) throw new Error('列表增量缺少条目');
-        row = {...old.get(item.id), ...item.set};
-        for (const field of item.unset) delete row[field];
-        if (item.agents) row.agent_items = expandRows(row.agent_items, item.agents);
+      replaced.add(item.id ?? rowKey(item.row, patch.key));
+      if (item.id !== undefined) neededOld.add(item.id);
+    }
+    const old = neededOld.size ? new Map() : null;
+    const filtered = [];
+    for (let i = 0; i < baseline.length; i++) {
+      const row = baseline[i];
+      const id = rowKey(row, patch.key);
+      if (old && neededOld.has(id)) old.set(id, row);
+      if ((!removed || !removed.has(id)) && !replaced.has(id)) filtered.push(row);
+    }
+    let rows = filtered;
+    const upserts = patch.upsert;
+    if (upserts.length) {
+      const built = new Array(upserts.length);
+      let monotonic = true, prevIndex = -1;
+      for (let k = 0; k < upserts.length; k++) {
+        const item = upserts[k];
+        if (!Number.isInteger(item.index) || item.index < 0 || item.index > filtered.length + k) {
+          throw new Error('列表增量顺序无效');
+        }
+        if (item.index <= prevIndex) monotonic = false;
+        prevIndex = item.index;
+        let row = item.row;
+        if (item.id !== undefined) {
+          if (!old || !old.has(item.id)) throw new Error('列表增量缺少条目');
+          row = {...old.get(item.id), ...item.set};
+          for (const field of item.unset) delete row[field];
+          if (item.agents) row.agent_items = expandRows(row.agent_items, item.agents);
+        }
+        built[k] = row;
       }
-      rows.splice(item.index, 0, row);
+      if (monotonic) {
+        const merged = new Array(filtered.length + upserts.length);
+        let src = 0, u = 0;
+        for (let dst = 0; dst < merged.length; dst++) {
+          if (u < upserts.length && upserts[u].index === dst) merged[dst] = built[u++];
+          else merged[dst] = filtered[src++];
+        }
+        rows = merged;
+      } else {
+        for (let k = 0; k < upserts.length; k++) rows.splice(upserts[k].index, 0, built[k]);
+      }
     }
     if (patch.order) {
       const byId = new Map(rows.map(row => [rowKey(row, patch.key), row]));

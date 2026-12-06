@@ -31,6 +31,14 @@ globalThis.SessionDockSearch = Object.freeze({
     let searchSeq = 0, searchRun = 0, searchAbort = null, searchInputTimer = null;
 
     let searchTrace = null;
+    const matchedByUid = new Map();
+    let matchedRowsRef = null;
+    const compareText = (left, right) => left < right ? -1 : left > right ? 1 : 0;
+    const compareSearchRows = (a, b) => {
+      const au = typeof a.updated === 'string' ? a.updated : String(a.updated);
+      const bu = typeof b.updated === 'string' ? b.updated : String(b.updated);
+      return compareText(bu, au) || compareText(String(b.uid), String(a.uid));
+    };
 
     function cancelSearch(clearQuery = false) {
       clearTimeout(searchInputTimer);
@@ -46,6 +54,8 @@ globalThis.SessionDockSearch = Object.freeze({
       searchAbort = null;
       searchProgressDone();
       S.results = null;
+      matchedByUid.clear();
+      matchedRowsRef = null;
       S.searchClosed.clear();
       S.searchNestClosed.clear();
       if (clearQuery) { S.term = ''; $('#q').value = ''; refreshSearchHighlights(); }
@@ -85,10 +95,12 @@ globalThis.SessionDockSearch = Object.freeze({
     $('#search-cancel').onclick = () => { cancelSearch(true); showSessionCount(); renderSide(); };
 
     function showSearchMatches(rows) {
-      const found = new Map((S.results || []).map(row => [row.uid, row]));
-      for (const row of rows) found.set(row.uid, row);
-      S.results = [...found.values()].sort((a, b) => String(b.updated).localeCompare(String(a.updated))
-        || b.uid.localeCompare(a.uid));
+      if (S.results !== matchedRowsRef) {
+        matchedByUid.clear();
+        for (const row of S.results || []) matchedByUid.set(row.uid, row);
+      }
+      for (const row of rows) matchedByUid.set(row.uid, row);
+      S.results = matchedRowsRef = [...matchedByUid.values()].sort(compareSearchRows);
       $('#stat').textContent = ` 已找到 ${sidebarMatchCount(S.results)} 个会话，继续搜索…`;
       renderSide();
     }

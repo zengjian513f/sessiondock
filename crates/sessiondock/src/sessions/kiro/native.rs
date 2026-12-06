@@ -18,29 +18,34 @@ impl Catalog {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.to_string()),
         };
+        let snapshot = self.manifest();
+        if !snapshot
+            .entries
+            .values()
+            .any(|e| !e.deleted && e.host_key.is_none())
+        {
+            return Ok(());
+        }
         for bucket in buckets.flatten() {
             let Ok(dirs) = std::fs::read_dir(bucket.path()) else {
                 continue;
             };
             for dir in dirs.flatten() {
                 let sid = dir.file_name().to_string_lossy().into_owned();
-                let mut writes = self.writes.lock().unwrap();
-                self.sync_manifest(&mut writes)?;
-                let manifest = self.manifest();
-                let Some(entry) = manifest
+                if !snapshot
                     .entries
                     .get(&sid)
-                    .filter(|e| !e.deleted && e.host_key.is_none())
-                else {
+                    .is_some_and(|e| !e.deleted && e.host_key.is_none())
+                {
                     continue;
-                };
-                let summary_path = dir.path().join("session.json");
-                let messages_path = dir.path().join("messages.jsonl");
+                }
+                let dir_path = dir.path();
+                let summary_path = dir_path.join("session.json");
+                let messages_path = dir_path.join("messages.jsonl");
                 let Some(version) = stamp(&summary_path).zip(stamp(&messages_path)) else {
                     continue;
                 };
-                let mut observed = self.native_observed.lock().unwrap();
-                if observed.get(&messages_path) == Some(&version) {
+                if self.native_observed.lock().unwrap().get(&messages_path) == Some(&version) {
                     continue;
                 }
                 let Ok(bytes) = std::fs::read(&summary_path) else {
@@ -74,6 +79,20 @@ impl Catalog {
                     out.push(b'\n');
                 }
                 // The writer lock also excludes SDK binding and projection publication.
+                let mut writes = self.writes.lock().unwrap();
+                self.sync_manifest(&mut writes)?;
+                let manifest = self.manifest();
+                let Some(entry) = manifest
+                    .entries
+                    .get(&sid)
+                    .filter(|e| !e.deleted && e.host_key.is_none())
+                else {
+                    continue;
+                };
+                let mut observed = self.native_observed.lock().unwrap();
+                if observed.get(&messages_path) == Some(&version) {
+                    continue;
+                }
                 self.flush_summary(&mut writes, entry)?;
                 publish(&entry.path.join("messages.jsonl"), &out)?;
                 let path = entry.path.join("summary.json");

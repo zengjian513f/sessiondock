@@ -6,14 +6,41 @@ globalThis.SessionDockSleep = (() => {
   let minutes = normalized(store.get('sleepMinutes', 60));
   let lastActivity = Date.now(), timer = 0, sleeping = false, dialog;
 
-  function schedule() {
+  const blockingEvents = ['pointerdown', 'keydown', 'input'];
+  const passiveEvents = ['pointermove', 'wheel', 'touchstart'];
+  const sleepScrollEvents = ['wheel', 'touchstart'];
+
+  function clearSleepTimer() {
+    if (!timer) return;
     clearTimeout(timer);
-    if (!sleeping && minutes) timer = setTimeout(check, Math.max(1, lastActivity + minutes * 60000 - Date.now()));
+    timer = 0;
+  }
+
+  function schedule() {
+    clearSleepTimer();
+    if (!sleeping && minutes) {
+      timer = setTimeout(() => { timer = 0; check(); }, Math.max(1, lastActivity + minutes * 60000 - Date.now()));
+    }
+  }
+
+  function blockOutsideDialog(event, canPreventDefault) {
+    if (!dialog.contains(event.target)) {
+      if (canPreventDefault && event.cancelable) event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }
+
+  function blockWhileSleeping(event) {
+    if (event.isTrusted && sleeping) blockOutsideDialog(event, true);
   }
 
   function sleep() {
+    if (sleeping) return;
     sleeping = true;
-    clearTimeout(timer);
+    clearSleepTimer();
+    for (const type of sleepScrollEvents) {
+      addEventListener(type, blockWhileSleeping, {capture: true, passive: false});
+    }
     SessionDockNetwork.pause('idle');
     if (!dialog) {
       dialog = document.createElement('dialog');
@@ -28,6 +55,7 @@ globalThis.SessionDockSleep = (() => {
       dialog.addEventListener('keydown', event => event.stopPropagation());
       dialog.querySelector('button').onclick = () => {
         sleeping = false;
+        for (const type of sleepScrollEvents) removeEventListener(type, blockWhileSleeping, true);
         lastActivity = Date.now();
         dialog.close();
         schedule();
@@ -45,22 +73,22 @@ globalThis.SessionDockSleep = (() => {
     else schedule();
   }
 
-  function activity(event) {
+  function handleActivity(event, canPreventDefault) {
     if (!event.isTrusted) return;
-    check();
+    const now = Date.now();
+    if (!sleeping && minutes && now - lastActivity >= minutes * 60000) sleep();
     if (sleeping) {
       // A first click after a suspended timer must not reach the old control.
-      if (!dialog.contains(event.target)) {
-        if (event.cancelable) event.preventDefault();
-        event.stopImmediatePropagation();
-      }
+      blockOutsideDialog(event, canPreventDefault);
       return;
     }
-    lastActivity = Date.now();
+    lastActivity = now;
+    if (!timer && minutes) schedule();
   }
-  for (const type of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart', 'input']) {
-    addEventListener(type, activity, {capture: true, passive: false});
-  }
+  const blockingActivity = event => handleActivity(event, true);
+  const passiveActivity = event => handleActivity(event, false);
+  for (const type of blockingEvents) addEventListener(type, blockingActivity, {capture: true, passive: false});
+  for (const type of passiveEvents) addEventListener(type, passiveActivity, {capture: true, passive: true});
   // Check before focus/visibility handlers can reconnect streams. Merely
   // returning to a tab isn't interaction and never dismisses the sleep dialog.
   for (const type of ['focus', 'pageshow', 'visibilitychange']) addEventListener(type, check, true);

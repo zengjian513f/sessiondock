@@ -68,6 +68,9 @@ pub(crate) struct EncodedEvents {
 /// this holds (`serde_json::Value::eq` ignores object key order and folds
 /// `-0.0`/`0.0`, neither of which is byte-identical output).
 pub(crate) fn same_value(a: &Value, b: &Value) -> bool {
+    if std::ptr::eq(a, b) {
+        return true;
+    }
     match (a, b) {
         (Value::Object(a), Value::Object(b)) => {
             a.len() == b.len()
@@ -88,6 +91,13 @@ pub(crate) fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
+fn same_media(a: &[crate::media::NativeImage], b: &[crate::media::NativeImage]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.semantic_key() == y.semantic_key())
+}
+
 /// The previous encoding of the same file, whose unchanged prefix messages
 /// may be copied instead of re-serialized.
 pub(crate) struct Previous<'a> {
@@ -98,32 +108,138 @@ pub(crate) struct Previous<'a> {
 impl EncodedEvents {
     /// Encode `events` (retaining the bytes when `retain`). With `previous`,
     /// a message whose event is structurally identical (same `end`, same
-    /// message tree, no typed media) to the one at the same index of the
+    /// message tree, same media semantics) to the one at the same index of the
     /// previous parse copies its cached bytes: an append re-serializes only
-    /// the new tail and any earlier message the projection amended.
-    pub(crate) fn build<'a>(
-        events: impl IntoIterator<Item = &'a Event>,
+    /// the new tail and any earlier message the projection amended, while
+    /// recovering the semantic digest from the latest unchanged checkpoint.
+    pub(crate) fn build(
+        events: &[Event],
         retain: bool,
         previous: Option<Previous<'_>>,
     ) -> Result<Self, serde_json::Error> {
-        let mut entries = Vec::new();
-        let mut messages = Vec::new();
-        let mut bytes = Vec::new();
-        let mut starts = Vec::new();
-        let mut statuses = Vec::new();
+        let previous = previous.filter(|previous| previous.encoded.bytes.is_some());
+        let mut entries = Vec::with_capacity(events.len());
+        let mut messages = Vec::with_capacity(events.len());
+        let byte_cap = if !retain {
+            0
+        } else if let Some(prev) = &previous {
+            prev.encoded
+                .bytes
+                .as_ref()
+                .map_or(0, Vec::len)
+                .saturating_add(4096)
+        } else {
+            events.len().saturating_mul(256)
+        };
+        let mut bytes = Vec::with_capacity(byte_cap);
+        let mut starts = Vec::with_capacity(if retain { events.len() + 1 } else { 0 });
+        let status_cap = if retain {
+            previous
+                .as_ref()
+                .and_then(|prev| prev.encoded.statuses.as_ref())
+                .map_or(0, Vec::len)
+        } else {
+            0
+        };
+        let mut statuses = Vec::with_capacity(status_cap);
         let mut scratch = Vec::new();
         let mut total_len = 0usize;
         let mut digest = Sha1::new();
         let mut digest_checkpoints = Vec::new();
-        let mut checkpoint_bytes = 0;
-        let mut checkpoint_events = 0;
-        let mut counted = 0;
+        let mut checkpoint_bytes = 0usize;
+        let mut checkpoint_events = 0usize;
+        let mut counted = 0usize;
         let mut first_user = None;
         let mut last_status = None;
-        let mut previous_end = 0;
+        let mut previous_end = 0u64;
         let mut ordered = true;
-        let previous = previous.filter(|previous| previous.encoded.bytes.is_some());
-        for (index, event) in events.into_iter().enumerate() {
+        let mut start_index = 0usize;
+
+        if retain
+            && let Some(prev) = &previous
+            && prev.encoded.ordered
+            && let (Some(prev_bytes), Some(prev_statuses)) =
+                (prev.encoded.bytes.as_ref(), prev.encoded.statuses.as_ref())
+        {
+            let limit = prev
+                .events
+                .len()
+                .min(prev.encoded.entries.len())
+                .min(events.len());
+            let mut matched = 0usize;
+            while matched < limit {
+                let old = &prev.events[matched];
+                let event = &events[matched];
+                if old.end != event.end
+                    || !same_media(&old.media, &event.media)
+                    || !same_value(&old.message, &event.message)
+                {
+                    break;
+                }
+                matched += 1;
+            }
+            if matched > 0 {
+                entries.extend_from_slice(&prev.encoded.entries[..matched]);
+                let msg_count = prev.encoded.messages.partition_point(|&idx| idx < matched);
+                let status_count = matched - msg_count;
+                messages.extend_from_slice(&prev.encoded.messages[..msg_count]);
+                if msg_count > 0 {
+                    starts.extend_from_slice(&prev.encoded.starts[..msg_count]);
+                    let byte_len = prev.encoded.starts[msg_count] - 1;
+                    bytes.extend_from_slice(&prev_bytes[..byte_len]);
+                }
+                statuses.extend_from_slice(&prev_statuses[..status_count]);
+                first_user = prev.encoded.first_user.filter(|&slot| slot < msg_count);
+                last_status = entries.iter().rposition(|entry| entry.status);
+                previous_end = entries[matched - 1].end;
+
+                let cp_count = prev
+                    .encoded
+                    .digest_checkpoints
+                    .partition_point(|(idx, _)| *idx <= matched);
+                digest_checkpoints.extend_from_slice(&prev.encoded.digest_checkpoints[..cp_count]);
+                let cp_index = if let Some((idx, state)) = digest_checkpoints.last() {
+                    digest = state.clone();
+                    *idx
+                } else {
+                    0
+                };
+                checkpoint_events = cp_index;
+                for (i, (entry, event)) in entries.iter().zip(&events[..matched]).enumerate() {
+                    if !entry.status && event.message["counted"] != false {
+                        counted += 1;
+                    }
+                    if i == cp_index {
+                        checkpoint_bytes = total_len;
+                    }
+                    total_len = total_len.saturating_add(entry.message_len);
+                }
+                if cp_index == matched {
+                    checkpoint_bytes = total_len;
+                }
+                for (entry, event) in entries[cp_index..matched]
+                    .iter()
+                    .zip(&events[cp_index..matched])
+                {
+                    let encoded = if entry.status {
+                        prev_statuses[entry.slot].as_slice()
+                    } else {
+                        prev.encoded
+                            .message(entry.slot)
+                            .expect("retained prefix message")
+                    };
+                    digest.update(entry.end.to_le_bytes());
+                    digest.update((encoded.len() as u64).to_le_bytes());
+                    digest.update(encoded);
+                    for image in &event.media {
+                        digest.update(image.semantic_key().as_bytes());
+                    }
+                }
+                start_index = matched;
+            }
+        }
+
+        for (index, event) in events.iter().enumerate().skip(start_index) {
             let status = event.message["role"] == "status";
             ordered &= previous_end <= event.end;
             previous_end = event.end;
@@ -132,9 +248,8 @@ impl EncodedEvents {
                 let entry = previous.encoded.entries.get(index)?;
                 (!status
                     && !entry.status
-                    && !entry.special
-                    && event.media.is_empty()
                     && old.end == event.end
+                    && same_media(&old.media, &event.media)
                     && same_value(&old.message, &event.message))
                 .then_some(())?;
                 Some((previous.encoded.message(entry.slot)?, *entry))

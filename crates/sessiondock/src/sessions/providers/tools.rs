@@ -1,6 +1,7 @@
 //! Pure presentation of known tool arguments. A shell command is text here:
 //! these helpers never run commands or read paths mentioned in a tool call.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -27,11 +28,11 @@ static STRING_LITERAL: LazyLock<Regex> =
 static CANCELLED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^aborted by user(?:\s|$)").unwrap());
 
-fn decoded(value: &Value) -> Value {
+pub(super) fn decoded(value: &Value) -> Cow<'_, Value> {
     value
         .as_str()
-        .and_then(|text| serde_json::from_str(text).ok())
-        .unwrap_or_else(|| value.clone())
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .map_or(Cow::Borrowed(value), Cow::Owned)
 }
 
 fn key(name: &str) -> String {
@@ -95,7 +96,10 @@ fn shell_command(value: &Value) -> String {
 }
 
 pub(super) fn summary(name: &str, value: &Value) -> Option<String> {
-    let data = decoded(value);
+    summary_decoded(name, &decoded(value))
+}
+
+pub(super) fn summary_decoded(name: &str, data: &Value) -> Option<String> {
     let key = key(name);
     if [
         "bash",
@@ -108,14 +112,14 @@ pub(super) fn summary(name: &str, value: &Value) -> Option<String> {
     .contains(&key.as_str())
     {
         let command = if data.is_object() {
-            let command = first(&data, &["command", "cmd"]);
+            let command = first(data, &["command", "cmd"]);
             if truthy(command) {
                 command
             } else {
                 &data["action"]["command"]
             }
         } else {
-            &data
+            data
         };
         if truthy(command) {
             return Some(clip(&format!("$ {}", shell_command(command)), 200));
@@ -173,7 +177,7 @@ pub(super) fn summary(name: &str, value: &Value) -> Option<String> {
         }
     }
     let object = data.as_object()?;
-    let path = first(&data, &["file_path", "path", "target_file"]);
+    let path = first(data, &["file_path", "path", "target_file"]);
     if ["read", "read_file", "notebookread", "open"].contains(&key.as_str()) && truthy(path) {
         let span = if truthy(&data["offset"]) || truthy(&data["limit"]) {
             let offset = if truthy(&data["offset"]) {
@@ -195,8 +199,8 @@ pub(super) fn summary(name: &str, value: &Value) -> Option<String> {
         return Some(clip(&format!("读 {}{span}", scalar(path)), 200));
     }
     if ["grep", "grep_search", "search", "rg", "codebase_search"].contains(&key.as_str()) {
-        let pattern = first(&data, &["pattern", "query", "regex"]);
-        let scope = first(&data, &["path", "glob", "include"]);
+        let pattern = first(data, &["pattern", "query", "regex"]);
+        let scope = first(data, &["path", "glob", "include"]);
         if truthy(pattern) {
             return Some(clip(
                 &format!(
@@ -229,8 +233,8 @@ pub(super) fn summary(name: &str, value: &Value) -> Option<String> {
         return Some(clip(&format!("搜索 {}", scalar(&data["query"])), 200));
     }
     if ["task", "agent"].contains(&key.as_str()) {
-        let title = first(&data, &["description", "prompt"]);
-        let kind = first(&data, &["subagent_type", "agentType"]);
+        let title = first(data, &["description", "prompt"]);
+        let kind = first(data, &["subagent_type", "agentType"]);
         if truthy(title) {
             return Some(clip(
                 &format!(
@@ -295,11 +299,10 @@ pub(super) fn summary(name: &str, value: &Value) -> Option<String> {
     (!values.is_empty()).then(|| clip(&values.join("  "), 200))
 }
 
-pub(super) fn question(name: &str, value: &Value) -> Option<(String, Vec<Value>)> {
+pub(super) fn question_decoded(name: &str, data: &Value) -> Option<(String, Vec<Value>)> {
     if !super::is_question(name) {
         return None;
     }
-    let data = decoded(value);
     let rows = if data["questions"].is_object() {
         vec![&data["questions"]]
     } else {
@@ -712,7 +715,10 @@ fn bounded(texts: &[&str]) -> Result<(), String> {
 }
 
 pub(super) fn changes(name: &str, value: &Value) -> Result<Vec<Value>, String> {
-    let data = decoded(value);
+    changes_decoded(name, &decoded(value))
+}
+
+pub(super) fn changes_decoded(name: &str, data: &Value) -> Result<Vec<Value>, String> {
     let key = key(name);
     let patch = if data.is_object() {
         ["patch", "input"]
@@ -729,7 +735,7 @@ pub(super) fn changes(name: &str, value: &Value) -> Result<Vec<Value>, String> {
     if !data.is_object() {
         return Ok(Vec::new());
     }
-    let path = first(&data, &["file_path", "path"]).as_str().unwrap_or("");
+    let path = first(data, &["file_path", "path"]).as_str().unwrap_or("");
     if path.is_empty() {
         return Ok(Vec::new());
     }

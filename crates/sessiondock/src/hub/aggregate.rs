@@ -9,15 +9,15 @@
 //! `{"error": …}` and `search_stream` into a `application/x-ndjson` body.
 
 use std::{
-    cmp::Reverse,
     collections::HashMap,
-    fmt,
+    fmt, io,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use futures_util::{Stream, StreamExt};
 use indexmap::IndexMap;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, mpsc};
@@ -267,15 +267,27 @@ fn envelope(nodes: Vec<Value>, answers: &[Answer]) -> Map<String, Value> {
 /// Rows across nodes in the hub's order: newest `updated` first, ties by
 /// uid descending (`sort(key=(updated, uid), reverse=True)`).
 fn merged_rows(answers: &[Answer], key: &str) -> Vec<Value> {
-    let mut rows: Vec<Value> = answers.iter().flat_map(|answer| answer.rows(key)).collect();
-    let text = |row: &Value, key: &str| {
-        row.get(key)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    };
-    rows.sort_by_cached_key(|row| Reverse((text(row, "updated"), text(row, "uid"))));
-    rows
+    let slices: Vec<&[Value]> = answers
+        .iter()
+        .filter_map(|answer| {
+            answer
+                .data
+                .get(key)
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+        })
+        .collect();
+    let total: usize = slices.iter().map(|rows| rows.len()).sum();
+    let mut keyed: Vec<(&str, &str, &Value)> = Vec::with_capacity(total);
+    for rows in slices {
+        for row in rows {
+            let updated = row.get("updated").and_then(Value::as_str).unwrap_or("");
+            let uid = row.get("uid").and_then(Value::as_str).unwrap_or("");
+            keyed.push((updated, uid, row));
+        }
+    }
+    keyed.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    keyed.into_iter().map(|(_, _, row)| row.clone()).collect()
 }
 
 /// `sessions`/`results` plus `truncated`, `truncated_nodes`, `total_pool`.
@@ -311,12 +323,21 @@ pub async fn sessions(
     observed_sessions(registry, client, query, None).await
 }
 
-pub async fn observed_sessions(
+struct PreparedSessions {
+    answers: Vec<Answer>,
+    upstream_query: Vec<(String, String)>,
+    nesting_rev: u64,
+    move_records: Option<Arc<[crate::session_links::Record]>>,
+    nodes: Vec<Value>,
+    known: String,
+}
+
+async fn prepare_sessions(
     registry: &Registry,
     client: &Client,
     query: &Params,
     observation: Option<&Observation>,
-) -> Result<Value, AggregateError> {
+) -> Result<PreparedSessions, AggregateError> {
     let nodes = selected(registry, query)?;
     let upstream_query = upstream(query);
     let mut answers = observed_gather(
@@ -341,6 +362,30 @@ pub async fn observed_sessions(
     let (nesting_rev, move_records) = registry.nesting_snapshot();
     let nodes = registry.public();
     let known = first(query, "sig").unwrap_or("").to_owned();
+    Ok(PreparedSessions {
+        answers,
+        upstream_query,
+        nesting_rev,
+        move_records,
+        nodes,
+        known,
+    })
+}
+
+pub async fn observed_sessions(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<Value, AggregateError> {
+    let PreparedSessions {
+        mut answers,
+        upstream_query,
+        nesting_rev,
+        move_records,
+        nodes,
+        known,
+    } = prepare_sessions(registry, client, query, observation).await?;
 
     if let Some(node_gens) = answers
         .iter()
@@ -367,7 +412,7 @@ pub async fn observed_sessions(
             &reduced_nodes,
             &errors,
         ) {
-            SessionsAggLookup::Full { merged, sig } => {
+            SessionsAggLookup::Full { merged, sig, .. } => {
                 if known == sig {
                     return Ok(json!({
                         "unchanged": true, "sig": sig,
@@ -375,30 +420,23 @@ pub async fn observed_sessions(
                     }));
                 }
                 return client
-                    .work(move || {
-                        let mut result = assemble_sessions_envelope(nodes, errors, &merged);
-                        result.insert("sig".into(), Value::String(sig));
-                        result.insert("built_at".into(), json!(now()));
-                        Value::Object(result)
-                    })
+                    .work(move || full_sessions_value(nodes, errors, &merged, sig))
                     .await
                     .map_err(|_| invalid("Hub 聚合任务失败"));
             }
             SessionsAggLookup::MergedOnly(merged) => {
+                let reduced_for_sig = reduced_nodes.clone();
                 let errors_for_cache = errors.clone();
                 let (body, sig) = client
                     .work(move || {
-                        let mut result = assemble_sessions_envelope(nodes, errors, &merged);
-                        let sig = signature(&result);
+                        let sig = sessions_signature(&reduced_for_sig, &errors, &merged);
                         let body = if known == sig {
                             json!({
                                 "unchanged": true, "sig": sig,
-                                "nodes": result["nodes"], "errors": result["errors"],
+                                "nodes": nodes, "errors": errors,
                             })
                         } else {
-                            result.insert("sig".into(), Value::String(sig.clone()));
-                            result.insert("built_at".into(), json!(now()));
-                            Value::Object(result)
+                            full_sessions_value(nodes, errors, &merged, sig.clone())
                         };
                         (body, sig)
                     })
@@ -411,6 +449,7 @@ pub async fn observed_sessions(
                     reduced_nodes,
                     errors_for_cache,
                     sig,
+                    None,
                 );
                 return Ok(body);
             }
@@ -422,21 +461,19 @@ pub async fn observed_sessions(
                         move_records.as_deref(),
                     );
                 }
+                let reduced_for_sig = reduced_nodes.clone();
                 let errors_for_cache = errors.clone();
                 let (body, merged, sig) = client
                     .work(move || {
                         let merged = Arc::new(build_merged_sessions(&answers));
-                        let mut result = assemble_sessions_envelope(nodes, errors, &merged);
-                        let sig = signature(&result);
+                        let sig = sessions_signature(&reduced_for_sig, &errors, &merged);
                         let body = if known == sig {
                             json!({
                                 "unchanged": true, "sig": sig,
-                                "nodes": result["nodes"], "errors": result["errors"],
+                                "nodes": nodes, "errors": errors,
                             })
                         } else {
-                            result.insert("sig".into(), Value::String(sig.clone()));
-                            result.insert("built_at".into(), json!(now()));
-                            Value::Object(result)
+                            full_sessions_value(nodes, errors, &merged, sig.clone())
                         };
                         (body, merged, sig)
                     })
@@ -450,6 +487,7 @@ pub async fn observed_sessions(
                     reduced_nodes,
                     errors_for_cache,
                     sig,
+                    None,
                 );
                 return Ok(body);
             }
@@ -465,6 +503,155 @@ pub async fn observed_sessions(
     }
     client
         .work(move || sessions_body(nodes, &answers, &known))
+        .await
+        .map_err(|_| invalid("Hub 聚合任务失败"))
+}
+
+pub async fn observed_sessions_bytes(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<axum::body::Bytes, AggregateError> {
+    let PreparedSessions {
+        mut answers,
+        upstream_query,
+        nesting_rev,
+        move_records,
+        nodes,
+        known,
+    } = prepare_sessions(registry, client, query, observation).await?;
+
+    if let Some(node_gens) = answers
+        .iter()
+        .map(|a| a.cache_gen)
+        .collect::<Option<Vec<u64>>>()
+    {
+        let slot_key = SessionsSlotKey {
+            node_ids: answers.iter().map(|a| a.node.id.clone()).collect(),
+            upstream_query: upstream_query
+                .iter()
+                .filter(|(k, _)| k != "force")
+                .cloned()
+                .collect(),
+        };
+        let errors: Vec<Value> = answers
+            .iter()
+            .filter_map(|answer| answer.failure.clone())
+            .collect();
+        let reduced_nodes = reduce_nodes(&nodes);
+        match registry.lookup_sessions_agg(
+            &slot_key,
+            &node_gens,
+            nesting_rev,
+            &reduced_nodes,
+            &errors,
+        ) {
+            SessionsAggLookup::Full {
+                merged,
+                sig,
+                full_bytes,
+            } => {
+                if known == sig {
+                    return Ok(encode_unchanged_envelope(&sig, &nodes, &errors));
+                }
+                if let Some((cached_nodes, cached_bytes)) = full_bytes
+                    && cached_nodes == nodes
+                {
+                    return Ok(cached_bytes);
+                }
+                let bytes = encode_sessions_envelope(&nodes, &errors, &merged, &sig);
+                registry.store_sessions_agg_bytes(
+                    &slot_key,
+                    &node_gens,
+                    nesting_rev,
+                    &errors,
+                    &sig,
+                    nodes,
+                    bytes.clone(),
+                );
+                return Ok(bytes);
+            }
+            SessionsAggLookup::MergedOnly(merged) => {
+                let reduced_for_sig = reduced_nodes.clone();
+                let errors_for_cache = errors.clone();
+                let (bytes, sig, cached) = client
+                    .work(move || {
+                        let sig = sessions_signature(&reduced_for_sig, &errors, &merged);
+                        if known == sig {
+                            (encode_unchanged_envelope(&sig, &nodes, &errors), sig, None)
+                        } else {
+                            let bytes = encode_sessions_envelope(&nodes, &errors, &merged, &sig);
+                            let cached = Some((nodes, bytes.clone()));
+                            (bytes, sig, cached)
+                        }
+                    })
+                    .await
+                    .map_err(|_| invalid("Hub 聚合任务失败"))?;
+                registry.store_sessions_agg_sig(
+                    &slot_key,
+                    &node_gens,
+                    nesting_rev,
+                    reduced_nodes,
+                    errors_for_cache,
+                    sig,
+                    cached,
+                );
+                return Ok(bytes);
+            }
+            SessionsAggLookup::Miss => {
+                for answer in &mut answers {
+                    Registry::relocate_nesting_with_records(
+                        &mut answer.data,
+                        &answer.node.id,
+                        move_records.as_deref(),
+                    );
+                }
+                let reduced_for_sig = reduced_nodes.clone();
+                let errors_for_cache = errors.clone();
+                let (bytes, merged, sig, cached) = client
+                    .work(move || {
+                        let merged = Arc::new(build_merged_sessions(&answers));
+                        let sig = sessions_signature(&reduced_for_sig, &errors, &merged);
+                        if known == sig {
+                            (
+                                encode_unchanged_envelope(&sig, &nodes, &errors),
+                                merged,
+                                sig,
+                                None,
+                            )
+                        } else {
+                            let bytes = encode_sessions_envelope(&nodes, &errors, &merged, &sig);
+                            let cached = Some((nodes, bytes.clone()));
+                            (bytes, merged, sig, cached)
+                        }
+                    })
+                    .await
+                    .map_err(|_| invalid("Hub 聚合任务失败"))?;
+                registry.store_sessions_agg(
+                    slot_key,
+                    node_gens,
+                    nesting_rev,
+                    merged,
+                    reduced_nodes,
+                    errors_for_cache,
+                    sig,
+                    cached,
+                );
+                return Ok(bytes);
+            }
+        }
+    }
+
+    for answer in &mut answers {
+        Registry::relocate_nesting_with_records(
+            &mut answer.data,
+            &answer.node.id,
+            move_records.as_deref(),
+        );
+    }
+    client
+        .work(move || sessions_bytes_body(&nodes, &answers, &known))
         .await
         .map_err(|_| invalid("Hub 聚合任务失败"))
 }
@@ -493,8 +680,12 @@ fn build_merged_sessions(answers: &[Answer]) -> MergedSessions {
         }
     }
     crate::metadata::relations::decorate(&mut rows);
+    let sessions_bytes = serde_json::to_vec(&rows)
+        .expect("JSON serializes")
+        .into_boxed_slice();
     MergedSessions {
         sessions: rows,
+        sessions_bytes,
         truncated: answers.iter().any(|answer| answer.flag("truncated")),
         truncated_nodes: answers
             .iter()
@@ -502,6 +693,7 @@ fn build_merged_sessions(answers: &[Answer]) -> MergedSessions {
             .map(|answer| Value::String(answer.node.id.clone()))
             .collect(),
         total_pool: sum(answers.iter().map(|answer| answer.data.get("total_pool"))),
+        built_at: now(),
     }
 }
 
@@ -525,23 +717,118 @@ fn assemble_sessions_envelope(
     result
 }
 
+fn full_sessions_value(
+    nodes: Vec<Value>,
+    errors: Vec<Value>,
+    merged: &MergedSessions,
+    sig: String,
+) -> Value {
+    let mut result = assemble_sessions_envelope(nodes, errors, merged);
+    result.insert("sig".into(), Value::String(sig));
+    result.insert("built_at".into(), json!(merged.built_at));
+    Value::Object(result)
+}
+
+#[derive(Serialize)]
+struct SessionsEnvelopeHead<'a> {
+    errors: &'a [Value],
+    partial: bool,
+    nodes: &'a [Value],
+}
+
+#[derive(Serialize)]
+struct SessionsEnvelopeTail<'a> {
+    truncated: bool,
+    truncated_nodes: &'a [Value],
+    total_pool: &'a Value,
+    sig: &'a str,
+    built_at: f64,
+}
+
+#[derive(Serialize)]
+struct UnchangedEnvelope<'a> {
+    unchanged: bool,
+    sig: &'a str,
+    nodes: &'a [Value],
+    errors: &'a [Value],
+}
+
+fn encode_unchanged_envelope(sig: &str, nodes: &[Value], errors: &[Value]) -> axum::body::Bytes {
+    axum::body::Bytes::from(
+        serde_json::to_vec(&UnchangedEnvelope {
+            unchanged: true,
+            sig,
+            nodes,
+            errors,
+        })
+        .expect("JSON serializes"),
+    )
+}
+
+fn encode_sessions_envelope(
+    nodes: &[Value],
+    errors: &[Value],
+    merged: &MergedSessions,
+    sig: &str,
+) -> axum::body::Bytes {
+    let mut out = Vec::with_capacity(merged.sessions_bytes.len() + 1024);
+    serde_json::to_writer(
+        &mut out,
+        &SessionsEnvelopeHead {
+            errors,
+            partial: !errors.is_empty(),
+            nodes,
+        },
+    )
+    .expect("JSON serializes");
+    *out.last_mut().expect("object ends with brace") = b',';
+    out.extend_from_slice(b"\"sessions\":");
+    out.extend_from_slice(&merged.sessions_bytes);
+    let tail_start = out.len();
+    serde_json::to_writer(
+        &mut out,
+        &SessionsEnvelopeTail {
+            truncated: merged.truncated,
+            truncated_nodes: &merged.truncated_nodes,
+            total_pool: &merged.total_pool,
+            sig,
+            built_at: merged.built_at,
+        },
+    )
+    .expect("JSON serializes");
+    out[tail_start] = b',';
+    axum::body::Bytes::from(out)
+}
+
 fn sessions_body(nodes: Vec<Value>, answers: &[Answer], known: &str) -> Value {
     let errors: Vec<Value> = answers
         .iter()
         .filter_map(|answer| answer.failure.clone())
         .collect();
+    let reduced_nodes = reduce_nodes(&nodes);
     let merged = build_merged_sessions(answers);
-    let mut result = assemble_sessions_envelope(nodes, errors, &merged);
-    let sig = signature(&result);
+    let sig = sessions_signature(&reduced_nodes, &errors, &merged);
     if known == sig {
         return json!({
             "unchanged": true, "sig": sig,
-            "nodes": result["nodes"], "errors": result["errors"],
+            "nodes": nodes, "errors": errors,
         });
     }
-    result.insert("sig".into(), Value::String(sig));
-    result.insert("built_at".into(), json!(now()));
-    Value::Object(result)
+    full_sessions_value(nodes, errors, &merged, sig)
+}
+
+fn sessions_bytes_body(nodes: &[Value], answers: &[Answer], known: &str) -> axum::body::Bytes {
+    let errors: Vec<Value> = answers
+        .iter()
+        .filter_map(|answer| answer.failure.clone())
+        .collect();
+    let reduced_nodes = reduce_nodes(nodes);
+    let merged = build_merged_sessions(answers);
+    let sig = sessions_signature(&reduced_nodes, &errors, &merged);
+    if known == sig {
+        return encode_unchanged_envelope(&sig, nodes, &errors);
+    }
+    encode_sessions_envelope(nodes, &errors, &merged, &sig)
 }
 
 /// `GET /api/search` without `progress=1`: one JSON body like `sessions`
@@ -1196,72 +1483,130 @@ fn reduce_nodes(rows: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+struct HashWriter {
+    digest: Sha256,
+    buf: [u8; 4096],
+    len: usize,
+}
+
+impl HashWriter {
+    fn new() -> Self {
+        Self {
+            digest: Sha256::new(),
+            buf: [0; 4096],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.len() >= self.buf.len() - self.len {
+            if self.len > 0 {
+                self.digest.update(&self.buf[..self.len]);
+                self.len = 0;
+            }
+            if bytes.len() >= self.buf.len() {
+                self.digest.update(bytes);
+                return;
+            }
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    fn finish(mut self) -> String {
+        if self.len > 0 {
+            self.digest.update(&self.buf[..self.len]);
+        }
+        let digest = self.digest.finalize();
+        let mut hex = String::with_capacity(24);
+        for byte in &digest[..12] {
+            let _ = fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+        }
+        hex
+    }
+}
+
+impl io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.push(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.len > 0 {
+            self.digest.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        Ok(())
+    }
+}
+
 /// The list signature: sha256 of the sorted-key JSON of the body with the
 /// node rows reduced to `{id, name, online}`, first 24 hex digits. Only ever
 /// compared with a value this hub produced.
-fn signature(result: &Map<String, Value>) -> String {
-    let nodes: Vec<Value> = result
-        .get("nodes")
-        .and_then(Value::as_array)
-        .map(|rows| reduce_nodes(rows))
-        .unwrap_or_default();
-    let nodes = Value::Array(nodes);
-    let mut digest = Sha256::new();
-    let mut keys: Vec<&str> = result.keys().map(String::as_str).collect();
-    if !result.contains_key("nodes") {
-        keys.push("nodes");
-    }
-    keys.sort_unstable();
-    digest.update(b"{");
-    for (index, key) in keys.into_iter().enumerate() {
+fn sessions_signature(
+    reduced_nodes: &[Value],
+    errors: &[Value],
+    merged: &MergedSessions,
+) -> String {
+    let mut out = HashWriter::new();
+    let mut keys: Vec<&str> = Vec::with_capacity(64);
+    out.push(b"{\"errors\":");
+    sorted_json_slice(errors, &mut out, &mut keys);
+    out.push(b",\"nodes\":");
+    sorted_json_slice(reduced_nodes, &mut out, &mut keys);
+    out.push(if !errors.is_empty() {
+        b",\"partial\":true,\"sessions\":"
+    } else {
+        b",\"partial\":false,\"sessions\":"
+    });
+    sorted_json_slice(&merged.sessions, &mut out, &mut keys);
+    out.push(b",\"total_pool\":");
+    sorted_json(&merged.total_pool, &mut out, &mut keys);
+    out.push(if merged.truncated {
+        b",\"truncated\":true,\"truncated_nodes\":"
+    } else {
+        b",\"truncated\":false,\"truncated_nodes\":"
+    });
+    sorted_json_slice(&merged.truncated_nodes, &mut out, &mut keys);
+    out.push(b"}");
+    out.finish()
+}
+
+fn sorted_json_slice<'a>(items: &'a [Value], out: &mut HashWriter, keys: &mut Vec<&'a str>) {
+    out.push(b"[");
+    for (index, item) in items.iter().enumerate() {
         if index > 0 {
-            digest.update(b",");
+            out.push(b",");
         }
-        digest.update(serde_json::to_vec(key).expect("string serializes"));
-        digest.update(b":");
-        sorted_json(
-            if key == "nodes" { &nodes } else { &result[key] },
-            &mut digest,
-        );
+        sorted_json(item, out, keys);
     }
-    digest.update(b"}");
-    let digest = digest.finalize();
-    let mut hex = String::with_capacity(24);
-    for byte in &digest[..12] {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex
+    out.push(b"]");
 }
 
 /// `json.dumps(value, sort_keys=True)`-shaped text: object keys sorted at
 /// every level, compact separators.
-fn sorted_json(value: &Value, out: &mut Sha256) {
+fn sorted_json<'a>(value: &'a Value, out: &mut HashWriter, keys: &mut Vec<&'a str>) {
     match value {
         Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.update(b"{");
-            for (index, key) in keys.iter().enumerate() {
-                if index > 0 {
-                    out.update(b",");
+            let base = keys.len();
+            keys.extend(map.keys().map(String::as_str));
+            keys[base..].sort_unstable();
+            out.push(b"{");
+            for offset in 0..(keys.len() - base) {
+                if offset > 0 {
+                    out.push(b",");
                 }
-                out.update(serde_json::to_vec(key).expect("string serializes"));
-                out.update(b":");
-                sorted_json(&map[*key], out);
+                let key = keys[base + offset];
+                serde_json::to_writer(&mut *out, key).expect("string serializes");
+                out.push(b":");
+                sorted_json(&map[key], out, keys);
             }
-            out.update(b"}");
+            keys.truncate(base);
+            out.push(b"}");
         }
-        Value::Array(items) => {
-            out.update(b"[");
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.update(b",");
-                }
-                sorted_json(item, out);
-            }
-            out.update(b"]");
-        }
-        other => out.update(serde_json::to_vec(other).expect("scalar serializes")),
+        Value::Array(items) => sorted_json_slice(items, out, keys),
+        other => serde_json::to_writer(&mut *out, other).expect("scalar serializes"),
     }
 }
 

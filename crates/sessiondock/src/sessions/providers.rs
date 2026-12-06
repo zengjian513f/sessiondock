@@ -138,6 +138,9 @@ pub(super) struct ParseOptions<'a> {
     /// Complete lines the record scanner skipped before these records
     /// (reported, never re-derived: the projection only sees decoded rows).
     pub invalid_lines: usize,
+    /// Search-only transient parse: non-question `"tool"` events keep call-map
+    /// registration and role/timestamp placeholders without diff or summary work.
+    pub unretained: bool,
 }
 
 pub(super) fn parse_with_media(
@@ -286,6 +289,7 @@ fn parse_context<'a>(
     let mut parser = Parser {
         source: source.to_owned(),
         media,
+        unretained: options.unretained,
         ..Default::default()
     };
     parser.skipped.invalid_lines(options.invalid_lines);
@@ -385,6 +389,25 @@ pub(crate) fn native_model(source: &str, record: &Value, sidecar: bool) -> Optio
     valid_native_model(model).then(|| model.clone())
 }
 
+pub(super) fn boundary_timestamps(records: &[(Value, u64)]) -> (Value, Value) {
+    let first = records.iter().enumerate().find_map(|(index, (row, _))| {
+        let ts = normalized(&row["timestamp"]);
+        (!ts.is_null()).then_some((index, ts))
+    });
+    let Some((first_index, created)) = first else {
+        return (Value::Null, Value::Null);
+    };
+    let updated = records[first_index + 1..]
+        .iter()
+        .rev()
+        .find_map(|(row, _)| {
+            let ts = normalized(&row["timestamp"]);
+            (!ts.is_null()).then_some(ts)
+        })
+        .unwrap_or_else(|| created.clone());
+    (created, updated)
+}
+
 fn metadata(
     source: &str,
     path: &Path,
@@ -418,9 +441,16 @@ fn metadata(
     let mut sid = filename.clone();
     let mut title = String::new();
     let mut cwd = String::new();
-    let mut created = Value::Null;
-    let mut updated = Value::Null;
-    let mut model = Value::Null;
+    let sidecar = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|p| p == "subagents");
+    let model = records
+        .iter()
+        .rev()
+        .find_map(|(record, _)| native_model(source, record, sidecar))
+        .unwrap_or(Value::Null);
+    let (mut created, mut updated) = boundary_timestamps(records);
     let mut branch = Value::Null;
     let mut custom_title = String::new();
     let mut ai_title = String::new();
@@ -428,22 +458,6 @@ fn metadata(
     let mut codex_meta = None;
     let mut claude_sid_seen = false;
     for (record, _) in records {
-        if let Some(seen) = native_model(
-            source,
-            record,
-            path.parent()
-                .and_then(|p| p.file_name())
-                .is_some_and(|p| p == "subagents"),
-        ) {
-            model = seen;
-        }
-        let ts = normalized(&record["timestamp"]);
-        if !ts.is_null() {
-            if created.is_null() {
-                created = ts.clone()
-            }
-            updated = ts;
-        }
         match source {
             "claude" => {
                 if !claude_sid_seen
@@ -511,8 +525,11 @@ fn metadata(
                         title = text
                     }
                 }
+                if codex_meta.is_some() && !title.is_empty() {
+                    break;
+                }
             }
-            _ => {}
+            _ => break,
         }
     }
     if !custom_title.is_empty() {
@@ -586,6 +603,7 @@ struct Parser<'a> {
     turn: String,
     previous_title: String,
     codex_meta_seen: bool,
+    unretained: bool,
     source: String,
     media: Option<MediaContext<'a>>,
     skipped: Skipped,
@@ -798,25 +816,29 @@ impl Parser<'_> {
                 )?;
             }
             "web_search_call" | "tool_search_call" => {
-                // The reference adapter pretty-prints `arguments or {}`, so a
-                // missing/empty argument renders as "{}" and a JSON string is
-                // re-indented; other strings are shown as written.
-                let arguments = match &payload["arguments"] {
-                    Value::Null => "{}".to_owned(),
-                    Value::String(text) if text.is_empty() => "{}".to_owned(),
-                    Value::String(text) => serde_json::from_str::<Value>(text)
-                        .ok()
-                        .and_then(|value| serde_json::to_string_pretty(&value).ok())
-                        .unwrap_or_else(|| text.clone()),
-                    other => string(other),
-                };
-                self.emit(
-                    end,
-                    "tool",
-                    arguments,
-                    &ts,
-                    json!({"name": payload["type"]}),
-                );
+                if self.unretained {
+                    self.emit(end, "tool", String::new(), &ts, Value::Null);
+                } else {
+                    // The reference adapter pretty-prints `arguments or {}`, so a
+                    // missing/empty argument renders as "{}" and a JSON string is
+                    // re-indented; other strings are shown as written.
+                    let arguments = match &payload["arguments"] {
+                        Value::Null => "{}".to_owned(),
+                        Value::String(text) if text.is_empty() => "{}".to_owned(),
+                        Value::String(text) => serde_json::from_str::<Value>(text)
+                            .ok()
+                            .and_then(|value| serde_json::to_string_pretty(&value).ok())
+                            .unwrap_or_else(|| text.clone()),
+                        other => string(other),
+                    };
+                    self.emit(
+                        end,
+                        "tool",
+                        arguments,
+                        &ts,
+                        json!({"name": payload["type"]}),
+                    );
+                }
             }
             // e.g. agent_message: skipped like the reference adapter.
             other => self.skipped.note("Codex response_item", other),
@@ -997,11 +1019,12 @@ impl Parser<'_> {
         ts: &Value,
     ) -> Result<(), String> {
         self.calls.insert(call_id.to_owned(), name.to_owned());
-        let decoded = input
-            .as_str()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            .unwrap_or_else(|| input.clone());
-        if let Some((text, questions)) = tools::question(name, input) {
+        if self.unretained && !is_question(name) {
+            self.emit(end, "tool", String::new(), ts, Value::Null);
+            return Ok(());
+        }
+        let decoded = tools::decoded(input);
+        if let Some((text, questions)) = tools::question_decoded(name, &decoded) {
             let fields = if self.source == "grok" {
                 json!({"questions": questions})
             } else {
@@ -1010,8 +1033,8 @@ impl Parser<'_> {
             self.emit(end, "question", text, ts, fields);
             self.status(end, "waiting", ts, json!({}));
         } else {
-            let mut fields = json!({"name": name, "call_id": call_id, "summary": tools::summary(name, input), "changes": null});
-            match tools::changes(name, input) {
+            let mut fields = json!({"name": name, "call_id": call_id, "summary": tools::summary_decoded(name, &decoded), "changes": null});
+            match tools::changes_decoded(name, &decoded) {
                 Ok(changes) if !changes.is_empty() => fields["changes"] = json!(changes),
                 Ok(_) => {}
                 Err(reason) => fields["changes_unavailable_reason"] = json!(reason),

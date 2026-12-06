@@ -678,13 +678,15 @@ impl SessionStore {
                 timeline_pin_row(row, &index, metadata);
             }
         }
-        for row in &mut rows {
-            let identity = (
-                row["source"].as_str().unwrap_or_default().to_owned(),
-                row["sid"].as_str().unwrap_or_default().to_owned(),
-            );
-            if pending_deletions.contains(&identity) {
-                row["pending_delete"] = json!(true);
+        if !pending_deletions.is_empty() {
+            for row in &mut rows {
+                let identity = (
+                    row["source"].as_str().unwrap_or_default().to_owned(),
+                    row["sid"].as_str().unwrap_or_default().to_owned(),
+                );
+                if pending_deletions.contains(&identity) {
+                    row["pending_delete"] = json!(true);
+                }
             }
         }
         let mut document = index::signed_document(rows);
@@ -1432,42 +1434,48 @@ fn view_decorations(
     views: &BTreeMap<(String, String), Arc<ViewSnapshot>>,
     published: &Published,
 ) {
+    if views.is_empty() {
+        return;
+    }
     let index = &published.index;
     let Some(rows) = document["sessions"].as_array_mut() else {
         return;
     };
-    for row in rows {
-        let Some(uid) = row["uid"].as_str().map(str::to_owned) else {
+    for ((uid, agent), view) in views {
+        let Some(&pos) = published.positions.get(uid.as_str()) else {
             continue;
         };
-        if let Some(entry) = index.candidate(&uid)
-            && let Some(view) = views.get(&(uid.clone(), String::new()))
-            && view.view.parsed.candidate.is_version_of(entry)
-            && view.view.parsed.pin
-                == pin_for(
-                    published.metadata.as_ref(),
-                    &view.view.parsed.candidate,
-                    &uid,
-                )
-        {
-            if row["cursor"].is_object() {
-                row["cursor"]["anchor"] = json!(view.anchor);
-            }
-            if row["timeline_pin"].is_object() && view.view.meta["timeline_pin"].is_object() {
-                row["timeline_pin"] = view.view.meta["timeline_pin"].clone();
-            }
-        }
-        let Some(items) = row.get_mut("agent_items").and_then(Value::as_array_mut) else {
+        let Some(row) = rows
+            .get_mut(pos)
+            .filter(|row| row["uid"].as_str() == Some(uid.as_str()))
+        else {
             continue;
         };
-        for item in items {
-            if let Some(id) = item["id"].as_str()
-                && let Some(entry) = index.agent(&uid, id)
-                && let Some(view) = views.get(&(uid.clone(), id.to_owned()))
+        if agent.is_empty() {
+            if let Some(entry) = index.candidate(uid)
                 && view.view.parsed.candidate.is_version_of(entry)
-                && item["cursor"].is_object()
+                && view.view.parsed.pin
+                    == pin_for(
+                        published.metadata.as_ref(),
+                        &view.view.parsed.candidate,
+                        uid,
+                    )
             {
-                item["cursor"]["anchor"] = json!(view.anchor);
+                if row["cursor"].is_object() {
+                    row["cursor"]["anchor"] = json!(view.anchor);
+                }
+                if row["timeline_pin"].is_object() && view.view.meta["timeline_pin"].is_object() {
+                    row["timeline_pin"] = view.view.meta["timeline_pin"].clone();
+                }
+            }
+        } else if let Some(entry) = index.agent(uid, agent)
+            && view.view.parsed.candidate.is_version_of(entry)
+            && let Some(items) = row.get_mut("agent_items").and_then(Value::as_array_mut)
+        {
+            for item in items {
+                if item["id"].as_str() == Some(agent.as_str()) && item["cursor"].is_object() {
+                    item["cursor"]["anchor"] = json!(view.anchor);
+                }
             }
         }
     }

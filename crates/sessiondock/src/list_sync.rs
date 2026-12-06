@@ -2,7 +2,7 @@
 //! or an unknown revision always returns an ordinary complete snapshot.
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use axum::{
@@ -25,21 +25,24 @@ struct Rows {
 }
 
 fn key(row: &Value, field: &str) -> Option<String> {
-    Some(format!(
-        "{}\n{}",
-        row["node_id"].as_str().unwrap_or(""),
-        row[field].as_str()?
-    ))
+    let node_id = row.get("node_id").and_then(Value::as_str).unwrap_or("");
+    let id = row.get(field).and_then(Value::as_str)?;
+    let mut out = String::with_capacity(node_id.len() + 1 + id.len());
+    out.push_str(node_id);
+    out.push('\n');
+    out.push_str(id);
+    Some(out)
 }
 
 impl Rows {
     fn new(value: &Value, field: &'static str, old: Option<&Rows>) -> Option<Self> {
+        let items = value.as_array()?;
         let mut rows = Self {
             field,
-            order: Vec::new(),
+            order: Vec::with_capacity(items.len()),
             values: BTreeMap::new(),
         };
-        for row in value.as_array()? {
+        for row in items {
             let id = key(row, field)?;
             let shared = old
                 .and_then(|old| old.values.get(&id))
@@ -125,9 +128,29 @@ fn row_patch(index: usize, id: &str, before: &Value, after: &Value) -> Value {
 
 struct CachedWire {
     raw: axum::body::Bytes,
+    version: String,
     envelope: serde_json::Map<String, Value>,
-    complete: axum::body::Bytes,
+    complete: OnceLock<axum::body::Bytes>,
     unchanged: axum::body::Bytes,
+}
+
+fn append_list_version(raw: &[u8], version: &str) -> axum::body::Bytes {
+    let trimmed = raw.trim_ascii_end();
+    if let Some(body) = trimmed.strip_suffix(b"}") {
+        let mut out = Vec::with_capacity(body.len() + version.len() + 20);
+        out.extend_from_slice(body);
+        if body.trim_ascii_end().ends_with(b"{") {
+            out.extend_from_slice(b"\"list_version\":");
+        } else {
+            out.extend_from_slice(b",\"list_version\":");
+        }
+        serde_json::to_writer(&mut out, version).expect("JSON serializes");
+        out.push(b'}');
+        return axum::body::Bytes::from(out);
+    }
+    let mut data: Value = serde_json::from_slice(raw).expect("cached wire raw JSON is valid");
+    data["list_version"] = json!(version);
+    axum::body::Bytes::from(serde_json::to_vec(&data).expect("JSON serializes"))
 }
 
 impl CachedWire {
@@ -136,17 +159,22 @@ impl CachedWire {
         data: &Value,
         rows: &BTreeMap<String, Rows>,
         version: &str,
-    ) -> Option<Self> {
+    ) -> Option<Arc<Self>> {
         let object = data.as_object()?;
-        let mut envelope = object.clone();
-        for name in rows.keys() {
-            envelope.remove(name);
+        let mut envelope = serde_json::Map::with_capacity(object.len());
+        for (key, value) in object {
+            if !rows.contains_key(key) {
+                envelope.insert(key.clone(), value.clone());
+            }
         }
-        let mut full = object.clone();
-        full.insert("list_version".to_owned(), json!(version));
-        let complete = axum::body::Bytes::from(
-            serde_json::to_vec(&Value::Object(full)).expect("JSON serializes"),
-        );
+        let complete = OnceLock::new();
+        if object.contains_key("list_version") {
+            let mut full = object.clone();
+            full.insert("list_version".to_owned(), json!(version));
+            let _ = complete.set(axum::body::Bytes::from(
+                serde_json::to_vec(&Value::Object(full)).expect("JSON serializes"),
+            ));
+        }
         let empty_delta: BTreeMap<_, _> = rows
             .iter()
             .map(|(name, list)| {
@@ -166,17 +194,25 @@ impl CachedWire {
         let unchanged = axum::body::Bytes::from(
             serde_json::to_vec(&Value::Object(unch)).expect("JSON serializes"),
         );
-        Some(Self {
+        Some(Arc::new(Self {
             raw,
+            version: version.to_owned(),
             envelope,
             complete,
             unchanged,
-        })
+        }))
+    }
+
+    fn complete(&self) -> axum::body::Bytes {
+        self.complete
+            .get_or_init(|| append_list_version(&self.raw, &self.version))
+            .clone()
     }
 
     fn matches(&self, bytes: &axum::body::Bytes) -> bool {
         self.raw.len() == bytes.len()
-            && (std::ptr::eq(self.raw.as_ptr(), bytes.as_ptr()) || &self.raw == bytes)
+            && (std::ptr::eq(self.raw.as_ptr(), bytes.as_ptr())
+                || self.raw.as_ref() == bytes.as_ref())
     }
 }
 
@@ -184,7 +220,7 @@ struct Snapshot {
     scope: String,
     version: String,
     rows: BTreeMap<String, Rows>,
-    wire: Option<CachedWire>,
+    wire: Option<Arc<CachedWire>>,
 }
 
 pub struct Store {
@@ -253,16 +289,19 @@ impl Store {
         known: &str,
         bytes: &axum::body::Bytes,
     ) -> Option<axum::body::Bytes> {
-        let cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = cache.iter().rev().find(|entry| entry.scope == scope)?;
-        let wire = previous.wire.as_ref().filter(|w| w.matches(bytes))?;
-        if known == previous.version {
-            return Some(wire.unchanged.clone());
-        }
-        if !cache.iter().any(|s| s.scope == scope && s.version == known) {
-            return Some(wire.complete.clone());
-        }
-        None
+        let wire = {
+            let cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = cache.iter().rev().find(|entry| entry.scope == scope)?;
+            let wire = previous.wire.as_ref().filter(|w| w.matches(bytes))?;
+            if known == previous.version {
+                return Some(wire.unchanged.clone());
+            }
+            if cache.iter().any(|s| s.scope == scope && s.version == known) {
+                return None;
+            }
+            wire.clone()
+        };
+        Some(wire.complete())
     }
 
     pub fn reply_bytes(
@@ -271,7 +310,7 @@ impl Store {
         known: &str,
         input: axum::body::Bytes,
     ) -> Option<axum::body::Bytes> {
-        {
+        let hit = {
             let cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(previous) = cache.iter().rev().find(|entry| entry.scope == scope)
                 && let Some(wire) = previous.wire.as_ref().filter(|w| w.matches(&input))
@@ -279,29 +318,34 @@ impl Store {
                 if known == previous.version {
                     return Some(wire.unchanged.clone());
                 }
-                let Some(base) = cache
+                if let Some(base) = cache
                     .iter()
                     .find(|s| s.scope == scope && s.version == known)
-                else {
-                    return Some(wire.complete.clone());
-                };
-                let delta: BTreeMap<_, _> = previous
-                    .rows
-                    .iter()
-                    .map(|(name, list)| (name.clone(), list.delta(&base.rows[name])))
-                    .collect();
-                let unchanged = base.rows == previous.rows;
-                let mut out = wire.envelope.clone();
-                out.insert(
-                    "list_delta".to_owned(),
-                    json!({"base": known, "collections": delta}),
-                );
-                out.insert("list_unchanged".to_owned(), json!(unchanged));
-                out.insert("list_version".to_owned(), json!(&previous.version));
-                return Some(axum::body::Bytes::from(
-                    serde_json::to_vec(&Value::Object(out)).expect("JSON serializes"),
-                ));
+                {
+                    let delta: BTreeMap<_, _> = previous
+                        .rows
+                        .iter()
+                        .map(|(name, list)| (name.clone(), list.delta(&base.rows[name])))
+                        .collect();
+                    let unchanged = base.rows == previous.rows;
+                    let mut out = wire.envelope.clone();
+                    out.insert(
+                        "list_delta".to_owned(),
+                        json!({"base": known, "collections": delta}),
+                    );
+                    out.insert("list_unchanged".to_owned(), json!(unchanged));
+                    out.insert("list_version".to_owned(), json!(&previous.version));
+                    return Some(axum::body::Bytes::from(
+                        serde_json::to_vec(&Value::Object(out)).expect("JSON serializes"),
+                    ));
+                }
+                Some(wire.clone())
+            } else {
+                None
             }
+        };
+        if let Some(wire) = hit {
+            return Some(wire.complete());
         }
         let mut data = serde_json::from_slice::<Value>(&input).ok()?;
         let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
@@ -339,11 +383,12 @@ impl Store {
             bytes.iter().map(|b| format!("{b:02x}")).collect()
         };
         let new_wire = CachedWire::build(input, &data, &rows, &version);
+        let mut deferred_complete = None;
         let out = if same
             && known == version
             && let Some(wire) = &new_wire
         {
-            wire.unchanged.clone()
+            Some(wire.unchanged.clone())
         } else if let Some(base) = cache
             .iter()
             .find(|s| s.scope == scope && s.version == known)
@@ -359,12 +404,17 @@ impl Store {
             data["list_delta"] = json!({"base":known,"collections":delta});
             data["list_unchanged"] = json!(unchanged);
             data["list_version"] = json!(&version);
-            axum::body::Bytes::from(serde_json::to_vec(&data).expect("JSON serializes"))
+            Some(axum::body::Bytes::from(
+                serde_json::to_vec(&data).expect("JSON serializes"),
+            ))
         } else if let Some(wire) = &new_wire {
-            wire.complete.clone()
+            deferred_complete = Some(wire.clone());
+            None
         } else {
             data["list_version"] = json!(&version);
-            axum::body::Bytes::from(serde_json::to_vec(&data).expect("JSON serializes"))
+            Some(axum::body::Bytes::from(
+                serde_json::to_vec(&data).expect("JSON serializes"),
+            ))
         };
         if same {
             cache[prev_idx.unwrap()].wire = new_wire;
@@ -384,7 +434,8 @@ impl Store {
                 cache.pop_front();
             }
         }
-        Some(out)
+        drop(cache);
+        Some(out.unwrap_or_else(|| deferred_complete.expect("complete wire set").complete()))
     }
 }
 
