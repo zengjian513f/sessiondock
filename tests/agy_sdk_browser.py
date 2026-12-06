@@ -1087,6 +1087,86 @@ def check_writer_logs(events, blocked_input, warm_input):
     print('Agy: one writer check per warm send, explicit occupancy failure and same-process recovery verified', flush=True)
 
 
+def exercise_swarm_board(browser, base, fixture, screenshots, surface):
+    board_path = fixture.native / 'brain' / SID / '.system_generated/swarm'
+    board_path.mkdir(exist_ok=True)
+    anchor = board_path / 'swarm.json'
+    roster = board_path / 'members.json'
+    feed = board_path / 'board.jsonl'
+    anchor.unlink(missing_ok=True)
+    members = {'coordinator': {'conversation_id': SID, 'role': 'coordinator',
+                               'phase': 'RUNNING', 'model': MODEL},
+               'docs': {'role': 'worker', 'phase': 'WAITING', 'model': MODEL},
+               'verifier': {'role': 'verifier', 'phase': 'STARTING', 'model': MODEL}}
+    first = {'seq': 1, 'agent': 'coordinator', 'time': '2026-12-04T10:02:00Z',
+             'text': '@docs 核对 SDK 入口文档。@verifier 检查节点与 Hub 的行为。'}
+    second = {'seq': 2, 'agent': 'docs', 'time': '2026-12-04T10:03:00Z',
+              'text': '已核对 **README** 和会话操作说明。'}
+    third = {'seq': 3, 'agent': 'verifier', 'time': '2026-12-04T10:04:00Z',
+             'text': '**验证完成**。节点和 Hub 显示同一批原生帖子。'}
+    title = 'SDK 文档和入口验收'
+    task = '/swarm 让成员核对 SDK 文档，并由验证者验收。'
+    for index, (width, theme) in enumerate(((1280, 'light'), (1280, 'dark'), (390, 'light'), (390, 'dark'))):
+        context = browser.new_context(viewport={'width': width, 'height': 900}, color_scheme=theme,
+                                      service_workers='block', permissions=['local-network-access'])
+        try:
+            page = context.new_page()
+            page.goto(base, wait_until='domcontentloaded')
+            page.wait_for_function('T.listLoaded')
+            select_sdk(page, connected=False)
+            request_count = len(fixture.inputs())
+            composer = page.locator('#sdk-input')
+            composer.fill('准备保留的会话草稿')
+            action = page.get_by_role('button', name='Swarm 看板', exact=True, include_hidden=True)
+            if not action.is_visible():
+                page.locator('#sdk-more').click()
+            action.click()
+            dialog = page.get_by_role('dialog', name='Swarm 看板')
+            expect(dialog).to_be_visible()
+            if index == 0:
+                expect(dialog).to_contain_text('当前会话还没有 Swarm 看板')
+                if screenshots:
+                    page.screenshot(path=screenshots / f'agy-swarm-{surface}-empty.png')
+                roster.write_text(json.dumps({'title': title, 'members': members}))
+                feed.write_text(json.dumps(first) + '\n' + json.dumps(second) + '\n' + json.dumps(third))
+                anchor.write_text(json.dumps({'version': 1, 'backend': 'local', 'swarm_id': SID}))
+                expect(dialog).to_contain_text(title)
+                expect(dialog).not_to_contain_text('验证完成')
+                with feed.open('a') as file:
+                    file.write('\n')
+                expect(dialog.locator('.agy-swarm-post').last).to_contain_text('验证完成')
+            expect(dialog).to_contain_text(title)
+            expect(dialog.get_by_role('listitem')).to_have_count(3)
+            expect(dialog).to_contain_text('等待中')
+            expect(dialog.get_by_role('button', name='关闭')).to_be_visible()
+            expect(dialog.locator('.agy-swarm-post-head').first).to_be_visible()
+            expect(dialog.locator('.agy-swarm-post')).to_have_count(3)
+            if screenshots:
+                page.screenshot(path=screenshots / f'agy-swarm-{surface}-{width}-{theme}.png')
+            if width > 720:
+                page.keyboard.press('Escape')
+            else:
+                dialog.get_by_role('button', name='关闭').click()
+            expect(dialog).to_be_hidden()
+            expect(composer).to_have_value('准备保留的会话草稿')
+            assert len(fixture.inputs()) == request_count
+            if index == 0:
+                from claude_sdk_browser import start_sdk_if_needed
+                start_sdk_if_needed(page)
+                page.wait_for_function('NativeSdkView.connected')
+                composer.fill('/swarm board')
+                page.locator('#sdk-send').click()
+                expect(dialog).to_contain_text(title)
+                assert not fixture.inputs('/swarm board')
+                dialog.get_by_role('button', name='关闭').click()
+                old = len(fixture.inputs(task))
+                send(page, task)
+                expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: ' + task)
+                assert len(fixture.inputs(task)) == old + 1
+        finally:
+            context.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
@@ -1099,6 +1179,8 @@ def main():
                        help='Exercise Agy rewind and the next input without a headless echo')
     scope.add_argument('--writer-check-only', action='store_true',
                        help='Exercise warm sends and external writer refusal')
+    scope.add_argument('--swarm-only', action='store_true',
+                       help='Exercise the read-only Swarm board on a node and through the Hub')
     args = parser.parse_args()
     os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', str(Path.home() / '.cache/ms-playwright'))
     if args.frontend:
@@ -1112,7 +1194,7 @@ def main():
             claude_row('navigation-history', 'user', 'navigation-user', None,
                        '另一个会话的历史，用于验证 SDK 切换。'),
         ], [])
-        port = free_port() if args.rewind_echo_only else None
+        port = free_port() if args.rewind_echo_only or args.swarm_only else None
         extra_env = dict(fixture.extra_env)
         if port is not None:
             extra_env.update(node_env(root, port, '127.0.0.0/8'))
@@ -1129,11 +1211,23 @@ def main():
                 try:
                     if args.screenshots:
                         args.screenshots.mkdir(parents=True, exist_ok=True)
-                    if args.writer_check_only:
+                    if args.swarm_only:
+                        exercise_swarm_board(browser, base, fixture, args.screenshots, 'node')
+                        hub_root = root / 'hub'
+                        hub_root.mkdir()
+                        hub = Hub((args.hub_binary or args.binary.with_name('sessiondock-hub')).resolve(),
+                                  hub_root, [SimpleNamespace(name='AgySwarmNode', token=TOKEN, port=port)])
+                        hub.start()
+                        try:
+                            exercise_swarm_board(browser, f'http://127.0.0.1:{hub.port}', fixture,
+                                                 args.screenshots, 'hub')
+                        finally:
+                            hub.stop()
+                    elif args.writer_check_only:
                         blocked_input, warm_input = exercise_writer_admission(browser, base, fixture, args.screenshots)
                     elif not args.rewind_echo_only:
                         blocked_input, warm_input = exercise(browser, base, fixture, args.screenshots)
-                    if not args.writer_check_only:
+                    if not args.writer_check_only and not args.swarm_only:
                         exercise_rewind_echo(browser, base, fixture, args.screenshots)
                         if args.rewind_echo_only:
                             hub_root = root / 'hub'
@@ -1148,7 +1242,7 @@ def main():
                                 hub.stop()
                 finally:
                     browser.close()
-        if not args.rewind_echo_only:
+        if not args.rewind_echo_only and not args.swarm_only:
             events = diagnostic_events(fixture)
             check_writer_logs(events, blocked_input, warm_input)
             if not args.writer_check_only:

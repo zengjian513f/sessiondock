@@ -138,10 +138,15 @@ const NativeSdkControls = {
       ['permissions','权限规则','权限规则：查看或编辑当前会话的 OpenCode 原生权限规则 JSON'],
     ];
     if (source === 'grok') actionDefs.unshift(['steer','引导当前任务','引导当前任务：向正在运行的回合插队发送补充指令']);
+    if (source === 'agy' && !view.agent) actionDefs.unshift(['swarm-board','Swarm 看板','查看 Swarm 成员和帖子']);
     for (const [method,label,tooltip] of actionDefs) {
       const button = el('button','new-model-option sdk-action'); button.type = 'button';button.dataset.sdkAction = method;button.title=tooltip;button.setAttribute('aria-label',label);
-      button.innerHTML=uiIcon(({compact:'compact',unrevert:'undo',revert_commit:'continue',steer:'continue',shell:'terminal',command:'list',permissions:'settings'})[method]);button.append(el('span','sdk-action-label',label));
-      button.onclick = () => { view.closeToolbarMenus(); void this.action(view,method); }; actions.append(button);
+      button.innerHTML=uiIcon(({compact:'compact',unrevert:'undo',revert_commit:'continue',steer:'continue',shell:'terminal',command:'list',permissions:'settings','swarm-board':'list'})[method]);button.append(el('span','sdk-action-label',label));
+      if (method === 'swarm-board') {
+        button.setAttribute('aria-haspopup', 'dialog');
+        button.onclick = () => AgySwarmBoard.open(view);
+      } else button.onclick = () => { view.closeToolbarMenus(); void this.action(view,method); };
+      actions.append(button);
     }
     const settings = el('div','sdk-control-section'); settings.id = 'native-sdk-settings'; menu.append(settings);
     this.paint(view);
@@ -155,6 +160,7 @@ const NativeSdkControls = {
     }
   },
   close(view) {
+    AgySwarmBoard.close(view);
     UsageUI.watchers.delete(view.pane);
     if(view.uid)this.rememberUsage(view);
     view.quotaRead?.abort();view.quotaRead=null;
@@ -219,6 +225,7 @@ const NativeSdkControls = {
     return Boolean(typeof revert === 'string' ? revert : revert?.messageID || revert?.message_id);
   },
   supportsAction(view,method) {
+    if(method==='swarm-board')return view.uid.startsWith('agy:') && !view.agent;
     // Permission requests do not imply OpenCode's permission-rule settings API.
     if(method==='permissions')return view.uid.startsWith('opencode:') && (view.capabilities.permissions===true || view.capabilities.settings===true);
     if(method==='unrevert' || method==='revert_commit')return view.capabilities[method]===true && this.hasStagedRevert(view);
@@ -704,12 +711,18 @@ const NativeSdkControls = {
     const match=/^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trimEnd());if(!match && !text.startsWith('!'))return false;
     const command=match?.[1] || 'shell',arg=(match?.[2] || (match?'':text.slice(1))).trim();
     let success=false;
+    const agySwarm = view.uid.startsWith('agy:') && !view.agent;
+    if (agySwarm && command === 'swarm' && arg && arg !== 'board') return false;
     if(['usage','context','status','help'].includes(command)){
       if(command==='usage' || command==='context')void this.loadUsage(view,true);
-      if(command==='help')view.setNotice('网页命令：/usage、/context、/status、/model ID、/effort 档位、/mode 模式、/plan、/stop、/new、/rename 名称、/fork、/compact、/revert、/rewind、/shell 命令。会话操作按原生能力开放。');
+      if(command==='help')view.setNotice('网页命令：/usage、/context、/status、/model ID、/effort 档位、/mode 模式、/plan、/stop、/new、/rename 名称、/fork、/compact、/revert、/rewind、/shell 命令。会话操作按原生能力开放。'
+        + (agySwarm ? ' Agy：/swarm 任务、/swarm board。' : ''));
       else if(command==='status'){const menu=view.pane.querySelector('#sdk-status-menu');menu.showPopover();ConversationUI.placePopover(menu,view.notice);}
       // /usage and /context refresh the always-visible footer; no menu opens.
       success=true;
+    }else if(agySwarm && command==='swarm'){
+      if(arg==='board'){AgySwarmBoard.open(view);success=true;}
+      else view.setFeedback('用法：/swarm 任务，或 /swarm board 打开看板。',true);
     }else if(command==='new'){
       const source=view.uid.split(':')[0];
       document.querySelector('#new-session')?.click();

@@ -101,6 +101,43 @@ pub async fn call(
     .map_err(|_| failure("SDK 请求执行失败".into()))?
 }
 
+async fn swarm_board(state: &AppState, body: &Value) -> Result<Json<Value>, ApiError> {
+    let uid = body["uid"].as_str().unwrap_or_default();
+    let agent = body["agent"].as_str().unwrap_or_default();
+    let receipt = agent
+        .is_empty()
+        .then(|| state.native_sdks.receipt(uid))
+        .flatten();
+    let (source, sid) = if let Some(row) = receipt {
+        (
+            row["source"].as_str().unwrap_or_default().to_owned(),
+            row["sid"].as_str().unwrap_or_default().to_owned(),
+        )
+    } else {
+        let (uid, agent) = (uid.to_owned(), agent.to_owned());
+        state
+            .reader
+            .run(move |store| {
+                let scope = store.native_scope(&uid, &agent)?;
+                Ok((scope.source, scope.session_id))
+            })
+            .await?
+    };
+    let home = state
+        .agy_home
+        .as_deref()
+        .filter(|_| source == "agy")
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "agy_swarm_unavailable",
+                "此会话没有 Agy Swarm 看板",
+            )
+        })?;
+    let raw = crate::agy_sdk::read_board(home, &sid).await.map_err(failure)?;
+    Ok(Json(json!({"ok": true, "raw": raw})))
+}
+
 async fn execute(
     state: AppState,
     method: String,
@@ -145,6 +182,7 @@ async fn execute(
             | "command"
             | "background_tasks"
             | "background_output"
+            | "swarm_board"
     ) {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -154,6 +192,9 @@ async fn execute(
     }
     body.as_object_mut().unwrap().remove("images");
     body.as_object_mut().unwrap().remove("files");
+    if method == "swarm_board" {
+        return swarm_board(&state, &body).await;
+    }
     let target = if method == "models" && body["uid"].as_str().is_none() {
         let cwd = body["cwd"]
             .as_str()
