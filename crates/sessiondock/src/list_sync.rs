@@ -1,7 +1,7 @@
 //! Opt-in list transport. Cached revisions only save bytes: eviction, restart,
 //! or an unknown revision always returns an ordinary complete snapshot.
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -512,38 +512,42 @@ fn is_baseline(data: &Value, baseline: &Value) -> Option<bool> {
 fn expand_rows(baseline: &Value, patch: &Value) -> Option<Value> {
     let field = patch["key"].as_str()?;
     let baseline = baseline.as_array()?;
-    let old: BTreeMap<_, &Value> = baseline
-        .iter()
-        .map(|row| Some((key(row, field)?, row)))
-        .collect::<Option<_>>()?;
-    let removed: BTreeSet<String> = patch["remove"]
+    let removed: HashSet<&str> = patch["remove"]
         .as_array()?
         .iter()
-        .map(|id| id.as_str().map(str::to_owned))
+        .map(Value::as_str)
         .collect::<Option<_>>()?;
     let upsert = patch["upsert"].as_array()?;
-    let replaced: BTreeSet<String> = upsert
-        .iter()
-        .map(|v| {
-            v["id"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| key(&v["row"], field))
-        })
-        .collect::<Option<_>>()?;
-    // Only retained rows are copied; replaced rows are cloned from `old` once.
-    let mut rows: Vec<Value> = baseline
-        .iter()
-        .filter(|row| {
-            key(row, field).is_some_and(|id| !removed.contains(&id) && !replaced.contains(&id))
-        })
-        .cloned()
-        .collect();
+    let mut replaced: HashSet<String> = HashSet::with_capacity(upsert.len());
     for item in upsert {
+        let id = item["id"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| key(&item["row"], field))?;
+        replaced.insert(id);
+    }
+    let mut old: HashMap<String, &Value> = HashMap::with_capacity(replaced.len());
+    let mut retained: Vec<&Value> = Vec::with_capacity(baseline.len());
+    for row in baseline {
+        let id = key(row, field)?;
+        if replaced.contains(&id) {
+            old.insert(id, row);
+        } else if !removed.contains(id.as_str()) {
+            retained.push(row);
+        }
+    }
+    let mut resolved = Vec::with_capacity(upsert.len());
+    let mut monotonic = true;
+    let mut prev_index = None;
+    for (step, item) in upsert.iter().enumerate() {
         let index = usize::try_from(item["index"].as_u64()?).ok()?;
-        if index > rows.len() {
+        if index > retained.len() + step {
             return None;
         }
+        if prev_index.is_some_and(|prev| index <= prev) {
+            monotonic = false;
+        }
+        prev_index = Some(index);
         let row = if let Some(id) = item["id"].as_str() {
             let mut row = (*old.get(id)?).clone();
             let object = row.as_object_mut()?;
@@ -558,13 +562,30 @@ fn expand_rows(baseline: &Value, patch: &Value) -> Option<Value> {
         } else {
             item["row"].clone()
         };
-        rows.insert(index, row);
+        resolved.push((index, row));
+    }
+    // Only retained rows are copied; replaced rows are cloned from `old` once.
+    let mut rows = Vec::with_capacity(retained.len() + resolved.len());
+    if monotonic {
+        let mut retained_iter = retained.into_iter();
+        for (index, row) in resolved {
+            while rows.len() < index {
+                rows.push(retained_iter.next()?.clone());
+            }
+            rows.push(row);
+        }
+        rows.extend(retained_iter.cloned());
+    } else {
+        rows.extend(retained.into_iter().cloned());
+        for (index, row) in resolved {
+            rows.insert(index, row);
+        }
     }
     if let Some(order) = patch.get("order") {
-        let mut by_id: BTreeMap<_, _> = rows
-            .into_iter()
-            .map(|v| Some((key(&v, field)?, v)))
-            .collect::<Option<_>>()?;
+        let mut by_id: HashMap<String, Value> = HashMap::with_capacity(rows.len());
+        for v in rows {
+            by_id.insert(key(&v, field)?, v);
+        }
         rows = order
             .as_array()?
             .iter()

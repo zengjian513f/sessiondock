@@ -6,12 +6,12 @@ use std::ops::{Deref, Index, IndexMut};
 use std::sync::OnceLock;
 
 type Path = &'static [&'static str];
-pub(super) type Appends = BTreeMap<Path, Length>;
+pub(super) type Appends = BTreeMap<Path, Append>;
 
 #[derive(Clone, Copy)]
-pub(super) struct Length {
-    pub bytes: usize,
-    pub utf16: usize,
+pub(super) enum Append {
+    Text { bytes: usize, utf16: usize },
+    Items(usize),
 }
 
 #[derive(Default)]
@@ -123,6 +123,8 @@ impl Rows {
             .lengths
             .get(&index)
             .is_some_and(|fields| fields.contains_key(CONTENT))
+            && !(self.values[index]["text"].is_string()
+                && self.values[index]["content"] == self.values[index]["text"])
         {
             let value = self.get_mut(index).expect("native item index");
             if !value["text"].is_string() {
@@ -150,7 +152,7 @@ impl Rows {
             .entry(index)
             .or_default()
             .entry(path)
-            .or_insert_with(|| Length {
+            .or_insert_with(|| Append::Text {
                 bytes: text.len(),
                 utf16: text.encode_utf16().count(),
             });
@@ -166,8 +168,40 @@ impl Rows {
         if let Some(size) = self.wire_sizes.get_mut(index).and_then(OnceLock::get_mut) {
             *size += serialized_len(chunk) - 2;
         }
-        length.bytes += chunk.len();
-        length.utf16 += chunk.encode_utf16().count();
+        if let Append::Text { bytes, utf16 } = length {
+            *bytes += chunk.len();
+            *utf16 += chunk.encode_utf16().count();
+        }
+    }
+
+    pub fn push_value(&mut self, index: usize, path: Path, item: Value) {
+        let mut value = &mut self.values[index];
+        for &key in path {
+            value = &mut value[key];
+        }
+        let Value::Array(items) = value else {
+            unreachable!("tracked push targets an existing array");
+        };
+        let was_empty = items.is_empty();
+        let start = self
+            .lengths
+            .entry(index)
+            .or_default()
+            .entry(path)
+            .or_insert_with(|| Append::Items(items.len()));
+        if let Some(appends) = self
+            .edits
+            .rows
+            .entry(index)
+            .or_insert_with(|| Some(BTreeMap::new()))
+        {
+            appends.entry(path).or_insert(*start);
+        }
+        if let Some(size) = self.wire_sizes.get_mut(index).and_then(OnceLock::get_mut) {
+            *size += usize::from(!was_empty) + serialized_len(&item);
+        }
+        items.push(item);
+        *start = Append::Items(items.len());
     }
 }
 

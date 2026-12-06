@@ -139,6 +139,9 @@ function currentDpr(canvas) {
   let ratio = n > 0 ? n : 1;
   // CSS zoom enlarges the canvas without changing window.devicePixelRatio.
   // Include ancestor zoom so glyphs are rasterized at their displayed density.
+  if (canvas?.isConnected !== false && typeof canvas?.currentCSSZoom === 'number' && canvas.currentCSSZoom > 0) {
+    return ratio * canvas.currentCSSZoom;
+  }
   if (typeof win.getComputedStyle === 'function') {
     for (let node = canvas; node; node = node.parentElement) {
       const zoom = parseFloat(win.getComputedStyle(node).zoom);

@@ -28,6 +28,7 @@ use super::{
     nest::relocate_payload,
     registry::{
         Fetched, MergedSessions, Node, Registry, SearchEvent, SessionsAggLookup, SessionsSlotKey,
+        TermListAnswerKey,
     },
 };
 
@@ -855,6 +856,31 @@ pub async fn search(
         .map_err(|_| invalid("Hub 聚合任务失败"))
 }
 
+pub async fn search_bytes(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+) -> Result<axum::body::Bytes, AggregateError> {
+    let nodes = selected(registry, query)?;
+    let (_, move_records) = registry.nesting_snapshot();
+    let mut answers = gather(registry, client, nodes, "/api/search", &upstream(query)).await;
+    for answer in &mut answers {
+        Registry::relocate_nesting_with_records(
+            &mut answer.data,
+            &answer.node.id,
+            move_records.as_deref(),
+        );
+    }
+    let nodes = registry.public();
+    client
+        .work(move || {
+            let body = Value::Object(search_body(nodes, &answers));
+            axum::body::Bytes::from(serde_json::to_vec(&body).expect("JSON serializes"))
+        })
+        .await
+        .map_err(|_| invalid("Hub 聚合任务失败"))
+}
+
 fn search_body(nodes: Vec<Value>, answers: &[Answer]) -> Map<String, Value> {
     let mut result = envelope(nodes, answers);
     merge_rows(&mut result, answers, "results");
@@ -889,6 +915,32 @@ pub async fn observed_live(
     let nodes = registry.public();
     client
         .work(move || live_body(nodes, &answers))
+        .await
+        .map_err(|_| invalid("Hub 聚合任务失败"))
+}
+
+pub async fn observed_live_bytes(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<axum::body::Bytes, AggregateError> {
+    let nodes = selected(registry, query)?;
+    let answers = observed_gather(
+        registry,
+        client,
+        nodes,
+        "/api/live",
+        &upstream(query),
+        observation,
+    )
+    .await;
+    let nodes = registry.public();
+    client
+        .work(move || {
+            let body = live_body(nodes, &answers);
+            axum::body::Bytes::from(serde_json::to_vec(&body).expect("JSON serializes"))
+        })
         .await
         .map_err(|_| invalid("Hub 聚合任务失败"))
 }
@@ -984,6 +1036,66 @@ pub async fn observed_term_list(
         .map_err(|_| invalid("Hub 聚合任务失败"))
 }
 
+pub async fn observed_term_list_bytes(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<axum::body::Bytes, AggregateError> {
+    let selected_nodes = selected(registry, query)?;
+    let node_ids: Vec<String> = selected_nodes.iter().map(|node| node.id.clone()).collect();
+    let upstream_query = upstream(query);
+    let answers = observed_gather(
+        registry,
+        client,
+        selected_nodes,
+        "/api/term/list",
+        &upstream_query,
+        observation,
+    )
+    .await;
+    let slot_key = SessionsSlotKey {
+        node_ids,
+        upstream_query,
+    };
+    let nodes = registry.public();
+    let force = first(query, "force") == Some("1");
+    let answer_keys: Vec<TermListAnswerKey> = answers
+        .iter()
+        .map(|answer| {
+            (
+                answer.node.id.clone(),
+                answer.data.clone(),
+                answer.failure.clone(),
+            )
+        })
+        .collect();
+    if !force && let Some(bytes) = registry.lookup_term_list_agg(&slot_key, &answer_keys, &nodes) {
+        return Ok(bytes);
+    }
+    let project = first(query, "project").and_then(crate::project_scope::ProjectScope::parse);
+    let nodes_for_cache = nodes.clone();
+    let bytes = client
+        .work(move || {
+            let mut answers = answers;
+            if let Some(project) = project {
+                for answer in &mut answers {
+                    if let Some(filtered) = project
+                        .filtered_reply(&answer.data, &["sessions", "pending", "sdk_sessions"])
+                    {
+                        answer.data = Arc::new(filtered);
+                    }
+                }
+            }
+            let body = term_list_body(nodes, &answers);
+            axum::body::Bytes::from(serde_json::to_vec(&body).expect("JSON serializes"))
+        })
+        .await
+        .map_err(|_| invalid("Hub 聚合任务失败"))?;
+    registry.store_term_list_agg(slot_key, answer_keys, nodes_for_cache, bytes.clone());
+    Ok(bytes)
+}
+
 fn term_list_body(nodes: Vec<Value>, answers: &[Answer]) -> Value {
     let mut result = envelope(nodes, answers);
     result.insert(
@@ -1049,6 +1161,23 @@ pub async fn trash(
     let nodes = registry.public();
     client
         .work(move || trash_body(nodes, &answers))
+        .await
+        .map_err(|_| invalid("Hub 聚合任务失败"))
+}
+
+pub async fn trash_bytes(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+) -> Result<axum::body::Bytes, AggregateError> {
+    let nodes = selected(registry, query)?;
+    let answers = gather(registry, client, nodes, "/api/trash", &upstream(query)).await;
+    let nodes = registry.public();
+    client
+        .work(move || {
+            let body = trash_body(nodes, &answers);
+            axum::body::Bytes::from(serde_json::to_vec(&body).expect("JSON serializes"))
+        })
         .await
         .map_err(|_| invalid("Hub 聚合任务失败"))
 }

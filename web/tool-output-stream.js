@@ -94,13 +94,16 @@ class ToolSyntaxPiece extends HTMLElement {
 customElements.define('sd-tool-syntax', ToolSyntaxPiece);
 
 function initToolStream(pre) {
-  pre._toolStream = {source: '', sent: 0, ready: 0, continuation: '', pieces: [], tail: null,
+  pre._toolStream = {source: '', pending: '', length: 0, prevEndedNewline: true,
+    sent: 0, ready: 0, continuation: '', pieces: [], tail: null,
     header: '', minus: -1, lineCount: 0, lastNonemptyLine: 0, final: false, diff: null};
 }
 function appendToolStream(pre, delta, final = false) {
   const state = pre._toolStream;
-  const start = state.source.length;
+  const start = state.length;
+  state.length += delta.length;
   state.source += delta;
+  if (!state.diff) state.pending += delta;
   if (delta || final) state.retries = 0;
   state.final = final;
   let offset = start;
@@ -123,13 +126,13 @@ function appendToolStream(pre, delta, final = false) {
           flushText();
           // Isolate whole line groups so coloring the tail never lays out the
           // entire scrollback. Pieces split inside one long line stay inline.
-          if (piece && (piece.start === 0 || state.source[piece.start - 1] === '\n')
-              && state.source[offset + cursor - 1] === '\n') {
+          if (piece && piece.startsAtLineStart && state.prevEndedNewline) {
             piece.classList.add('tool-lines');
             piece.style.setProperty('--syntax-lines', piece.lines);
           }
           piece = document.createElement('sd-tool-syntax');
           piece.start = offset + cursor;
+          piece.startsAtLineStart = state.prevEndedNewline;
           state.pieces.push(piece);
           state.tail = piece;
           pieces.append(piece);
@@ -139,7 +142,8 @@ function appendToolStream(pre, delta, final = false) {
         const text = line.slice(cursor, until);
         buffered += text;
         piece.length += text.length;
-        if (text.endsWith('\n')) piece.lines++;
+        state.prevEndedNewline = text.endsWith('\n');
+        if (state.prevEndedNewline) piece.lines++;
         cursor = until;
       }
       state.header += line.slice(0, Math.max(0, 12 - state.header.length));
@@ -153,11 +157,11 @@ function appendToolStream(pre, delta, final = false) {
   }
   flushText();
   if (pieces.childElementCount) pre.append(pieces);
-  if (final) state.ready = state.source.length;
+  if (final) state.ready = state.length;
   if (state.diff) {
     appendToolDiff(pre, delta, final);
   } else if (foundDiff) {
-    pre.textContent = state.source;
+    state.pending = '';
     paintToolOutputDiff(pre);
     state.pieces.length = 0; state.tail = null;
     pre.dataset.syntaxDone = '1';
@@ -173,7 +177,7 @@ function streamSyntaxJob(pre) {
   const state = pre._toolStream;
   if (state.diff || state.ready <= state.sent) return null;
   return {code: pre, state, start: state.sent, end: state.ready, block: {
-    kind: 'stream', source: state.source.slice(state.sent, state.ready),
+    kind: 'stream', source: state.pending.slice(0, state.ready - state.sent),
     continuation: state.continuation, final: state.final, command: state.continuation ? undefined : pre._outputCommand,
   }};
 }
@@ -184,6 +188,7 @@ function applyToolStream(job, result) {
     // An evicted grammar checkpoint (including a server restart) requires one
     // re-seed from the original text. The visible source stays in place.
     state.sent = 0; state.continuation = '';
+    state.pending = code.textContent;
     state.pieces = [...code.querySelectorAll(':scope > sd-tool-syntax')];
     for (const piece of state.pieces) { piece.dropColors(); piece.colors.length = 0; }
     syntaxQueue.add(code);
@@ -206,6 +211,7 @@ function applyToolStream(job, result) {
     if (piece !== state.tail && limit <= end) consumed++;
   }
   if (consumed) state.pieces.splice(0, consumed);
+  state.pending = state.pending.slice(end - start);
   state.sent = end;
   state.retries = 0;
   state.continuation = result.continuation || '';
@@ -235,19 +241,33 @@ function retryToolStream(job) {
 
 // outputDelta is append-only by protocol. A completion may instead replace
 // stdout or the command; let the ordinary item renderer handle that correction.
-function updateCommandOutput(card, message, appended) {
+function updateCommandOutput(card, message, appended, streamDelta) {
   const previous = card._sdkToolMessage;
   if (!previous?.streamOutput || previous.text !== message.text || previous.summary !== message.summary) return false;
   const entry = card.querySelector('.tool-entry'), result = message.result;
   if (!entry || !result) return false;
   const source = result.text || '';
   let pre = entry.querySelector('pre.tool-out');
-  const oldSource = pre?._toolStream?.source ?? '';
-  if ((pre && !pre._toolStream) || (!appended && !source.startsWith(oldSource))) return false;
-  if (!pre && source.trim()) pre = addClippedPre(entry, 'tool-out', '', '', true);
+  if (pre && !pre._toolStream) return false;
+  const state = pre?._toolStream;
+  const oldLen = state?.length ?? 0;
+  let delta;
+  if (appended && streamDelta !== undefined && oldLen + streamDelta.length === source.length) {
+    delta = streamDelta;
+  } else if (!appended && source === (previous.result?.text || '') && source.length === oldLen) {
+    delta = '';
+  } else {
+    if (source.length < oldLen) return false;
+    const oldSource = state ? (state.diff ? state.source : pre.textContent) : '';
+    if (!appended && !source.startsWith(oldSource)) return false;
+    delta = source.slice(oldLen);
+  }
+  if (!pre && (delta ? !/^\s*$/.test(delta) : !/^\s*$/.test(source)))
+    pre = addClippedPre(entry, 'tool-out', '', '', true);
   if (pre) {
     pre._outputCommand = message.text;
-    appendToolStream(pre, source.slice(oldSource.length), !message.streamOutput);
+    appendToolStream(pre, delta, !message.streamOutput);
+    if (pre._toolStream.length === source.length) pre._toolStream.source = source;
     const actions = pre.parentNode.nextElementSibling;
     if ((source.length > OUT_CHARS || pre._toolStream.lastNonemptyLine > OUT_LINES) && !actions.querySelector('.more'))
       addToolExpansion(pre, actions);

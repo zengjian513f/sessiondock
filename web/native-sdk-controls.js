@@ -242,8 +242,27 @@ const NativeSdkControls = {
   paintUsage(view) {
     if (!view.pane) return;
     const gauges=view.pane.querySelector('.sdk-gauges');if(!gauges)return;
-    gauges.replaceChildren();
     const usage=Object.keys(view.raw?.usage || {}).length ? view.raw.usage : view.usageData?.usage || {};
+    const context=usage.context || view.raw?.context_usage || view.usageData?.context_usage || {};
+    const source=view.uid.split(':')[0];
+    UsageUI.rememberQuota(view.uid,view.usageData?.quota);
+    const quota=UsageUI.quota(view.uid) || view.usageData?.quota;
+    view.usageData.quota=quota;
+    const model=sdkSettingValue(view,'model',view.nativeModel || view.historyData?.model || '');
+    const billing=view.raw?.billing || view.usageData?.billing;
+    const rate=view.raw?.rate_limits || view.usageData?.rate_limits;
+    const usageErrors=view.raw?.usage_errors || null;
+    const fastState=view.raw?.settings?.fast_mode_state ?? null;
+    const fastReason=view.raw?.settings?.fast_mode_disabled_reason ?? null;
+    const signature=JSON.stringify([view.uid,view.agent,model,context,quota,billing,rate,usageErrors,fastState,fastReason,
+      view.usageError ?? null,usage,view.raw?.step_usage ?? view.usageData?.step_usage ?? null,
+      view.raw?.credits ?? view.usageData?.credits ?? null,
+      view.raw?.credit_limit ?? view.usageData?.credit_limit ?? null,
+      view.raw?.resets_at ?? view.usageData?.resets_at ?? null]);
+    if(gauges.dataset.usageState===signature)return;
+    gauges.dataset.usageState=signature;
+    const statusRow=view.pane.querySelector('.sdk-status-row');if(statusRow)statusRow.dataset.footerLayout='';
+    gauges.replaceChildren();
     const number=(...values)=>values.find(value=>typeof value==='number' && Number.isFinite(value));
     const count=value=>value.toLocaleString(undefined,{maximumFractionDigits:0});
     const lines=[];
@@ -252,13 +271,8 @@ const NativeSdkControls = {
       if (!Number.isFinite(used)) return;
       gauges.append(UsageUI.gauge(label,used,title,showOverflow));text(label,title);
     };
-    const context=usage.context || view.raw?.context_usage || view.usageData?.context_usage || {};
-    const source=view.uid.split(':')[0],percent=number(context.percent,context.percentage);
+    const percent=number(context.percent,context.percentage);
     if(percent!=null)gauge('上下文',percent,`已用 ${percent.toFixed(1)}%${Number.isFinite(context.used_tokens) && Number.isFinite(context.max_tokens) ? `（${count(context.used_tokens)} / ${count(context.max_tokens)} tokens）`:''}；${context.basis || '原生估计'}${source==='agy' && percent>100 ? '；估计已超过原生窗口，压缩时机由 Agy 决定' : ''}`,source==='agy');
-    UsageUI.rememberQuota(view.uid,view.usageData?.quota);
-    const quota=UsageUI.quota(view.uid) || view.usageData?.quota;
-    view.usageData.quota=quota;
-    const model=sdkSettingValue(view,'model',view.nativeModel || view.historyData?.model || '');
     const selection=UsageUI.quotaSelection(quota,source,model);
     UsageUI.appendQuotas(gauges,quota,source,selection.inline);
     if(source==='kiro') {
@@ -273,16 +287,15 @@ const NativeSdkControls = {
       text(`${bucket.group || bucket.id || 'Credit'} · ${UsageUI.window(bucket.window || unit || '额度')}`,()=>`${amount ? amount+' · ' : ''}剩余 ${Number.isFinite(bucket.remaining_percent)?UsageUI.percent(bucket.remaining_percent)+'%':bucket.remaining_text || '未知'}${this.formatReset(bucket.resets_at ?? bucket.reset_at ?? bucket.reset)}`);
     }
     if(quota?.error)text('额度查询',quota.error);
-    const billing=view.raw?.billing || view.usageData?.billing;const b=billing?.config || billing;
+    const b=billing?.config || billing;
     if(b){gauge('额度',b.creditUsagePercent,()=>`本周期已用 ${b.creditUsagePercent}%${this.formatReset(b.currentPeriod?.end)}`);if(b.prepaidBalance?.val!=null)text('预付余额',`$${(b.prepaidBalance.val/100).toFixed(2)}`);}
-    const rate=view.raw?.rate_limits || view.usageData?.rate_limits;
     for(const [window,limit] of Object.entries(rate || {})) {
       const used=number(limit?.utilization,limit?.used_percentage,limit?.usedPercent);
       if(used!=null)text(UsageUI.window(window),()=>`已用 ${UsageUI.percent(used)}%${this.formatReset(limit.resets_at)}`);
     }
-    for(const [key,error] of Object.entries(view.raw?.usage_errors || {}))text(`用量 ${key}`,error);
-    if(view.raw?.settings?.fast_mode_state)text('Fast 状态',JSON.stringify(view.raw.settings.fast_mode_state));
-    if(view.raw?.settings?.fast_mode_disabled_reason)text('Fast 不可用原因',view.raw.settings.fast_mode_disabled_reason);
+    for(const [key,error] of Object.entries(usageErrors || {}))text(`用量 ${key}`,error);
+    if(fastState)text('Fast 状态',JSON.stringify(fastState));
+    if(fastReason)text('Fast 不可用原因',fastReason);
     if(view.usageError)text('查询未完成',view.usageError);
     if(!lines.length)text('用量','原生尚未提供用量数据');
     UsageUI.title(gauges,()=>lines.map(line=>line()).join(''),true);

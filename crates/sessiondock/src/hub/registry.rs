@@ -372,6 +372,15 @@ pub(crate) enum SessionsAggLookup {
     Miss,
 }
 
+pub(crate) type TermListAnswerKey = (String, Arc<Value>, Option<Value>);
+
+struct TermListAggSlot {
+    key: SessionsSlotKey,
+    answers: Vec<TermListAnswerKey>,
+    nodes: Vec<Value>,
+    bytes: axum::body::Bytes,
+}
+
 /// One cached public payload.
 #[derive(Clone)]
 struct Cached {
@@ -459,6 +468,7 @@ pub struct Registry {
     list_responses: crate::list_sync::RemoteCache,
     nesting_state: Mutex<(u64, Arc<[crate::session_links::Record]>)>,
     sessions_agg_cache: Mutex<VecDeque<SessionsAggSlot>>,
+    term_list_agg_cache: Mutex<VecDeque<TermListAggSlot>>,
 }
 
 impl Registry {
@@ -494,6 +504,7 @@ impl Registry {
             list_responses: Default::default(),
             nesting_state: Mutex::new((1, Arc::from([]))),
             sessions_agg_cache: Mutex::new(VecDeque::new()),
+            term_list_agg_cache: Mutex::new(VecDeque::new()),
         };
         for node in &nodes {
             if !is_node_id(&node.id) {
@@ -1077,7 +1088,7 @@ impl Registry {
             remaining = remaining
                 .checked_sub(line.len())
                 .ok_or(ClientError::Invalid("节点响应过大"))?;
-            let event: Value = serde_json::from_slice(&line)
+            let mut event: Value = serde_json::from_slice(&line)
                 .map_err(|_| ClientError::Invalid("bad search event"))?;
             match event.get("type").and_then(Value::as_str) {
                 Some("progress") => {
@@ -1095,17 +1106,16 @@ impl Registry {
                     }
                 }
                 Some("matches") => {
-                    let results = event
-                        .get("results")
-                        .and_then(Value::as_array)
-                        .ok_or(ClientError::Invalid("bad matches"))?;
-                    let public =
+                    if !event.get("results").is_some_and(Value::is_array) {
+                        return Err(ClientError::Invalid("bad matches"));
+                    }
+                    let results = event["results"].take();
+                    let mut public =
                         (self.public_payload)(json!({"results": results}), node, "/api/search");
-                    let rows = public
-                        .get("results")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
+                    let rows = match public.get_mut("results").map(Value::take) {
+                        Some(Value::Array(rows)) => rows,
+                        _ => Vec::new(),
+                    };
                     for row in &rows {
                         let uid = row
                             .get("uid")
@@ -1121,8 +1131,8 @@ impl Registry {
                 }
                 Some("result") => {
                     let data = event
-                        .get("data")
-                        .cloned()
+                        .get_mut("data")
+                        .map(Value::take)
                         .ok_or(ClientError::Invalid("result without data"))?;
                     return Ok((status, data));
                 }
@@ -1511,6 +1521,62 @@ impl Registry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        self.term_list_agg_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    pub(crate) fn lookup_term_list_agg(
+        &self,
+        key: &SessionsSlotKey,
+        answers: &[TermListAnswerKey],
+        nodes: &[Value],
+    ) -> Option<axum::body::Bytes> {
+        let mut cache = self
+            .term_list_agg_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = cache.iter().position(|slot| &slot.key == key)?;
+        if index + 1 < cache.len()
+            && let Some(slot) = cache.remove(index)
+        {
+            cache.push_back(slot);
+        }
+        let slot = cache.back()?;
+        if slot.nodes != nodes || slot.answers.len() != answers.len() {
+            return None;
+        }
+        let same_answers =
+            slot.answers.iter().zip(answers.iter()).all(|(prev, cur)| {
+                prev.0 == cur.0 && Arc::ptr_eq(&prev.1, &cur.1) && prev.2 == cur.2
+            });
+        same_answers.then(|| slot.bytes.clone())
+    }
+
+    pub(crate) fn store_term_list_agg(
+        &self,
+        key: SessionsSlotKey,
+        answers: Vec<TermListAnswerKey>,
+        nodes: Vec<Value>,
+        bytes: axum::body::Bytes,
+    ) {
+        let mut cache = self
+            .term_list_agg_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = cache.iter().position(|slot| slot.key == key) {
+            cache.remove(index);
+        }
+        cache.push_back(TermListAggSlot {
+            key,
+            answers,
+            nodes,
+            bytes,
+        });
+        while cache.len() > SESSIONS_AGG_SLOTS {
+            cache.pop_front();
+        }
     }
 
     pub(crate) fn lookup_sessions_agg(

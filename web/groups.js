@@ -2,7 +2,7 @@
 
 // Nodes own groups and assignments; the Hub distributes catalog changes.
 globalThis.SessionDockGroups = (() => {
-  let catalog = [], available = false, refreshTask = null, busy = false;
+  let catalog = [], catalogSet = new Set(), available = false, refreshTask = null, busy = false;
   let menuUids = [], menuAnchor = null, editing = false, menuEditing = false;
   const menu = $('#session-group-menu'), status = $('#session-group-status');
   const row = uid => indexedSessions().byUid.get(uid);
@@ -13,7 +13,7 @@ globalThis.SessionDockGroups = (() => {
   function absorb(data) {
     const next = [...new Set(data.groups || [])].sort((a, b) => a.localeCompare(b));
     const changed = !available || JSON.stringify(next) !== JSON.stringify(catalog);
-    catalog = next; available = true;
+    catalog = next; catalogSet = new Set(next); available = true;
     if (!$('#pick-menu').hidden) paintPickMenu();
     if (changed) renderSide();
     if (!menu.hidden) paintMenu();
@@ -33,13 +33,13 @@ globalThis.SessionDockGroups = (() => {
     return refreshTask;
   }
   function matches(session) {
-    return S.view !== 'group' || !!session.group && (!available || catalog.includes(session.group));
+    return S.view !== 'group' || !!session.group && (!available || catalogSet.has(session.group));
   }
   function paintRow(node, session) {
     const body = node.querySelector('.body'); if (!body) return;
     let badge = body.querySelector('.session-row-group');
     if (!badge) { badge = document.createElement('div'); badge.className = 'session-row-group'; body.append(badge); }
-    badge.textContent = session.group && (!available || catalog.includes(session.group)) ? `分组：${session.group}` : '';
+    badge.textContent = session.group && (!available || catalogSet.has(session.group)) ? `分组：${session.group}` : '';
   }
   function canAssign(uids) {
     return available && !busy && [...uids].some(uid => row(uid) && !row(uid).pending);
@@ -131,7 +131,7 @@ globalThis.SessionDockGroups = (() => {
     for (const name of ['', ...catalog]) {
       const button = document.createElement('button'); button.type = 'button'; button.dataset.groupName = name;
       button.setAttribute('role', 'menuitemradio');
-      const checked = menuUids.length > 0 && menuUids.every(uid => (catalog.includes(row(uid)?.group) ? row(uid).group : '') === name);
+      const checked = menuUids.length > 0 && menuUids.every(uid => (catalogSet.has(row(uid)?.group) ? row(uid).group : '') === name);
       button.setAttribute('aria-checked', String(checked)); button.disabled = busy;
       const mark = document.createElement('span'); mark.className = 'group-menu-check'; mark.setAttribute('aria-hidden', 'true'); mark.textContent = checked ? '✓' : '';
       button.append(mark, document.createTextNode(name || '未分组')); button.onclick = () => void assign(name);
@@ -212,5 +212,5 @@ globalThis.SessionDockGroups = (() => {
   addEventListener('sessiondock-network-resumed', () => { if (due()) reread(); });
   document.addEventListener('visibilitychange', () => { if (due()) reread(); });
   return {matches, paintRow, canAssign, paintHeading, paintSidebar, showMenu, closeMenu, escapeMenu,
-    contains: name => catalog.includes(name), get names() { return catalog; }, get available() { return available; }};
+    contains: name => catalogSet.has(name), get names() { return catalog; }, get available() { return available; }};
 })();

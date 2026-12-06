@@ -42,17 +42,11 @@ impl MessageBody {
     /// and Claude enqueue entries, in order, for queued sends
     /// (`conversation::cli_state`).
     pub fn echoes(&self, snapshot: &ViewSnapshot) -> Vec<crate::conversation::cli_state::Echo> {
-        let mut events = snapshot
-            .view
-            .events()
-            .filter(|event| event.message["role"] != "status");
-        let mut position = 0;
         let mut found = Vec::new();
         for &wanted in &self.positions {
-            let Some(event) = events.nth(wanted - position) else {
+            let Some(event) = snapshot.view.message_at(wanted) else {
                 break;
             };
-            position = wanted + 1;
             let message = &event.message;
             let enqueue = match message["role"].as_str() {
                 Some("user" | "command") => false,
@@ -92,16 +86,10 @@ impl MessageBody {
         if tool_id.is_empty() {
             return false;
         }
-        let mut events = snapshot
-            .view
-            .events()
-            .filter(|event| event.message["role"] != "status");
-        let mut position = 0;
         for &wanted in &self.positions {
-            let Some(event) = events.nth(wanted - position) else {
+            let Some(event) = snapshot.view.message_at(wanted) else {
                 return false;
             };
-            position = wanted + 1;
             let message = &event.message;
             if message["call_id"].as_str() == Some(tool_id)
                 && matches!(message["role"].as_str(), Some("answer" | "tool_result"))

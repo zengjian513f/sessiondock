@@ -30,23 +30,25 @@ pub struct Snapshot {
     drafts: Value,
 }
 
+const DIAGNOSTIC_KEYS: [&str; 11] = [
+    "sig",
+    "built_at",
+    "observed_at",
+    "cache",
+    "scan",
+    "last_seen",
+    "checked_at",
+    "strikes",
+    "failed_since",
+    "offline_since",
+    "draft_epoch",
+];
+
 // Observation timestamps and diagnostics do not represent a UI change.
 fn stable(value: &mut Value) {
     match value {
         Value::Object(object) => {
-            for key in [
-                "sig",
-                "built_at",
-                "observed_at",
-                "cache",
-                "scan",
-                "last_seen",
-                "checked_at",
-                "strikes",
-                "failed_since",
-                "offline_since",
-                "draft_epoch",
-            ] {
+            for key in DIAGNOSTIC_KEYS {
                 object.remove(key);
             }
             for value in object.values_mut() {
@@ -76,6 +78,7 @@ fn row_metadata(row: &mut Value) {
             "last_active",
             "last_active_at",
             "message_count",
+            "last_seen",
         ] {
             object.remove(key);
         }
@@ -83,7 +86,12 @@ fn row_metadata(row: &mut Value) {
             for item in items.iter_mut() {
                 row_metadata(item);
             }
-            items.sort_by_key(|item| item["id"].as_str().unwrap_or_default().to_owned());
+            items.sort_by(|a, b| {
+                a["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .cmp(b["id"].as_str().unwrap_or_default())
+            });
         }
     }
 }
@@ -117,9 +125,25 @@ impl SessionsSnapshot {
                 }
                 row_metadata(row);
             }
-            rows.sort_by_key(|row| row["uid"].as_str().unwrap_or_default().to_owned());
+            rows.sort_by(|a, b| {
+                a["uid"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .cmp(b["uid"].as_str().unwrap_or_default())
+            });
         }
-        stable(&mut sessions);
+        if let Some(object) = sessions.as_object_mut() {
+            for key in DIAGNOSTIC_KEYS {
+                object.remove(key);
+            }
+            for (key, value) in object {
+                if key != "sessions" {
+                    stable(value);
+                }
+            }
+        } else {
+            stable(&mut sessions);
+        }
         Self {
             sessions,
             cursors,
@@ -156,12 +180,22 @@ impl Snapshot {
             .unwrap_or(Value::Null);
         for field in ["uids", "tmux_uids", "sdk_uids"] {
             if let Some(items) = live[field].as_array_mut() {
-                items.sort_by_key(Value::to_string);
+                items.sort_by(|a, b| match (a.as_str(), b.as_str()) {
+                    (Some(x), Some(y)) => x.cmp(y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.to_string().cmp(&b.to_string()),
+                });
             }
         }
         for field in ["sessions", "pending"] {
             if let Some(items) = term[field].as_array_mut() {
-                items.sort_by_key(|row| row["name"].as_str().unwrap_or_default().to_owned());
+                items.sort_by(|a, b| {
+                    a["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .cmp(b["name"].as_str().unwrap_or_default())
+                });
             }
         }
         stable(&mut live);
@@ -449,7 +483,9 @@ impl EventBus {
                         Some(json!({"initial":true}))
                     } else {
                         let scoped = bus.scoped_subscribers.load(Ordering::Relaxed) != 0;
-                        previous.as_ref().and_then(|old| snapshot.change(old, scoped))
+                        previous
+                            .as_ref()
+                            .and_then(|old| snapshot.change(old, scoped))
                     };
                     if let Some(mut change) = change {
                         if let Some(token) = &snapshot.observation {

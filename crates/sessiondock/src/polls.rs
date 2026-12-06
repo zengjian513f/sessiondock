@@ -107,6 +107,7 @@ struct TermEntry {
     sdk_sessions: Vec<Value>,
     built: Instant,
     generation: Generation,
+    value: Arc<Value>,
     bytes: Bytes,
 }
 
@@ -208,11 +209,32 @@ impl PollCache {
             .then(|| entry.bytes.clone())
     }
 
-    pub fn store_term_list(&self, generation: Generation, sdk_sessions: Vec<Value>, bytes: Bytes) {
+    /// The `/api/term/list` JSON value assembled under `generation`, younger than [`TERM_LIST_TTL`].
+    pub fn term_list_value(
+        &self,
+        generation: Generation,
+        sdk_sessions: &[Value],
+    ) -> Option<Arc<Value>> {
+        let cache = lock(&self.term_list);
+        let entry = cache.as_ref()?;
+        (entry.generation == generation
+            && entry.built.elapsed() < TERM_LIST_TTL
+            && entry.sdk_sessions == sdk_sessions)
+            .then(|| entry.value.clone())
+    }
+
+    pub fn store_term_list(
+        &self,
+        generation: Generation,
+        sdk_sessions: Vec<Value>,
+        value: Arc<Value>,
+        bytes: Bytes,
+    ) {
         *lock(&self.term_list) = Some(TermEntry {
             built: Instant::now(),
             sdk_sessions,
             generation,
+            value,
             bytes,
         });
     }

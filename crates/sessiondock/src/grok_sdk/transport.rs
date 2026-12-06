@@ -1,5 +1,8 @@
 //! ACP interpretation remains in the web service; sdkhost only owns byte pipes.
-use super::{fresh_id, live::Live};
+use super::{
+    fresh_id,
+    live::{Live, Outcome},
+};
 use sdkhost_client::{Client, Stream};
 use serde_json::{Value, json};
 use std::{
@@ -138,7 +141,9 @@ impl Connection {
                         state
                             .receipts
                             .insert(id.into(), accepted["receipt"].clone());
-                        state.items.push(accepted["item"].clone());
+                        let mut item = accepted["item"].clone();
+                        Live::normalize_item(&mut item);
+                        state.items.push(item);
                         state.turn = state.turn.max(accepted["turn"].as_u64().unwrap_or(0));
                         state.running = true;
                         state.prompt_started = true;
@@ -237,7 +242,12 @@ impl Connection {
         self.wake.notify_one();
         Ok(rx)
     }
-    fn observe(&self, message: &Value, next: u64, received: Option<String>) -> Result<(), String> {
+    fn observe(
+        &self,
+        message: &Value,
+        next: u64,
+        received: Option<String>,
+    ) -> Result<Observed, String> {
         let association = message["id"].as_u64().and_then(|id| {
             self.journal
                 .lock()
@@ -260,24 +270,29 @@ impl Connection {
                         | "monitor_event"
                 )
             );
-            let prev_seq = state.seq;
-            if let Some(response) = state.receive_at(message, received) {
-                self.send(response)?;
-            }
-            if state.seq == prev_seq {
-                if is_chunk {
-                    state.save_checkpoint_throttled().map_err(error)?;
-                } else {
-                    state.save_checkpoint().map_err(error)?;
+            return match state.receive_at(message, received) {
+                Outcome::Chunk => Ok(Observed::Chunk),
+                Outcome::Published => {
+                    if let Some(err) = state.last_checkpoint_error.clone() {
+                        return Err(err);
+                    }
+                    Ok(Observed::Published)
                 }
-            } else if let Some(err) = state.last_checkpoint_error.clone() {
-                return Err(err);
-            }
-            return Ok(());
+                Outcome::OffsetOnly if is_chunk => Ok(Observed::OffsetThrottled),
+                Outcome::OffsetOnly => {
+                    state.save_checkpoint().map_err(error)?;
+                    Ok(Observed::OffsetSaved)
+                }
+                Outcome::Reply(response) => {
+                    self.send(response)?;
+                    state.save_checkpoint().map_err(error)?;
+                    Ok(Observed::OffsetSaved)
+                }
+            };
         }
         let Some(id) = message["id"].as_u64() else {
             state.save_checkpoint().map_err(error)?;
-            return Ok(());
+            return Ok(Observed::OffsetSaved);
         };
         let result = if message.get("error").is_some() {
             if message["error"]["message"] == "Authentication required" {
@@ -365,11 +380,13 @@ impl Connection {
             }
         }
         state.completed_rpcs.insert(id);
-        if association_method_is_task_list {
+        let observed = if association_method_is_task_list {
             state.save_checkpoint().map_err(error)?;
+            Observed::OffsetSaved
         } else {
             state.publish();
-        }
+            Observed::Published
+        };
         if let Some(err) = state.last_checkpoint_error.clone() {
             return Err(err);
         }
@@ -377,8 +394,14 @@ impl Connection {
         if let Some(reply) = self.pending.lock().unwrap().remove(&id) {
             let _ = reply.send(result);
         }
-        Ok(())
+        Ok(observed)
     }
+}
+enum Observed {
+    OffsetSaved,
+    OffsetThrottled,
+    Chunk,
+    Published,
 }
 fn error(error: impl std::fmt::Display) -> String {
     format!("grok_sdk_host: {error}")
@@ -401,6 +424,8 @@ async fn run(
     let mut detached = false;
     let mut deliberate = false;
     let mut signal_sent = false;
+    let mut pending_chunk = false;
+    let mut last_publish = std::time::Instant::now();
     let outcome:Result<(),String>=async{loop{
         if shutdown.is_cancelled(){detached=true;return Ok(());}
         if connection.stop.is_cancelled()&&!signal_sent{
@@ -417,13 +442,75 @@ async fn run(
             sent+=1;
         }
         let output=client.read(Stream::Stdout,read_offset).await.map_err(error)?;read_offset=output.next_offset;buffer.extend_from_slice(&output.bytes);
-        while let Some(length)=buffer.iter().position(|b|*b==b'\n').map(|p|p+1).or_else(||(output.eof&&!buffer.is_empty()).then_some(buffer.len())){
-            let line:Vec<_>=buffer.drain(..length).collect();let next=read_offset-buffer.len()as u64;
-            if line.iter().all(u8::is_ascii_whitespace){let mut state=connection.live.lock().unwrap();state.stdout_offset=next;state.save_checkpoint_throttled().map_err(error)?;continue;}
-            let message:Value=serde_json::from_slice(&line).map_err(|_|"grok_sdk_invalid_protocol".to_owned())?;connection.observe(&message,next,crate::sdk_message_time::hosted(&client,next,live_start))?;
+        let complete_end = if output.eof {
+            buffer.len()
+        } else {
+            buffer
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map_or(0, |p| p + 1)
+        };
+        let base_offset = read_offset - buffer.len() as u64;
+        let mut consumed = 0usize;
+        let mut offset_dirty = false;
+        for line in buffer[..complete_end].split_inclusive(|b| *b == b'\n') {
+            consumed += line.len();
+            let next = base_offset + consumed as u64;
+            if line.iter().all(u8::is_ascii_whitespace) {
+                connection.live.lock().unwrap().stdout_offset = next;
+                offset_dirty = true;
+                continue;
+            }
+            let message: Value = serde_json::from_slice(line)
+                .map_err(|_| "grok_sdk_invalid_protocol".to_owned())?;
+            match connection.observe(
+                &message,
+                next,
+                crate::sdk_message_time::hosted(&client, next, live_start),
+            )? {
+                Observed::OffsetSaved => offset_dirty = false,
+                Observed::OffsetThrottled => offset_dirty = true,
+                Observed::Chunk => {
+                    pending_chunk = true;
+                    offset_dirty = true;
+                }
+                Observed::Published => {
+                    pending_chunk = false;
+                    offset_dirty = false;
+                    last_publish = std::time::Instant::now();
+                }
+            }
         }
-        if output.eof{connection.live.lock().unwrap().save_checkpoint().map_err(error)?;}
-        let status=client.status().await.map_err(error)?;
+        buffer.drain(..complete_end);
+        let status = client.status().await.map_err(error)?;
+        if pending_chunk
+            && (output.eof
+                || read_offset >= status.stdout_len
+                || last_publish.elapsed() >= std::time::Duration::from_millis(100))
+        {
+            let mut state = connection.live.lock().unwrap();
+            state.publish_throttled();
+            if let Some(err) = state.last_checkpoint_error.clone() {
+                return Err(err);
+            }
+            pending_chunk = false;
+            last_publish = std::time::Instant::now();
+        } else if offset_dirty && !output.eof {
+            connection
+                .live
+                .lock()
+                .unwrap()
+                .save_checkpoint_throttled()
+                .map_err(error)?;
+        }
+        if output.eof {
+            connection
+                .live
+                .lock()
+                .unwrap()
+                .save_checkpoint()
+                .map_err(error)?;
+        }
         if read_offset>=status.stdout_len && let Some(reply)=caught_up.take(){connection.live.lock().unwrap().save_checkpoint().map_err(error)?;let _=reply.send(Ok(()));}
         if output.eof && status.exit.is_some(){return Err("grok_sdk_disconnected".into());}
         if read_offset<status.stdout_len{continue;}

@@ -2,7 +2,7 @@
 mod rows;
 pub(crate) use rows::{Edits, Rows};
 
-use rows::Appends;
+use rows::{Append, Appends};
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -210,19 +210,30 @@ fn diff_appended(before: &Value, after: &Value, appends: &Appends, depth: usize)
             };
             let mut paths = appends.iter().filter(|(path, _)| path[depth] == key);
             let change = match paths.next() {
-                Some((path, start)) if path.len() == depth + 1 => {
-                    match (previous.as_str(), value.as_str()) {
-                        (Some(old), Some(new)) if old.len() == start.bytes => {
-                            new.get(start.bytes..).map(|tail| Change::Text {
-                                start: start.utf16,
+                Some((path, start)) if path.len() == depth + 1 => match (start, previous, value) {
+                    (Append::Text { bytes, utf16 }, Value::String(old), Value::String(new))
+                        if old.len() == *bytes =>
+                    {
+                        new.get(*bytes..)
+                            .filter(|tail| !tail.is_empty())
+                            .map(|tail| Change::Text {
+                                start: *utf16,
                                 delete: 0,
-                                bytes: start.bytes..start.bytes,
+                                bytes: *bytes..*bytes,
                                 text: tail.to_owned(),
                             })
-                        }
-                        _ => diff(previous, value),
                     }
-                }
+                    (Append::Items(start), Value::Array(old), Value::Array(new))
+                        if old.len() == *start && new.len() >= *start =>
+                    {
+                        (new.len() > *start).then(|| Change::Splice {
+                            start: *start,
+                            delete: 0,
+                            values: new[*start..].to_vec(),
+                        })
+                    }
+                    _ => diff(previous, value),
+                },
                 Some(first) => {
                     let nested = std::iter::once(first)
                         .chain(paths)
@@ -297,7 +308,7 @@ fn affects_plan(change: &Change, rows: &[(usize, &Value)]) -> bool {
         }
         fields.iter().any(|(key, _)| match key.as_str() {
             "text" | "content" => rows[*index].1["role"] == "tool_result",
-            "native" | "native_block" => false,
+            "native" | "native_block" | "native_content" => false,
             _ => true,
         })
     })

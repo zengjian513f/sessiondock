@@ -21,9 +21,21 @@ function selectedNodeIds() { return Nodes.list.filter(n => !Nodes.off.has(n.id))
 function nodeDirectory(row, length = 999) {
   return (row.node_name ? row.node_name + ' ' : '') + shortCwd(row.cwd || '(未知)', length);
 }
+let nodesByNameList = null, nodesByNameLen = 0, nodesByNameMap = new Map();
 // 机器配色由中央的注册表按机器配置，前端只负责显示。
 function nodeColor(name) {
-  return Nodes.list.find(n => n.name === name)?.color || '';
+  const list = Nodes.list;
+  if (nodesByNameList !== list || nodesByNameLen !== list.length) {
+    nodesByNameList = list;
+    nodesByNameLen = list.length;
+    nodesByNameMap = new Map(list.map(n => [n.name, n]));
+  }
+  let node = nodesByNameMap.get(name);
+  if (node && node.name !== name) {
+    nodesByNameMap = new Map(list.map(n => [n.name, n]));
+    node = nodesByNameMap.get(name);
+  }
+  return node?.color || '';
 }
 function nodeBadge(name) {
   return `<span class="node-badge" data-node-color="${esc(nodeColor(name))}">${esc(name)}</span>`;
@@ -473,6 +485,7 @@ function applyNodeFilterChange() {
 }
 
 function renderNodes() {
+  nodesByNameList = null;
   if (!HUB_MODE) return;
   const host = document.querySelector('#node-chips');
   if (!host) return;

@@ -23,7 +23,7 @@
 //! over the rows in path order,
 //! the last one wins, a self-reference is dropped); absent when unindexed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -893,6 +893,7 @@ pub fn build(
     entries: &Candidates,
     check_cut: &mut dyn FnMut(&CandidateRef, u64) -> CutCheck,
     stops: &BTreeMap<String, Stops>,
+    prev_catalog: Option<&im::OrdMap<String, Arc<CatalogSeed>>>,
     reuse: impl Fn(&str, &CandidateRef) -> bool,
 ) -> Built {
     let graph = Graph::new(entries, check_cut, stops);
@@ -971,10 +972,22 @@ pub fn build(
             row["agents"] = json!(agents.len());
         }
     }
-    let catalog = entries
-        .iter()
-        .map(|(uid, entry)| {
-            (
+    let reused_set: HashSet<&str> = reused_uids.iter().map(String::as_str).collect();
+    let catalog = if let Some(prev) = prev_catalog {
+        let mut catalog = prev.clone();
+        let vanished: Vec<String> = catalog
+            .keys()
+            .filter(|uid| !entries.contains_key(*uid))
+            .cloned()
+            .collect();
+        for uid in vanished {
+            catalog.remove(&uid);
+        }
+        for (uid, entry) in entries {
+            if reused_set.contains(uid.as_str()) && catalog.contains_key(uid.as_str()) {
+                continue;
+            }
+            catalog.insert(
                 uid.clone(),
                 Arc::new(CatalogSeed {
                     uid: uid.clone(),
@@ -986,9 +999,29 @@ pub fn build(
                     }),
                     subagent: graph.agents.contains_key(uid),
                 }),
-            )
-        })
-        .collect();
+            );
+        }
+        catalog
+    } else {
+        entries
+            .iter()
+            .map(|(uid, entry)| {
+                (
+                    uid.clone(),
+                    Arc::new(CatalogSeed {
+                        uid: uid.clone(),
+                        source: entry.source,
+                        declared_ids: entry.summary.declared_ids.clone(),
+                        scope: graph.select_main(uid).and_then(|()| {
+                            graph.chain(uid)?;
+                            graph.native_scope(uid)
+                        }),
+                        subagent: graph.agents.contains_key(uid),
+                    }),
+                )
+            })
+            .collect()
+    };
     Built {
         fresh_rows: fresh_rows
             .into_iter()

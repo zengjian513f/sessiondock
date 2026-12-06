@@ -394,14 +394,17 @@ export class GridTerm {
 
     const win = doc.defaultView || globalThis;
     this._listen(win, 'mousemove', event => {
-      const cell = this._cellFromEvent(event);
       // A local selection owns the whole drag, even if Shift is released
       // before mouseup. In any-motion mode, Shift also suppresses hover reports.
       // Window listeners retain drags outside the canvas, but toolbar hover
       // (including compatibility mousemove after a touch) is not CLI input.
-      if (!this._selecting && !event.shiftKey
-          && (this._mouseHeld || (this.model.modes.mouse === 'any_motion'
-            && canvas.contains(event.target)))) {
+      const selecting = Boolean(this._selecting && this._selectAnchor);
+      const tracking = !this._selecting && !event.shiftKey
+        && (Boolean(this._mouseHeld)
+          || (this.model.modes.mouse === 'any_motion' && canvas.contains(event.target)));
+      if (!selecting && !tracking) return;
+      const cell = this._cellFromEvent(event);
+      if (tracking) {
         const button = this._mouseHeld ? this._mouseHeld.button : 0;
         const last = this._lastMouseCell;
         if (!last || last.col !== cell.col || last.line !== cell.line) {
@@ -409,7 +412,7 @@ export class GridTerm {
           this._lastMouseCell = cell;
         }
       }
-      if (!this._selecting || !this._selectAnchor) return;
+      if (!selecting) return;
       const a = this._selectAnchor;
       const b = {line: cell.line, col: cell.col};
       const backward = b.line < a.line || (b.line === a.line && b.col < a.col);

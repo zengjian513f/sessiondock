@@ -267,9 +267,12 @@ impl ObservedReads {
             .map(|(_, _, observation)| observation.clone())
     }
 }
+type CachedUiSessions = Option<(String, Arc<SessionsSnapshot>)>;
+
 #[derive(Clone)]
 pub struct HubState {
     observations: Arc<std::sync::Mutex<ObservedReads>>,
+    cached_ui_sessions: Arc<std::sync::Mutex<CachedUiSessions>>,
     pub(crate) cleanup_counts: Arc<crate::cleanup::Counts>,
     pub registry: Arc<Registry>,
     pub client: Arc<Client>,
@@ -374,6 +377,7 @@ pub fn hub_app(config: &HubConfig, shutdown: CancellationToken) -> std::io::Resu
         .spawn(registry.clone(), client.clone(), shutdown.clone());
     let state = HubState {
         observations: Default::default(),
+        cached_ui_sessions: Default::default(),
         cleanup_counts: Arc::new(crate::cleanup::Counts::default()),
         resource_nodes: Arc::new(crate::hub::resources::RelatedNodes::default()),
         voice,
@@ -833,9 +837,7 @@ async fn handle(
             .and_then(crate::project_scope::ProjectScope::from_query);
         let registry = state.registry.clone();
         let client = state.client.clone();
-        type CachedSessions = Option<(String, Arc<SessionsSnapshot>)>;
-        let cached_sessions: Arc<std::sync::Mutex<CachedSessions>> =
-            Arc::new(std::sync::Mutex::new(None));
+        let cached_sessions = state.cached_ui_sessions.clone();
         let observations = state.observations.clone();
         let receiver = state.ui_events.subscribe(move || {
             let observations = observations.clone();
@@ -1613,7 +1615,7 @@ async fn aggregated(
             aggregate::observed_sessions_bytes(registry, client, query, observation).await?;
         return Ok(json_bytes_response(StatusCode::OK, bytes));
     }
-    let value = match path {
+    let bytes = match path {
         "/api/search" if aggregate::progress_requested(query) => {
             let stream = aggregate::search_stream(registry.clone(), client.clone(), query)?;
             let body = Body::from_stream(
@@ -1632,17 +1634,14 @@ async fn aggregated(
             headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
             return Ok(response);
         }
-        "/api/search" => aggregate::search(registry, client, query).await?,
-        "/api/live" => aggregate::observed_live(registry, client, query, observation).await?,
+        "/api/search" => aggregate::search_bytes(registry, client, query).await?,
+        "/api/live" => aggregate::observed_live_bytes(registry, client, query, observation).await?,
         "/api/term/list" => {
-            aggregate::observed_term_list(registry, client, query, observation).await?
+            aggregate::observed_term_list_bytes(registry, client, query, observation).await?
         }
-        _ => aggregate::trash(registry, client, query).await?,
+        _ => aggregate::trash_bytes(registry, client, query).await?,
     };
-    client
-        .work(move || json_response(StatusCode::OK, &value))
-        .await
-        .map_err(|_| Reply::Upstream)
+    Ok(json_bytes_response(StatusCode::OK, bytes))
 }
 
 /// 网页只改机器的名称、配色和是否启用；接机器、下机器、地址和凭据仍是服务器端操作。
