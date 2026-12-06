@@ -1,5 +1,7 @@
 //! Pure, versioned metadata transformations. No process or native-file access.
 
+#[path = "launches.rs"]
+pub(super) mod launches;
 #[path = "transfer.rs"]
 mod transfer;
 
@@ -119,6 +121,10 @@ pub(super) struct Document {
         skip_serializing_if = "GroupCatalog::is_empty"
     )]
     pub group_catalog: GroupCatalog,
+    #[serde(default, skip_serializing_if = "im::OrdMap::is_empty")]
+    pub ssh_launches: im::OrdMap<String, launches::SshLaunch>,
+    #[serde(default, skip_serializing_if = "im::OrdMap::is_empty")]
+    pub reported_threads: im::OrdMap<String, Option<launches::Reporter>>,
 }
 
 fn no(value: &bool) -> bool {
@@ -288,6 +294,8 @@ impl MetadataSnapshot {
                 revision: 0,
                 sessions: Default::default(),
                 group_catalog: GroupCatalog::default(),
+                ssh_launches: Default::default(),
+                reported_threads: Default::default(),
             },
             empty_rows: Default::default(),
         }
@@ -339,7 +347,15 @@ impl MetadataSnapshot {
             next.document.sessions.remove(&uid);
         }
         next.empty_rows = Default::default();
-        if self.document.group_catalog != next.document.group_catalog
+        // Source-only evidence cannot follow a clone, move or removed identity.
+        for uid in self.document.ssh_launches.keys() {
+            if !next.document.sessions.contains_key(uid) {
+                next.document.ssh_launches.remove(uid);
+            }
+        }
+        if self.document.ssh_launches != next.document.ssh_launches
+            || self.document.reported_threads != next.document.reported_threads
+            || self.document.group_catalog != next.document.group_catalog
             || self
                 .document
                 .sessions
@@ -685,12 +701,12 @@ impl MetadataSnapshot {
         } else {
             None
         };
-        self.change(|rows| {
-            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
-            row.nest_parent = parent;
-            row.nest_initialized = Some(true);
-            Ok(())
-        })
+        let mut next = self.clone();
+        let row = Arc::make_mut(next.document.sessions.entry(uid.to_owned()).or_default());
+        row.nest_parent = parent;
+        row.nest_initialized = Some(true);
+        next.document.ssh_launches.remove(uid);
+        self.finish_change(next)
     }
 
     pub fn with_fork_visibility(

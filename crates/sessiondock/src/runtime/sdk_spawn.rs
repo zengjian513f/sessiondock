@@ -1,7 +1,11 @@
 //! Capture the initiator while a direct local SDK request is alive.
 //! The caller can report a new native thread even after its CLI has exited.
 use super::procscan::{SessionRow, parse_created};
-use crate::{error::ApiError, metadata::NestParent, state::AppState};
+use crate::{
+    error::ApiError,
+    metadata::{MetadataError, MetadataStore, NestParent, Reporter, SshLaunch, ThreadDecision},
+    state::AppState,
+};
 use axum::http::StatusCode;
 use process_links::{Process, linux};
 use std::{
@@ -11,13 +15,23 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct Initiator {
-    parent: NestParent,
-    identities: Vec<((String, String), String)>,
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CreateContext {
+    pub initiator: Option<Initiator>,
+    pub continuation: Option<crate::metadata::Predecessor>,
 }
 
-pub async fn capture(
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Initiator {
+    Resolved {
+        parent: NestParent,
+        identities: Vec<((String, String), String)>,
+    },
+    Ssh(SshLaunch),
+}
+
+pub(crate) async fn capture(
     state: &AppState,
     peer: Option<SocketAddr>,
 ) -> Result<Option<Initiator>, ApiError> {
@@ -94,7 +108,7 @@ async fn capture_from_rows(
         let mut seen = BTreeSet::new();
         let mut parent = None;
         let mut lineage = Vec::new();
-        let mut ssh = false;
+        let mut connection = None;
         while pid > 1 && seen.insert(pid) {
             // The current-UID snapshot ends at the privileged sshd monitor.
             // Keep the observable lineage for the coordinator to verify.
@@ -105,7 +119,9 @@ async fn capture_from_rows(
                 break;
             }
             lineage.push(entry.process.clone());
-            ssh |= entry.connection.is_some();
+            if connection.is_none() {
+                connection = entry.connection.clone();
+            }
             parent = by_pid
                 .get(&pid)
                 .and_then(|uid| rows.iter().find(|r| r.uid.as_str() == uid.as_str()))
@@ -133,7 +149,7 @@ async fn capture_from_rows(
                 sid: parent.sid.clone(),
             }),
             lineage,
-            ssh,
+            connection.zip(snapshot.entries.get(&owner.pid).map(|e| e.started_at)),
             snapshot.boot_id,
             rows.iter()
                 .map(|r| ((r.source.clone(), r.sid.clone()), r.uid.clone()))
@@ -146,49 +162,73 @@ async fn capture_from_rows(
     let Some((parent, lineage, ssh, boot_id, identities)) = observed else {
         return Ok(None);
     };
-    let parent = if parent.is_some() {
-        parent
-    } else if ssh && state.local_node_id.is_some() {
-        // A short SSH dispatcher stays alive waiting for this HTTP reply. Give
-        // the existing fleet coordinator time to observe both socket endpoints;
-        // never turn SSH_CONNECTION alone into a session identity.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let caller = lineage.first()?;
-                if !same_process(&root, caller) {
-                    return None;
-                }
-                if let Ok(report) = super::process_links::report(state).await
-                    && report.boot_id == boot_id
-                    && report.supported
+    if let Some(parent) = parent {
+        return Ok(Some(Initiator::Resolved { parent, identities }));
+    }
+    let (Some((connection, started_at)), Some(node_id), Some(caller)) =
+        (ssh, state.local_node_id.as_deref(), lineage.first())
+    else {
+        return Ok(None);
+    };
+    if boot_id.is_empty() {
+        return Ok(None);
+    }
+    // A short SSH dispatcher stays alive waiting for this HTTP reply. Give
+    // the existing fleet coordinator time to observe both socket endpoints;
+    // never turn SSH_CONNECTION alone into a session identity.
+    let mut connection_at = None;
+    let parent = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let caller = lineage.first()?;
+            if !same_process(&root, caller) {
+                return None;
+            }
+            if let Ok(report) = super::process_links::report(state).await
+                && report.boot_id == boot_id
+                && report.supported
+            {
+                if let Some(at) = report
+                    .incoming
+                    .iter()
+                    .find(|i| i.process == *caller && i.connection == connection)
+                    .and_then(|i| i.connection_at)
                 {
-                    for process in &lineage {
-                        if let Some(binding) =
-                            report.bindings.iter().find(|b| b.process == *process)
-                            && Some(binding.session.node_id.as_str())
-                                != state.local_node_id.as_deref()
-                            && same_process(&root, caller)
-                            && same_process(&root, process)
-                        {
-                            return Some(NestParent {
-                                binding: None,
-                                node_id: Some(binding.session.node_id.clone()),
-                                source: binding.session.source.clone(),
-                                sid: binding.session.sid.clone(),
-                            });
-                        }
+                    connection_at = Some(at);
+                }
+                for process in &lineage {
+                    if let Some(binding) = report.bindings.iter().find(|b| b.process == *process)
+                        && Some(binding.session.node_id.as_str()) != state.local_node_id.as_deref()
+                        && same_process(&root, caller)
+                        && same_process(&root, process)
+                    {
+                        return Some(NestParent {
+                            binding: None,
+                            node_id: Some(binding.session.node_id.clone()),
+                            source: binding.session.source.clone(),
+                            sid: binding.session.sid.clone(),
+                        });
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
             }
-        })
-        .await
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
-    Ok(parent.map(|parent| Initiator { parent, identities }))
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    Ok(Some(match parent {
+        Some(parent) => Initiator::Resolved { parent, identities },
+        None => Initiator::Ssh(SshLaunch {
+            caller: process_links::ProcessKey {
+                node_id: node_id.to_owned(),
+                boot_id,
+                process: caller.clone(),
+            },
+            connection,
+            started_at,
+            connection_at,
+        }),
+    }))
 }
 
 fn same_process(root: &std::path::Path, process: &Process) -> bool {
@@ -226,88 +266,130 @@ pub async fn record_external(
             "无法从分发器进程确认本机发起会话",
         )
     };
-    let initiator = capture_from_rows(state, peer, rows.clone())
-        .await?
-        .filter(|initiator| initiator.parent.node_id.is_none())
-        .ok_or_else(identity_error)?;
-    let parent = initiator.parent;
-    let mut parent_rows = rows
+    let Some(Initiator::Resolved { parent, .. }) =
+        capture_from_rows(state, peer, rows.clone()).await?
+    else {
+        return Err(identity_error());
+    };
+    if parent.node_id.is_some() {
+        return Err(identity_error());
+    }
+    let mut owners = rows
         .iter()
         .filter(|row| row.source == parent.source && row.sid == parent.sid);
-    let parent_created = parent_rows
+    let owner = owners
         .next()
-        .and_then(|row| parse_created(&row.created))
-        .filter(|_| parent_rows.next().is_none())
+        .filter(|_| owners.next().is_none())
         .ok_or_else(identity_error)?;
-    let continued: BTreeSet<_> = rows
-        .iter()
-        .filter_map(|row| row.continued_in.as_deref())
-        .collect();
-    let mut children = BTreeMap::new();
-    for row in rows
-        .iter()
-        .filter(|row| row.source == "codex" && thread_ids.contains(&row.sid))
-    {
-        children
-            .entry(row.sid.as_str())
-            .and_modify(|entry| *entry = None)
-            .or_insert(Some(row));
-    }
-    let mut report = ExternalLaunchReport {
-        recorded: Vec::new(),
-        pending: Vec::new(),
-        skipped: Vec::new(),
+    let reporter = Reporter {
+        uid: owner.uid.clone(),
+        created: parse_created(&owner.created).ok_or_else(identity_error)?,
+        parent,
     };
-    let mut accepted = Vec::new();
-    let mut updates = Vec::new();
-    for sid in thread_ids {
-        match children.get(sid.as_str()) {
-            Some(Some(row))
-                if !(row.source == parent.source && row.sid == parent.sid)
-                    && row.forked_from_id.is_empty()
-                    && !continued.contains(row.uid.as_str())
-                    && parse_created(&row.created)
-                        .is_some_and(|created| created >= parent_created) =>
-            {
-                accepted.push((sid, row.uid.as_str()));
-                updates.push((row.uid.clone(), parent.clone()));
-            }
-            Some(_) => report.skipped.push(sid),
-            None => report.pending.push(sid),
-        }
-    }
-    let identities = initiator.identities.into_iter().collect();
-    let before = metadata.snapshot();
-    let after = metadata.initialize_nest_parents(&updates, &identities)?;
-    if !Arc::ptr_eq(&before, &after) {
+    let before = metadata.snapshot().revision();
+    let result = resolve_reported_threads(&metadata, &rows, Some((&thread_ids, &reporter)))?;
+    if before != metadata.snapshot().revision() {
         state.ui_events.publish_sessions();
     }
-    for (sid, uid) in accepted {
-        if after.nest_parent(uid).is_some_and(|existing| {
-            existing.source == parent.source
-                && existing.sid == parent.sid
-                && existing.node_id.is_none()
-        }) {
-            report.recorded.push(sid);
-        } else {
-            report.skipped.push(sid);
-        }
-    }
-    Ok(report)
+    Ok(result)
 }
 
-pub fn record(
-    state: &AppState,
-    uid: &str,
-    source: &str,
-    sid: &str,
-    initiator: Option<Initiator>,
-) -> Result<(), ApiError> {
-    if record_metadata(state.metadata.as_deref(), uid, source, sid, initiator)? {
-        state.ui_events.publish_sessions();
+/// Use the same identity, chronology and explicit-decision checks whether
+/// native history is visible during the report or only after a restart.
+pub(crate) fn resolve_reported_threads(
+    metadata: &MetadataStore,
+    rows: &[SessionRow],
+    report: Option<(&BTreeSet<String>, &Reporter)>,
+) -> Result<ExternalLaunchReport, MetadataError> {
+    let continued: BTreeSet<_> = rows
+        .iter()
+        .filter_map(|r| r.continued_in.as_deref())
+        .collect();
+    let mut unique = BTreeMap::new();
+    for row in rows {
+        unique
+            .entry((row.source.as_str(), row.sid.as_str()))
+            .and_modify(|r| *r = None)
+            .or_insert(Some(row));
     }
-    state.reader.store.invalidate_inventory();
-    Ok(())
+    let identities = unique
+        .iter()
+        .filter_map(|((source, sid), r)| {
+            r.map(|r| ((source.to_string(), sid.to_string()), r.uid.clone()))
+        })
+        .collect();
+    let decide = |sid: &str, reporter: Option<&Reporter>| {
+        let Some(child) = unique.get(&("codex", sid)) else {
+            return ThreadDecision::Pending;
+        };
+        let Some(child) = child else {
+            return ThreadDecision::Skip;
+        };
+        let Some(owner) = reporter else {
+            // Conflicting dispatcher reports cannot be disambiguated by replaying just one.
+            return ThreadDecision::Conflict(child.uid.clone());
+        };
+        let Some(parent) = unique.get(&(owner.parent.source.as_str(), owner.parent.sid.as_str()))
+        else {
+            return ThreadDecision::Pending;
+        };
+        if parent.is_some_and(|p| p.uid == owner.uid)
+            && child.uid != owner.uid
+            && child.forked_from_id.is_empty()
+            && !continued.contains(child.uid.as_str())
+            && parse_created(&child.created).is_some_and(|t| t >= owner.created)
+        {
+            ThreadDecision::Attach(child.uid.clone())
+        } else {
+            ThreadDecision::Skip
+        }
+    };
+    let after = metadata.apply_thread_report(report, &identities, decide)?;
+    let mut result = ExternalLaunchReport {
+        recorded: vec![],
+        pending: vec![],
+        skipped: vec![],
+    };
+    if let Some((ids, owner)) = report {
+        for sid in ids {
+            if after.reported_threads().contains_key(sid) {
+                result.pending.push(sid.clone());
+            } else if let ThreadDecision::Attach(uid) = decide(sid, Some(owner))
+                && after.nest_parent(&uid) == Some(&owner.parent)
+            {
+                result.recorded.push(sid.clone());
+            } else {
+                result.skipped.push(sid.clone());
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) fn record_create_context(
+    store: Option<&MetadataStore>,
+    row: &serde_json::Value,
+    context: CreateContext,
+) -> Result<bool, ApiError> {
+    let uid = row["uid"].as_str().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "native_sdk_identity",
+            "创建回执缺少会话身份",
+        )
+    })?;
+    let mut changed = false;
+    if let (Some(store), Some(edge)) = (store, context.continuation) {
+        let before = store.snapshot();
+        changed = !Arc::ptr_eq(&before, &store.initialize_continuation(uid, edge)?);
+    }
+    Ok(record_metadata(
+        store,
+        uid,
+        row["source"].as_str().unwrap_or_default(),
+        row["sid"].as_str().unwrap_or_default(),
+        context.initiator,
+    )? || changed)
 }
 
 pub(crate) fn record_metadata(
@@ -319,16 +401,29 @@ pub(crate) fn record_metadata(
 ) -> Result<bool, ApiError> {
     if let Some(store) = store {
         let previous = store.snapshot();
-        let updated = if let Some(mut initiator) = initiator {
-            initiator
-                .identities
-                .push(((source.to_owned(), sid.to_owned()), uid.to_owned()));
-            store.initialize_nest_parents(
-                &[(uid.to_owned(), initiator.parent)],
-                &initiator.identities.into_iter().collect(),
-            )?
-        } else {
-            store.initialize_nest_decision(uid)?
+        let updated = match initiator {
+            Some(Initiator::Resolved {
+                parent,
+                mut identities,
+            }) => {
+                identities.push(((source.to_owned(), sid.to_owned()), uid.to_owned()));
+                store.initialize_nest_parents(
+                    &[(uid.to_owned(), parent)],
+                    &identities.into_iter().collect(),
+                )?
+            }
+            Some(Initiator::Ssh(launch)) => {
+                let updated = store.reserve_ssh_launch(uid, &launch)?;
+                if !Arc::ptr_eq(&previous, &updated) {
+                    crate::log::transition(
+                        "info",
+                        "sdk.launch_pending",
+                        serde_json::json!({"uid":uid,"source":source,"sid":sid,"caller":launch.caller}),
+                    );
+                }
+                updated
+            }
+            None => store.initialize_nest_decision(uid)?,
         };
         return Ok(!std::sync::Arc::ptr_eq(&previous, &updated));
     }

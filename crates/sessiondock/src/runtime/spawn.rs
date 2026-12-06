@@ -279,6 +279,9 @@ pub fn record(
     sdk_owners: &[(String, u32)],
 ) -> Result<(), MetadataError> {
     let snapshot = metadata.snapshot();
+    if !snapshot.reported_threads().is_empty() {
+        super::sdk_spawn::resolve_reported_threads(metadata, sessions, None)?;
+    }
     if snapshot.has_uninitialized_local_nest_parents() {
         let by_key: HashMap<_, _> = sessions
             .iter()
@@ -339,6 +342,12 @@ async fn tick(state: &AppState) -> Result<(), String> {
         crate::api::lifecycle::shared_records(state, service, false)
             .await
             .map_err(|error| error.message)?;
+    }
+    if let Some(store) = state.metadata.clone() {
+        let sdks = state.native_sdks.clone();
+        tokio::task::spawn_blocking(move || sdks.recover_create_origins(&store))
+            .await
+            .map_err(|e| e.to_string())??;
     }
     let (Some(scanner), Some(metadata)) = (&state.proc_scan, &state.metadata) else {
         return Ok(());

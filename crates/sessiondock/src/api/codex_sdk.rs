@@ -145,6 +145,16 @@ async fn create_owned(
     Json(body): Json<Create>,
 ) -> Result<Json<Value>, ApiError> {
     let sdk = service(&state)?;
+    // A retry can have a faster socket lookup than the original SSH caller.
+    // Admit one create per request ID before either captures its origin.
+    let _admission = state
+        .native_sdks
+        .submission(
+            &json!({"source":"codex"}),
+            &format!("create:{}", body.request_id),
+        )
+        .lock_owned()
+        .await;
     let cwd = match super::lifecycle::prepare_cwd(body.cwd, body.create_cwd).await? {
         super::lifecycle::PreparedCwd::Ready(cwd) => cwd,
         super::lifecycle::PreparedCwd::Missing(cwd) => {

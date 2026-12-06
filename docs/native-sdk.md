@@ -206,6 +206,11 @@ DELTA：有 state dir 时，`native-sdk-inputs.sqlite` 按记录保存原始提�
 旧 `native-sdk-inputs.json` 一次性导入，事务提交后移除；中断后重跑不覆盖新记录。
 目录/文件保持私有，无 state dir 时用内存数据库；账本不改写原生 transcript。
 
+有请求 ID 的创建会在调用原生提供方前保存首次发起证据或续写目标。服务用来源、
+Kiro 账号范围、目录和请求 ID 核对创建回执。取得子会话身份后，归属写入元数据，
+再移除这条创建上下文。两次写入之间发生重启时，后台会根据已有回执完成元数据写入。
+跨机证据迟到和显式解除的行为见[附属元数据](metadata.md)。
+
 Grok/Agy/Claude 按所选 UID/agent 串行调度，前一任务、审批或问题未结束时继续排队。
 OpenCode 保留原生 inbox 的 queue/steer 语义，本地账本只跟踪未确认准入。
 网页区分 preparing、queued、sending、failed 和 unknown。原生接收回执使发送

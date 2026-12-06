@@ -261,16 +261,3 @@ pub(super) async fn sdk_continuation(
         })
         .await
 }
-
-pub(super) fn record_sdk_continuation(
-    state: &AppState,
-    uid: &str,
-    edge: Option<Predecessor>,
-) -> Result<(), ApiError> {
-    if let (Some(store), Some(edge)) = (&state.metadata, edge) {
-        metadata::update(store, &state.ui_events, |store| {
-            Ok(store.initialize_continuation(uid, edge)?)
-        })?;
-    }
-    Ok(())
-}

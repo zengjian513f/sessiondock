@@ -65,7 +65,7 @@ async fn tick(
     }
     let views: Vec<_> = reports
         .iter()
-        .map(|(report, incremental)| {
+        .map(|(report, incremental, _)| {
             let retained = incremental
                 .then(|| baselines.get(&report.node_id))
                 .flatten()
@@ -77,7 +77,7 @@ async fn tick(
     let mut links = process_links::correlate_views(&views);
     let reports: BTreeMap<_, _> = reports
         .iter()
-        .map(|(r, _)| (r.node_id.as_str(), r))
+        .map(|(r, _, pending)| (r.node_id.as_str(), (r, *pending)))
         .collect();
     stream::iter(targets)
         .map(|(id, target)| {
@@ -96,7 +96,8 @@ async fn tick(
                 // are required. An inherited binding alone does not prove that
                 // this process's own durable link was ever published.
                 if sent.get(&id) == Some(&identity)
-                    && report.is_some_and(|report| confirmed(report, &published))
+                    && report
+                        .is_some_and(|(report, pending)| !pending && confirmed(report, &published))
                 {
                     return Some((id, identity));
                 }
@@ -125,8 +126,11 @@ async fn fetch(
     id: &str,
     target: &Target,
     mut baseline: Option<sync::Remote>,
-) -> (Option<sync::Remote>, Option<(process_links::Report, bool)>) {
-    let mut path = "/api/process-links?connection_sync=1".to_owned();
+) -> (
+    Option<sync::Remote>,
+    Option<(process_links::Report, bool, bool)>,
+) {
+    let mut path = "/api/process-links?connection_sync=1&sdk_launches=1".to_owned();
     if let Some(cache) = &baseline {
         // Revisions are locally generated hexadecimal tokens.
         path.push_str("&since=");
@@ -155,11 +159,12 @@ async fn fetch(
         // Rejecting it would prevent establishing a baseline and download the
         // same history on every retry. Legacy node replies retain their limit.
         let limit = if incremental { usize::MAX } else { JSON_LIMIT };
+        let pending = response.header(sync::SDK_LAUNCHES) == Some("1");
         let raw = response.into_body().read_to_end(limit).await.ok()?;
-        Some((incremental, raw))
+        Some((incremental, pending, raw))
     }
     .await;
-    let Some((incremental, raw)) = received else {
+    let Some((incremental, pending, raw)) = received else {
         // A failed poll is a gap, never a fresh observation of cached evidence.
         return (baseline, None);
     };
@@ -208,7 +213,10 @@ async fn fetch(
                     .ok()
                     .filter(|report| report.node_id == id)
             };
-            (baseline, report.map(|report| (report, incremental)))
+            (
+                baseline,
+                report.map(|report| (report, incremental, pending)),
+            )
         })
         .await
         .unwrap_or((None, None))

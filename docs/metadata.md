@@ -158,7 +158,7 @@ an initiating session from the live client socket's process incarnation and its
 inherited native identity or owning CLI ancestor. For callers under sdkhost,
 the ancestor can also be a dedicated SDK process verified through its native
 binding and live host status. Shared daemons are not callers.
-Codex and native SDK creation save the parent before replying; create receipts and
+Codex and native SDK creation persist the original caller decision before replying; create receipts and
 pending SDK list rows carry the same metadata as native rows; pending identities
 can also use the node attachment/detachment endpoint. Continuations are
 not nested. Retries do not replace an initialized or explicitly detached parent.
@@ -171,8 +171,14 @@ binding, preserving the remote parent node ID. The observed user process chain
 is kept when it ends at the privileged SSH monitor. When the caller's ancestry exposes
 an SSH connection but no local parent, creation waits up to five seconds for that
 binding while the client is alive. The socket owner, ancestor process incarnations
-and boot ID must still match; an SSH tuple alone is never a parent. An unavailable
-coordinator or an unobserved/ambiguous origin leaves creation independent. Local
+and boot ID must still match. If the coordinator has yet to identify the source,
+the node keeps the original socket owner's node, boot, PID, start time and SSH tuple
+with the exact child UID. Later coordinator polls can match this observation after
+the caller exits, including against an exclusive source connection recorded before
+it closed. A verified match commits the parent and consumes the observation together.
+Manual attachment or detach cancels it. Missing or ambiguous source evidence leaves
+the child at the top level. A native create retry uses the origin saved under the
+original provider, account scope, directory and request ID. Local
 owning sessions take precedence over a more distant SSH initiator.
 Coverage: [SDK caller browser regression](../tests/sdk_spawn_browser.py) and
 [SSH SDK caller regression](../tests/sdk_ssh_spawn_browser.py).

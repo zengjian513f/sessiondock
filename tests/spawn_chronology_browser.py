@@ -114,7 +114,7 @@ def main():
             get_json(opener, base, "/api/live?force=1")
             disk = json.loads(saved.read_text())["sessions"][uids[G_SID]]
             assert "spawned_by" not in disk and "nest_independent" not in disk and disk["starred"]
-            assert disk["nest_parent"] == invalid
+            assert disk["nest_parent"] == {**invalid, "binding": {"kind": "local"}}, disk["nest_parent"]
         print("PASS spawn chronology repair, valid children, native activity, Chromium nesting/open/SSE, restart")
 
 
