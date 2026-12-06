@@ -134,7 +134,9 @@ async fn swarm_board(state: &AppState, body: &Value) -> Result<Json<Value>, ApiE
                 "此会话没有 Agy Swarm 看板",
             )
         })?;
-    let raw = crate::agy_sdk::read_board(home, &sid).await.map_err(failure)?;
+    let raw = crate::agy_sdk::read_board(home, &sid)
+        .await
+        .map_err(failure)?;
     Ok(Json(json!({"ok": true, "raw": raw})))
 }
 
