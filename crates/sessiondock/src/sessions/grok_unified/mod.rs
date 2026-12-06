@@ -1,0 +1,269 @@
+//! Read Grok Unified's committed local sessions into a SessionDock-owned
+//! projection. The old Grok sessions root stays independent.
+mod transcript;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, SystemTime},
+};
+use tokio_util::sync::CancellationToken;
+
+pub(crate) const FORMAT: &str = "sessiondock-grok-unified";
+// SDK creation can request an immediate projection between background scans.
+// Keep the snapshot read, transcript publication and summary publication ordered.
+static PUBLISH: Mutex<()> = Mutex::new(());
+
+fn component(id: &str) -> bool {
+    !id.is_empty() && Path::new(id).file_name() == Some(OsStr::new(id)) && !id.contains(['/', '\\'])
+}
+
+fn real_dir(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(m.is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_database(path: &Path) -> io::Result<Connection> {
+    // A checkpointed database has no live WAL to read. SQLite immutable mode
+    // also avoids creating -shm or -wal beside a closed native database.
+    let wal = path.with_extension("sqlite-wal");
+    let shm = path.with_extension("sqlite-shm");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = if optional_stamp(&wal)?.is_some_and(|(len, _)| len > 0) {
+        if !fs::symlink_metadata(&shm)?.is_file() {
+            return Err(io::Error::other("invalid Grok SQLite WAL files"));
+        }
+        Connection::open_with_flags(path, flags)
+    } else {
+        let mut uri = reqwest::Url::from_file_path(path)
+            .map_err(|_| io::Error::other("invalid Grok SQLite path"))?;
+        uri.set_query(Some("immutable=1"));
+        Connection::open_with_flags(uri.as_str(), flags | OpenFlags::SQLITE_OPEN_URI)
+    }
+    .map_err(io::Error::other)?;
+    connection
+        .busy_timeout(Duration::from_millis(500))
+        .map_err(io::Error::other)?;
+    Ok(connection)
+}
+
+fn native_item(db: &Connection, key: &str) -> io::Result<Option<Value>> {
+    let value = db
+        .query_row("SELECT value FROM ItemTable WHERE key=?1", [key], |r| {
+            Ok(r.get_ref(0)?.as_bytes()?.to_vec())
+        })
+        .optional()
+        .map_err(io::Error::other)?;
+    value
+        .map(|v| serde_json::from_slice(&v).map_err(io::Error::from))
+        .transpose()
+}
+
+pub(crate) fn project_session(home: &Path, root: &Path, sid: &str) -> io::Result<Option<PathBuf>> {
+    if !component(sid) {
+        return Ok(None);
+    }
+    let _guard = PUBLISH.lock().unwrap();
+    let host = home.join("agent-host");
+    let sessions = host.join("sessions");
+    let dir = sessions.join(sid);
+    if !real_dir(&host)? || !real_dir(&sessions)? || !real_dir(&dir)? {
+        return Ok(None);
+    }
+    let path = dir.join("session.sqlite");
+    if optional_stamp(&path)?.is_none() {
+        return Ok(None);
+    }
+    let meta_file = dir.join("meta.json");
+    if optional_stamp(&meta_file)?.is_none() {
+        return Ok(None);
+    }
+    let meta: Value = serde_json::from_slice(&fs::read(&meta_file)?)?;
+    if meta["sessionId"].as_str() != Some(sid) {
+        return Err(io::Error::other(
+            "Grok sidecar session ID differs from its directory",
+        ));
+    }
+    let cwd = meta["workspacePaths"]
+        .as_array()
+        .and_then(|paths| paths.first())
+        .and_then(Value::as_str);
+    let mut db = open_database(&path)?;
+    let tx = db.transaction().map_err(io::Error::other)?;
+    let manifest = native_item(&tx, "agentHost:sessionManifest")?
+        .ok_or_else(|| io::Error::other("missing Grok session manifest"))?;
+    if manifest["sessionId"].as_str() != Some(sid) {
+        return Err(io::Error::other(
+            "Grok manifest session ID differs from its directory",
+        ));
+    }
+    let history = transcript::history(&tx, &manifest)?;
+    let listing = native_item(&tx, "agentHost:listingProjection")?.unwrap_or_default();
+    let model = native_item(&tx, "agentHost:turnModel")?.unwrap_or_default();
+    tx.commit().map_err(io::Error::other)?;
+    let model_file = dir.join("grok-session-model");
+    let initial_model = if model["modelId"].is_null() && optional_stamp(&model_file)?.is_some() {
+        Some(fs::read_to_string(model_file)?)
+    } else {
+        None
+    };
+    let summary = json!({"format":FORMAT,"info":{"id":sid,"cwd":cwd},
+        "created_at":manifest["createdAtMs"],"updated_at": listing.get("updatedAtMs").or(meta.get("updatedAtMs")).unwrap_or(&manifest["createdAtMs"]),
+        "generated_title":listing.get("title").or(meta.get("title")),
+        "current_model_id":model["modelId"].as_str().or_else(||initial_model.as_deref().map(str::trim))});
+    let projected = root.join("sessions").join(sid);
+    fs::create_dir_all(&projected)?;
+    super::agy::publish(&projected.join("chat_history.jsonl"), &history, true)?;
+    super::agy::publish(
+        &projected.join("summary.json"),
+        &serde_json::to_vec(&summary)?,
+        false,
+    )?;
+    Ok(Some(projected))
+}
+
+type Stamp = (u64, SystemTime);
+
+fn optional_stamp(path: &Path) -> io::Result<Option<Stamp>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(Some((m.len(), m.modified()?))),
+        Ok(_) => Err(io::Error::other("expected a regular Grok file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct NativeVersion {
+    database: Stamp,
+    wal: Option<Stamp>,
+    meta: Option<Stamp>,
+    model: Option<Stamp>,
+}
+
+impl NativeVersion {
+    fn read(dir: &Path) -> io::Result<Option<Self>> {
+        let Some(database) = optional_stamp(&dir.join("session.sqlite"))? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            database,
+            wal: optional_stamp(&dir.join("session.sqlite-wal"))?,
+            meta: optional_stamp(&dir.join("meta.json"))?,
+            model: optional_stamp(&dir.join("grok-session-model"))?,
+        }))
+    }
+}
+
+pub(crate) struct Mirror {
+    home: PathBuf,
+    root: PathBuf,
+    versions: HashMap<String, NativeVersion>,
+}
+impl Mirror {
+    pub(crate) fn new(home: PathBuf, root: PathBuf) -> Self {
+        Self {
+            home,
+            root,
+            versions: HashMap::new(),
+        }
+    }
+    pub(crate) fn spawn(mut self, stop: CancellationToken) -> io::Result<()> {
+        crate::sdk_common::private_dir(&self.root)?;
+        std::thread::Builder::new()
+            .name("sessiondock-grok-mirror".into())
+            .spawn(move || {
+                let mut last_error = None;
+                while !stop.is_cancelled() {
+                    let error = self.sync().err().map(|e| e.to_string());
+                    if error != last_error
+                        && let Some(reason) = &error
+                    {
+                        crate::log::warn("grok_unified.mirror_failed", json!({"error":reason}));
+                    }
+                    last_error = error;
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            })?;
+        Ok(())
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        let host = self.home.join("agent-host");
+        let sessions = host.join("sessions");
+        let mut seen = HashSet::new();
+        let mut first_error = None;
+        if real_dir(&host)? && real_dir(&sessions)? {
+            for entry in fs::read_dir(&sessions)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let Ok(id) = entry.file_name().into_string() else {
+                    continue;
+                };
+
+                let session = entry.path();
+                let result = (|| -> io::Result<()> {
+                    let Some(versions) = NativeVersion::read(&session)? else {
+                        return Ok(());
+                    };
+                    seen.insert(id.clone());
+                    if self.versions.get(&id) != Some(&versions)
+                        && project_session(&self.home, &self.root, &id)?.is_some()
+                    {
+                        self.versions.insert(id.clone(), versions);
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    // An inaccessible or incomplete database is not evidence of deletion.
+                    seen.insert(id);
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        self.versions.retain(|sid, _| seen.contains(sid));
+        // A native removal (including one while SessionDock was stopped) retires
+        // only the two files we own. Recheck under the publication lock in case
+        // the SDK has just created or restored the same session.
+        let group = self.root.join("sessions");
+        if real_dir(&group)? {
+            for entry in fs::read_dir(&group)? {
+                let entry = entry?;
+                let Ok(id) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !entry.file_type()?.is_dir() || seen.contains(&id) {
+                    continue;
+                }
+                let _guard = PUBLISH.lock().unwrap();
+                if real_dir(&sessions.join(&id))?
+                    && optional_stamp(&sessions.join(&id).join("session.sqlite"))?.is_some()
+                {
+                    continue;
+                }
+                for name in ["summary.json", "chat_history.jsonl"] {
+                    if let Err(e) = fs::remove_file(entry.path().join(name))
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(e);
+                    }
+                }
+                if let Err(e) = fs::remove_dir(entry.path())
+                    && e.kind() != io::ErrorKind::DirectoryNotEmpty
+                {
+                    return Err(e);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}

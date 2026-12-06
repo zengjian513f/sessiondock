@@ -685,6 +685,7 @@ impl Index {
             claude: freeze(roots.claude),
             codex: freeze(roots.codex),
             grok: freeze(roots.grok),
+            grok_unified: freeze(roots.grok_unified),
             opencode: freeze(roots.opencode),
             agy: freeze(roots.agy),
             kiro: freeze(roots.kiro),
@@ -1149,16 +1150,7 @@ impl Index {
 
 fn discover_walk(roots: &SessionRoots) -> Result<Vec<Discovered>, SessionError> {
     let mut found = Vec::new();
-    for (source, configured) in [
-        ("claude", &roots.claude),
-        ("codex", &roots.codex),
-        ("grok", &roots.grok),
-        ("opencode", &roots.opencode),
-        ("agy", &roots.agy),
-        ("kiro", &roots.kiro),
-        ("codebuddy", &roots.codebuddy),
-        ("droid", &roots.droid),
-    ] {
+    for (source, configured) in roots.discovery_roots() {
         let Some(root) = configured else { continue };
         let dir = match Dir::open_ambient_dir(root, ambient_authority()) {
             Ok(dir) => dir,

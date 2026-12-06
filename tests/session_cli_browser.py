@@ -120,7 +120,7 @@ def check_help(binary, hub_binary):
         assert "--create-cwd" in flags and "--wait" in flags
     for args in (("create",), ("create", "sdk")):
         page = read(*args, "--help")
-        assert "Unified 2.0.13" in page and "session.sqlite" in page and "create sdk --source grok" in page
+        assert all(term in page for term in ("Unified 2.0.13", "session.sqlite", "create sdk --source grok", "恢复后继续收发均可用"))
     assert "仅 SDK" in read("steer", "-h") and "交互式 CLI" in read("send", "-h")
     assert "--members" in options(read("trash", "purge", "-h"))
     assert "--confirm" not in options(read("trash", "restore", "-h"))

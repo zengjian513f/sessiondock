@@ -585,6 +585,7 @@ pub async fn delete_session(
         | "session_running"
         | "changed_since_inventory"
         | "destination_exists"
+        | "grok_unified_read_only"
         | "root_unconfigured"
         | "path_missing"
         | "unknown_source" => StatusCode::CONFLICT,

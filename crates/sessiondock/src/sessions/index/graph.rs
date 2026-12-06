@@ -847,6 +847,9 @@ fn base_row(entry: &CandidateRef) -> Value {
     row["size"] = json!(summary.size);
     if let Some(grok) = &summary.grok {
         row["chat_exists"] = json!(grok.chat_exists);
+        if grok.unified {
+            row["grok_unified"] = json!(true);
+        }
     }
     row["supported"] = json!(summary.supported());
     row

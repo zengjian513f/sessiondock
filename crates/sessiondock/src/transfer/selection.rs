@@ -19,10 +19,11 @@ pub struct Selection {
 }
 
 pub fn supported(member: &Member) -> bool {
-    matches!(
-        member.source.as_str(),
-        "claude" | "codex" | "grok" | "droid"
-    )
+    !member.grok_unified
+        && matches!(
+            member.source.as_str(),
+            "claude" | "codex" | "grok" | "droid"
+        )
 }
 
 fn history_units(group: &Group) -> HashMap<&str, Arc<[&str]>> {
@@ -79,6 +80,9 @@ pub fn subset(group: &Group, requested: &BTreeSet<String>) -> Result<Group, Tran
         let member = members
             .get(uid.as_str())
             .ok_or_else(|| TransferError::new("move_plan_stale", "所选会话不在当前迁移树中"))?;
+        if member.grok_unified {
+            return Err(super::grok_projection_error());
+        }
         if !supported(member) {
             return Err(TransferError::new(
                 "move_group_unsupported",
@@ -95,6 +99,9 @@ pub fn subset(group: &Group, requested: &BTreeSet<String>) -> Result<Group, Tran
         .filter(|member| uids.contains(member.uid.as_str()))
         .cloned()
         .collect();
+    if members.iter().any(|member| member.grok_unified) {
+        return Err(super::grok_projection_error());
+    }
     if members.iter().any(|member| !supported(member)) {
         return Err(TransferError::new(
             "move_group_unsupported",
@@ -204,7 +211,7 @@ impl TransferService {
             };
             json!({"uid":member.uid,"sid":member.sid,"title":member.title,"source":member.source,
                 "cwd":member.cwd,"agent":member.agent,"parent_uid":parent,"nest_parent":nest,
-                "selectable":supported(member),"disabled_reason":if supported(member){""}else{"此来源尚不支持迁移"},
+                "selectable":supported(member),"disabled_reason":if member.grok_unified{super::GROK_PROJECTION_READ_ONLY}else if supported(member){""}else{"此来源尚不支持迁移"},
                 "required_uids":units[member.uid.as_str()].as_ref()})
         }).collect();
         json!({"selection":true,"uid":group.selected,"sessions":sessions})

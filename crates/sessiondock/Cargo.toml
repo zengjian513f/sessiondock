@@ -64,6 +64,7 @@ native-tls = "0.2"
 # bundled SQLite builds with the C toolchain every node already has.
 rusqlite = { version = "0.37", features = ["bundled"] }
 tokio-native-tls = "0.3"
+prost = "0.13.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tempfile = "3"

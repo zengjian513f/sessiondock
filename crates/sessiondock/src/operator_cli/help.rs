@@ -250,14 +250,14 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ),
         ("move", _) => (
             "move UID --to NODE [--plan [--members UID,UID] | (--apply | --status | --cancel) --operation-id ID]",
-            "跨机 Hub 操作，支持已停止的 Claude、Codex、Grok 和 Droid 会话。",
+            "跨机 Hub 操作，支持已停止的 Claude、Codex、旧版目录格式的 Grok 和 Droid 会话。Grok Unified 的 SQLite 会话暂不支持迁移。",
             "默认准备迁移计划并登记操作。--members 选择源节点成员。Kiro、Agy、OpenCode 和 CodeBuddy 无可选迁移成员时，预览会拒绝。只有成功创建的计划才有 operation_id，可用原目标提交、查询或取消。完成后保留 SID。准备或执行迁移须用户授权。",
             "move UID --to NODE --status --operation-id OP_ID",
         ),
         ("delete", _) => (
             "delete UID [--confirm] | delete UID --tree [--confirm --members UID,UID | --status] [--request-id ID]",
             "有记录的会话；单项删除效果取决于来源。",
-            "默认预览。单项删除时，OpenCode 永久删除并包含原生子会话，Agy/Kiro 永久删除，Claude、Codex、Grok、Droid 和 CodeBuddy 移入回收站。--tree 适用于 Claude、Codex、Grok、Droid 的完整原生树。预览范围限所属节点，可能包含祖先、同级和隐藏历史。预览拒绝的来源没有可确认的成员清单。执行时原样传回预览的 request_id、完整 members 和 --confirm。用 --tree --status --request-id 查询进度。执行删除须用户授权。",
+            "默认预览。单项删除时，OpenCode 永久删除并包含原生子会话，Agy/Kiro 永久删除，Claude、Codex、Grok、Droid 和 CodeBuddy 移入回收站。Grok Unified 的 SQLite 会话暂不支持单项或整树删除。--tree 适用于 Claude、Codex、Grok、Droid 的完整原生树。预览范围限所属节点，可能包含祖先、同级和隐藏历史。预览拒绝的来源没有可确认的成员清单。执行时原样传回预览的 request_id、完整 members 和 --confirm。用 --tree --status --request-id 查询进度。执行删除须用户授权。",
             "delete UID --tree",
         ),
         ("trash", Some("list")) => (
@@ -459,7 +459,7 @@ fn write_help(args: &Args, mut out: impl Write) -> Result<()> {
         if sub.is_none() || sub == Some("sdk") {
             writeln!(
                 out,
-                "订阅实测（2026-12-06）  Codex、Agy、Kiro、Droid、CodeBuddy 已通过原版 SDK 创建与收发。Claude、OpenCode 缺少可用订阅登录。OpenCode SDK 还需要目标机已启动原生共享服务。\nGrok SDK 兼容性  Grok Unified 2.0.13 已通过原版 ACP 订阅收发。该版本将新会话存入 agent-host/sessions/<id>/session.sqlite，SessionDock 当前只识别旧版会话目录。使用该版本时，create sdk --source grok 无法返回可供 send、watch 或 resume 使用的 UID。"
+                "订阅实测（2026-12-06）  Codex、Grok、Agy、Kiro、Droid、CodeBuddy 已通过原版 SDK 创建与收发。Claude、OpenCode 缺少可用订阅登录。OpenCode SDK 还需要目标机已启动原生共享服务。\nGrok Unified 2.0.13  create sdk --source grok 使用目标机的 Grok 订阅登录。SessionDock 只读同步 session.sqlite 中的当前会话，send、watch、history 和恢复后继续收发均可用。旧版 Grok 目录继续使用原 UID。Unified 会话暂不支持文件迁移或移入回收站。"
             )?;
         }
         if sub.is_none() || sub == Some("exec") {

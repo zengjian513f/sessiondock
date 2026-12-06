@@ -40,6 +40,7 @@ struct Session {
 
 pub struct Bridge {
     root: PathBuf,
+    unified: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     home: PathBuf,
     profile: CliProfile,
@@ -129,6 +130,7 @@ pub fn new(config: &Config, shutdown: CancellationToken) -> io::Result<Option<Ar
     };
     let bridge = Arc::new(Bridge {
         root,
+        unified: config.roots.grok_unified.clone(),
         state_dir: Some(crate::sdk_common::host::state_dir(
             config.state_dir.as_deref(),
         )),
@@ -531,7 +533,7 @@ impl Bridge {
             // Keep the same live projection and receipt cache on transport
             // recovery, so a retried request_id cannot replay accepted work.
         }
-        let path = self.native_path(sid)?;
+        let path = self.native_path(sid).await?;
         if target["agent"].as_str().unwrap_or("").is_empty()
             && crate::sessions::uid_for("grok", &path) != required(target, "uid")?
         {
@@ -671,7 +673,7 @@ impl Bridge {
             let sid = required(&result,"sessionId")?.to_owned();
             let actual_cwd = result["_meta"]["currentWorkingDirectory"].as_str().unwrap_or(cwd).to_owned();
             if actual_cwd != cwd { return Err("grok_sdk_native_cwd_mismatch".into()); }
-            let path = self.native_path(&sid)?;
+            let path = self.native_path(&sid).await?;
             let uid = crate::sessions::uid_for("grok", &path);
             { let mut state = live.lock().unwrap(); state.sid = sid.clone(); state.settings(&result); }
             self.configure(&connection, &sid, input, &live).await?;
@@ -689,11 +691,33 @@ impl Bridge {
         outcome
     }
 
-    fn native_path(&self, sid: &str) -> Result<PathBuf, String> {
-        // Resolve the directory created by the native runtime, including its
-        // long-cwd slug/hash scheme. Never synthesize files or guess its hash.
-        let groups = std::fs::read_dir(&self.root)
-            .map_err(|e| format!("grok_sdk_native_root: {}", e.kind()))?;
+    async fn native_path(&self, sid: &str) -> Result<PathBuf, String> {
+        let root = self.root.clone();
+        let home = self.home.clone();
+        let unified = self.unified.clone();
+        let sid = sid.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let legacy = Self::legacy_path(&root, &sid)?;
+            let projected = match unified {
+                Some(mirror) => crate::sessions::grok_unified::project_session(&home, &mirror, &sid)
+                    .map_err(|e| format!("grok_sdk_unified_session: {e}"))?,
+                None => None,
+            };
+            match (legacy, projected) {
+                (Some(_), Some(_)) => Err("grok_sdk_ambiguous_native_session".into()),
+                (Some(path), None) | (None, Some(path)) => Ok(path),
+                (None, None) => Err("grok_sdk_native_identity_unavailable: Grok did not publish a local session directory".into()),
+            }
+        }).await.map_err(|e| format!("grok_sdk_native_root: {e}"))?
+    }
+
+    /// The native legacy runtime selects its own cwd group, including hashed long paths.
+    fn legacy_path(root: &Path, sid: &str) -> Result<Option<PathBuf>, String> {
+        let groups = match std::fs::read_dir(root) {
+            Ok(groups) => groups,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("grok_sdk_native_root: {}", e.kind())),
+        };
         let mut found = None;
         for group in groups {
             let group = group.map_err(|e| format!("grok_sdk_native_root: {}", e.kind()))?;
@@ -714,7 +738,7 @@ impl Bridge {
                 }
             }
         }
-        found.ok_or_else(|| "grok_sdk_native_identity_unavailable: Grok did not publish a local session directory".into())
+        Ok(found)
     }
 
     async fn configure(
@@ -987,12 +1011,18 @@ impl Bridge {
         let proc_root = self.proc_root.clone();
         let active = self.active.clone();
         let root = self.root.clone();
+        let projected = self
+            .unified
+            .as_ref()
+            .is_some_and(|mirror| path.starts_with(mirror));
+        let unified_home = projected.then(|| self.home.clone());
         let sid = sid.to_owned();
         let path = path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             use crate::runtime::procscan::{self, ProcTree};
             let tree = Arc::new(ProcTree::open(proc_root));
-            let scan = procscan::scan(tree.clone(), None, &procscan::SessionRoots::new([root.as_path()]));
+            let roots = procscan::SessionRoots::new([root.as_path()]).with_grok_home(unified_home.as_deref());
+            let scan = procscan::scan(tree.clone(), None, &roots);
             let is_ours = |pid: i64| -> bool {
                 let pid = pid.unsigned_abs() as u32;
                 own.is_some_and(|own| pid == own || tree.cli_ancestor(pid) == Some(own))
@@ -1030,7 +1060,7 @@ fn capabilities(live: &Live) -> Value {
         "compact":supported("compact"),"fork":supported("fork"),"rewind_points":supported("rewind_points"),
         "rewind":supported("rewind"),"shell":true,"steer":supported("steer"),
         "models":!live.models.is_null() || !live.config.is_null(),"effort":live.config.as_array().is_some_and(|options|options.iter().any(|o|o["id"] == "reasoning_effort")),
-        "shared_tui":false,"transport":"grok-acp-stdio","limitations":["独立 TUI 无法共享本桥接的 ACP 进程；外部占用会话拒绝发送", "扩展按原生返回判断支持；未认证安装版只验证过握手", "连接丢失后不重放已接受的 turn", "原生 shell 按 CLI 的直接执行权限运行"]})
+        "shared_tui":false,"transport":"grok-acp-stdio","limitations":["独立 TUI 无法共享本桥接的 ACP 进程；外部占用会话拒绝发送", "扩展能力取决于目标节点的 Grok 版本和原生响应", "连接丢失后不重放已接受的 turn", "原生 shell 按 CLI 的直接执行权限运行"]})
 }
 fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str, String> {
     value[key]

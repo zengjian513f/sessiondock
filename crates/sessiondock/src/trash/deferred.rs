@@ -236,6 +236,20 @@ impl TrashService {
         rows: &[Value],
     ) -> Result<(usize, u64), TrashError> {
         let selected = uids(scope);
+        let mut entries = Vec::new();
+        for (entry_id, manifest) in self.scan()?.0 {
+            let Ok(manifest) = manifest else {
+                continue;
+            };
+            if entry_id == id
+                || members(&manifest)
+                    .iter()
+                    .any(|row| selected.contains(text(row, "uid")))
+            {
+                self.check_manifest_projection(&manifest)?;
+                entries.push((entry_id, manifest.deferred));
+            }
+        }
         let native = scope
             .iter()
             .filter(|row| native_member(row, rows))
@@ -259,30 +273,18 @@ impl TrashService {
         } else {
             None
         };
-        let entries = self.scan()?.0;
         let mut remove = Vec::new();
-        for (entry_id, m) in entries {
-            let Ok(m) = m else {
-                continue;
-            };
-            if entry_id == id
-                || members(&m)
-                    .iter()
-                    .any(|r| selected.contains(text(r, "uid")))
-            {
-                if m.deferred {
-                    // All native moves succeeded. This marker no longer owns
-                    // files; only then may it be removed.
-                    fs::remove_dir_all(self.entry_dir(&entry_id)?)
-                        .map_err(|_| TrashError::new(500, "purge_failed", "待删除标记无法清理"))?;
-                } else {
-                    remove.push(entry_id);
-                }
+        for (entry_id, deferred) in entries {
+            if deferred {
+                // All native moves succeeded. This marker no longer owns
+                // files; only then may it be removed.
+                fs::remove_dir_all(self.entry_dir(&entry_id)?)
+                    .map_err(|_| TrashError::new(500, "purge_failed", "待删除标记无法清理"))?;
+            } else {
+                remove.push(entry_id);
             }
         }
-        if let Some(staged) = staged
-            && !remove.contains(&staged)
-        {
+        if let Some(staged) = staged {
             remove.push(staged);
         }
         let mut freed = 0;
@@ -320,9 +322,11 @@ impl TrashService {
         let mut expected = BTreeSet::new();
         let universe = std::cell::OnceCell::new();
         for id in &candidates {
-            if let Some((_, Ok(m))) = entries.iter().find(|(entry, _)| entry == id)
-                && m.deferred
-            {
+            if let Some((_, Ok(m))) = entries.iter().find(|(entry, _)| entry == id) {
+                self.check_manifest_projection(m)?;
+                if !m.deferred {
+                    continue;
+                }
                 let scope = Self::cascade_scope_from(
                     m,
                     universe.get_or_init(|| Self::dependency_rows_from(rows, &entries)),

@@ -108,6 +108,7 @@ const SESSION_FILE_MARKERS: [&str; 5] = [
 pub struct SessionRoots {
     prefixes: Vec<String>,
     agy_home: Option<PathBuf>,
+    grok_agent_host: Option<PathBuf>,
 }
 
 impl SessionRoots {
@@ -121,7 +122,22 @@ impl SessionRoots {
                 .filter(|prefix| prefix.len() > 1)
                 .collect(),
             agy_home: None,
+            grok_agent_host: None,
         }
+    }
+
+    pub fn with_grok_home(mut self, home: Option<&Path>) -> Self {
+        self.grok_agent_host = home.map(|home| home.join("agent-host"));
+        self
+    }
+
+    fn grok_lease_sid(&self, path: &Path) -> Option<String> {
+        let relative = path.strip_prefix(self.grok_agent_host.as_deref()?).ok()?;
+        let holder = relative.strip_prefix("session-leases").ok()?;
+        if holder.components().count() != 1 || holder.extension()? != "lock" {
+            return None;
+        }
+        Some(holder.file_stem()?.to_str()?.to_ascii_lowercase())
     }
 
     /// Agy holds the native conversation SQLite file (1.2+) or presence lock
@@ -1078,6 +1094,23 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
             }
         }
         let cmd_bytes = cmd.as_bytes();
+        // Current Grok TUIs exec a versioned agent-host binary. Its foreground
+        // process holds the per-session lease; the shared Node daemon holds
+        // session.sqlite and writer locks even when it represents an SDK.
+        if roots.grok_agent_host.is_some()
+            && cli_head(argv0).starts_with("agent-host-")
+            && !cmd.split_ascii_whitespace().any(|arg| arg == "stdio")
+            && !tree.is_sdkhost_descendant(pid)
+            && let Ok(fds) = std::fs::read_dir(tree.pid_dir(pid).join("fd"))
+        {
+            for fd in fds.flatten() {
+                if let Ok(target) = std::fs::read_link(fd.path())
+                    && let Some(sid) = roots.grok_lease_sid(&target)
+                {
+                    sids.entry(sid).or_default().insert(i64::from(pid));
+                }
+            }
+        }
         if !KEYWORDS
             .iter()
             .any(|keyword| contains_ignore_ascii_case(cmd_bytes, keyword.as_bytes()))

@@ -162,8 +162,12 @@ class FakeGrok:
                 self.path.mkdir(parents=True)
                 GrokFixture.write_summary(self.path, self.sid, self.cwd, "新建 Grok 会话")
             elif not (self.path / "summary.json").exists():
-                self.error(message, -32602, "Synthetic native session not found")
-                return
+                unified = self.home / 'agent-host' / 'sessions' / self.sid
+                if not (unified / 'session.sqlite').is_file():
+                    self.error(message, -32602, "Synthetic native session not found")
+                    return
+                assert self.sid == json.loads((unified / 'meta.json').read_text())['sessionId']
+                self.path = unified
             if method == "session/load":
                 self.update("agent_message_chunk", content={"type": "text", "text": "Replay is ordinary history"},
                             _meta={"isReplay": True})

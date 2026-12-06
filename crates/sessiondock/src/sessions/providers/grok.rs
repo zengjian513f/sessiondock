@@ -57,9 +57,16 @@ pub(super) fn metadata(path: &Path, summary: &Value, fallback: &str) -> Value {
     let title = nonempty(&summary["generated_title"])
         .or_else(|| nonempty(&summary["session_summary"]))
         .unwrap_or(UNTITLED_TITLE);
+    let unified = summary["format"] == crate::sessions::grok_unified::FORMAT;
     let cwd = nonempty(&summary["info"]["cwd"])
         .map(str::to_owned)
-        .unwrap_or_else(|| unquote(&project));
+        .unwrap_or_else(|| {
+            if unified {
+                String::new()
+            } else {
+                unquote(&project)
+            }
+        });
     // The mtime fallback uses _iso(...timespec='seconds'), independently
     // for created and updated. Do not substitute native message timestamps.
     let fallback = chrono::DateTime::parse_from_rfc3339(fallback)
@@ -83,6 +90,10 @@ pub(super) fn metadata(path: &Path, summary: &Value, fallback: &str) -> Value {
     if updated.is_null() {
         updated = json!(fallback);
     }
-    json!({"sid":sid,"title":clip(title, 110),"cwd":cwd,"created":created,"updated":updated,
-        "model":summary["current_model_id"],"branch":summary["agent_name"]})
+    let mut meta = json!({"sid":sid,"title":clip(title, 110),"cwd":cwd,"created":created,"updated":updated,
+        "model":summary["current_model_id"],"branch":summary["agent_name"]});
+    if unified {
+        meta["grok_unified"] = json!(true);
+    }
+    meta
 }

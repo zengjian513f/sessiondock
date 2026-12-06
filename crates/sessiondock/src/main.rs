@@ -290,6 +290,7 @@ fn print_effective_config(config: &Config) {
     println!("claude_root={}", path(&config.roots.claude));
     println!("codex_root={}", path(&config.roots.codex));
     println!("grok_root={}", path(&config.roots.grok));
+    println!("grok_unified_root={}", path(&config.roots.grok_unified));
     println!("codex_index={}", path(&config.codex_index));
     println!("ptyhost_dir={}", path(&config.ptyhost_dir));
     println!("state_dir={}", path(&config.state_dir));

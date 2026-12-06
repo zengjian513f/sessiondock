@@ -593,6 +593,9 @@ fn mapped_path(path: &Path, source: &str, ids: &BTreeMap<String, String>) -> Pat
 }
 impl Plan {
     pub fn build(group: Group, new_ids: bool) -> Result<Self, TransferError> {
+        if group.members.iter().any(|member| member.grok_unified) {
+            return Err(super::grok_projection_error());
+        }
         if !group.blockers.is_empty() {
             return Err(TransferError::new(
                 "move_group_incomplete",
@@ -953,6 +956,9 @@ impl Plan {
         })
     }
     pub fn stage(&self, destination: &Path) -> Result<(), TransferError> {
+        if self.group.members.iter().any(|member| member.grok_unified) {
+            return Err(super::grok_projection_error());
+        }
         // Older journals did not persist owner-scoped tool names. Reconstruct
         // them once per staging operation, never once per output file.
         let mut prepared = self.clone();

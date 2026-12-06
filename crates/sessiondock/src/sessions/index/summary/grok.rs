@@ -61,7 +61,14 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
     let title = text_if_truthy(&info["generated_title"])
         .or_else(|| text_if_truthy(&info["session_summary"]))
         .unwrap_or_else(|| crate::sessions::providers::grok_untitled_title().to_owned());
-    let cwd = text_if_truthy(&base["cwd"]).unwrap_or_else(|| unquote(&project));
+    let unified = info["format"] == crate::sessions::grok_unified::FORMAT;
+    let cwd = text_if_truthy(&base["cwd"]).unwrap_or_else(|| {
+        if unified {
+            String::new()
+        } else {
+            unquote(&project)
+        }
+    });
     // Chat mtime, or the summary's when the chat does not exist yet.
     let fallback_mtime = input
         .data
@@ -122,6 +129,7 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
         codex: None,
         agent: None,
         grok: Some(GrokMeta {
+            unified,
             chat_exists: input.data.is_some(),
         }),
         continued_in_sid: None,

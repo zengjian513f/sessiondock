@@ -64,6 +64,7 @@ struct Roots {
     claude: Option<PathBuf>,
     codex: Option<PathBuf>,
     grok: Option<PathBuf>,
+    grok_unified: Option<PathBuf>,
     opencode: Option<PathBuf>,
     agy: Option<PathBuf>,
     kiro: Option<PathBuf>,
@@ -77,6 +78,7 @@ impl From<Roots> for SessionRoots {
             claude: r.claude,
             codex: r.codex,
             grok: r.grok,
+            grok_unified: r.grok_unified,
             opencode: r.opencode,
             agy: r.agy,
             kiro: r.kiro,
@@ -87,11 +89,15 @@ impl From<Roots> for SessionRoots {
 }
 
 fn derive(uid: &str, roots: Roots) -> Result<group::Group, TransferError> {
+    let projection = roots
+        .grok_unified
+        .as_ref()
+        .and_then(|p| p.canonicalize().ok());
     let store = SessionStore::new(roots.into());
     let snapshot = store
         .search_snapshot()
         .map_err(|e| TransferError::new("move_inventory", e.message))?;
-    group::derive(&snapshot, uid)
+    group::derive(&snapshot, uid).map(|group| group.with_grok_projection(projection.as_deref()))
 }
 
 fn run() -> Result<serde_json::Value, TransferError> {

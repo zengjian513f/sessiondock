@@ -1070,7 +1070,7 @@ fn compare_existing(path: &Path, bytes: &[u8]) -> io::Result<Existing> {
     })
 }
 
-fn publish(path: &Path, bytes: &[u8], append: bool) -> io::Result<()> {
+pub(super) fn publish(path: &Path, bytes: &[u8], append: bool) -> io::Result<()> {
     publish_version(path, bytes, append).map(drop)
 }
 

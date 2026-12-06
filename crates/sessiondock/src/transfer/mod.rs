@@ -38,6 +38,33 @@ impl TransferError {
     }
 }
 
+pub(crate) const GROK_PROJECTION_READ_ONLY: &str =
+    "Grok Unified 的历史存放在只读投影中，文件迁移、克隆、回收和恢复不可用";
+
+/// Restore targets may no longer exist. Resolve their nearest existing parent
+/// when checking for an alias into the configured projection.
+pub(crate) fn grok_projection_path(
+    roots: &crate::sessions::SessionRoots,
+    path: &std::path::Path,
+) -> bool {
+    let Some(root) = roots.grok_unified.as_deref() else {
+        return false;
+    };
+    if path.starts_with(root) {
+        return true;
+    }
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    path.ancestors()
+        .find_map(|p| p.canonicalize().ok())
+        .is_some_and(|p| p.starts_with(root))
+}
+
+pub(crate) fn grok_projection_error() -> TransferError {
+    TransferError::new("grok_unified_read_only", GROK_PROJECTION_READ_ONLY)
+}
+
 impl std::fmt::Display for TransferError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.code, self.message)
