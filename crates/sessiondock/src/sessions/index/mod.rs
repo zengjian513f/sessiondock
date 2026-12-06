@@ -457,6 +457,43 @@ impl Discovered {
             summary: cached.summary.clone(),
         })
     }
+
+    fn cached_entry(&self, cached: &mut Cached) -> Option<Arc<CandidateRef>> {
+        let agent_id = cached
+            .summary
+            .agent
+            .as_ref()
+            .map(|agent| agent.id.as_str())
+            .or(self.agent_id.as_deref());
+        if let Some(existing) = &cached.entry {
+            let same_uid = if self.source == "kiro" {
+                cached
+                    .kiro_identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.0 == existing.uid)
+            } else {
+                true
+            };
+            if same_uid
+                && existing.source == self.source
+                && existing.root == self.root
+                && existing.path == self.path
+                && existing.data == self.data
+                && existing.summary_path == self.summary_path
+                && existing.stamp == cached.key.stamp
+                && existing.summary_stamp == cached.key.summary_stamp
+                && existing.agent_id.as_deref() == agent_id
+                && existing.owner.is_none()
+                && existing.owner_error.is_none()
+                && Arc::ptr_eq(&existing.summary, &cached.summary)
+            {
+                return Some(Arc::clone(existing));
+            }
+        }
+        let built = self.entry(cached).map(Arc::new);
+        cached.entry = built.clone();
+        built
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,6 +511,7 @@ struct Cached {
     summary: Arc<RowSummary>,
     native_state: Option<native_state::Scan>,
     kiro_identity: Option<KiroIdentity>,
+    entry: Option<Arc<CandidateRef>>,
 }
 
 struct CachedRow {
@@ -530,13 +568,15 @@ impl State {
         if cached.kiro_identity != read.kiro_identity {
             return None;
         }
-        let cached = Cached {
+        let mut cached = Cached {
             key: read.key,
             summary: read.summary.clone(),
             native_state: read.native_state.clone(),
             kiro_identity: read.kiro_identity.clone(),
+            entry: None,
         };
-        let updated = candidate.entry(&cached)?;
+        let updated = Arc::new(candidate.entry(&cached)?);
+        cached.entry = Some(Arc::clone(&updated));
         let previous = self.snapshot.as_ref()?;
         let original = previous.candidates.get(&updated.uid)?;
         let at = self.rows.get(&updated.uid)?;
@@ -593,7 +633,7 @@ impl State {
         let mut candidates = previous.candidates.clone();
         let mut catalog = previous.catalog.clone();
         catalog.insert(updated.uid.clone(), Arc::new(seed));
-        candidates.insert(updated.uid.clone(), Arc::new(updated));
+        candidates.insert(updated.uid.clone(), updated);
         let snapshot = Arc::new(IndexSnapshot {
             document: list_document(rows, sig),
             candidates,
@@ -791,21 +831,21 @@ impl Index {
             if read.transient {
                 transient.push(candidate.path.clone());
             }
-            state.cache.insert(
-                candidate.path.clone(),
-                Cached {
-                    key: read.key,
-                    summary: read.summary,
-                    native_state: read.native_state,
-                    kiro_identity: read.kiro_identity,
-                },
-            );
+            let mut cached = Cached {
+                key: read.key,
+                summary: read.summary,
+                native_state: read.native_state,
+                kiro_identity: read.kiro_identity,
+                entry: None,
+            };
+            cached.entry = candidate.entry(&cached).map(Arc::new);
+            state.cache.insert(candidate.path.clone(), cached);
         }
 
         let mut entries = Candidates::new();
         let mut aliases = BTreeMap::new();
         for candidate in discovered.iter() {
-            let Some(cached) = state.cache.get(&candidate.path) else {
+            let Some(cached) = state.cache.get_mut(&candidate.path) else {
                 continue;
             };
             if candidate.source == "kiro"
@@ -816,8 +856,8 @@ impl Index {
                     aliases.insert(alias.clone(), uid.clone());
                 }
             }
-            if let Some(entry) = candidate.entry(cached) {
-                entries.insert(entry.uid.clone(), Arc::new(entry));
+            if let Some(entry) = candidate.cached_entry(cached) {
+                entries.insert(entry.uid.clone(), entry);
             }
         }
         let stops = self.refresh_stops(&mut state, &entries);
@@ -841,23 +881,29 @@ impl Index {
         let built = {
             let prev_snapshot = state.snapshot.as_ref();
             let prev_rows = &state.rows;
-            graph::build(&entries, &mut check, &stops, |uid, entry| {
-                (entry.source != "codex" || same_names)
-                    && (entry.source != "kiro" || !aliases_by_uid.contains_key(uid))
-                    && prev_snapshot.is_some_and(|snap| {
-                        snap.candidates.get(uid).is_some_and(|prev_entry| {
-                            prev_entry.source == entry.source
-                                && prev_entry.path == entry.path
-                                && Arc::ptr_eq(&prev_entry.summary, &entry.summary)
-                        }) && prev_rows.get(uid).is_some_and(|cached| {
-                            cached.standalone
-                                && snap
-                                    .sessions()
-                                    .get(cached.index)
-                                    .is_some_and(|row| row["uid"].as_str() == Some(uid))
+            graph::build(
+                &entries,
+                &mut check,
+                &stops,
+                prev_snapshot.map(|snap| &snap.catalog),
+                |uid, entry| {
+                    (entry.source != "codex" || same_names)
+                        && (entry.source != "kiro" || !aliases_by_uid.contains_key(uid))
+                        && prev_snapshot.is_some_and(|snap| {
+                            snap.candidates.get(uid).is_some_and(|prev_entry| {
+                                prev_entry.source == entry.source
+                                    && prev_entry.path == entry.path
+                                    && Arc::ptr_eq(&prev_entry.summary, &entry.summary)
+                            }) && prev_rows.get(uid).is_some_and(|cached| {
+                                cached.standalone
+                                    && snap
+                                        .sessions()
+                                        .get(cached.index)
+                                        .is_some_and(|row| row["uid"].as_str() == Some(uid))
+                            })
                         })
-                    })
-            })
+                },
+            )
         };
         state.cuts = next_cuts;
         let mut agents: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1065,9 +1111,13 @@ impl Index {
             result.insert(owner.uid.clone(), scan.stops().clone());
             state.stops.insert(owner.data.clone(), scan);
         }
-        for (path, scan) in previous {
-            if entries.values().any(|entry| entry.data == path) {
-                state.stops.insert(path, scan);
+        if !previous.is_empty() {
+            let live_data: HashSet<&Path> =
+                entries.values().map(|entry| entry.data.as_path()).collect();
+            for (path, scan) in previous {
+                if live_data.contains(path.as_path()) {
+                    state.stops.insert(path, scan);
+                }
             }
         }
         result

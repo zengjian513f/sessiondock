@@ -2,12 +2,20 @@
 
 const SEGMENT_LIMIT = 256;
 const segmentCache = new Map();
+const PRINTABLE_ASCII_RE = /^[\x20-\x7e]+$/;
 const graphemeSegmenter = typeof Intl === 'object' && Intl && typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter(undefined, {granularity: 'grapheme'})
   : null;
 
 export function segmentText(text) {
   const key = text == null ? '' : String(text);
+  if (key.length <= 1) return key ? [key] : [];
+  if (PRINTABLE_ASCII_RE.test(key)) {
+    const len = key.length;
+    const segments = new Array(len);
+    for (let i = 0; i < len; i++) segments[i] = key[i];
+    return segments;
+  }
   const cached = segmentCache.get(key);
   if (cached) {
     segmentCache.delete(key);

@@ -16,7 +16,7 @@ const CodexSdkView = {
   openRead: null, openFailed: false, openRetryTimer: 0, openRetryDelay: 1000,
   toolbarObserver: null, toolbarBindings: null, toolbarWidth: null,
   pendingAtOpen: false,
-  streamItems: new Set(), streamTimer: 0, streamStatusDirty: false,
+  streamItems: new Set(), streamOutputDeltas: new Map(), streamTimer: 0, streamStatusDirty: false,
 
   available(uid, agent) {
     return SessionDockCapabilities.config.codex_sdk === true
@@ -753,9 +753,12 @@ const CodexSdkView = {
           const index = raw.summaryIndex || 0;
           while (parts.length <= index) parts.push('');
           parts[index] += raw.delta || '';
+        } else if (method === 'item/commandExecution/outputDelta') {
+          const chunk = raw.delta || '';
+          target.aggregatedOutput = (target.aggregatedOutput || '') + chunk;
+          this.streamOutputDeltas.set(target.id, (this.streamOutputDeltas.get(target.id) || '') + chunk);
         } else {
-          const field = method === 'item/commandExecution/outputDelta' ? 'aggregatedOutput' : 'text';
-          target[field] = (target[field] || '') + (raw.delta || '');
+          target.text = (target.text || '') + (raw.delta || '');
         }
         this.streamItems.add(target.id);
       }
@@ -869,6 +872,7 @@ const CodexSdkView = {
           && (old._updateMessage || item.type === 'commandExecution'))) {
         if (this.summary) this.summary.retry_error = null;
         if (item?.id) {
+          this.streamOutputDeltas.delete(item.id);
           this.items.set(item.id, item);
           if (preview) {
             const firstRequest = this.live.querySelector(':scope > .sdk-request');
@@ -878,8 +882,8 @@ const CodexSdkView = {
             this.paintItem(item, false, group);
             const node = this.nodes.get(item.id);
             if (!old && !group) SdkUI.appendLiveTool(this, node);
-            if (node) markMatches(node);
-            updateMatchNav();
+            if (node && S.term && SEARCH_ROLES.has(node.dataset.role)) markMatches(node);
+            if (S.term) updateMatchNav();
           }
         }
         if (preview?.role === 'user' || (!old && preview?.role === 'assistant')) SdkUI.syncAssistantBubbles(this);
@@ -899,11 +903,11 @@ const CodexSdkView = {
     SdkUI.ungroupTools(this);
     switch (method) {
       case 'turn/started':
-        this.turn = raw.turn; this.items.clear(); this.replayOmitted = new Set();
+        this.turn = raw.turn; this.items.clear(); this.streamOutputDeltas.clear(); this.replayOmitted = new Set();
         if (this.summary) { this.summary.last_error = null; this.summary.retry_error = null; this.summary.last_turn = null; }
         break;
       case 'turn/completed':
-        this.turn = null; this.items.clear();
+        this.turn = null; this.items.clear(); this.streamOutputDeltas.clear();
         if (this.summary) {
           this.summary.last_turn = {id: raw.turn?.id, status: raw.turn?.status};
           this.summary.retry_error = null;
@@ -917,14 +921,14 @@ const CodexSdkView = {
         this.loadLimits();
         break;
       case 'thread/reverted':
-        this.turn = null; this.items.clear(); this.requests.clear(); this.nodes.clear();
+        this.turn = null; this.items.clear(); this.streamOutputDeltas.clear(); this.requests.clear(); this.nodes.clear();
         this.live.replaceChildren();
         if (this.summary) { this.summary.usage = null; this.summary.last_error = null; this.summary.retry_error = null; this.summary.last_turn = null; }
         this.refreshHistory(this.generation, true);
         break;
       case 'item/started': case 'item/completed':
         if (this.summary) this.summary.retry_error = null;
-        if (item?.id) { this.items.set(item.id, item); this.paintItem(item); }
+        if (item?.id) { this.streamOutputDeltas.delete(item.id); this.items.set(item.id, item); this.paintItem(item); }
         break;
       case 'serverRequest/resolved': {
         const key = JSON.stringify(raw.requestId);
@@ -952,6 +956,7 @@ const CodexSdkView = {
     clearTimeout(this.streamTimer);
     this.streamTimer = 0;
     this.streamItems.clear();
+    this.streamOutputDeltas.clear();
     this.streamStatusDirty = false;
   },
 
@@ -959,23 +964,25 @@ const CodexSdkView = {
     if (!this.streamTimer) return;
     clearTimeout(this.streamTimer);
     this.streamTimer = 0;
-    if (!this.pane) { this.streamItems.clear(); return; }
+    if (!this.pane) { this.streamItems.clear(); this.streamOutputDeltas.clear(); return; }
     const stick = this.nearBottom() && !this.box?.querySelector('.more:active');
     const groups = new Set();
-    let mountedChanged = false;
+    let mountedChanged = false, searchMarked = false;
     for (const id of this.streamItems) {
       const item = this.items.get(id);
       const before = this.nodes.get(id);
       const group = before?.closest('.sdk-tool-group');
       if (group && !before._sdkCommand) groups.add(group);
       if (item) this.paintItem(item, true);
+      else this.streamOutputDeltas.delete(id);
       const node = this.nodes.get(id);
       if (group && node?._sdkCommand && !group._updateExternalTool?.(node, node._sdkToolMessage))
         groups.add(group);
       if (Boolean(before) !== Boolean(node)) mountedChanged = true;
-      if (node) markMatches(node);
+      if (node && S.term && SEARCH_ROLES.has(node.dataset.role)) { markMatches(node); searchMarked = true; }
     }
     this.streamItems.clear();
+    this.streamOutputDeltas.clear();
     // Text/output deltas do not change membership, requests, actions or usage.
     // Update only affected summaries; leave unrelated tools and the composer in place.
     for (const group of groups) {
@@ -983,7 +990,7 @@ const CodexSdkView = {
       group._refreshToolTail?.();
     }
     if (mountedChanged) ConversationUI.refreshToolTails(this.box);
-    updateMatchNav();
+    if (S.term && (searchMarked || mountedChanged)) updateMatchNav();
     if (this.streamStatusDirty) this.paintStatus();
     else if (this.notice.dataset.turnProgress && this.turn)
       this.setTurnProgress(sdkTurnProgress(this.turn, this.items.values()));
@@ -993,6 +1000,8 @@ const CodexSdkView = {
 
   // ---------------------------------------------------------------- 渲染
   paintItem(item, appended = false, appendGroup = null) {
+    const streamDelta = appended ? this.streamOutputDeltas.get(item.id) : undefined;
+    this.streamOutputDeltas.delete(item.id);
     let message = this.replayOmitted?.has(item.id) || item.questions?.length ? null : itemMessage(item);
     const old = this.nodes.get(item.id);
     if (!message) { old?.remove(); this.nodes.delete(item.id); return; }
@@ -1012,7 +1021,7 @@ const CodexSdkView = {
       return;
     }
     message.status = item.status;
-    if (old && item.type === 'commandExecution' && updateCommandOutput(old, message, appended)) {
+    if (old && item.type === 'commandExecution' && updateCommandOutput(old, message, appended, streamDelta)) {
       old._updateMessageHeader?.(message);
       old._sdkMessage = decoratedMessage;
       old._sdkToolMessage = message;
@@ -1350,9 +1359,9 @@ function sdkTurnProgress(turn, items) {
     if (item.type === 'reasoning') {
       thinking ||= active;
       for (const part of item.summary || []) {
-        if (part?.trim()) summaries += SdkUI.characterCount(part);
+        if (part && !/^\s*$/.test(part)) summaries += SdkUI.characterCount(part);
       }
-    } else if (item.type === 'agentMessage' && item.phase !== 'commentary' && item.text?.trim()) {
+    } else if (item.type === 'agentMessage' && item.phase !== 'commentary' && item.text && !/^\s*$/.test(item.text)) {
       replying ||= active;
       replies += SdkUI.characterCount(item.text);
     } else if (active && Object.hasOwn(toolLabels, item.type)) {

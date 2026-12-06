@@ -1268,7 +1268,8 @@ function commonSessionDirs(includeOtherNodes = false) {
   if (home && !dirs.has(home)) dirs.set(home, { cwd: home, count: 0, updated: '' });
   return [...dirs.values()].sort((a, b) =>
     (b.recent || 0) - (a.recent || 0) || b.count - a.count
-    || b.updated.localeCompare(a.updated) || a.cwd.localeCompare(b.cwd));
+    || (a.updated < b.updated ? 1 : a.updated > b.updated ? -1 : 0)
+    || a.cwd.localeCompare(b.cwd));
 }
 
 function currentSessionCwd() {

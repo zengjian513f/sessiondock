@@ -903,11 +903,11 @@ pub async fn list(
     if !force && let Some(bytes) = state.polls.term_list(generation, &sdk_sessions) {
         return Ok(super::lifecycle::response_bytes(bytes, permit));
     }
-    let response = build_list_value(&state, force, &sdk_sessions).await?;
-    let (bytes, permit) = super::lifecycle::serialize(response, permit).await?;
+    let response = std::sync::Arc::new(build_list_value(&state, force, &sdk_sessions).await?);
+    let (bytes, permit) = serialize_arc(response.clone(), permit).await?;
     state
         .polls
-        .store_term_list(generation, sdk_sessions, bytes.clone());
+        .store_term_list(generation, sdk_sessions, response, bytes.clone());
     Ok(super::lifecycle::response_bytes(bytes, permit))
 }
 
@@ -915,17 +915,40 @@ pub(super) async fn list_value(state: &AppState, force: bool) -> Result<Value, A
     let permit = super::lifecycle::admit(state).await?;
     let generation = super::runtime::lifecycle_generation(state);
     let sdk_sessions = collect_sdk_sessions(state)?;
-    if !force
-        && let Some(bytes) = state.polls.term_list(generation, &sdk_sessions)
-        && let Ok(value) = serde_json::from_slice(&bytes)
-    {
-        return Ok(value);
+    if !force && let Some(value) = state.polls.term_list_value(generation, &sdk_sessions) {
+        return Ok(std::sync::Arc::unwrap_or_clone(value));
     }
-    let response = build_list_value(state, force, &sdk_sessions).await?;
-    if let Ok((bytes, _)) = super::lifecycle::serialize(response.clone(), permit).await {
-        state.polls.store_term_list(generation, sdk_sessions, bytes);
+    let response = std::sync::Arc::new(build_list_value(state, force, &sdk_sessions).await?);
+    if let Ok((bytes, _)) = serialize_arc(response.clone(), permit).await {
+        state
+            .polls
+            .store_term_list(generation, sdk_sessions, response.clone(), bytes);
     }
-    Ok(response)
+    Ok(std::sync::Arc::unwrap_or_clone(response))
+}
+
+async fn serialize_arc(
+    value: std::sync::Arc<Value>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(axum::body::Bytes, tokio::sync::OwnedSemaphorePermit), ApiError> {
+    let (bytes, permit) =
+        tokio::task::spawn_blocking(move || (serde_json::to_vec(value.as_ref()), permit))
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "lifecycle_response",
+                    "创建状态序列化失败",
+                )
+            })?;
+    let bytes = bytes.map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_lifecycle_request",
+            "创建请求格式错误",
+        )
+    })?;
+    Ok((axum::body::Bytes::from(bytes), permit))
 }
 
 pub(super) fn collect_sdk_sessions(state: &AppState) -> Result<Vec<Value>, ApiError> {
@@ -1001,18 +1024,44 @@ async fn build_list_value(
         response["hosts"] = json!(hosts);
         if let Some(runtime) = &state.runtime {
             let observed = super::runtime::shared(state, runtime, force).await?;
+            let has_bound_host = observed
+                .snapshot
+                .hosts
+                .iter()
+                .any(|host| host.bound_target().is_some());
+            let has_codex_host = observed.snapshot.hosts.iter().any(|host| {
+                host.bound_target()
+                    .is_some_and(|target| target.source().as_str() == "codex")
+            });
+            let codex_scan = if has_codex_host && let Some(scanner) = &state.proc_scan {
+                scanner.snapshot(force).await.ok()
+            } else {
+                None
+            };
+            let need_codex_rows = codex_scan.is_some();
+            let polls = state.polls.clone();
+            let (codex_rows, catalog) = if has_bound_host {
+                state
+                    .reader
+                    .run_wait(&state.shutdown, move |store| {
+                        let catalog = store.observed_catalog(force)?;
+                        let rows = if need_codex_rows {
+                            let document = store.recent_document()?;
+                            Some(polls.topology(&document))
+                        } else {
+                            None
+                        };
+                        Ok((rows, Some(catalog)))
+                    })
+                    .await?
+            } else {
+                (None, None)
+            };
             // Display the thread currently open in a Codex TUI separately from
             // its immutable protocol binding. Never rewrite the guard identity.
             let mut current = std::collections::BTreeMap::<String, Vec<String>>::new();
-            if let Some(scanner) = &state.proc_scan
-                && let Ok(scan) = scanner.snapshot(force).await
-            {
-                let document = state
-                    .reader
-                    .run_wait(&state.shutdown, |store| store.list_recent())
-                    .await?;
-                let rows = crate::runtime::procscan::SessionRow::from_list(&document);
-                for row in &rows {
+            if let (Some(scan), Some(rows)) = (&codex_scan, &codex_rows) {
+                for row in rows.iter().filter(|row| row.source == "codex") {
                     if let Some(host) = observed.snapshot.codex_row_host(&scan.scan, row) {
                         current
                             .entry(host.summary.name.clone())
@@ -1021,10 +1070,6 @@ async fn build_list_value(
                     }
                 }
             }
-            let catalog = state
-                .reader
-                .run_wait(&state.shutdown, |store| store.native_catalog())
-                .await?;
             let sessions: Vec<Value> = observed
                 .snapshot
                 .hosts
@@ -1049,6 +1094,7 @@ async fn build_list_value(
                     {
                         row["current_uid"] = json!(uid);
                     } else if !current.contains_key(&host.summary.name)
+                        && let Some(catalog) = &catalog
                         && let Ok(scope) = catalog.verified_scope(target.uid())
                         && scope.uid != target.uid()
                     {
@@ -1141,7 +1187,10 @@ async fn build_list_value(
                     })
             });
             for row in empty_claude {
-                if !sessions.iter().any(|bound| bound["instance_id"] == row["instance_id"]) {
+                if !sessions
+                    .iter()
+                    .any(|bound| bound["instance_id"] == row["instance_id"])
+                {
                     sessions.push(row);
                 }
             }

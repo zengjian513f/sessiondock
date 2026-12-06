@@ -210,8 +210,9 @@ impl Bridge {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({"attached":false})),
             Err(e) => return Err(format!("grok_sdk_checkpoint: {e}")),
         };
-        let saved: Live =
+        let mut saved: Live =
             serde_json::from_slice(&bytes).map_err(|_| "grok_sdk_recovery_invalid")?;
+        saved.normalize_items();
         if saved.host_key.is_none() {
             return Ok(json!({"attached":false}));
         }
@@ -234,8 +235,9 @@ impl Bridge {
         let request_id = required(input, "request_id")?;
         let bytes =
             std::fs::read(self.checkpoint_path(&key)?).map_err(|_| "grok_sdk_recovery_missing")?;
-        let saved: Live =
+        let mut saved: Live =
             serde_json::from_slice(&bytes).map_err(|_| "grok_sdk_recovery_invalid")?;
+        saved.normalize_items();
         if saved.sid != required(target, "session_id")? {
             return Err("grok_sdk_identity_mismatch".into());
         }
@@ -305,7 +307,10 @@ impl Bridge {
             .map_err(|_| "grok_sdk_internal_task_failed".to_owned())?
     }
 
-    pub fn subscribe(&self, key: &str) -> Result<(Value, broadcast::Receiver<Arc<str>>), String> {
+    pub fn subscribe(
+        &self,
+        key: &str,
+    ) -> Result<(Value, broadcast::Receiver<crate::sdk_frames::Frame>), String> {
         let session = self
             .sessions
             .lock()
@@ -551,6 +556,7 @@ impl Bridge {
                     if restored.sid != sid {
                         return Err("grok_sdk_identity_mismatch".into());
                     }
+                    restored.normalize_items();
                     restored.checkpoint = Some(checkpoint);
                     *live.lock().unwrap() = restored;
                 }
@@ -838,7 +844,9 @@ impl Bridge {
             state.running = false;
             state.prompt_started = false;
             state.setup_pending = false;
-            state.items.push(json!({"id":format!("grok:{}:user:{}",session.sid,request_id),"role":"user","content":text,"request_id":request_id,"received_at":crate::sdk_message_time::now()}));
+            let mut item = json!({"id":format!("grok:{}:user:{}",session.sid,request_id),"role":"user","content":text,"request_id":request_id,"received_at":crate::sdk_message_time::now()});
+            Live::normalize_item(&mut item);
+            state.items.push(item);
             state.publish();
             if let Some(err) = state.last_checkpoint_error.clone() {
                 return Err(err);
@@ -875,7 +883,8 @@ impl Bridge {
             state.error = None;
             state.error_kind = None;
             state.turn += 1;
-            let item = json!({"id":format!("grok:{}:user:{}",session.sid,request_id),"role":if shell{"tool"}else{"user"},"content":text,"tool_name":if shell{json!("shell")}else{Value::Null},"request_id":request_id,"received_at":crate::sdk_message_time::now()});
+            let mut item = json!({"id":format!("grok:{}:user:{}",session.sid,request_id),"role":if shell{"tool"}else{"user"},"content":text,"tool_name":if shell{json!("shell")}else{Value::Null},"request_id":request_id,"received_at":crate::sdk_message_time::now()});
+            Live::normalize_item(&mut item);
             state.items.push(item.clone());
             let response = session.connection.begin_prompt(
                 json!({"sessionId":session.sid,"prompt":prompt}),

@@ -71,7 +71,7 @@ struct Live {
     #[serde(default)]
     host_key: Option<String>,
     seq: u64,
-    items: Vec<Value>,
+    items: crate::sdk_frames::Rows,
     #[serde(skip)]
     message_time: crate::sdk_message_time::MessageTime,
     requests: BTreeMap<String, Value>,
@@ -128,8 +128,10 @@ struct Live {
     stderr: VecDeque<String>,
     streaming_message: String,
     streaming_blocks: BTreeMap<u64, Value>,
+    #[serde(skip)]
+    streaming_rows: BTreeMap<u64, (usize, String, &'static str)>,
     #[serde(skip, default = "live_events")]
-    events: broadcast::Sender<Arc<str>>,
+    events: crate::sdk_frames::Frames,
 }
 
 pub fn new(
@@ -241,7 +243,6 @@ impl Session {
         input: &Value,
         profile: &CliProfile,
     ) -> Self {
-        let (events, _) = broadcast::channel(128);
         let background_dir = background::task_directory(profile, &path, &sid);
         Self {
             uid,
@@ -261,7 +262,7 @@ impl Session {
                 stdout_offset: 0,
                 host_key: None,
                 seq: 0,
-                items: vec![],
+                items: Default::default(),
                 message_time: Default::default(),
                 requests: BTreeMap::new(),
                 controls: BTreeMap::new(),
@@ -301,16 +302,21 @@ impl Session {
                 stderr: VecDeque::new(),
                 streaming_message: String::new(),
                 streaming_blocks: BTreeMap::new(),
-                events,
+                streaming_rows: BTreeMap::new(),
+                events: live_events(),
             }),
         }
     }
 
     fn snapshot(&self, live: &Live) -> Value {
-        crate::presentation::native_snapshot(
-            "codebuddy",
-            json!({"seq":live.seq,"type":"snapshot","raw":{
-            "session_id":self.sid,"running":!live.turns.is_empty() || live.native_running,"items":live.items,
+        let mut snapshot = self.snapshot_header(live);
+        snapshot["raw"]["items"] = json!(live.items);
+        crate::presentation::native_snapshot("codebuddy", snapshot)
+    }
+
+    fn snapshot_header(&self, live: &Live) -> Value {
+        json!({"seq":live.seq,"type":"snapshot","raw":{
+            "session_id":self.sid,"running":!live.turns.is_empty() || live.native_running,
             "requests":live.requests.values().collect::<Vec<_>>(),"model":live.model.as_ref().or(self.observed_model.as_ref()),"effort":live.effort,
             "model_observed":live.model.is_none() && self.observed_model.is_some(),
             "settings":live.settings,"usage":live.usage,"model_usage":live.model_usage,
@@ -321,8 +327,7 @@ impl Session {
             "error":live.error,"error_kind":live.error_kind,
             "last_turn":live.last_turn,"runtime_error":live.runtime_error,
             "progress":live.turns.front().map(|id|json!({"request_id":id})),
-            "capabilities":capabilities()}}),
-        )
+            "capabilities":capabilities()}})
     }
 
     fn publish(&self, live: &mut Live) {
@@ -348,9 +353,13 @@ impl Session {
         } else {
             live.last_checkpoint_error = None;
         }
-        if live.events.receiver_count() > 0 {
-            let _ = live.events.send(Arc::from(self.snapshot(live).to_string()));
-        }
+        let edits = live.items.take_edits();
+        live.events.publish("codebuddy", edits, || {
+            (
+                self.snapshot_header(live),
+                live.items.iter().enumerate().collect(),
+            )
+        });
     }
 
     fn receipt(&self) -> Value {
@@ -460,7 +469,10 @@ impl Bridge {
 
     /// Snapshot and receiver are acquired under the same lock as every update.
     /// Main sessions use uid. Subagent uid:agent is reserved but unsupported.
-    pub fn subscribe(&self, key: &str) -> Result<(Value, broadcast::Receiver<Arc<str>>), String> {
+    pub fn subscribe(
+        &self,
+        key: &str,
+    ) -> Result<(Value, broadcast::Receiver<crate::sdk_frames::Frame>), String> {
         let session = lock(&self.state)
             .sessions
             .get(key)
@@ -857,6 +869,7 @@ impl Bridge {
                 let receipt = json!({"accepted":true,"request_id":request_id,"session_id":session.sid,"message_id":message_id,"sdkhost":live.host_key.is_some()});
                 live.accepted.insert(dedup_key, receipt.clone());
                 live.turns.push_back(request_id.clone());
+                live.streaming_rows.clear();
                 live.items.push(json!({"id":message_id,"native_id":message_id,"role":"user","content":text,"text":text,"request_id":request_id,"received_at":crate::sdk_message_time::now()}));
                 live.compact = Value::Null;
                 live.retry = Value::Null;
@@ -905,8 +918,8 @@ impl Bridge {
     }
 }
 
-fn live_events() -> broadcast::Sender<Arc<str>> {
-    broadcast::channel(128).0
+fn live_events() -> crate::sdk_frames::Frames {
+    crate::sdk_frames::Frames::new(128)
 }
 impl Live {
     fn save_checkpoint(&mut self) -> io::Result<()> {

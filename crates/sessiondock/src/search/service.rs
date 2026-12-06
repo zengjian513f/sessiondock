@@ -54,6 +54,36 @@ fn cancelled_error() -> SessionError {
     }
 }
 
+fn match_identity(
+    query: &PreparedSearch,
+    identity: &str,
+    cancelled: &AtomicBool,
+) -> Result<Outcome, SearchError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(SearchError::cancelled());
+    }
+    if !query.prefilter().is_none() {
+        let mut folded_stack = [0u8; 256];
+        if identity.is_ascii() && identity.len() <= folded_stack.len() {
+            for (dst, src) in folded_stack[..identity.len()]
+                .iter_mut()
+                .zip(identity.as_bytes())
+            {
+                *dst = src.to_ascii_uppercase();
+            }
+            if !query.admits(&folded_stack[..identity.len()]) {
+                return Ok(None);
+            }
+        } else {
+            let folded = super::fold::fold(identity);
+            if !query.admits(&folded) {
+                return Ok(None);
+            }
+        }
+    }
+    super::matches(query, identity, cancelled)
+}
+
 /// The body of one candidate for matching.
 pub enum Source {
     Text(TextReader),
@@ -131,12 +161,24 @@ impl SearchService {
             if matches!(scanned, Scanned::Matched(None))
                 || matches!(&scanned, Scanned::Error(error) if error.status != 499)
             {
+                let mut stack_id = [0u8; 256];
+                let heap_id: String;
                 let identity = if agent.is_some() {
-                    id.to_owned()
+                    id
                 } else {
-                    format!("{}\n{uid}", row["sid"].as_str().unwrap_or(""))
+                    let sid = row["sid"].as_str().unwrap_or("");
+                    let needed = sid.len() + 1 + uid.len();
+                    if needed <= stack_id.len() {
+                        stack_id[..sid.len()].copy_from_slice(sid.as_bytes());
+                        stack_id[sid.len()] = b'\n';
+                        stack_id[sid.len() + 1..needed].copy_from_slice(uid.as_bytes());
+                        std::str::from_utf8(&stack_id[..needed]).expect("UTF-8 identity segments")
+                    } else {
+                        heap_id = format!("{sid}\n{uid}");
+                        heap_id.as_str()
+                    }
                 };
-                match super::matches(query, &identity, cancelled) {
+                match match_identity(query, identity, cancelled) {
                     Ok(Some(outcome)) => scanned = Scanned::Matched(Some(outcome)),
                     Ok(None) => {}
                     Err(error) => {

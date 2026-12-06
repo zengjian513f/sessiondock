@@ -99,7 +99,12 @@ pub struct TextReader {
 }
 
 enum ReaderSource {
-    File { file: fs::File, remaining: u64 },
+    File {
+        prefix: Box<[u8]>,
+        file: fs::File,
+        total: u64,
+        file_start: u64,
+    },
     Memory(Arc<String>),
 }
 
@@ -112,7 +117,7 @@ impl TextReader {
 
     pub fn len(&self) -> u64 {
         match &self.source {
-            ReaderSource::File { remaining, .. } => *remaining,
+            ReaderSource::File { total, .. } => *total,
             ReaderSource::Memory(text) => text.len() as u64,
         }
     }
@@ -125,10 +130,20 @@ impl TextReader {
     pub fn read_all(self) -> io::Result<Arc<String>> {
         match self.source {
             ReaderSource::Memory(text) => Ok(text),
-            ReaderSource::File { file, remaining } => {
-                let mut data = Vec::with_capacity(remaining as usize);
-                file.take(remaining).read_to_end(&mut data)?;
-                if data.len() as u64 != remaining {
+            ReaderSource::File {
+                prefix,
+                file,
+                total,
+                ..
+            } => {
+                let mut data = Vec::with_capacity(total as usize);
+                let keep = prefix.len().min(total as usize);
+                data.extend_from_slice(&prefix[..keep]);
+                let rest = total - keep as u64;
+                if rest > 0 {
+                    file.take(rest).read_to_end(&mut data)?;
+                }
+                if data.len() as u64 != total {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "short cache entry",
@@ -198,15 +213,16 @@ impl TextReader {
         buffer: &mut Vec<u8>,
         mut f: impl FnMut(&str) -> bool,
     ) -> Result<(), SearchError> {
-        let position = match &mut self.source {
-            ReaderSource::File { file, .. } => {
-                Some(file.stream_position().map_err(cache_read_error)?)
-            }
-            ReaderSource::Memory(_) => None,
-        };
         let result = self.chunks(buffer, false, |chunk, _| Ok(f(chunk)));
-        if let (Some(position), ReaderSource::File { file, .. }) = (position, &mut self.source) {
-            file.seek(SeekFrom::Start(position))
+        if let ReaderSource::File {
+            prefix,
+            file,
+            total,
+            file_start,
+        } = &mut self.source
+            && *total > prefix.len() as u64
+        {
+            file.seek(SeekFrom::Start(*file_start))
                 .map_err(cache_read_error)?;
         }
         result
@@ -218,16 +234,32 @@ impl TextReader {
         line_aligned: bool,
         mut f: impl FnMut(&str, bool) -> Result<bool, SearchError>,
     ) -> Result<(), SearchError> {
-        let (file, mut remaining) = match &mut self.source {
+        let (prefix, file, mut remaining) = match &mut self.source {
             ReaderSource::Memory(text) => {
                 f(text, true)?;
                 return Ok(());
             }
-            ReaderSource::File { file, remaining } => (file, *remaining),
+            ReaderSource::File {
+                prefix,
+                file,
+                total,
+                ..
+            } => (&prefix[..], file, *total),
         };
         let invalid = |_| SearchError::new(503, "session_error", "搜索文本缓存条目不是 UTF-8");
         buffer.clear();
-        let mut filled = 0usize;
+        let initial = prefix.len().min(remaining as usize);
+        if initial > 0 {
+            buffer.extend_from_slice(&prefix[..initial]);
+        }
+        let mut filled = initial;
+        remaining -= initial as u64;
+        if remaining == 0 {
+            let chunk = std::str::from_utf8(&buffer[..filled]).map_err(invalid)?;
+            f(chunk, true)?;
+            return Ok(());
+        }
+        let mut search_start = 0usize;
         loop {
             if buffer.len() < filled + CHUNK_BYTES {
                 buffer.resize(filled + CHUNK_BYTES, 0);
@@ -251,7 +283,6 @@ impl TextReader {
                 f(chunk, true)?;
                 return Ok(());
             }
-            let read_start = filled;
             filled += read;
             remaining -= read as u64;
             if remaining == 0 {
@@ -260,14 +291,15 @@ impl TextReader {
                 return Ok(());
             }
             let chunk = if line_aligned {
-                let Some(newline) = buffer[read_start..filled]
+                let Some(newline) = buffer[search_start..filled]
                     .iter()
                     .rposition(|byte| *byte == b'\n')
                 else {
                     // A line longer than the buffer: keep reading it.
+                    search_start = filled;
                     continue;
                 };
-                std::str::from_utf8(&buffer[..read_start + newline + 1]).map_err(invalid)?
+                std::str::from_utf8(&buffer[..search_start + newline + 1]).map_err(invalid)?
             } else {
                 match std::str::from_utf8(&buffer[..filled]) {
                     Ok(chunk) => chunk,
@@ -283,6 +315,7 @@ impl TextReader {
             let consumed = chunk.len();
             buffer.copy_within(consumed..filled, 0);
             filled -= consumed;
+            search_start = filled;
         }
     }
 }
@@ -626,22 +659,46 @@ impl SearchCache {
         if !meta.is_file() {
             return Lookup::Miss;
         }
-        let mut head = Vec::new();
+        let mut stack = [0u8; 1024];
+        let mut filled = 0usize;
+        let mut overflow: Option<Vec<u8>> = None;
         let newline = loop {
-            let start = head.len();
-            head.resize(start + 4096, 0);
-            let Ok(read) = file.read(&mut head[start..]) else {
-                return Lookup::Miss;
-            };
-            head.truncate(start + read);
-            if let Some(position) = head[start..].iter().position(|byte| *byte == b'\n') {
-                break start + position;
-            }
-            if read == 0 {
-                return Lookup::Miss;
+            if let Some(head) = &mut overflow {
+                let start = head.len();
+                head.resize(start + 4096, 0);
+                let Ok(read) = file.read(&mut head[start..]) else {
+                    return Lookup::Miss;
+                };
+                head.truncate(start + read);
+                if let Some(position) = head[start..].iter().position(|byte| *byte == b'\n') {
+                    break start + position;
+                }
+                if read == 0 {
+                    return Lookup::Miss;
+                }
+            } else {
+                let Ok(read) = file.read(&mut stack[filled..]) else {
+                    return Lookup::Miss;
+                };
+                let start = filled;
+                filled += read;
+                if let Some(position) = stack[start..filled].iter().position(|byte| *byte == b'\n')
+                {
+                    break start + position;
+                }
+                if read == 0 {
+                    return Lookup::Miss;
+                }
+                if filled == stack.len() {
+                    overflow = Some(stack.to_vec());
+                }
             }
         };
-        let Ok(header) = serde_json::from_slice::<Value>(&head[..newline]) else {
+        let head_buf: &[u8] = match &overflow {
+            Some(head) => head.as_slice(),
+            None => &stack[..filled],
+        };
+        let Ok(header) = serde_json::from_slice::<Value>(&head_buf[..newline]) else {
             return Lookup::Miss;
         };
         if header["uid"] != uid {
@@ -655,26 +712,36 @@ impl SearchCache {
         if meta.len().checked_sub(payload_start) != Some(expected) {
             return Lookup::Miss;
         }
+        let raw_prefix = &head_buf[newline + 1..];
+        if raw_prefix.len() as u64 > expected {
+            return Lookup::Miss;
+        }
         self.touch(uid);
         match header["kind"].as_str() {
             Some("text") => {
-                if file.seek(SeekFrom::Start(payload_start)).is_err() {
-                    return Lookup::Miss;
-                }
+                let file_start = payload_start + raw_prefix.len() as u64;
                 Lookup::Hit(Hit::Text(TextReader {
                     source: ReaderSource::File {
+                        prefix: Box::from(raw_prefix),
                         file,
-                        remaining: expected,
+                        total: expected,
+                        file_start,
                     },
                 }))
             }
             Some("error") => {
-                let mut message = String::new();
-                if file.seek(SeekFrom::Start(payload_start)).is_err()
-                    || file.take(expected).read_to_string(&mut message).is_err()
-                {
+                let mut bytes = Vec::with_capacity(expected as usize);
+                bytes.extend_from_slice(raw_prefix);
+                let rest = expected - raw_prefix.len() as u64;
+                if rest > 0 && file.take(rest).read_to_end(&mut bytes).is_err() {
                     return Lookup::Miss;
                 }
+                if bytes.len() as u64 != expected {
+                    return Lookup::Miss;
+                }
+                let Ok(message) = String::from_utf8(bytes) else {
+                    return Lookup::Miss;
+                };
                 Lookup::Hit(Hit::Error {
                     status: header["status"].as_u64().unwrap_or(501) as u16,
                     message,

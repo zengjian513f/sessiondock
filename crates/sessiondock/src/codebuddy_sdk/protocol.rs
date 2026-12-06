@@ -3,9 +3,70 @@ use super::*;
 
 use crate::sdk_common::projection::{self, block_row, streaming_block_row, text};
 
-fn upsert(live: &mut Live, mut row: Value) {
+fn upsert(live: &mut Live, mut row: Value) -> Option<usize> {
+    let _ = projection::upsert;
     live.message_time.stamp(&mut row);
-    projection::upsert(&mut live.items, row);
+    if let Some(index) = live.items.iter().position(|item| item["id"] == row["id"]) {
+        projection::replace_stream_row(&mut live.items[index], row).then_some(index)
+    } else {
+        let index = live.items.len();
+        live.items.push(row);
+        Some(index)
+    }
+}
+
+fn stream_delta(live: &mut Live, index: u64, field: &'static str, part: &str) {
+    let Some(block) = live.streaming_blocks.get_mut(&index) else {
+        return;
+    };
+    let paths: Option<&'static [&'static str]> = match (block["type"].as_str(), field) {
+        (Some("text"), "text") => Some(&["native_block", "text"]),
+        (Some("thinking"), "thinking") => Some(&["native_block", "thinking"]),
+        (Some("tool_use"), "partial_json") => Some(&["native_block", "partial_json"]),
+        _ => None,
+    };
+    let can_append = paths.is_some() && block[field].is_string();
+    if let Some(Value::String(text)) = block.get_mut(field) {
+        text.push_str(part);
+    } else {
+        block[field] = json!(part);
+    }
+    // Consecutive deltas on this same block still project to the same row.
+    // Full native frames and deltas of another kind use the regular projection.
+    if can_append
+        && let Some(path) = paths
+        && let Some((offset, id, previous_field)) = live.streaming_rows.get(&index)
+        && *previous_field == field
+        && live.items.get(*offset).is_some_and(|row| row["id"] == *id)
+    {
+        live.items.append(*offset, path, part);
+        live.items.append(*offset, &["text"], part);
+        live.items.append(*offset, &["content"], part);
+        let row = live.items.edit_metadata(*offset);
+        let mut stamp = json!({});
+        live.message_time.stamp(&mut stamp);
+        if let Some(ts) = stamp.get_mut("ts") {
+            row["ts"] = ts.take();
+        }
+        if row["received_at"].is_null()
+            && let Some(at) = stamp.get_mut("received_at")
+        {
+            row["received_at"] = at.take();
+        }
+        return;
+    }
+    let mut row = streaming_block_row(&live.streaming_message, index, block);
+    if field == "partial_json" {
+        row["text"] = block[field].clone();
+        row["content"] = block[field].clone();
+    }
+    live.streaming_rows.remove(&index);
+    let id = row["id"].as_str().unwrap().to_owned();
+    if let Some(offset) = upsert(live, row)
+        && paths.is_some()
+    {
+        live.streaming_rows.insert(index, (offset, id, field));
+    }
 }
 
 pub(super) fn observe(session: &Session, frame: Value) {
@@ -88,6 +149,11 @@ pub(super) fn observe_at(
     }
     if init {
         live.replaying = false;
+    }
+    let is_delta =
+        frame["type"] == "stream_event" && frame["event"]["type"] == "content_block_delta";
+    if !is_delta {
+        live.streaming_rows.clear();
     }
     live.message_time = crate::sdk_message_time::MessageTime::new(&frame, received());
     match frame["type"].as_str().unwrap_or("") {
@@ -231,7 +297,7 @@ pub(super) fn observe_at(
         "user" => {
             let message = &frame["message"];
             if let Some(id) = frame["uuid"].as_str()
-                && let Some(row) = live.items.iter_mut().find(|row| {
+                && let Some(row) = live.items.find_mut(|row| {
                     row["role"] == "user" && (row["id"] == id || row["native_id"] == id)
                 })
             {
@@ -246,8 +312,7 @@ pub(super) fn observe_at(
                             "error":block["is_error"].as_bool().unwrap_or(false),"native_block":block});
                         if let Some(tool) = live
                             .items
-                            .iter_mut()
-                            .find(|row| row["role"] == "tool" && row["call_id"] == call)
+                            .find_mut(|row| row["role"] == "tool" && row["call_id"] == call)
                         {
                             tool["result"] = result;
                         } else {
@@ -262,7 +327,7 @@ pub(super) fn observe_at(
                         let content = text(&block["text"]);
                         // CodeBuddy does not keep the client's frame uuid, so the
                         // oldest accepted input with this exact text is its echo.
-                        let pending = live.items.iter_mut().find(|row| {
+                        let pending = live.items.find_mut(|row| {
                             row["role"] == "user"
                                 && row["native_echo"] != true
                                 && row["request_id"].is_string()
@@ -281,7 +346,7 @@ pub(super) fn observe_at(
                 }
             } else if let Some(content) = message["content"].as_str() {
                 let id = frame["uuid"].as_str().unwrap_or("native-user");
-                let pending = live.items.iter_mut().find(|row| {
+                let pending = live.items.find_mut(|row| {
                     row["role"] == "user"
                         && row["native_echo"] != true
                         && row["request_id"].is_string()
@@ -323,32 +388,16 @@ pub(super) fn observe_at(
                 }
                 "content_block_delta" => {
                     if let Some(index) = event["index"].as_u64() {
-                        let message = live.streaming_message.clone();
-                        if let Some(block) = live.streaming_blocks.get_mut(&index) {
-                            let delta = &event["delta"];
-                            let (field, part) = match delta["type"].as_str().unwrap_or("") {
-                                "text_delta" => ("text", delta["text"].as_str()),
-                                "thinking_delta" => ("thinking", delta["thinking"].as_str()),
-                                "input_json_delta" => {
-                                    ("partial_json", delta["partial_json"].as_str())
-                                }
-                                "signature_delta" => ("signature", delta["signature"].as_str()),
-                                _ => ("", None),
-                            };
-                            if let Some(part) = part {
-                                if let Some(Value::String(s)) = block.get_mut(field) {
-                                    s.push_str(part);
-                                } else {
-                                    block[field] = json!(part);
-                                }
-                                let mut row = streaming_block_row(&message, index, block);
-                                if field == "partial_json" {
-                                    let next = block[field].clone();
-                                    row["text"] = next.clone();
-                                    row["content"] = next;
-                                }
-                                upsert(&mut live, row);
-                            }
+                        let delta = &event["delta"];
+                        let (field, part) = match delta["type"].as_str().unwrap_or("") {
+                            "text_delta" => ("text", delta["text"].as_str()),
+                            "thinking_delta" => ("thinking", delta["thinking"].as_str()),
+                            "input_json_delta" => ("partial_json", delta["partial_json"].as_str()),
+                            "signature_delta" => ("signature", delta["signature"].as_str()),
+                            _ => ("", None),
+                        };
+                        if let Some(part) = part {
+                            stream_delta(&mut live, index, field, part);
                         }
                     }
                 }

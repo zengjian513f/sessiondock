@@ -1,15 +1,18 @@
 //! Projection of observed ACP messages; persisted history remains independent.
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
-use tokio::sync::broadcast;
 
 use super::background::{self, Background};
 
 type ErrorKind = Option<&'static str>;
+
+pub(super) enum Outcome {
+    OffsetOnly,
+    Chunk,
+    Published,
+    Reply(Value),
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Live {
@@ -33,7 +36,7 @@ pub(super) struct Live {
     pub running: bool,
     pub cancel_requested: bool,
     pub prompt_started: bool,
-    pub items: Vec<Value>,
+    pub items: crate::sdk_frames::Rows,
     #[serde(skip)]
     message_time: crate::sdk_message_time::MessageTime,
     pub requests: HashMap<String, Value>,
@@ -68,12 +71,11 @@ pub(super) struct Live {
     pub generation: u64,
     segment: u64,
     #[serde(skip, default = "events")]
-    pub events: broadcast::Sender<Arc<str>>,
+    pub events: crate::sdk_frames::Frames,
 }
 
 impl Live {
     pub fn new(sid: String) -> Self {
-        let (events, _) = broadcast::channel(256);
         Self {
             checkpoint: None,
             last_checkpoint: None,
@@ -87,7 +89,7 @@ impl Live {
             running: false,
             cancel_requested: false,
             prompt_started: false,
-            items: vec![],
+            items: Default::default(),
             message_time: Default::default(),
             requests: HashMap::new(),
             receipts: HashMap::new(),
@@ -113,25 +115,42 @@ impl Live {
             turn: 0,
             generation: 0,
             segment: 0,
-            events,
+            events: events(),
+        }
+    }
+    pub fn normalize_item(item: &mut Value) {
+        if item["role"] == "tool" {
+            item["name"] = item["tool_name"].clone();
+            item["text"] = json!(content_text(&item["tool_input"]));
+            if !item["tool_result"].is_null() || !item["tool_content"].is_null() {
+                item["result"] = json!({
+                    "role": "tool_result",
+                    "text": item["content"],
+                    "error": item["error"],
+                });
+            } else if let Some(object) = item.as_object_mut() {
+                object.remove("result");
+            }
+        } else {
+            item["text"] = item["content"].clone();
+        }
+    }
+    pub fn normalize_items(&mut self) {
+        for item in self.items.iter_mut() {
+            Self::normalize_item(item);
         }
     }
     pub fn snapshot(&self) -> Value {
+        let mut snapshot = self.snapshot_header();
+        snapshot["raw"]["items"] = json!(self.items);
+        crate::presentation::native_snapshot("grok", snapshot)
+    }
+    fn snapshot_header(&self) -> Value {
         let mut requests: Vec<_> = self.requests.values().cloned().collect();
         requests.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
         let mut steers: Vec<_> = self.steers.values().cloned().collect();
         steers.sort_by_key(|r| r["order"].as_u64());
-        let items: Vec<_> = self.items.iter().cloned().map(|mut item| {
-            if item["role"] == "tool" {
-                item["name"] = item["tool_name"].clone();
-                item["text"] = json!(content_text(&item["tool_input"]));
-                if !item["tool_result"].is_null() || !item["tool_content"].is_null() {
-                    item["result"] = json!({"role":"tool_result","text":item["content"],"error":item["error"]});
-                }
-            } else { item["text"] = item["content"].clone(); }
-            item
-        }).collect();
-        let mut raw = json!({"session_id":self.sid,"running":self.running,"items":items,"requests":requests,
+        let mut raw = json!({"session_id":self.sid,"running":self.running,"requests":requests,
             "progress":self.prompt_started.then(||json!({})),
             "last_turn":self.last_turn,"runtime_error":self.runtime_error,"retry":self.retry,"compact":self.compact,
             "native_tasks":self.native_tasks,"native_tasks_incomplete":self.incomplete_tasks,"steers":steers,"configOptions":self.config,"modes":self.modes,"mode":self.modes["currentModeId"],
@@ -151,10 +170,7 @@ impl Live {
             raw["error"] = json!(error);
             raw["error_kind"] = json!(self.error_kind);
         }
-        crate::presentation::native_snapshot(
-            "grok",
-            json!({"seq":self.seq,"type":"snapshot","raw":raw}),
-        )
+        json!({"seq":self.seq,"type":"snapshot","raw":raw})
     }
     pub fn has_pending_steers(&self) -> bool {
         self.steers.values().any(|r| {
@@ -202,7 +218,13 @@ impl Live {
         } else {
             self.last_checkpoint_error = None;
         }
-        let _ = self.events.send(Arc::from(self.snapshot().to_string()));
+        let edits = self.items.take_edits();
+        self.events.publish("grok", edits, || {
+            (
+                self.snapshot_header(),
+                self.items.iter().enumerate().collect(),
+            )
+        });
     }
     pub fn settings(&mut self, result: &Value) {
         if let Some(config) = result.get("configOptions") {
@@ -227,7 +249,7 @@ impl Live {
             Err(error) => json!({"status":"failed","error":error,"id":self.turn}),
         };
     }
-    pub fn receive_at(&mut self, message: &Value, received: Option<String>) -> Option<Value> {
+    pub fn receive_at(&mut self, message: &Value, received: Option<String>) -> Outcome {
         self.message_time =
             crate::sdk_message_time::MessageTime::new(&message["params"]["update"], received);
         let params = &message["params"];
@@ -240,7 +262,7 @@ impl Live {
             )
         {
             if params["_meta"]["isReplay"] == true {
-                return None;
+                return Outcome::OffsetOnly;
             }
             if let Some(id) = params["interjectionId"].as_str()
                 && let Some(receipt) = self.steers.get_mut(id)
@@ -250,14 +272,14 @@ impl Live {
                 // Actor enqueue is observable; safe-point/model consumption is not.
                 receipt["consumed"] = Value::Null;
                 self.publish();
-                return None;
+                return Outcome::Published;
             }
             self.push_item(
                 json!({"id":format!("grok:{}:native-steer:{}",self.sid,self.seq),
                 "role":"user","content":params["text"],"delivery":"steer","native":params}),
             );
             self.publish();
-            return None;
+            return Outcome::Published;
         }
         if let Some(id) = message.get("id") {
             let method = message["method"].as_str().unwrap_or("");
@@ -291,7 +313,7 @@ impl Live {
                 }
                 self.requests.insert(key, request);
                 self.publish();
-                return None;
+                return Outcome::Published;
             }
             if message["method"] == "session/request_permission" && ours {
                 let key = format!("{}:{}", self.generation, id);
@@ -311,9 +333,9 @@ impl Live {
                     "title":params["toolCall"]["title"].as_str().unwrap_or("Grok 工具执行审批"),
                     "description":params["toolCall"].to_string(),"options":options,"native":params,"rpc_id":id}));
                 self.publish();
-                return None;
+                return Outcome::Published;
             }
-            return Some(
+            return Outcome::Reply(
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported ACP client method"}}),
             );
         }
@@ -334,7 +356,7 @@ impl Live {
                 | ("x.ai/scheduled_task_deleted", "scheduled_task_deleted")
         );
         if !ours || !routed {
-            return None;
+            return Outcome::OffsetOnly;
         }
         let replay = update["_meta"]["isReplay"] == true || params["_meta"]["isReplay"] == true;
         if !self.sid.is_empty() {
@@ -342,14 +364,15 @@ impl Live {
             {
                 // The selected-task reader sees the new tail. Background
                 // stdout need not be copied into every conversation snapshot.
-                return None;
+                return Outcome::OffsetOnly;
             }
             if self.background.update(update, &self.sid) && replay {
                 self.publish();
+                return Outcome::Published;
             }
         }
         if replay {
-            return None;
+            return Outcome::OffsetOnly;
         }
         match tag {
             "agent_message_chunk" => {
@@ -365,11 +388,15 @@ impl Live {
                 // request-id user row instead of showing it twice.
                 if !self.running {
                     self.chunk("user", &update["content"]);
+                } else {
+                    return Outcome::OffsetOnly;
                 }
             }
             "tool_call" | "tool_call_update" => {
                 self.segment += 1;
-                let id = update["toolCallId"].as_str()?;
+                let Some(id) = update["toolCallId"].as_str() else {
+                    return Outcome::OffsetOnly;
+                };
                 let item_id = format!("grok:{}:tool:{id}", self.sid);
                 let index = self
                     .items
@@ -406,6 +433,7 @@ impl Live {
                     native.extend(update.clone());
                 }
                 item["native"] = json!(native);
+                Self::normalize_item(item);
             }
             "task_backgrounded" => {
                 if let Some(id) = background::task_id(update) {
@@ -417,7 +445,9 @@ impl Live {
                 }
             }
             "background_tasks" => {
-                let tasks = update["tasks"].as_array()?;
+                let Some(tasks) = update["tasks"].as_array() else {
+                    return Outcome::OffsetOnly;
+                };
                 if update["truncated"] != true {
                     self.native_tasks.retain(|id| !id.starts_with("task:"));
                     self.incomplete_tasks = false;
@@ -491,7 +521,7 @@ impl Live {
             }
             "monitor_event" => {
                 // Only the selected-task output surface changes.
-                return None;
+                return Outcome::OffsetOnly;
             }
             "config_option_update" => self.config = update["configOptions"].clone(),
             "model_changed" => {
@@ -561,20 +591,21 @@ impl Live {
                 "role":"system","content":content_text(&update["entries"]),"native":update}),
                 );
             }
-            _ => return None,
+            _ => return Outcome::OffsetOnly,
         }
         if matches!(
-            update["sessionUpdate"].as_str(),
-            Some("agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk")
+            tag,
+            "agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk"
         ) {
-            self.publish_throttled();
+            Outcome::Chunk
         } else {
             self.publish();
+            Outcome::Published
         }
-        None
     }
     fn push_item(&mut self, mut item: Value) {
         self.message_time.stamp(&mut item);
+        Self::normalize_item(&mut item);
         self.items.push(item);
     }
     fn chunk(&mut self, role: &str, content: &Value) {
@@ -583,14 +614,16 @@ impl Live {
         }
         let id = format!("grok:{}:{}:{}:{}", self.sid, self.turn, self.segment, role);
         let text = content_text(content);
-        if let Some(last) = self.items.last_mut().filter(|i| i["id"] == id) {
-            if let Some(Value::String(s)) = last.get_mut("content") {
-                s.push_str(&text);
-            } else {
-                last["content"] = json!(text);
-            }
-            if let Some(blocks) = last["native_content"].as_array_mut() {
-                blocks.push(content.clone());
+        if let Some(index) = self
+            .items
+            .len()
+            .checked_sub(1)
+            .filter(|&i| self.items[i]["id"] == id)
+        {
+            self.items.append_mirrored(index, &text);
+            if self.items[index]["native_content"].is_array() {
+                self.items
+                    .push_value(index, &["native_content"], content.clone());
             }
         } else {
             self.push_item(json!({"id":id,"role":role,"content":text,"native_content":[content]}));
@@ -640,8 +673,8 @@ pub(super) fn scrub_usage(value: &Value) -> Value {
     usage
 }
 
-fn events() -> broadcast::Sender<Arc<str>> {
-    broadcast::channel(256).0
+fn events() -> crate::sdk_frames::Frames {
+    crate::sdk_frames::Frames::new(256)
 }
 fn deserialize_error_kind<'de, D: serde::Deserializer<'de>>(
     deserializer: D,

@@ -206,7 +206,7 @@ function nativeSdkTurnProgress(raw, source) {
     || (source === 'agy' && tail.status === 'ACTIVE'));
   const count = item => {
     const text = item.text ?? item.content;
-    return typeof text === 'string' && text.trim() ? SdkUI.characterCount(text) : 0;
+    return typeof text === 'string' && !/^\s*$/.test(text) ? SdkUI.characterCount(text) : 0;
   };
   const label = streaming && isReply(tail) && count(tail) ? '生成回复'
     : tools.length ? '执行工具' : streaming && isThought(tail) ? '思考中' : '处理中';
@@ -378,6 +378,7 @@ const NativeSdkView = {
     this.items = []; this.requests = new Map(); this.nodes = new Map();
     this.liveTurns = new Map(); this.itemCache = new WeakMap();
     this.renderedItemIds = null; this.renderedTailComplete = null; this.renderedCompactTurns = null; this.historyMessageTimeRefreshed = null;
+    this.liveIndexByRawIndex = null; this.rawItemsLength = 0;
     this.lastSnapshotAt = 0; this.clearPendingSnapshot();
     this.nativeAgents = null; this.loadingUsage = false; this.raw = {}; this.usageData = {}; this.usageError = null;
     this.models = []; this.capabilities = {}; this.running = false; this.seq = -1;
@@ -450,6 +451,7 @@ const NativeSdkView = {
     this.pane = this.box = this.history = this.live = this.notice = this.input = null;
     this.historyReady = this.historyData = this.historyEntry = null;
     this.renderedItemIds = null; this.renderedTailComplete = null; this.renderedCompactTurns = null; this.historyMessageTimeRefreshed = null;
+    this.liveIndexByRawIndex = null; this.rawItemsLength = 0;
     this.historyFailed = this.openFailed = false;
   },
 
@@ -892,10 +894,12 @@ const NativeSdkView = {
     const source = this.uid.split(':')[0];
     if (this.snapshotBuild || !this.connected || !this.running
         || this.renderedCompactTurns !== S.compactTurns || this.historyRenderedData !== this.historyData
-        || this.items.length !== this.raw.items?.length) return false;
+        || !this.liveIndexByRawIndex || this.rawItemsLength !== this.raw.items?.length) return false;
     const updates = [];
     for (const [index, raw] of changes) {
-      const previous = this.items[index], id = String(raw?.id);
+      const liveIndex = this.liveIndexByRawIndex.get(index);
+      if (liveIndex === undefined) return false;
+      const previous = this.items[liveIndex], id = String(raw?.id);
       const node = this.nodes.get(id);
       if (String(previous?.id) !== id || !node?._updateMessage || node.parentElement !== this.live
           || !['assistant', 'thinking'].includes(previous.role)
@@ -903,20 +907,21 @@ const NativeSdkView = {
           || (source === 'agy' && nativeSdkAgyStep(raw) !== nativeSdkAgyStep(node._sdkRawItem))) return false;
       const item = this.mapSnapshotItem(raw, source);
       if (node._sdkTurnMeta !== nativeSdkTurnMeta(item)) return false;
-      updates.push({index, raw, item, node});
+      updates.push({index, liveIndex, raw, item, node});
     }
     const stick = this.nearBottom();
-    for (const {index, raw, item, node} of updates) {
+    let searchMarked = false;
+    for (const {index, liveIndex, raw, item, node} of updates) {
       this.raw.items[index] = raw;
-      this.items[index] = item;
+      this.items[liveIndex] = item;
       node._updateMessage(item);
       node._sdkMessage = item;
       node._sdkRawItem = raw;
       node._sdkItemTs = item.ts;
       node._sdkItemShape = null;
-      markMatches(node);
+      if (S.term) { markMatches(node); searchMarked = true; }
     }
-    if (S.term) updateMatchNav();
+    if (searchMarked) updateMatchNav();
     this.paintStatus();
     if (stick) this.scrollBottom();
     return true;
@@ -959,6 +964,14 @@ const NativeSdkView = {
     const {rawItems: filteredRaw, messages: mappedItems, historyTools, tailComplete, hidden} = display;
     this.agyHistoryTools = historyTools.map(item => this.mapSnapshotItem(item, source));
     this.items = mappedItems;
+    const rawItems = Array.isArray(raw.items) ? raw.items : [];
+    const liveIndexByRawIndex = new Map();
+    let liveIdx = 0;
+    for (let rawIdx = 0; rawIdx < rawItems.length && liveIdx < filteredRaw.length; rawIdx++) {
+      if (rawItems[rawIdx] === filteredRaw[liveIdx]) liveIndexByRawIndex.set(rawIdx, liveIdx++);
+    }
+    this.rawItemsLength = rawItems.length;
+    this.liveIndexByRawIndex = liveIdx === filteredRaw.length ? liveIndexByRawIndex : null;
     this.setConnected(true);
     if (source === 'agy') {
       this.agyJoinedHistory = this.historyData;

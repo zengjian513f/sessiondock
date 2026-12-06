@@ -6,6 +6,7 @@
 //! appear when the entry carries an `updated_at`. The snapshot is reused while
 //! the file's stamp is unchanged, so a warm list refresh costs one `stat` here.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
@@ -173,7 +174,7 @@ impl NameIndex {
     /// lineage (`graph::lineage`), otherwise the root's base title the
     /// graph already set.
     pub fn enrich(&self, rows: &mut [Value], entries: &super::Candidates) {
-        let mains = graph::mains_by_sid(entries);
+        let mains = OnceCell::new();
         for row in rows {
             let Some(entry) = row["uid"].as_str().and_then(|uid| entries.get(uid)) else {
                 continue;
@@ -182,7 +183,17 @@ impl NameIndex {
                 continue;
             }
             self.enrich_row(row, entry, || {
-                graph::lineage(entry, &mains)
+                if self.names.is_empty()
+                    || entry
+                        .summary
+                        .codex
+                        .as_ref()
+                        .is_none_or(|codex| codex.forked_from_id.is_empty())
+                {
+                    return None;
+                }
+                let mains = mains.get_or_init(|| graph::mains_by_sid(entries));
+                graph::lineage(entry, mains)
                     .iter()
                     .find_map(|parent| self.names.get(parent.summary.sid.as_str()))
             });

@@ -63,12 +63,16 @@ pub fn new_session_id() -> io::Result<String> {
     Ok(format!("ses_{descending:012x}{tail}"))
 }
 
+type ExportedRows = Vec<(String, i64)>;
+
 #[derive(Default)]
 struct Exported {
     /// `(message id, time_updated)` of every line in `messages.jsonl`.
-    rows: Vec<(String, i64)>,
+    rows: ExportedRows,
     /// The file on disk was reconciled at least once by this process.
     initialized: bool,
+    /// Every row seen in `session_message` on the last pass was settled and exported.
+    settled_all: bool,
 }
 
 struct Mirrored {
@@ -211,10 +215,7 @@ impl Mirror {
         let version: i64 = connection
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .map_err(sql)?;
-        if self.data_version == Some(version) {
-            if !self.polls.is_multiple_of(RECOVERY_EVERY) {
-                return Ok(());
-            }
+        let missing = if self.polls.is_multiple_of(RECOVERY_EVERY) {
             let mut missing = false;
             for known in self.sessions.values_mut() {
                 if !known.dir.join(SUMMARY_FILE).is_file()
@@ -225,9 +226,12 @@ impl Mirror {
                     missing = true;
                 }
             }
-            if !missing {
-                return Ok(());
-            }
+            missing
+        } else {
+            false
+        };
+        if self.data_version == Some(version) && !missing {
+            return Ok(());
         }
         let transaction = connection.unchecked_transaction().map_err(sql)?;
         self.sync_snapshot(&transaction)?;
@@ -254,15 +258,35 @@ impl Mirror {
             self.background = background;
         }
         let mut seen = HashSet::new();
+        let mut valid = Vec::with_capacity(rows.len());
         for row in rows {
-            let id = row.id.clone();
-            if !safe_id(&id) || !safe_id(&row.project) {
+            if !safe_id(&row.id) || !safe_id(&row.project) {
                 continue;
             }
-            seen.insert(id.clone());
-            let dir = self.root.join(&row.project).join(&id);
+            let dir = self.root.join(&row.project).join(&row.id);
+            if let Some(known) = self.sessions.get_mut(&row.id)
+                && known.dir != dir
+            {
+                // Moved to another project: the old directory is a stale copy.
+                remove_session_dir(&self.root, &known.dir);
+                known.dir = dir.clone();
+                known.summary.clear();
+                known.exported = Exported::default();
+            }
+            seen.insert(row.id.clone());
+            valid.push((row, dir));
+        }
+        let (mut plans, with_messages) = if valid.is_empty() {
+            (HashMap::new(), HashSet::new())
+        } else {
+            scan_message_deltas(connection, &seen, &self.sessions)?
+        };
+        for (row, dir) in valid {
+            let id = row.id.clone();
             let summary = summary_json(&row, projects.get(&row.project), self.background.get(&id));
-            self.mirror_session(connection, &id, dir, summary)?;
+            let plan = plans.remove(&id);
+            let has_messages = with_messages.contains(&id);
+            self.mirror_session(connection, &id, dir, summary, plan, has_messages)?;
         }
         self.retain(&seen, self.data_version.is_none())
     }
@@ -273,6 +297,8 @@ impl Mirror {
         id: &str,
         dir: PathBuf,
         summary: String,
+        plan: Option<MessagePlan>,
+        has_messages: bool,
     ) -> io::Result<()> {
         let mut known = self.sessions.remove(id).unwrap_or_else(|| Mirrored {
             dir: dir.clone(),
@@ -286,11 +312,58 @@ impl Mirror {
             known.summary.clear();
             known.exported = Exported::default();
         }
-        fs::create_dir_all(&dir)?;
-        sync_messages(connection, id, &dir, &mut known.exported)?;
-        if known.summary != summary {
-            write_if_changed(&dir.join(SUMMARY_FILE), summary.as_bytes())?;
-            known.summary = summary;
+        let plan = match plan {
+            Some(plan) => plan,
+            None if !has_messages => {
+                if known.exported.initialized
+                    && known.exported.settled_all
+                    && known.exported.rows.is_empty()
+                {
+                    MessagePlan::Unchanged
+                } else {
+                    MessagePlan::Full(Vec::new())
+                }
+            }
+            None => MessagePlan::Reload,
+        };
+        match plan {
+            MessagePlan::Unchanged => {
+                if known.summary != summary {
+                    fs::create_dir_all(&dir)?;
+                    write_if_changed(&dir.join(SUMMARY_FILE), summary.as_bytes())?;
+                    known.summary = summary;
+                }
+            }
+            MessagePlan::Append(tail) => {
+                let path = dir.join(MESSAGES_FILE);
+                if !path.is_file() {
+                    fs::create_dir_all(&dir)?;
+                    sync_messages(connection, id, &dir, &mut known.exported)?;
+                } else {
+                    append_messages(connection, &path, &mut known.exported, &tail)?;
+                }
+                if known.summary != summary {
+                    fs::create_dir_all(&dir)?;
+                    write_if_changed(&dir.join(SUMMARY_FILE), summary.as_bytes())?;
+                    known.summary = summary;
+                }
+            }
+            MessagePlan::Full(metas) => {
+                fs::create_dir_all(&dir)?;
+                sync_messages_with_metas(connection, &dir, &mut known.exported, &metas)?;
+                if known.summary != summary {
+                    write_if_changed(&dir.join(SUMMARY_FILE), summary.as_bytes())?;
+                    known.summary = summary;
+                }
+            }
+            MessagePlan::Reload => {
+                fs::create_dir_all(&dir)?;
+                sync_messages(connection, id, &dir, &mut known.exported)?;
+                if known.summary != summary {
+                    write_if_changed(&dir.join(SUMMARY_FILE), summary.as_bytes())?;
+                    known.summary = summary;
+                }
+            }
         }
         self.sessions.insert(id.to_owned(), known);
         Ok(())
@@ -494,13 +567,241 @@ struct MessageMeta {
     updated: i64,
 }
 
+enum MessagePlan {
+    Unchanged,
+    Append(Vec<MessageMeta>),
+    Full(Vec<MessageMeta>),
+    Reload,
+}
+
+enum ScanCursor<'a> {
+    Prefix {
+        expected: &'a [(String, i64)],
+        matched: usize,
+    },
+    Appending(Vec<MessageMeta>),
+    Full(Vec<MessageMeta>),
+    Reload,
+}
+
+fn finish_scan_cursor(
+    plans: &mut HashMap<String, MessagePlan>,
+    current: Option<(String, ScanCursor<'_>)>,
+) {
+    if let Some((sid, state)) = current {
+        let plan = match state {
+            ScanCursor::Prefix { expected, matched } => {
+                if matched == expected.len() {
+                    MessagePlan::Unchanged
+                } else {
+                    MessagePlan::Reload
+                }
+            }
+            ScanCursor::Appending(tail) => MessagePlan::Append(tail),
+            ScanCursor::Full(metas) => MessagePlan::Full(metas),
+            ScanCursor::Reload => MessagePlan::Reload,
+        };
+        plans.insert(sid, plan);
+    }
+}
+
+fn column_str<'a>(row: &'a rusqlite::Row<'_>, index: usize) -> io::Result<&'a str> {
+    match row.get_ref(index).map_err(sql)? {
+        rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .map_err(|error| io::Error::other(format!("OpenCode database: {error}"))),
+        other => Err(io::Error::other(format!(
+            "OpenCode database: column {index} is {:?}",
+            other.data_type()
+        ))),
+    }
+}
+
+fn scan_message_deltas(
+    connection: &Connection,
+    valid_ids: &HashSet<String>,
+    known_sessions: &HashMap<String, Mirrored>,
+) -> io::Result<(HashMap<String, MessagePlan>, HashSet<String>)> {
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT session_id, id, type, seq, time_created, time_updated \
+             FROM session_message ORDER BY session_id, seq, id",
+        )
+        .map_err(sql)?;
+    let mut rows = statement.query([]).map_err(sql)?;
+    let mut plans = HashMap::new();
+    let mut with_messages = HashSet::new();
+    let mut current: Option<(String, ScanCursor<'_>)> = None;
+    while let Some(row) = rows.next().map_err(sql)? {
+        let sid = column_str(row, 0)?;
+        if !valid_ids.contains(sid) {
+            if current.as_ref().is_some_and(|(cur, _)| cur != sid) {
+                finish_scan_cursor(&mut plans, current.take());
+            }
+            continue;
+        }
+        if current.as_ref().is_none_or(|(cur, _)| cur != sid) {
+            finish_scan_cursor(&mut plans, current.take());
+            with_messages.insert(sid.to_owned());
+            let cursor = match known_sessions.get(sid) {
+                Some(known) if known.exported.initialized && known.exported.settled_all => {
+                    ScanCursor::Prefix {
+                        expected: &known.exported.rows,
+                        matched: 0,
+                    }
+                }
+                _ => ScanCursor::Full(Vec::new()),
+            };
+            current = Some((sid.to_owned(), cursor));
+        }
+        let state = &mut current.as_mut().expect("initialized above").1;
+        if matches!(state, ScanCursor::Reload) {
+            continue;
+        }
+        let id = column_str(row, 1)?;
+        let kind = column_str(row, 2)?;
+        let seq: i64 = row.get(3).map_err(sql)?;
+        let created: i64 = row.get(4).map_err(sql)?;
+        let updated: i64 = row.get(5).map_err(sql)?;
+        match state {
+            ScanCursor::Prefix { expected, matched } => {
+                if *matched < expected.len() {
+                    if expected[*matched].0 == id && expected[*matched].1 == updated {
+                        *matched += 1;
+                    } else {
+                        *state = ScanCursor::Reload;
+                    }
+                } else {
+                    *state = ScanCursor::Appending(vec![MessageMeta {
+                        id: id.to_owned(),
+                        kind: kind.to_owned(),
+                        seq,
+                        created,
+                        updated,
+                    }]);
+                }
+            }
+            ScanCursor::Appending(tail) => tail.push(MessageMeta {
+                id: id.to_owned(),
+                kind: kind.to_owned(),
+                seq,
+                created,
+                updated,
+            }),
+            ScanCursor::Full(metas) => metas.push(MessageMeta {
+                id: id.to_owned(),
+                kind: kind.to_owned(),
+                seq,
+                created,
+                updated,
+            }),
+            ScanCursor::Reload => {}
+        }
+    }
+    finish_scan_cursor(&mut plans, current.take());
+    Ok((plans, with_messages))
+}
+
+fn export_suffix(
+    connection: &Connection,
+    slice: &[MessageMeta],
+) -> io::Result<(Vec<String>, ExportedRows)> {
+    let mut lines = Vec::new();
+    let mut rows = Vec::new();
+    if slice.is_empty() {
+        return Ok((lines, rows));
+    }
+    let mut data_statement = connection
+        .prepare_cached("SELECT data FROM session_message WHERE id = ?1")
+        .map_err(sql)?;
+    for (index, meta) in slice.iter().enumerate() {
+        let data: String = data_statement
+            .query_row([&meta.id], |row| row.get(0))
+            .map_err(sql)?;
+        let parsed: Value = match serde_json::from_str(&data) {
+            Ok(value) => value,
+            Err(_) => break,
+        };
+        if !settled(&meta.kind, &parsed, &slice[index + 1..]) {
+            break;
+        }
+        let mut line = json!({
+            "id": meta.id,
+            "type": meta.kind,
+            "seq": meta.seq,
+            "time_created": meta.created,
+            "time_updated": meta.updated,
+            "data": parsed,
+        });
+        if meta.kind == "user" {
+            line["content"] = user_content(&mut line["data"]);
+        }
+        let mut text = serde_json::to_string(&line).map_err(io::Error::other)?;
+        text.push('\n');
+        lines.push(text);
+        rows.push((meta.id.clone(), meta.updated));
+    }
+    Ok((lines, rows))
+}
+
+fn append_messages(
+    connection: &Connection,
+    path: &Path,
+    exported: &mut Exported,
+    tail: &[MessageMeta],
+) -> io::Result<()> {
+    let (lines, rows) = export_suffix(connection, tail)?;
+    let settled_all = rows.len() == tail.len();
+    if !lines.is_empty() {
+        let mut file = fs::OpenOptions::new().append(true).open(path)?;
+        file.write_all(lines.concat().as_bytes())?;
+        exported.rows.extend(rows);
+    }
+    exported.initialized = true;
+    exported.settled_all = settled_all;
+    Ok(())
+}
+
+fn sync_messages_with_metas(
+    connection: &Connection,
+    dir: &Path,
+    exported: &mut Exported,
+    metas: &[MessageMeta],
+) -> io::Result<()> {
+    let path = dir.join(MESSAGES_FILE);
+    // A first pass over an existing file (a restart) or an exported row that
+    // changed or vanished: rebuild the whole file and keep it only if it
+    // differs from what is on disk.
+    let prefix_intact = exported.rows.len() <= metas.len()
+        && exported
+            .rows
+            .iter()
+            .zip(metas)
+            .all(|((id, updated), meta)| *id == meta.id && *updated == meta.updated);
+    let rebuild = !exported.initialized || !prefix_intact || !path.is_file();
+    let start = if rebuild { 0 } else { exported.rows.len() };
+    let (lines, rows) = export_suffix(connection, &metas[start..])?;
+    let settled_all = start + rows.len() == metas.len();
+    if rebuild {
+        write_if_changed(&path, lines.concat().as_bytes())?;
+        exported.rows = rows;
+    } else if !lines.is_empty() {
+        let mut file = fs::OpenOptions::new().append(true).open(&path)?;
+        file.write_all(lines.concat().as_bytes())?;
+        exported.rows.extend(rows);
+    }
+    exported.initialized = true;
+    exported.settled_all = settled_all;
+    // A streaming row is reconsidered on the next database commit, including
+    // a later non-assistant row that makes it settled without changing it.
+    Ok(())
+}
+
 fn sync_messages(
     connection: &Connection,
     session: &str,
     dir: &Path,
     exported: &mut Exported,
 ) -> io::Result<()> {
-    let path = dir.join(MESSAGES_FILE);
     let mut statement = connection
         .prepare_cached(
             "SELECT id, type, seq, time_created, time_updated FROM session_message \
@@ -520,63 +821,7 @@ fn sync_messages(
         .map_err(sql)?
         .collect::<Result<_, _>>()
         .map_err(sql)?;
-    // A first pass over an existing file (a restart) or an exported row that
-    // changed or vanished: rebuild the whole file and keep it only if it
-    // differs from what is on disk.
-    let prefix_intact = exported.rows.len() <= metas.len()
-        && exported
-            .rows
-            .iter()
-            .zip(&metas)
-            .all(|((id, updated), meta)| *id == meta.id && *updated == meta.updated);
-    let rebuild = !exported.initialized || !prefix_intact || !path.is_file();
-    let start = if rebuild { 0 } else { exported.rows.len() };
-    let mut lines = Vec::new();
-    let mut rows = Vec::new();
-    if start < metas.len() {
-        let mut data_statement = connection
-            .prepare_cached("SELECT data FROM session_message WHERE id = ?1")
-            .map_err(sql)?;
-        for (index, meta) in metas.iter().enumerate().skip(start) {
-            let data: String = data_statement
-                .query_row([&meta.id], |row| row.get(0))
-                .map_err(sql)?;
-            let parsed: Value = match serde_json::from_str(&data) {
-                Ok(value) => value,
-                Err(_) => break,
-            };
-            if !settled(&meta.kind, &parsed, &metas[index + 1..]) {
-                break;
-            }
-            let mut line = json!({
-                "id": meta.id,
-                "type": meta.kind,
-                "seq": meta.seq,
-                "time_created": meta.created,
-                "time_updated": meta.updated,
-                "data": parsed,
-            });
-            if meta.kind == "user" {
-                line["content"] = user_content(&mut line["data"]);
-            }
-            let mut text = serde_json::to_string(&line).map_err(io::Error::other)?;
-            text.push('\n');
-            lines.push(text);
-            rows.push((meta.id.clone(), meta.updated));
-        }
-    }
-    if rebuild {
-        write_if_changed(&path, lines.concat().as_bytes())?;
-        exported.rows = rows;
-    } else if !lines.is_empty() {
-        let mut file = fs::OpenOptions::new().append(true).open(&path)?;
-        file.write_all(lines.concat().as_bytes())?;
-        exported.rows.extend(rows);
-    }
-    exported.initialized = true;
-    // A streaming row is reconsidered on the next database commit, including
-    // a later non-assistant row that makes it settled without changing it.
-    Ok(())
+    sync_messages_with_metas(connection, dir, exported, &metas)
 }
 
 /// The user's words and attachments as one content array in the shape the

@@ -7,7 +7,9 @@ const SdkUI = {
   processChoiceVersion: 0,
   characterCount: (() => {
     const cache = new Map();
-    let streamText = '', streamCount = 0;
+    const STREAM_SLOTS = 8;
+    const streams = Array.from({length: STREAM_SLOTS}, () => ({text: '', count: 0}));
+    let streamCursor = 0;
     const countRange = (str, start) => {
       let count = 0;
       for (let i = start; i < str.length; i++) {
@@ -28,18 +30,26 @@ const SdkUI = {
       }
       const cached = cache.get(text);
       if (cached !== undefined) return cached;
-      let count;
-      const prevLen = streamText.length;
-      if (prevLen > 0 && text.length > prevLen && (streamText.charCodeAt(prevLen - 1) & 0xFC00) !== 0xD800
-          && text.startsWith(streamText)) {
-        count = streamCount + countRange(text, prevLen);
-      } else {
-        count = countRange(text, 0);
+      let bestSlot = null, bestLen = 0;
+      for (let i = 0; i < STREAM_SLOTS; i++) {
+        const slot = streams[i], prevLen = slot.text.length;
+        if (prevLen > bestLen && text.length > prevLen
+            && (slot.text.charCodeAt(prevLen - 1) & 0xFC00) !== 0xD800
+            && text.startsWith(slot.text)) {
+          bestSlot = slot;
+          bestLen = prevLen;
+        }
       }
-      streamText = text;
-      streamCount = count;
+      const count = bestSlot ? bestSlot.count + countRange(text, bestLen) : countRange(text, 0);
+      if (bestSlot) {
+        bestSlot.text = text;
+        bestSlot.count = count;
+      } else {
+        streams[streamCursor] = {text, count};
+        streamCursor = (streamCursor + 1) & (STREAM_SLOTS - 1);
+      }
       if (text.length <= 262144) {
-        if (cache.size >= 32) cache.delete(cache.keys().next().value);
+        if (cache.size >= 64) cache.delete(cache.keys().next().value);
         cache.set(text, count);
       }
       return count;
