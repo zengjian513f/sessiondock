@@ -116,6 +116,8 @@ pub struct Target {
 
 #[derive(Deserialize)]
 pub struct Create {
+    #[serde(flatten)]
+    parent: super::launch_parent::Selection,
     request_id: String,
     cwd: String,
     #[serde(default)]
@@ -180,7 +182,10 @@ async fn create_owned(
         hub.is_some(),
     )
     .await?;
-    let initiator = if continuation.is_none() && hub.is_none() {
+    let selected = body.parent.resolve(&state, hub.is_some()).await?;
+    let initiator = if let Some(choice) = selected {
+        choice.initiator()
+    } else if continuation.is_none() && hub.is_none() {
         crate::runtime::sdk_spawn::capture(&state, peer.map(|Extension(ConnectInfo(p))| p)).await?
     } else {
         None

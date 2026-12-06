@@ -1,0 +1,257 @@
+use super::{Args, Client, Result, client::sdk, wait};
+use crate::hub::namespace;
+use serde_json::{Value, json};
+
+fn options(args: &Args, body: &mut Value, names: &[&str]) {
+    for &key in names {
+        if let Some(value) = args.value(key) {
+            body[key] = json!(value);
+        }
+    }
+}
+
+pub(super) async fn mode(args: &Args, client: &Client, uid: &str) -> Result<&'static str> {
+    match args.value("mode") {
+        Some("sdk") => Ok("sdk"),
+        Some("cli") => Ok("cli"),
+        Some(_) => Err("现有会话的 --mode 须为 sdk 或 cli".into()),
+        None if uid.starts_with("tmux:") => Ok("cli"),
+        None => {
+            let runtime = client.get("/api/session/runtime", &[("uid", uid)]).await?;
+            if runtime["sdk"] == true {
+                Ok("sdk")
+            } else if runtime["tmux"] == true || runtime["external"] == true {
+                Ok("cli")
+            } else {
+                Err(
+                    "服务未确认运行模式，请指定 --mode sdk 或 cli；可用 resume 恢复已停止的会话"
+                        .into(),
+                )
+            }
+        }
+    }
+}
+
+async fn send_text(
+    args: &Args,
+    client: &Client,
+    uid: &str,
+    mode: &str,
+    text: &str,
+    id: &str,
+    steer: bool,
+) -> Result<Value> {
+    let mut body = json!({"uid":uid,"text":text,"request_id":id});
+    let path = if mode == "cli" {
+        if steer || args.value("agent").is_some() || args.value("turn-id").is_some() {
+            return Err("CLI 发送不支持 steer、--agent 或 --turn-id".into());
+        }
+        "/api/session/conversation/send".to_owned()
+    } else {
+        options(args, &mut body, &["agent", "model", "effort"]);
+        let provider = sdk(uid);
+        let method = if steer && provider == "codex-sdk" {
+            let current = match args.value("turn-id") {
+                Some(id) => id.to_owned(),
+                None if args.value("agent").is_none() => client.snapshot(uid).await?["turn"]["id"]
+                    .as_str()
+                    .ok_or("Codex 没有正在运行的轮次")?
+                    .to_owned(),
+                None => return Err("引导子代理时需要 --turn-id".into()),
+            };
+            body["expected_turn_id"] = json!(current);
+            "turn"
+        } else if steer {
+            if args.value("turn-id").is_some() {
+                return Err("--turn-id 引导仅支持 Codex SDK".into());
+            }
+            "steer"
+        } else {
+            "turn"
+        };
+        format!("/api/{provider}/{method}")
+    };
+    let mut result = client
+        .post(&path, body)
+        .await
+        .map_err(|e| format!("会话 {uid}，请求 {id}: {e}"))?;
+    result["request_id"] = json!(id);
+    if args.flag("wait") {
+        result["completion"] = wait::submission(args, client, uid, Some(id), None, mode)
+            .await
+            .map_err(|e| format!("已提交至 {uid}，请求 {id}，等待结果: {e}"))?;
+    }
+    Ok(result)
+}
+
+pub(super) async fn send(args: &Args, client: &Client) -> Result<Value> {
+    args.max_pos(2)?;
+    let text = args
+        .prompt(args.pos.get(1).map(String::as_str))?
+        .ok_or("缺少要发送的提示词")?;
+    let steer = args.cmd == "steer";
+    if !steer && args.flag("turn-id") {
+        return Err("--turn-id 只用于 steer".into());
+    }
+    let uid = client.resolve(args.required(0, "UID")?).await?;
+    let mode = mode(args, client, &uid).await?;
+    if mode == "cli" && (args.flag("model") || args.flag("effort")) {
+        return Err("CLI 请在创建时指定 --model 和 --effort".into());
+    }
+    send_text(args, client, &uid, mode, &text, &args.request_id()?, steer).await
+}
+
+async fn relation_uid(client: &Client, reference: &str) -> Result<String> {
+    // A parent or predecessor can own a different node than the new session.
+    if namespace::split(reference, true).is_ok() {
+        return Ok(reference.to_owned());
+    }
+    client.resolve(reference).await
+}
+
+pub(super) async fn create(args: &Args, client: &Client) -> Result<Value> {
+    let continuing = args.cmd == "continue";
+    args.max_pos(1)?;
+    let positional_mode = (!continuing)
+        .then(|| args.pos.first().map(String::as_str))
+        .flatten();
+    if positional_mode.is_some() && args.flag("mode") {
+        return Err("创建模式只能指定一次".into());
+    }
+    let mode = args.value("mode").or(positional_mode).unwrap_or("sdk");
+    if !matches!(mode, "sdk" | "cli" | "exec") {
+        return Err("创建模式须为 sdk、cli 或 exec".into());
+    }
+    if mode != "exec" && (args.flag("ephemeral") || args.flag("detach")) {
+        return Err("--ephemeral 和 --detach 仅用于 exec".into());
+    }
+    if mode == "exec" && (continuing || args.flag("create-cwd") || args.flag("wait")) {
+        return Err("exec 支持 --detach 或前台等待，需要目标机已有的工作目录".into());
+    }
+    let prompt = args.prompt(None)?;
+    if args.flag("wait") && prompt.is_none() {
+        return Err("--wait 需要首条提示词".into());
+    }
+    client.target_for_create()?;
+    let origin = if continuing {
+        let uid = relation_uid(client, args.required(0, "前序 UID")?).await?;
+        if args.value("cwd").is_some() && args.value("source").is_some() {
+            Some((uid, Value::Null))
+        } else {
+            let info = client
+                .get_global("/api/session/info", &[("uid", &uid)])
+                .await?;
+            Some((uid, info["session"].clone()))
+        }
+    } else {
+        None
+    };
+    let source = args
+        .value("source")
+        .or_else(|| origin.as_ref()?.1["source"].as_str())
+        .unwrap_or("codex");
+    let cwd = args
+        .value("cwd")
+        .or_else(|| origin.as_ref()?.1["cwd"].as_str())
+        .ok_or("缺少目标机器上的 --cwd")?;
+    if cwd.trim().is_empty() || source.trim().is_empty() {
+        return Err("source 和 cwd 不能为空".into());
+    }
+    let parent = match args.value("parent") {
+        Some(reference) => Some(relation_uid(client, reference).await?),
+        None if args.flag("no-parent") => None,
+        None => super::origin::detect(client).await?,
+    };
+    let id = args.request_id()?;
+    let mut body = json!({"source":source,"cwd":cwd,"request_id":id});
+    options(args, &mut body, &["model", "effort"]);
+    if args.flag("no-parent") {
+        body["no_parent"] = json!(true);
+    } else if let Some(uid) = parent {
+        body["launch_parent_uid"] = json!(uid);
+    }
+    if args.flag("create-cwd") {
+        body["create_cwd"] = json!(true);
+    }
+    if let Some((uid, _)) = &origin {
+        body["continuation_uid"] = json!(uid);
+    }
+    if mode == "exec" {
+        body["text"] = json!(prompt.ok_or("exec 需要 --prompt 或 --prompt-file")?);
+        body["ephemeral"] = json!(args.flag("ephemeral"));
+        let mut result = client
+            .post("/api/exec/create", body)
+            .await
+            .map_err(|e| format!("创建请求 {id}: {e}"))?;
+        let job_id = result["job_id"]
+            .as_str()
+            .ok_or("exec 创建回执缺少 job_id")?;
+        let reference = client
+            .node
+            .as_ref()
+            .map_or_else(|| job_id.to_owned(), |n| format!("{n}~{job_id}"));
+        if !args.flag("detach") {
+            result = wait::job(args, client, &reference, true)
+                .await
+                .map_err(|e| format!("exec {reference}，请求 {id}: {e}"))?;
+        }
+        result["job_ref"] = json!(reference);
+        result["request_id"] = json!(id);
+        return Ok(result);
+    }
+    let path = if mode == "cli" {
+        "/api/term/create"
+    } else if source == "codex" {
+        "/api/codex-sdk/create"
+    } else {
+        "/api/native-sdk/create"
+    };
+    let mut result = client
+        .post(path, body)
+        .await
+        .map_err(|e| format!("创建请求 {id}: {e}"))?;
+    let uid = match (mode, result["uid"].as_str(), result["name"].as_str()) {
+        (_, Some(uid), _) => uid.to_owned(),
+        ("cli", None, Some(name)) => format!("tmux:{name}"),
+        _ => return Err(format!("创建请求 {id} 返回了缺少身份的回执").into()),
+    };
+    result["uid"] = json!(uid);
+    result["request_id"] = json!(id);
+    if let Some(text) = prompt {
+        match send_text(args, client, &uid, mode, &text, &id, false).await {
+            Ok(submission) => result["submission"] = submission,
+            Err(error) => {
+                result["ok"] = json!(false);
+                result["submission_error"] = json!(error.to_string());
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub(super) async fn resume(args: &Args, client: &Client) -> Result<Value> {
+    args.max_pos(1)?;
+    let uid = client.resolve(args.required(0, "UID")?).await?;
+    let mode = args.value("mode").unwrap_or("sdk");
+    let path = match mode {
+        "cli" => "/api/term/takeover".to_owned(),
+        "sdk" => format!("/api/{}/open", sdk(&uid)),
+        _ => return Err("resume --mode 须为 sdk 或 cli".into()),
+    };
+    let prompt = args.prompt(None)?;
+    if args.flag("wait") && prompt.is_none() {
+        return Err("--wait 需要提示词".into());
+    }
+    let id = args.request_id()?;
+    let mut result = client
+        .post(&path, json!({"uid":uid,"request_id":id}))
+        .await?;
+    result["uid"] = json!(uid);
+    if let Some(text) = prompt {
+        if result["needs_confirm"] == true {
+            return Err("外部 CLI 的接管需要用户在终端入口确认".into());
+        }
+        result["submission"] = send_text(args, client, &uid, mode, &text, &id, false).await?;
+    }
+    Ok(result)
+}

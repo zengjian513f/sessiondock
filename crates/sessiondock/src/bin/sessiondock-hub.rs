@@ -12,7 +12,7 @@ use sessiondock::{
     hub_config::HubConfig,
 };
 
-const USAGE: &str = "sessiondock-hub [--check-config | register --name NAME --url http://IP:PORT --token-file FILE [--color COLOR] [--id NODE_ID] | remove NODE_ID | list]\n\
+const USAGE: &str = "sessiondock-hub [--check-config | register --name NAME --url http://IP:PORT --token-file FILE [--color COLOR] [--id NODE_ID] | remove NODE_ID | list | operator COMMAND ...]\n\
 No option serves the hub on SESSIONDOCK_HUB_BIND (default 127.0.0.1:8742).\n\
 Environment: SESSIONDOCK_HUB_NODES (default ~/.local/share/sessiondock/hub-nodes.json), SESSIONDOCK_HUB_CACHE_DIR, SESSIONDOCK_HUB_NETWORKS, SESSIONDOCK_WEB_DIR, SESSIONDOCK_AUDIT_DIR.";
 
@@ -98,6 +98,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if arguments.len() == 1 && arguments[0] == "--help" {
         println!("{USAGE}");
         return Ok(());
+    }
+    if arguments.first().is_some_and(|arg| arg == "operator") {
+        return sessiondock::operator_cli::run(&arguments[1..]).await;
     }
     let config = HubConfig::from_env()?;
     match arguments.first().and_then(|first| first.to_str()) {

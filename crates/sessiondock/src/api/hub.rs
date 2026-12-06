@@ -1344,9 +1344,10 @@ async fn handle(
     }
     if matches!(
         path.as_str(),
-        "/api/term/create" | "/api/codex-sdk/create" | "/api/native-sdk/create"
+        "/api/term/create" | "/api/codex-sdk/create" | "/api/native-sdk/create" | "/api/exec/create"
     ) && let Some(body) = body.as_mut()
     {
+        crate::hub::relations::prepare_launch_parent(registry, client, body, explicit.as_deref()).await?;
         crate::hub::relations::prepare_continuation(registry, client, body).await?;
     }
     if path == "/api/session/predecessor"

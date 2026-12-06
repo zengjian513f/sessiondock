@@ -189,7 +189,13 @@ impl Launch {
         }
     }
     pub fn initializes_claude(&self) -> bool {
-        matches!(self, Self::Resume { initialize: true, .. })
+        matches!(
+            self,
+            Self::Resume {
+                initialize: true,
+                ..
+            }
+        )
     }
 
     pub fn resume_identity(&self) -> Option<(&str, &str)> {
@@ -215,8 +221,14 @@ impl Launch {
                 source,
                 Source::Claude | Source::Grok | Source::Opencode | Source::Codebuddy
             ),
-            Self::Resume { sid, uid, initialize } => {
-                (!initialize || source == Source::Claude) && native_sid(sid) && native_uid(source, uid)
+            Self::Resume {
+                sid,
+                uid,
+                initialize,
+            } => {
+                (!initialize || source == Source::Claude)
+                    && native_sid(sid)
+                    && native_uid(source, uid)
             }
         };
         if ok { Ok(()) } else { Err(Error::InvalidSpec) }
@@ -271,6 +283,8 @@ pub struct LaunchSpec {
     service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     continuation: Option<crate::metadata::Predecessor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_parent: Option<Box<crate::metadata::LaunchParent>>,
 }
 impl LaunchSpec {
     /// Fixed-argv adapter launch. Synchronous filesystem validation: a future
@@ -306,7 +320,11 @@ impl LaunchSpec {
             source,
             adapter_id,
             cwd,
-            Launch::Resume { sid, uid, initialize: false },
+            Launch::Resume {
+                sid,
+                uid,
+                initialize: false,
+            },
         )
     }
     pub fn with_launch(
@@ -343,6 +361,7 @@ impl LaunchSpec {
             effort: None,
             service_tier: None,
             continuation: None,
+            launch_parent: None,
         };
         spec.validate()?;
         Ok(spec)
@@ -374,6 +393,13 @@ impl LaunchSpec {
     }
     pub(crate) fn codex_socket(&self) -> Option<&Path> {
         self.codex_socket.as_deref()
+    }
+    pub fn with_launch_parent(mut self, choice: Option<crate::metadata::LaunchParent>) -> Self {
+        self.launch_parent = choice.map(Box::new);
+        self
+    }
+    pub fn launch_parent(&self) -> Option<&crate::metadata::LaunchParent> {
+        self.launch_parent.as_deref()
     }
     pub fn with_continuation(mut self, edge: Option<crate::metadata::Predecessor>) -> Self {
         self.continuation = edge;
@@ -449,7 +475,8 @@ impl LaunchSpec {
             self.service_tier.clone(),
         )?
         .with_resume_model(self.resume_model.clone())?
-        .with_continuation(self.continuation.clone());
+        .with_continuation(self.continuation.clone())
+        .with_launch_parent(self.launch_parent().cloned());
         checked.codex_socket = self.codex_socket.clone();
         if checked == *self {
             Ok(())

@@ -1,0 +1,804 @@
+use super::{Args, Client, Result};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub(super) async fn run(cmd: &str, args: &Args, client: &Client) -> Result<Value> {
+    if cmd == "trash" {
+        return trash(args, client).await;
+    }
+    let max = match cmd {
+        "queue" => 3,
+        "respond" | "rename" | "parent" | "group" => 2,
+        _ => 1,
+    };
+    args.max_pos(max)?;
+    let uid = client.resolve(args.required(0, "UID")?).await?;
+    match cmd {
+        "queue" => queue(args, client, &uid).await,
+        "requests" => {
+            let snapshot = client.snapshot(&uid).await?;
+            Ok(json!({"uid":uid,"requests":snapshot["requests"],"sdk_error":snapshot["error"]}))
+        }
+        "respond" => {
+            let key = args.required(1, "KEY")?;
+            let result: Value = serde_json::from_str(args.option("result")?)?;
+            sdk(
+                client,
+                &uid,
+                "respond",
+                json!({"key":key,"result":result,"request_id":args.request_id()?}),
+            )
+            .await
+        }
+        "interrupt" => {
+            sdk(
+                client,
+                &uid,
+                "interrupt",
+                json!({"request_id":args.request_id()?}),
+            )
+            .await
+        }
+        "freeze" | "thaw" => freeze(args, client, &uid, cmd == "freeze").await,
+        "stop" if args.flag("tree") => stop_tree(args, client, &uid).await,
+        "stop" => {
+            let mode = args.value("mode");
+            if mode.is_some_and(|m| !matches!(m, "sdk" | "cli")) {
+                return Err("stop --mode must be sdk or cli".into());
+            }
+            if !args.flag("confirm") {
+                let info = client
+                    .get_global("/api/session/info", &[("uid", &uid)])
+                    .await;
+                let turn = info
+                    .as_ref()
+                    .ok()
+                    .filter(|v| v["session"]["stale"] != true)
+                    .and_then(|v| v["session"]["turn"].as_str());
+                let runtime = client
+                    .get_global("/api/session/runtime", &[("uid", &uid)])
+                    .await?;
+                let idle = if mode != Some("cli") && runtime["sdk"] == true {
+                    client.snapshot(&uid).await.is_ok_and(|raw| {
+                        raw["error"].is_null()
+                            && raw["requests"].as_array().is_some_and(Vec::is_empty)
+                            && if codex(&uid) {
+                                raw["turn"].is_null()
+                            } else {
+                                raw["running"] == false
+                            }
+                    })
+                } else {
+                    runtime["known"] == true && runtime["working"] != true && turn == Some("idle")
+                };
+                if !idle {
+                    return Ok(
+                        json!({"preview":true,"confirm_required":true,"uid":uid,"turn":turn,"mode":mode,
+                        "observation_error":info.as_ref().err().map(ToString::to_string)}),
+                    );
+                }
+            }
+            stop(client, &uid, mode).await
+        }
+        "terminal" => super::terminal::open(args, client, &uid).await,
+        "tree" => mounted_tree(client, &uid).await,
+        "parent" | "group" => metadata(cmd, args, client, &uid).await,
+        "star" | "unstar" => {
+            client
+                .post(
+                    "/api/session/star",
+                    json!({"uid":uid,"starred":cmd == "star"}),
+                )
+                .await
+        }
+        "usage" if codex(&uid) => {
+            client
+                .get("/api/codex-sdk/recorded-usage", &[("uid", &uid)])
+                .await
+        }
+        "usage" => sdk(client, &uid, "usage", json!({"refresh":false})).await,
+        "resources" => {
+            let scope = args.value("scope").unwrap_or("inclusive");
+            if !matches!(scope, "inclusive" | "direct") {
+                return Err("--scope must be direct or inclusive".into());
+            }
+            client
+                .get_global("/api/session/resources", &[("uid", &uid), ("scope", scope)])
+                .await
+        }
+        "rename" | "fork" | "rewind" | "compact" => history_action(cmd, args, client, &uid).await,
+        "move" => move_session(args, client, &uid).await,
+        "delete" => delete_session(args, client, &uid).await,
+        _ => Err(format!("unknown session command: {cmd}").into()),
+    }
+}
+
+fn codex(uid: &str) -> bool {
+    uid.starts_with("codex:")
+}
+
+async fn sdk(client: &Client, uid: &str, method: &str, mut body: Value) -> Result<Value> {
+    let prefix = super::client::sdk(uid);
+    body["uid"] = json!(uid);
+    client.post(&format!("/api/{prefix}/{method}"), body).await
+}
+
+async fn queue(args: &Args, client: &Client, uid: &str) -> Result<Value> {
+    let Some(action) = args.pos.get(1).map(String::as_str) else {
+        let snapshot = client.snapshot(uid).await?;
+        return Ok(if codex(uid) {
+            json!({"uid":uid, "queue":snapshot["summary"]["queue"], "accepted":snapshot["summary"]["accepted"]})
+        } else {
+            json!({"uid":uid,"queue":snapshot["queue"],"input_queue":snapshot["input_queue"],"steers":snapshot["steers"],"sdk_error":snapshot["error"]})
+        });
+    };
+    if !matches!(action, "retry" | "cancel" | "steer") {
+        return Err("queue expects cancel, retry or steer".into());
+    }
+    let id = args.required(2, "queued input ID")?;
+    if codex(uid) {
+        return sdk(client, uid, "queue", json!({"id":id,"action":action})).await;
+    }
+    let mut body =
+        json!({"id":id,"confirmed":args.flag("confirm"),"request_id":args.request_id()?});
+    let method = match action {
+        "cancel" => "queue_cancel",
+        "retry" => "queue_retry",
+        _ if id.starts_with("bridge:") => "queue_steer",
+        _ => {
+            body["delivery"] = json!("steer");
+            "queue_update"
+        }
+    };
+    sdk(client, uid, method, body).await
+}
+
+async fn history_action(cmd: &str, args: &Args, client: &Client, uid: &str) -> Result<Value> {
+    let source = uid.split(':').next().unwrap_or("");
+    let mut method = cmd;
+    let mut body = json!({"request_id":args.request_id()?});
+    match cmd {
+        "rename" => {
+            body[if codex(uid) { "name" } else { "title" }] = json!(args.required(1, "TITLE")?)
+        }
+        "fork" => {
+            if let Some(before) = args.value("before") {
+                match source {
+                    "codex" => {
+                        body["last_turn_id"] = json!(before);
+                        body["before_turn_id"] = json!(before);
+                    }
+                    "grok" => body["prompt_index"] = json!(before.parse::<u64>()?),
+                    "kiro" => body["messageId"] = json!(before),
+                    _ => body["before"] = json!(before),
+                }
+            }
+        }
+        "rewind" => {
+            let before = args.value("before").ok_or("rewind requires --before ID")?;
+            match source {
+                "codex" => {
+                    method = "revert";
+                    body["before_turn_id"] = json!(before);
+                }
+                "grok" => body["prompt_index"] = json!(before.parse::<u64>()?),
+                "droid" => {
+                    body["before"] = json!(before);
+                    body["files_to_restore"] = json!([]);
+                    body["files_to_delete"] = json!([]);
+                }
+                "kiro" => {
+                    method = "fork";
+                    body["messageId"] = json!(before);
+                }
+                _ => {
+                    method = "revert";
+                    body["message_id"] = json!(before);
+                }
+            }
+            if let Some(last) = args.value("last-seen") {
+                if source != "claude" {
+                    return Err("--last-seen is a Claude message UUID".into());
+                }
+                body["last_seen_user_message_uuid"] = json!(last);
+            }
+            if !args.flag("confirm") {
+                return Ok(
+                    json!({"preview":true,"uid":uid,"method":method,"before":before,"confirm_required":true}),
+                );
+            }
+        }
+        _ => {}
+    }
+    let mut receipt = sdk(client, uid, method, body).await?;
+    if cmd == "rewind" && source == "kiro" {
+        let child = receipt["uid"]
+            .as_str()
+            .or_else(|| receipt["raw"]["uid"].as_str())
+            .ok_or("Kiro did not return its fork UID")?;
+        if child == uid {
+            return Err("Kiro fork receipt points to the source session".into());
+        }
+        // The CLI has no view to select the fork in. Record the sidebar change only
+        // after native identity has been confirmed, preserving the fork receipt on failure.
+        match client
+            .post_global(
+                "/api/sessions/fork-visibility",
+                json!({"uids":[uid],"visible":false}),
+            )
+            .await
+        {
+            Ok(result) => receipt["visibility"] = result,
+            Err(err) => receipt["visibility_error"] = json!(err.to_string()),
+        }
+    }
+    Ok(receipt)
+}
+
+async fn metadata(cmd: &str, args: &Args, client: &Client, uid: &str) -> Result<Value> {
+    let arg = args.pos.get(1);
+    if args.flag("clear") && arg.is_some() {
+        return Err("--clear cannot be combined with a new value".into());
+    }
+    if arg.is_none() && !args.flag("clear") {
+        let info = client
+            .get_global("/api/session/info", &[("uid", uid)])
+            .await?;
+        let field = if cmd == "parent" {
+            "nest_parent"
+        } else {
+            "group"
+        };
+        return Ok(json!({"uid":uid, field:info["session"][field]}));
+    }
+    if cmd == "group" {
+        client
+            .post(
+                "/api/session/group",
+                json!({"uid":uid,"set_group":true,"group":arg}),
+            )
+            .await
+    } else {
+        // A qualified parent can belong to another node. The Hub verifies and binds it.
+        let parent = match arg {
+            Some(s) if crate::hub::namespace::split(s, true).is_ok() => Some(s.clone()),
+            Some(s) => Some(client.resolve(s).await?),
+            None => None,
+        };
+        client
+            .post_global("/api/session/nest", json!({"uid":uid,"parent_uid":parent}))
+            .await
+    }
+}
+
+async fn freeze(args: &Args, client: &Client, uid: &str, frozen: bool) -> Result<Value> {
+    let list = client.get("/api/term/list", &[("force", "1")]).await?;
+    let mut matches = list["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            r["uid"] == uid
+                && r["stale"] != true
+                && r["instance_id"].is_string()
+                && r["frozen"].is_boolean()
+        });
+    let expected = args.value("instance-id");
+    let mut matches = matches
+        .by_ref()
+        .filter(|r| expected.is_none_or(|id| r["instance_id"] == id));
+    let row = matches
+        .next()
+        .ok_or("no matching live, freeze-capable managed instance")?;
+    if matches.next().is_some() {
+        return Err("multiple managed instances match; specify --instance-id".into());
+    }
+    client
+        .post(
+            "/api/session/freeze",
+            json!({"uid":uid,"instance_id":row["instance_id"],"frozen":frozen}),
+        )
+        .await
+}
+
+async fn stop(client: &Client, uid: &str, mode: Option<&str>) -> Result<Value> {
+    let is_sdk = match mode {
+        Some("sdk") => true,
+        Some("cli") => false,
+        None => {
+            client
+                .get_global("/api/session/runtime", &[("uid", uid)])
+                .await?["sdk"]
+                == true
+        }
+        _ => return Err("stop --mode must be sdk or cli".into()),
+    };
+    if is_sdk && mode.is_none() && codex(uid) {
+        // The ordinary stop of a recorded Codex session includes both its
+        // SDK thread tree and a verified CLI owner, as in the session list.
+        // A launch without a recorded row can only be stopped by the SDK.
+        match client
+            .get_global("/api/session/info", &[("uid", uid)])
+            .await
+        {
+            Ok(_) => {
+                return client
+                    .post_global("/api/session/stop", json!({"uid":uid}))
+                    .await;
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<super::client::HttpError>()
+                    .is_some_and(|e| e.status == reqwest::StatusCode::NOT_FOUND) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if is_sdk {
+        // Tree members may live on a different node than the selected root.
+        let path = if codex(uid) {
+            "/api/codex-sdk/stop"
+        } else {
+            "/api/native-sdk/stop"
+        };
+        client.post_global(path, json!({"uid":uid})).await
+    } else {
+        let mut body = json!({"uid":uid});
+        if mode == Some("cli") {
+            body["mode"] = json!("cli");
+        }
+        client.post_global("/api/session/stop", body).await
+    }
+}
+
+async fn mounted_tree(client: &Client, uid: &str) -> Result<Value> {
+    let catalog = client
+        .get_global("/api/sessions", &[("online_only", "1")])
+        .await?;
+    let rows = catalog["sessions"]
+        .as_array()
+        .ok_or("invalid session list")?;
+    let by_uid: BTreeMap<_, _> = rows
+        .iter()
+        .filter(|row| row["agent_id"].as_str().unwrap_or("").is_empty())
+        .filter_map(|row| Some((row["uid"].as_str()?, row)))
+        .collect();
+    if !by_uid.contains_key(uid) {
+        return Err("selected session is missing from the session list".into());
+    }
+    let own_key = |r: &Value| {
+        (
+            r["node_id"].as_str().unwrap_or("").to_owned(),
+            r["source"].as_str().unwrap_or("").to_owned(),
+            r["sid"].as_str().unwrap_or("").to_owned(),
+        )
+    };
+    let mut by_key = BTreeMap::new();
+    let mut forks = BTreeMap::new();
+    for &row in by_uid.values() {
+        let (node, source, sid) = own_key(row);
+        if let Some(parent_sid) = row["forked_from_id"].as_str() {
+            forks
+                .entry((node.clone(), source.clone(), parent_sid.to_owned()))
+                .or_insert_with(Vec::new)
+                .push(row);
+        }
+        by_key.insert((node, source, sid), row);
+    }
+    let live = client.get_global("/api/live", &[("force", "1")]).await?;
+    let live_uids: BTreeSet<_> = ["uids", "sdk_child_uids"]
+        .iter()
+        .flat_map(|field| {
+            live[*field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+        })
+        .collect();
+    for rows in forks.values_mut() {
+        rows.sort_by(|a, b| {
+            let a_live = live_uids.contains(a["uid"].as_str().unwrap_or(""));
+            let b_live = live_uids.contains(b["uid"].as_str().unwrap_or(""));
+            b_live
+                .cmp(&a_live)
+                .then_with(|| b["created"].as_str().cmp(&a["created"].as_str()))
+        });
+    }
+    let hidden_fork = |r: &Value| r["fork_parent"] == true && r["fork_parent_visible"] != true;
+    let continued = |r: &Value| {
+        r["continued_in"]
+            .as_str()
+            .and_then(|next| by_uid.get(next))
+            .copied()
+    };
+    let visible =
+        |r: &Value| r["pending_delete"] != true && !hidden_fork(r) && continued(r).is_none();
+    let mut children = BTreeMap::<&str, Vec<&str>>::new();
+    for (&child, row) in &by_uid {
+        if !visible(row) {
+            continue;
+        }
+        let spec = &row["nest_parent"];
+        let Some(sid) = spec["sid"].as_str() else {
+            continue;
+        };
+        let key = (
+            spec["node_id"]
+                .as_str()
+                .filter(|node| !node.is_empty())
+                .unwrap_or(row["node_id"].as_str().unwrap_or(""))
+                .to_owned(),
+            spec["source"].as_str().unwrap_or("").to_owned(),
+            sid.to_owned(),
+        );
+        let mut parent = by_key.get(&key).copied();
+        let mut seen = BTreeSet::from([child]);
+        while let Some(p) = parent {
+            let Some(id) = p["uid"].as_str() else {
+                break;
+            };
+            if !seen.insert(id) {
+                break;
+            }
+            if visible(p) {
+                children.entry(id).or_default().push(child);
+                break;
+            }
+            parent = if let Some(next) = continued(p) {
+                (p["source"] == next["source"] && p["node_id"] == next["node_id"]).then_some(next)
+            } else if hidden_fork(p) {
+                forks.get(&own_key(p)).and_then(|v| v.first()).copied()
+            } else {
+                None
+            };
+        }
+    }
+    let terms = client.get_global("/api/term/list", &[]).await?;
+    let mut bound = BTreeMap::new();
+    for term in terms["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["stale"] != true && row["instance_id"].is_string())
+    {
+        let Some(origin) = term["uid"].as_str() else {
+            continue;
+        };
+        let mut current = origin;
+        let mut seen = BTreeSet::new();
+        while seen.insert(current) {
+            bound
+                .entry(current)
+                .or_insert_with(BTreeSet::new)
+                .insert(origin);
+            let Some(row) = by_uid.get(current) else {
+                break;
+            };
+            let Some(next) = continued(row).and_then(|r| r["uid"].as_str()) else {
+                break;
+            };
+            current = next;
+        }
+    }
+    let mut queue = VecDeque::from([(uid, None::<&str>)]);
+    let mut members = Vec::new();
+    let mut visited = BTreeSet::new();
+    while let Some((id, parent)) = queue.pop_front() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let row = by_uid[id];
+        // Only redirect a continuation's stop when exactly one live host owns its chain.
+        let owner = bound
+            .get(id)
+            .filter(|owners| owners.len() == 1)
+            .and_then(|owners| owners.first())
+            .copied();
+        let stop_uid = if live_uids.contains(id) {
+            id
+        } else {
+            owner.unwrap_or(id)
+        };
+        members.push(json!({"uid":id,"parent_uid":parent,"node_id":row["node_id"],"title":row["title"],"running":live_uids.contains(id) || owner.is_some(),"stop_uid":stop_uid,"turn":row["turn"],"stale":row["stale"] == true}));
+        queue.extend(
+            children
+                .get(id)
+                .into_iter()
+                .flatten()
+                .map(|&child| (child, Some(id))),
+        );
+    }
+    Ok(
+        json!({"uid":uid,"sessions":members,"partial":catalog["partial"] == true || live["partial"] == true || terms["partial"] == true,"live_known":live["known"],"errors":{"sessions":catalog["errors"],"live":live["errors"],"terminals":terms["errors"]}}),
+    )
+}
+
+async fn stop_tree(args: &Args, client: &Client, uid: &str) -> Result<Value> {
+    if args.value("mode").is_some() {
+        return Err("--mode selects one session; use stop --tree without --mode".into());
+    }
+    let tree = mounted_tree(client, uid).await?;
+    if tree["live_known"] == false {
+        return Err("session liveness is unknown".into());
+    }
+    let targets = tree["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["running"] == true && r["stale"] != true)
+        .collect::<Vec<_>>();
+    if !args.flag("confirm") && targets.iter().any(|r| r["turn"] != "idle") {
+        return Ok(
+            json!({"preview":true,"confirm_required":true,"uid":uid,"targets":targets,"partial":tree["partial"],"errors":tree["errors"]}),
+        );
+    }
+    let mut outcomes = Vec::new();
+    let mut failed = 0;
+    let mut stopped = BTreeMap::new();
+    for member in targets {
+        let id = member["stop_uid"].as_str().ok_or("missing stop UID")?;
+        let outcome = if let Some(previous) = stopped.get(id) {
+            previous
+        } else {
+            let result = match stop(client, id, None).await {
+                Ok(receipt) => json!({"receipt":receipt}),
+                Err(error) => {
+                    failed += 1;
+                    json!({"error":error.to_string()})
+                }
+            };
+            stopped.entry(id).or_insert(result)
+        };
+        let mut outcome = outcome.clone();
+        outcome["uid"] = member["uid"].clone();
+        outcome["stop_uid"] = json!(id);
+        outcomes.push(outcome);
+    }
+    let mut uncertain = 0;
+    if !outcomes.is_empty() {
+        let refreshed = client.get_global("/api/live", &[("force", "1")]).await;
+        for row in outcomes.iter_mut().filter(|row| row["receipt"].is_object()) {
+            let id = row["stop_uid"].as_str().unwrap_or("");
+            let node = crate::hub::namespace::split(id, true)
+                .ok()
+                .map(|(node, _)| node);
+            let observation = refreshed.as_ref().ok().filter(|live| {
+                live["known"] != false
+                    && !live["errors"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|e| e["node_id"].as_str() == node.as_deref())
+            });
+            let observed_exit = observation.is_some_and(|live| {
+                ["uids", "sdk_child_uids"].iter().all(|key| {
+                    !live[*key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|value| value == id)
+                })
+            });
+            let confirmed = row["receipt"]["stage"] != "uncertain"
+                && (observed_exit
+                    || observation.is_none()
+                        && (row["receipt"]["stopped"] == true
+                            || row["receipt"]["raw"]["stopped"] == true));
+            row["state"] = json!(if confirmed { "stopped" } else { "uncertain" });
+            if !confirmed {
+                uncertain += 1;
+            }
+        }
+    }
+    Ok(
+        json!({"uid":uid,"ok":failed==0 && uncertain==0,"results":outcomes,"failed":failed,"uncertain":uncertain,"partial":tree["partial"],"errors":tree["errors"]}),
+    )
+}
+
+async fn move_session(args: &Args, client: &Client, uid: &str) -> Result<Value> {
+    let (source, _) = crate::hub::namespace::split(uid, true)
+        .map_err(|_| "cross-machine move requires a Hub URL and node-qualified session")?;
+    let dest = client
+        .resolve_node(args.value("to").ok_or("move requires --to NODE")?)
+        .await?;
+    if dest == source {
+        return Err("move destination must differ from source".into());
+    }
+    let modes = ["confirm", "cancel", "status"]
+        .iter()
+        .filter(|key| args.flag(key))
+        .count();
+    if modes > 1 || (args.flag("plan") && modes > 0) {
+        return Err("choose one of --plan, --apply, --cancel and --status".into());
+    }
+    let mut body = json!({"uid":uid,"target_node":dest});
+    if let Some(id) = args.value("operation-id") {
+        if modes != 1 || args.value("members").is_some() {
+            return Err("--operation-id requires --confirm, --status or --cancel and uses the preview's original members".into());
+        }
+        body["operation_id"] = json!(id);
+        if args.flag("confirm") {
+            body["mode"] = json!("move");
+            body["new_ids"] = json!(false);
+            return client
+                .post_global("/api/session/transfer/start", body)
+                .await;
+        }
+        // A prepared preview lives on the source. After submission, the Hub owns its durable journal.
+        let tasks = client.get_global("/api/session/transfers", &[]).await?;
+        let running = tasks["operations"]
+            .as_array()
+            .ok_or("invalid transfer task list")?;
+        let active = running
+            .iter()
+            .any(|task| task["request"]["operation_id"] == id)
+            || tasks["recent"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|task| task["request"]["operation_id"] == id);
+        let endpoint = match (active, args.flag("cancel")) {
+            (true, true) => "/api/session/transfer/cancel",
+            (true, false) => "/api/session/transfer/progress",
+            (false, true) => "/api/session/clone/cancel",
+            (false, false) => "/api/session/clone/progress",
+        };
+        // The source can retain its operation after completion, where the Hub has already retired
+        // the task. Its receipt may be inspected, but cancellation is allowed only on a preview.
+        if !active {
+            let preview = client
+                .post_global("/api/session/clone/progress", body.clone())
+                .await?;
+            if preview["target_node"] != dest {
+                return Err("operation belongs to a different destination".into());
+            }
+            if !args.flag("cancel") {
+                return Ok(preview);
+            }
+            if preview["phase"] != "planned" {
+                return Err("only an unsubmitted preview can be canceled at the source".into());
+            }
+        }
+        return client.post_global(endpoint, body).await;
+    }
+    if modes != 0 {
+        return Err("supply the --operation-id from the move preview".into());
+    }
+    let tree = client
+        .post_global("/api/session/transfer/tree", json!({"uid":uid}))
+        .await?;
+    let members = if let Some(list) = args.value("members") {
+        list.split(',')
+            .map(|item| {
+                if item.is_empty() {
+                    return Err("empty UID in --members".into());
+                }
+                if let Ok((node, _)) = crate::hub::namespace::split(item, true) {
+                    if node != source {
+                        return Err("move members must belong to the source node".into());
+                    }
+                    Ok(item.to_owned())
+                } else {
+                    Ok(crate::hub::namespace::qualify(&source, item, true)?)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        tree["sessions"]
+            .as_array()
+            .ok_or("invalid move selection tree")?
+            .iter()
+            .filter(|r| r["selectable"] == true)
+            .flat_map(|r| match r["member_uids"].as_array() {
+                Some(v) => v.iter().filter_map(Value::as_str).collect(),
+                None => r["uid"].as_str().into_iter().collect::<Vec<_>>(),
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+    if members.is_empty() {
+        return Err(format!("no selectable sessions in move tree: {tree}").into());
+    }
+    body["mode"] = json!("move");
+    body["new_ids"] = json!(false);
+    body["selected_uids"] = json!(members);
+    let plan = client.post_global("/api/session/clone/plan", body).await?;
+    if plan["new_ids"] != false
+        || plan["mode"] != "move"
+        || plan["target_node"] != dest
+        || !plan["operation_id"].is_string()
+    {
+        return Err("source did not return a bound, ID-preserving move preview".into());
+    }
+    Ok(plan)
+}
+
+async fn delete_session(args: &Args, client: &Client, uid: &str) -> Result<Value> {
+    if !args.flag("confirm") {
+        let info = client
+            .get_global("/api/session/info", &[("uid", uid)])
+            .await?;
+        let kind = match info["session"]["source"].as_str() {
+            Some("opencode") => "permanent_with_native_children",
+            Some("agy" | "kiro") => "permanent",
+            _ => "trash",
+        };
+        return Ok(
+            json!({"preview":true,"confirm_required":true,"uid":uid,"title":info["session"]["title"],"effect":kind}),
+        );
+    }
+    let result = client
+        .post_global("/api/sessions/delete", json!({"uids":[uid]}))
+        .await?;
+    if result["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+        return Err(format!("delete failed: {}", result["errors"]).into());
+    }
+    Ok(result)
+}
+
+async fn trash(args: &Args, client: &Client) -> Result<Value> {
+    let action = args.pos.first().map(String::as_str).unwrap_or("list");
+    args.max_pos(if action == "list" { 1 } else { 2 })?;
+    if args.value("members").is_some() && (action != "purge" || !args.flag("confirm")) {
+        return Err(
+            "--members is the cascade shown by a trash purge preview; use it with --confirm".into(),
+        );
+    }
+    let list = if let Some(node) = &client.node {
+        client.get_global("/api/trash", &[("nodes", node)]).await?
+    } else {
+        client.get_global("/api/trash", &[]).await?
+    };
+    if action == "list" {
+        return Ok(list);
+    }
+    if !matches!(action, "restore" | "purge") {
+        return Err("trash expects list, restore or purge".into());
+    }
+    let id = args.required(1, "trash entry ID")?;
+    let qualified = match &client.node {
+        Some(node) if !id.contains('~') => crate::hub::namespace::qualify(node, id, false)?,
+        Some(node) if crate::hub::namespace::split(id, false)?.0 != *node => {
+            return Err("trash ID belongs to a different node".into());
+        }
+        _ => id.to_owned(),
+    };
+    if action == "restore" {
+        return client
+            .post_global("/api/trash/restore", json!({"id":qualified}))
+            .await;
+    }
+    let item = list["items"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["id"] == qualified))
+        .ok_or("trash entry absent from selected node inventory")?;
+    let mut affected = BTreeSet::new();
+    if item["deferred"] == true {
+        for row in ["sessions", "cascade_sessions"]
+            .iter()
+            .flat_map(|key| item[*key].as_array().into_iter().flatten())
+        {
+            affected.insert(row["uid"].as_str().ok_or("missing cascade member UID")?);
+        }
+    }
+    if !args.flag("confirm") {
+        return Ok(json!({"preview":true,"confirm_required":true,"entry":item,"uids":affected}));
+    }
+    // The confirmed scope belongs to the operator's preview. Rebuilding that
+    // scope here would authorize children added between preview and execution.
+    let confirmed: BTreeSet<_> = args
+        .value("members")
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .collect();
+    if confirmed != affected {
+        return Err("cascade changed or unconfirmed; inspect trash purge ID and pass its uids with --members UID,UID".into());
+    }
+    let result = client
+        .post_global("/api/trash/purge", json!({"id":qualified,"uids":confirmed}))
+        .await?;
+    if result["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+        return Err(format!("purge failed: {}", result["errors"]).into());
+    }
+    Ok(result)
+}

@@ -23,6 +23,7 @@ pub struct LaunchAdapter {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) exec_jobs: Option<Arc<crate::exec_jobs::Jobs>>,
     pub(crate) sdk_streams: Arc<crate::api::sdk_resume::Registry>,
     pub agent_usage: Arc<crate::agent_usage::AgentUsage>,
     pub quotas: Arc<crate::quotas::Quotas>,

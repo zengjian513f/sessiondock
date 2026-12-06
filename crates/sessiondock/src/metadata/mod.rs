@@ -272,3 +272,47 @@ impl MetadataStore {
         self.update(|snapshot| snapshot.with_timeline_pin(uid, pin.clone()))
     }
 }
+
+/// None in a persisted launch decision means deliberately independent.
+#[derive(Clone, Debug, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LaunchParent {
+    pub parent: Option<NestParent>,
+}
+// A retried create may arrive after an unrelated fleet move. The original
+// fence stays in the receipt, while the same parent remains the same intent.
+impl PartialEq for LaunchParent {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.parent, &other.parent) {
+            (Some(a), Some(b)) => {
+                (a.source.as_str(), a.sid.as_str(), &a.node_id)
+                    == (b.source.as_str(), b.sid.as_str(), &b.node_id)
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+impl LaunchParent {
+    pub(crate) fn initiator(self) -> Option<crate::runtime::sdk_spawn::Initiator> {
+        self.parent
+            .map(|parent| crate::runtime::sdk_spawn::Initiator::Resolved {
+                parent,
+                identities: Vec::new(),
+            })
+    }
+
+    pub(crate) fn apply(
+        &self,
+        store: &MetadataStore,
+        uid: &str,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        if store.snapshot().nest_initialized(uid) == Some(true) {
+            return Ok(store.snapshot());
+        }
+        match &self.parent {
+            Some(parent) => store
+                .initialize_nest_parents(&[(uid.to_owned(), parent.clone())], &Default::default()),
+            None => store.initialize_nest_decision(uid),
+        }
+    }
+}

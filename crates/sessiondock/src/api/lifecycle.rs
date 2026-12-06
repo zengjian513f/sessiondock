@@ -284,6 +284,8 @@ pub(super) fn response_bytes(
 
 #[derive(Deserialize)]
 pub struct CreateRequest {
+    #[serde(flatten)]
+    parent: super::launch_parent::Selection,
     #[serde(default)]
     continuation_uid: Option<String>,
     #[serde(default)]
@@ -840,7 +842,8 @@ pub async fn create(
     } else {
         spec
     };
-    let spec = spec.with_continuation(continuation);
+    let parent = body.parent.resolve(&state, hub.is_some()).await?;
+    let spec = spec.with_continuation(continuation).with_launch_parent(parent);
     let spec = codex_provider_socket(&state, service, &entry, spec).await?;
     let record = service.create(request_id, spec).await.map_err(failure)?;
     response(project(&record), permit).await

@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""Operate two private loopback nodes with the CLI and verify the delivered turns in Chromium."""
+import argparse
+from contextlib import ExitStack
+import json
+import os
+import pty
+import select
+import termios
+import time
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+
+from playwright.sync_api import expect, sync_playwright
+
+from claude_sdk_fixtures import ClaudeFixture
+from history_fixtures import BINARY, REPO, Corpus, isolated_server
+from hub_fixtures import Hub, free_port, scoped
+from node_auth_fixtures import TOKEN, node_env
+from private_hosts import private_hosts
+from session_cli_manage_fixtures import check_management
+from send_browser import FAKE_CLI, claude_uid, initialize, wait_history
+
+
+# A fake installed Codex. It only accepts exec with stdin, and models an
+# older, incompatible version when the test creates the unsupported marker.
+FAKE_EXEC = """import json, os, sys, uuid
+from pathlib import Path
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli synthetic")
+    sys.exit(0)
+assert args[0] == "exec" and args[-1] == "-", args
+mode = "ephemeral" if "--ephemeral" in args else "normal"
+with Path("exec-invocations").open("a") as log:
+    print(mode, file=log)
+if mode == "ephemeral" and Path("unsupported").exists():
+    sys.exit("unexpected argument '--ephemeral'")
+prompt = sys.stdin.read()
+assert prompt and all(prompt not in arg for arg in args)
+reply = "reply " + prompt[::-1]
+if mode == "normal":
+    Path("provider-history.json").write_text(json.dumps([prompt, reply]))
+if "--json" in args:
+    assert mode == "normal"
+    from history_fixtures import Corpus, codex_message, codex_row
+    sid = str(uuid.uuid4())
+    corpus = Corpus(Path(os.environ["SESSIONDOCK_CODEX_ROOT"]).parent)
+    corpus.put(sid, "codex", [codex_row("session_meta", {"id":sid, "cwd":str(Path.cwd()),
+        "timestamp":"2026-11-01T10:00:00Z"}), codex_message("user",prompt),
+        codex_message("assistant",reply)], [])
+    print(json.dumps({"type":"thread.started","thread_id":sid}))
+    print(json.dumps({"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":reply}}))
+    print(json.dumps({"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":3}}))
+else:
+    print(reply)
+"""
+
+
+def cli(binary, base, home, local, *args, stdin=None, succeeds=True, parent=None, claude_sid=None):
+    env = {"PATH": os.defpath, "HOME": str(home), "SESSIONDOCK_LOCAL_URL": local}
+    if parent:
+        env["SESSIONDOCK_SESSION_UID"] = parent
+    if claude_sid:
+        env["CLAUDE_CODE_SESSION_ID"] = claude_sid
+    result = subprocess.run([str(binary), "--hub", base, "--json", *map(str, args)],
+                            env=env,
+                            input=stdin or "", capture_output=True, text=True, timeout=60)
+    if succeeds:
+        assert result.returncode == 0, (args, result.stderr, result.stdout)
+        return json.loads(result.stdout)
+    assert result.returncode != 0, (args, result.stdout)
+    return (result.stderr + result.stdout).strip()
+
+
+def start_nodes(stack, root, binary, host):
+    sdk = ClaudeFixture(root / "sdk-node")
+    sdk_node = SimpleNamespace(name="SdkNode", token=TOKEN, port=free_port())
+    sdk_env = node_env(sdk.root, sdk_node.port, "127.0.0.0/8")
+    sdk_env["SESSIONDOCK_USAGE_PRICE_SYNC"] = "off"
+    sdk_node.local = stack.enter_context(sdk.server(binary, sdk_env))
+    sdk_node.nid = Path(sdk_env["SESSIONDOCK_NODE_ID_FILE"]).read_text().strip()
+
+    terminal = root / "terminal-node"
+    for name in ("workspace", "host", "ledger", "state", "home", "claude", "codex", "grok", "audit", "trash"):
+        (terminal / name).mkdir(mode=0o700, parents=True)
+    fake = terminal / "fake-exec.py"
+    fake.write_text(f"import sys\nsys.path.insert(0, {str(REPO / 'tests')!r})\n" + FAKE_EXEC)
+    fake_claude = terminal / "fake-claude.py"
+    fake_claude.write_text(f"""import os, sys
+if "--print" in sys.argv:
+    assert sys.argv[1:] == ["--print", "--output-format", "text", "--no-session-persistence"]
+    print("Claude " + sys.stdin.read()[::-1])
+else:
+    os.execv(sys.executable, [sys.executable, {str(FAKE_CLI)!r}, "--reply", *sys.argv[1:]])
+""")
+    config = terminal / "launcher.json"
+    config.touch(mode=0o600)
+    config.write_text(json.dumps({
+        "schema": 2, "host_binary": str(host), "host_dir": str(terminal / "host"), "adapters": [],
+        "profiles": [
+            {"id": "synthetic-claude", "source": "claude", "executable": sys.executable,
+             "args": [str(fake_claude)], "new_args": ["--session-id", "{session_id}"],
+             "resume_args": ["--resume", "{sid}"],
+             "env": {"HOME": str(terminal / "home"), "TERM": "xterm-256color",
+                     "SESSIONDOCK_TEST_CLAUDE_ROOT": str(terminal / "claude")}},
+            {"id": "synthetic-codex", "source": "codex", "executable": sys.executable,
+             "args": [str(fake)], "env": {"HOME": str(terminal / "home")}},
+        ]}))
+    initialize("--initialize-lifecycle", terminal / "ledger", binary)
+    cli_node = SimpleNamespace(name="CliNode", token="terminal-test-" * 4, port=free_port())
+    (terminal / "node-token").touch(mode=0o600)
+    (terminal / "node-token").write_text(cli_node.token + "\n")
+    cli_env = node_env(terminal, cli_node.port, "127.0.0.0/8")
+    stack.enter_context(private_hosts(terminal))
+    stack.enter_context(isolated_server(Corpus(terminal), binary, host_dir=terminal / "host",
+                                        lifecycle_dir=terminal / "ledger", launcher_config=config,
+                                        state_dir=terminal / "state", audit_dir=terminal / "audit", trash_dir=terminal / "trash",
+                                        log_path=terminal / "service.log", extra_env=cli_env))
+    cli_node.nid = Path(cli_env["SESSIONDOCK_NODE_ID_FILE"]).read_text().strip()
+    return sdk, terminal, sdk_node, cli_node
+
+
+def exercise_sessions(page, cmd, root, sdk, terminal, sdk_node, cli_node):
+    nodes = cmd("nodes")["nodes"]
+    assert {node["id"] for node in nodes} == {sdk_node.nid, cli_node.nid}, nodes
+
+    empty = cmd("create", "--mode", "sdk", "--node", sdk_node.nid, "--source", "claude",
+                "--cwd", sdk.cwd, "--request-id", "sdk-empty")
+    assert empty["uid"].startswith("claude:" + sdk_node.nid + "~") and not sdk.frames("user")
+    cmd("create", "--node", sdk_node.nid, "--source", "claude", "--cwd", sdk.cwd,
+        "--ephemeral", "-p", "invalid SDK mode", succeeds=False)
+
+    first = "SDK first turn from remote CLI"
+    sdk_args = ["create", "--node", sdk_node.name, "--source", "claude", "--cwd", sdk.cwd,
+                "-p", first, "--request-id", "sdk-first"]
+    uid = cmd(*sdk_args)["uid"]
+    assert uid.startswith("claude:" + sdk_node.nid + "~") and uid != empty["uid"], uid
+    assert cmd(*sdk_args)["uid"] == uid
+    page.reload(wait_until="domcontentloaded")
+    page.locator(f'#side .item[data-uid="{uid}"]').click()
+    expect(page.locator("#session-content-view")).to_contain_text("Claude synthetic final " + first,
+                                                                   timeout=30000)
+
+    snapshot = cmd("watch", uid, "--mode", "sdk", "--once", "--timeout", "8")
+    assert snapshot["type"] == "snapshot", snapshot
+    prompt_file = root / "dispatch.txt"
+    prompt_file.write_text("第二条任务\nkeep both lines", encoding="utf-8")
+    cmd("send", uid, "--prompt-file", prompt_file, "--request-id", "sdk-second")
+    expect(page.locator("#session-content-view")).to_contain_text("Claude synthetic final 第二条任务",
+                                                                   timeout=30000)
+    frames = [frame["message"]["content"] for frame in sdk.frames("user")]
+    assert frames.count(first) == 1 and frames.count(prompt_file.read_text()) == 1, frames
+    count = len(frames)
+    cmd("send", uid, "-p", "conflicting text", "--prompt-file", prompt_file, succeeds=False)
+    assert len(sdk.frames("user")) == count
+
+    # A delivery receipt for this native SDK must not claim the task
+    # finished while the synthetic peer is still waiting for an interrupt.
+    cmd("send", uid, "hold", "--request-id", "sdk-held")
+    delivery = cmd("wait", uid, "--mode", "sdk", "--request-id", "sdk-held", "--timeout", "8")
+    assert delivery["task_status"] == "unknown", delivery
+    expect(page.locator(".sdk-live")).to_contain_text("streaming Claude progress", timeout=10000)
+    page.locator("#sdk-stop").click()
+    expect(page.locator(".sdk-live")).to_contain_text("Claude interrupted")
+
+    text = "PTY first prompt from stdin"
+    create = ["create", "--mode", "cli", "--node", cli_node.name, "--source", "claude",
+              "--cwd", terminal / "workspace", "--prompt-file", "-", "--request-id", "pty-first"]
+    receipt = cmd(*create, stdin=text)
+    assert cmd(*create, stdin=text)["record_id"] == receipt["record_id"]
+    local_uid = claude_uid(terminal, receipt["declared_sid"])
+    pty_uid = scoped(cli_node.nid, local_uid)
+    page.reload(wait_until="domcontentloaded")
+    page.locator(f'#side .item[data-uid="{pty_uid}"]').click()
+    wait_history(page, "OK: " + text)
+    native = terminal / "claude/project-history" / (receipt["declared_sid"] + ".jsonl")
+    entries = [json.loads(line) for line in native.read_text().splitlines()]
+    assert sum(row.get("message", {}).get("content") == text for row in entries) == 1
+    assert text not in str(sdk.frames("user"))
+    cmd("status", pty_uid)
+    cmd("star", pty_uid)
+    assert cmd("delete", pty_uid)["preview"] is True
+    recent = cmd("list", "--node", cli_node.name, "--agent", "claude", "--since", "7d")["sessions"]
+    assert any(row["uid"] == pty_uid for row in recent), recent
+    assert all(row["node_id"] == cli_node.nid for row in recent)
+    cmd("status", pty_uid, "--node", sdk_node.name, succeeds=False)
+    page.reload(wait_until="domcontentloaded")
+    page.locator(f'#side .item[data-uid="{pty_uid}"]').click()
+    wait_history(page, "OK: " + text)
+    expect(page.locator("#a-star")).to_have_attribute("aria-pressed", "true")
+    return uid, pty_uid
+
+
+def wait_for_child(cmd, parent, child):
+    deadline = time.monotonic() + 20
+    while True:
+        tree = cmd("tree", parent)["sessions"]
+        if any(row["uid"] == child and row["parent_uid"] == parent for row in tree):
+            return tree
+        assert time.monotonic() < deadline, (parent, child, tree, cmd("parent", child))
+        time.sleep(.2)
+
+
+def exercise_parent(page, cmd, parent, terminal, target):
+    args = ["create", "cli", "--node", target.name, "--source", "claude", "--cwd", terminal / "workspace"]
+    child = cmd(*args, "-p", "child session", "--request-id", "auto-child", parent=parent)
+    independent = cmd(*args, "--no-parent", "-p", "independent session",
+                      "--request-id", "independent-child", parent=parent)
+    cmd(*args, "--parent", parent, "--no-parent", "-p", "conflicting parent", succeeds=False)
+    child_uid = scoped(target.nid, claude_uid(terminal, child["declared_sid"]))
+    independent_uid = scoped(target.nid, claude_uid(terminal, independent["declared_sid"]))
+    tree = wait_for_child(cmd, parent, child_uid)
+    assert all(row["uid"] != independent_uid for row in tree)
+    assert not cmd("parent", independent_uid)["nest_parent"]
+
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_function("T.listLoaded")
+    if not page.evaluate("S.nest"):
+        page.locator("#nest-toggle").click()
+    row = page.locator(f'#side .item[data-uid="{child_uid}"]')
+    caret = page.locator(f'#side .item[data-uid="{parent}"] .nest-caret')
+    expect(caret).to_be_visible()
+    if caret.get_attribute("aria-expanded") == "false":
+        caret.click()
+    expect(row).to_have_attribute("data-depth", "1")
+    row.click()
+    wait_history(page, "OK: child session")
+
+    parent_sid = cmd("parent", child_uid)["nest_parent"]["sid"]
+    cmd("parent", child_uid, "--clear")
+    retried = cmd(*args, "-p", "child session", "--request-id", "auto-child", parent=parent)
+    assert retried["record_id"] == child["record_id"]
+    assert all(row["uid"] != child_uid for row in cmd("tree", parent)["sessions"])
+    assert not cmd("parent", child_uid)["nest_parent"]
+    native_context = cmd(*args, "-p", "child via native session ID",
+                         "--request-id", "native-environment", claude_sid=parent_sid)
+    via_env = scoped(target.nid, claude_uid(terminal, native_context["declared_sid"]))
+    wait_for_child(cmd, parent, via_env)
+
+
+def exercise_exec_parent(cmd, parent, terminal, target):
+    args = ["create", "exec", "--node", target.name, "--source", "codex", "--cwd", terminal / "workspace"]
+    # Private jobs can retain a parent reference without creating a native session.
+    (terminal / "workspace/unsupported").unlink()
+    ephemeral = cmd(*args, "--ephemeral", "-p", "private linked task", parent=parent)
+    assert ephemeral["nest_parent"]["source"] == "claude" and not ephemeral.get("native_sid"), ephemeral
+    normal = cmd(*args, "-p", "linked task", "--request-id", "exec-with-parent", parent=parent)
+    assert normal["native_sid"] and normal["nest_parent"] == ephemeral["nest_parent"], normal
+    assert normal["output"].strip() == "reply " + "linked task"[::-1], normal
+    child = cmd("resolve", "--node", target.name, "--sid", normal["native_sid"], "--source", "codex")["session"]["uid"]
+    wait_for_child(cmd, parent, child)
+    other = cmd(*args, "--no-parent", "-p", "standalone task", parent=parent)
+    assert other["native_sid"] and not other.get("nest_parent"), other
+    standalone = cmd("resolve", "--node", target.name, "--sid", other["native_sid"], "--source", "codex")["session"]["uid"]
+    assert not cmd("parent", standalone)["nest_parent"]
+    assert all(row["uid"] != standalone for row in cmd("tree", parent)["sessions"])
+
+
+def exercise_terminal(page, binary, base, root, uid, local):
+    master, slave = pty.openpty()
+    settings = termios.tcgetattr(slave)
+    with ExitStack() as stack:
+        stack.callback(os.close, slave)
+        stack.callback(os.close, master)
+        proc = subprocess.Popen([str(binary), "--hub", base, "terminal", uid],
+                                stdin=slave, stdout=slave, stderr=slave,
+                                env={"HOME": str(root), "PATH": os.defpath, "TERM": "xterm-256color",
+                                     "SESSIONDOCK_LOCAL_URL": local})
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        stack.callback(cleanup)
+
+        received = bytearray()
+        def await_text(marker):
+            deadline = time.monotonic() + 15
+            while marker not in received:
+                remaining = deadline - time.monotonic()
+                assert remaining > 0 and proc.poll() is None, (marker, bytes(received[-800:]), proc.poll())
+                if select.select([master], [], [], min(remaining, .3))[0]:
+                    received.extend(os.read(master, 8192))
+
+        await_text("已连接终端".encode())
+        await_text(b"FAKE_CLAUDE_READY")
+        text = "PTY remote keyboard input"
+        os.write(master, text.encode() + b"\r")
+        await_text(b"> " + text.encode())
+        os.write(master, b"\x1d")
+        assert proc.wait(timeout=10) == 0
+        assert termios.tcgetattr(slave) == settings
+    wait_history(page, "OK: " + text)
+
+
+def exercise_exec(cmd, root, terminal, node):
+    cwd = terminal / "workspace"
+    base = ["create", "--node", node.name, "--mode", "exec", "--source", "codex", "--cwd", cwd]
+    normal = "normal exec prompt"
+    receipt = cmd(*base, "-p", normal, "--detach", "--request-id", "exec-normal")
+    duplicate = cmd(*base, "-p", normal, "--detach", "--request-id", "exec-normal")
+    assert duplicate["job_id"] == receipt["job_id"]
+    result = cmd("wait", "--node", node.name, "--job-id", receipt["job_id"])
+    assert result["status"] == "succeeded" and result["exit_code"] == 0, result
+    assert json.loads((cwd / "provider-history.json").read_text()) == [normal, "reply " + normal[::-1]]
+
+    private = "temporary exec input"
+    reply = "reply " + private[::-1]
+    ephemeral = cmd(*base, "--ephemeral", "--prompt-file", "-", "--request-id", "exec-private", stdin=private)
+    assert ephemeral["status"] == "succeeded" and ephemeral["output"].rstrip("\n") == reply, ephemeral
+    assert cmd("status", "--node", node.name, "--job-id", ephemeral["job_id"])["status"] == "succeeded"
+    cmd("wait", "--node", node.name, "--job-id", ephemeral["job_id"], succeeds=False)
+    cmd(*base, "--ephemeral", "--prompt-file", "-", "--request-id", "exec-private", stdin=private, succeeds=False)
+    cmd(*base, "--ephemeral", succeeds=False)
+
+    claude = cmd("create", "exec", "--node", node.name, "--source", "claude", "--cwd", cwd,
+                 "--ephemeral", "--request-id", "exec-claude-private", "-p", private)
+    assert claude["output"].rstrip("\n") == "Claude " + private[::-1], claude
+
+    # Unsupported provider versions must fail with zero normal-history fallback invocations.
+    (cwd / "unsupported").touch()
+    cmd(*base, "--ephemeral", "-p", private, "--request-id", "exec-incompatible", succeeds=False)
+    assert (cwd / "exec-invocations").read_text().splitlines() == ["normal", "ephemeral", "ephemeral"]
+    assert json.loads((cwd / "provider-history.json").read_text())[0] == normal
+    for path in root.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            assert private.encode() not in data and private[::-1].encode() not in data, path.relative_to(root)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=BINARY)
+    parser.add_argument("--host-binary", type=Path, default=REPO / "target/debug/ptyhost")
+    parser.add_argument("--hub-binary", type=Path)
+    args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="sd-session-cli-") as temporary, ExitStack() as stack:
+        root = Path(temporary)
+        sdk, terminal, sdk_node, cli_node = start_nodes(stack, root, binary, args.host_binary.resolve(strict=True))
+        hub_root = root / "hub"
+        hub_root.mkdir()
+        hub = Hub((args.hub_binary or binary.with_name("sessiondock-hub")).resolve(strict=True),
+                  hub_root, [sdk_node, cli_node])
+        stack.callback(hub.stop)
+        hub.start()
+        base = f"http://127.0.0.1:{hub.port}"
+        def cmd(*args, **kwargs):
+            return cli(binary, base, root, sdk_node.local, *args, **kwargs)
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, executable_path=os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE"))
+            try:
+                page = browser.new_page(service_workers="block")
+                page.route("**/*", lambda route: route.continue_()
+                           if route.request.url.startswith(base + "/") else route.abort())
+                page.goto(base, wait_until="domcontentloaded")
+                sdk_uid, pty_uid = exercise_sessions(page, cmd, root, sdk, terminal, sdk_node, cli_node)
+                exercise_terminal(page, binary, base, root, pty_uid, sdk_node.local)
+                exercise_exec(cmd, root, terminal, cli_node)
+                exercise_parent(page, cmd, sdk_uid, terminal, cli_node)
+                exercise_exec_parent(cmd, sdk_uid, terminal, cli_node)
+                check_management(page, cmd, sdk_uid, pty_uid, sdk_node, cli_node)
+            finally:
+                browser.close()
+    print("PASS cross-machine session CLI: SDK, PTY, ordinary and ephemeral exec, prompts and idempotency")
+
+
+if __name__ == "__main__":
+    main()
