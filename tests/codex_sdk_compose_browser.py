@@ -43,13 +43,13 @@ class ComposeAppServer(FakeAppServer):
             stream.write(encoded(codex_message('assistant', assistant)))
 
 
-def saved(page, uid, text):
+def saved(page, uid, text, timeout=None):
     page.wait_for_function("""([uid,text]) => {
       const draft = composerDrafts.get(composerDraftOwner(uid));
       return draft?.text === text && !draft.loading && !draft.storageError
         && draft.editVersion === draft.savedVersion
         && draft.attachments.every(item => item.uploaded?.upload_id);
-    }""", arg=[uid, text])
+    }""", arg=[uid, text], timeout=timeout)
 
 
 def attach(page, kind, name, mime, data):
@@ -331,13 +331,33 @@ def exercise(browser, base, fake, root, width, theme, screenshots, label):
         page.locator('#a-sdk').click()
         expect(page.locator('#sdk-input')).to_have_value(new_text)
 
-        # A pure attachment message is accepted without invented user text.
-        page.locator('#sdk-input').fill('')
-        attach(page, 'file', 'only-attachment.txt', 'text/plain', b'attachment-only request\n')
-        saved(page, uid, '')
-        before = len(fake.methods('turn/start'))
-        with page.expect_response(lambda response: urlsplit(response.url).path.endswith('/api/codex-sdk/turn')) as sent:
-            page.locator('#sdk-send').click()
+        # A persisted SDK session can still edit, recover and send a draft
+        # while the node's terminal process scan is blocked.
+        proc_stat = root / 'proc' / 'stat'
+        fixture_stat = proc_stat.with_suffix('.ready')
+        proc_stat.rename(fixture_stat)
+        os.mkfifo(proc_stat, mode=0o600)
+        held_stat = os.open(proc_stat, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            text = '终端探测等待期间，草稿仍可保存和发送'
+            editor.fill(text)
+            saved(page, uid, text, timeout=5000)
+            page.reload(wait_until='domcontentloaded')
+            expect(editor).to_have_value(text, timeout=5000)
+            if screenshots:
+                page.screenshot(path=str(screenshots / f'{label}-draft-during-probe.png'))
+
+            # A pure attachment message is accepted without invented user text.
+            editor.fill('')
+            attach(page, 'file', 'only-attachment.txt', 'text/plain', b'attachment-only request\n')
+            saved(page, uid, '', timeout=5000)
+            before = len(fake.methods('turn/start'))
+            with page.expect_response(lambda response: urlsplit(response.url).path.endswith('/api/codex-sdk/turn'),
+                                      timeout=5000) as sent:
+                page.locator('#sdk-send').click()
+        finally:
+            fixture_stat.replace(proc_stat)
+            os.close(held_stat)
         assert sent.value.status == 200, sent.value.text()
         fake.wait_for(lambda: len(fake.methods('turn/start')) == before + 1)
         expect(page.locator('#sdk-compose-items .draft-card')).to_have_count(0)

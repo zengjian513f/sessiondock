@@ -341,7 +341,7 @@ pub async fn turn(
             )
         })?;
         let identity = conversations
-            .identity(&body.uid)
+            .storage_identity(&body.uid)
             .await
             .map_err(super::conversation::error)?;
         conversations
