@@ -134,8 +134,23 @@ impl TrashService {
             .filter(|other| identity(other) == identity(row))
             .cloned()
             .collect::<Vec<_>>();
+        if row["source"] == "grok"
+            && family
+                .iter()
+                .any(|other| (other["grok_unified"] == true) != (row["grok_unified"] == true))
+        {
+            return Err(TrashError::new(
+                409,
+                "grok_ambiguous_native_session",
+                "新版与旧版 Grok 目录存在相同会话 ID，无法安全删除",
+            ));
+        }
         let mut plan = Plan::derive(row, &self.roots)?;
-        self.extend_plan(&mut plan, &family)?;
+        // Unified has one native directory for this SID. Legacy layouts may
+        // present several physical generations that move together.
+        if row["grok_unified"] != true {
+            self.extend_plan(&mut plan, &family)?;
+        }
         plan.sessions = family;
         Ok(plan)
     }

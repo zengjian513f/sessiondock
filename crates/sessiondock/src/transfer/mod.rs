@@ -39,7 +39,7 @@ impl TransferError {
 }
 
 pub(crate) const GROK_PROJECTION_READ_ONLY: &str =
-    "Grok Unified 的历史存放在只读投影中，文件迁移、克隆、回收和恢复不可用";
+    "Grok Unified 的只读投影不支持迁移、克隆或整树删除；回收和恢复需使用原生会话目录";
 
 /// Restore targets may no longer exist. Resolve their nearest existing parent
 /// when checking for an alias into the configured projection.

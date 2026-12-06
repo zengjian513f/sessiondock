@@ -470,7 +470,7 @@ def exercise(browser, base, fixture, screenshots):
     context.close()
 
 
-def exercise_layouts(browser, base, fixture, binary):
+def exercise_layouts(browser, base, fixture, binary, screenshots):
     from grok_projection_management_fixtures import check_projection_management
 
     legacy_sid = '019a0000-0000-7000-8000-000000000081'
@@ -497,13 +497,17 @@ def exercise_layouts(browser, base, fixture, binary):
             db.execute('CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB)')
             db.execute('INSERT INTO ItemTable VALUES (?, ?)', ('agentHost:sessionManifest', json.dumps(manifest)))
             db.execute('INSERT INTO cursorDiskKV VALUES (?, ?)', ('agentKv:blob:' + empty, b''))
+        (path / 'grok-session-model').write_text('fake-grok')
+        return path
 
     legacy = add_legacy(legacy_sid)
-    add_unified(unified_sid)
-    add_legacy(duplicate_sid)
-    add_unified(duplicate_sid)
+    unified_native = add_unified(unified_sid)
+    duplicate_legacy = add_legacy(duplicate_sid)
+    duplicate_native = add_unified(duplicate_sid)
     projected = fixture.root / 'state' / 'grok-unified' / 'sessions'
-    with browser.new_context(service_workers='block') as context:
+
+    with browser.new_context(service_workers='block', viewport={'width': 1280, 'height': 900},
+                             color_scheme='light') as context:
         context.route('**/*', lambda route: route.continue_() if route.request.url.startswith(base+'/') else route.abort())
         page = context.new_page()
         page.goto(base, wait_until='domcontentloaded')
@@ -518,7 +522,7 @@ def exercise_layouts(browser, base, fixture, binary):
         by_path = {row['path']: row for row in rows}
         legacy_uid, unified_uid = (by_path[str(path)]['uid'] for path in (legacy, projected / unified_sid))
         assert legacy_uid != unified_uid
-        check_projection_management(page, base, unified_uid, legacy_uid, binary)
+        check_projection_management(page, base, unified_uid, legacy_uid, unified_native, binary, screenshots)
 
         # Grok's shared Node daemon holds the SQLite database. The foreground
         # TUI's own lease fd, including when argv carries no SID, proves its owner.
@@ -537,16 +541,24 @@ def exercise_layouts(browser, base, fixture, binary):
         tui = process(987655, 'agent-host', ['/fixture/agent-host-2.0.13-linux-x86_64'], lease)
         blocked = context.request.post(base + '/api/native-sdk/open', data={'uid': unified_uid})
         assert not blocked.ok and 'grok_sdk_session_busy' in blocked.text(), blocked.text()
+        running = context.request.delete(base + '/api/session/' + unified_uid + '?force=1')
+        assert running.status == 409 and running.json()['code'] == 'session_running', running.text()
+        assert (unified_native / 'session.sqlite').exists()
         shutil.rmtree(tui)
         for uid, sid in ((legacy_uid, legacy_sid), (unified_uid, unified_sid)):
             select(page, uid)
             expect(page.locator('#sdk-input')).to_be_visible()
             assert api(page, 'open', {'uid': uid})['session_id'] == sid
             assert any(call['params']['sessionId'] == sid for call in fixture.received('session/load'))
+        running = context.request.delete(base + '/api/session/' + unified_uid)
+        assert running.status == 409 and running.json()['code'] == 'session_running', running.text()
         loads = len(fixture.received('session/load'))
         for row in [row for row in rows if row['sid'] == duplicate_sid]:
             blocked = context.request.post(base + '/api/native-sdk/open', data={'uid': row['uid']})
             assert not blocked.ok and 'grok_sdk_ambiguous_native_session' in blocked.text(), blocked.text()
+            refused = context.request.delete(base + '/api/session/' + row['uid'])
+            assert refused.status == 409 and refused.json()['code'] == 'grok_ambiguous_native_session', refused.text()
+        assert duplicate_legacy.is_dir() and duplicate_native.is_dir()
         assert len(fixture.received('session/load')) == loads
     print('PASS Grok legacy and unified discovery, SDK UID selection and duplicate SID rejection', flush=True)
 
@@ -575,7 +587,7 @@ def main():
                 with sync_playwright() as playwright:
                     browser = playwright.chromium.launch(headless=True)
                     exercise(browser, base, fixture, args.screenshots)
-                    exercise_layouts(browser, base, fixture, args.binary.resolve())
+                    exercise_layouts(browser, base, fixture, args.binary.resolve(), args.screenshots)
                     browser.close()
         finally:
             stop_private_sdkhosts(root)
