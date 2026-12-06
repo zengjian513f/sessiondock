@@ -218,16 +218,126 @@
 
   /* ---------- Dev Context & Hotword Sync ---------- */
 
+  function cleanMessageForIme(raw, maxChars = 1000) {
+    let text = String(raw || '').replace(/\r\n?/g, '\n').trim();
+    if (!text) return '';
+
+    // 1. Strip fenced code blocks (ASCII identifiers are extracted separately from raw text)
+    text = text.replace(/```[\s\S]*?```/g, '\n');
+    // 2. Replace Markdown links `[label](url)` -> `label`, drop bare URLs and table dividers
+    text = text.replace(/\[([^\]]{1,80})\]\((?:https?:\/\/|file:\/\/|\/)[^)\s]+\)/g, '$1');
+    text = text.replace(/\b(?:https?|file):\/\/\S+/g, '');
+
+    const keptLines = [];
+    for (const rawLine of text.split('\n')) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/^\|[\s|:-]+\|$/.test(line)) continue;
+      const nonWs = line.replace(/\s+/g, '');
+      const cjkCount = (nonWs.match(/[\u3400-\u9fff]/g) || []).length;
+      if (nonWs.length > 28 && cjkCount * 7 < nonWs.length) continue;
+      const cleanedLine = line
+        .replace(/[`*#]/g, '')
+        .replace(/^\s*[-•>]+\s*/, '')
+        .replace(/\|/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleanedLine) keptLines.push(cleanedLine);
+    }
+
+    const sentences = [];
+    for (const line of keptLines) {
+      for (const part of line.split(/(?<=[。！？；])/)) {
+        const s = part.trim();
+        if (s) sentences.push(s);
+      }
+    }
+    if (!sentences.length) return '';
+
+    const full = sentences.join(' ');
+    if (full.length <= maxChars) return full;
+
+    // Structure-aware head (opening summary/conclusion) + tail (closing context) on sentence boundaries
+    const headBudget = Math.floor(maxChars * 0.45);
+    const headParts = [];
+    let used = 0;
+    let idx = 0;
+    while (idx < sentences.length) {
+      const s = sentences[idx];
+      if (used + s.length > headBudget && headParts.length > 0) break;
+      if (s.length > headBudget && headParts.length === 0) break;
+      headParts.push(s);
+      used += s.length + 1;
+      idx += 1;
+    }
+
+    const tailParts = [];
+    for (let j = sentences.length - 1; j >= idx; j -= 1) {
+      const s = sentences[j];
+      if (used + s.length <= maxChars) {
+        tailParts.push(s);
+        used += s.length + 1;
+      } else if (!tailParts.length && !headParts.length) {
+        tailParts.push(s.slice(-maxChars));
+        break;
+      } else {
+        break;
+      }
+    }
+    tailParts.reverse();
+    return [...headParts, ...tailParts].join(' ');
+  }
+
+  function collectImeContext() {
+    const sdkActive = typeof SessionContentView === 'object'
+      && SessionContentView?.kind === 'sdk'
+      && typeof SdkView === 'object'
+      && SdkView?.box?.isConnected;
+    const box = sdkActive ? SdkView.box : document.querySelector('#msgs');
+    const rawMessages = [];
+    if (box && box.isConnected && !box.hidden && !box.classList.contains('hidden')) {
+      const nodes = box.querySelectorAll('.msg');
+      for (const node of nodes) {
+        const role = node.dataset.role || '';
+        if (role !== 'user' && role !== 'assistant' && role !== 'assistant·subagent') continue;
+        if (node.classList.contains('tool-msg') || node.classList.contains('user-shell-command')) continue;
+        if (node.closest('.turn-process, .turn-process-body, .grp, .tool-group, .sdk-tool-group, .silent-tool-result, [hidden], .hidden')) continue;
+        const raw = typeof node._messageData?.text === 'string'
+          ? node._messageData.text
+          : (node.querySelector('.mb')?.innerText || '');
+        const trimmed = String(raw || '').trim();
+        if (!trimmed) continue;
+        rawMessages.push({
+          role: role === 'user' ? 'user' : 'assistant',
+          rawText: trimmed,
+        });
+      }
+    }
+    const recentRaw = rawMessages.slice(-8);
+    const cleanedMessages = [];
+    for (const m of recentRaw) {
+      const cleaned = cleanMessageForIme(m.rawText, 1000);
+      if (cleaned) {
+        cleanedMessages.push({ role: m.role, text: cleaned });
+      }
+    }
+    const continueRef = document.querySelector('#new-session-dialog[open] #continue-session-reference:not([hidden])')?.textContent?.trim() || '';
+    const sessionTitle = document.querySelector('#a-session-title')?.textContent?.trim() || '';
+    return {
+      title: continueRef || sessionTitle,
+      rawMessages: recentRaw.map(m => ({ role: m.role, text: m.rawText })),
+      messages: cleanedMessages,
+    };
+  }
+
   async function syncSessionContext(force = false) {
     if (!prefs.enabled) return null;
     const uid = detectSessionUid();
     activeSessionUid = uid;
-    const voiceCtx = (typeof ConversationUI === 'object' && typeof ConversationUI?.collectVoiceContext === 'function')
-      ? ConversationUI.collectVoiceContext()
-      : { title: '', messages: [] };
-    const title = String(voiceCtx?.title || '');
-    const recentMessages = Array.isArray(voiceCtx?.messages) ? voiceCtx.messages : [];
-    const autoHotwords = extractDevHotwords(title, recentMessages);
+    const imeCtx = collectImeContext();
+    const title = String(imeCtx?.title || '');
+    const recentMessages = Array.isArray(imeCtx?.messages) ? imeCtx.messages : [];
+    const autoHotwords = extractDevHotwords(title, imeCtx?.rawMessages || recentMessages);
     const customHotwords = parseCustomHotwords(prefs.customHotwords);
 
     const mergedMap = new Map();
@@ -236,7 +346,8 @@
     const hotwords = [...mergedMap.values()];
 
     const scope = uid ? `sessiondock:session:${uid}` : 'sessiondock:global';
-    const syncKey = `${scope}|${title}|${recentMessages.length}|${recentMessages[recentMessages.length - 1]?.text?.slice(-40) || ''}|${prefs.customHotwords}`;
+    const lastTxt = recentMessages[recentMessages.length - 1]?.text || '';
+    const syncKey = `${scope}|${title}|${recentMessages.length}|${lastTxt.slice(0, 40)}|${lastTxt.slice(-40)}|${prefs.customHotwords}`;
     if (!force && syncKey === lastSyncKey) return lastSyncSummary;
 
     try {
@@ -263,7 +374,10 @@
         if (popoverOpen) renderPopoverSummary();
         return lastSyncSummary;
       }
-    } catch {}
+      lastSyncKey = '';
+    } catch {
+      lastSyncKey = '';
+    }
     return null;
   }
 
