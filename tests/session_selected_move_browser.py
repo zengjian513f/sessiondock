@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 from types import SimpleNamespace
 
 from playwright.sync_api import expect, sync_playwright
@@ -15,15 +16,16 @@ from node_auth_fixtures import node_env, TOKEN
 from opencode_sdk_fixtures import FakeOpenCode, SID
 from session_background_fixtures import BlockedNode, directory_check_env
 from session_bundle_browser import Peer
+from session_cli_browser import cli
 from session_transfer_browser import ident
 from transfer_ui import select_target, submit_transfer, wait_transfer
 
 
-def corpus_at(root, count=5):
+def corpus_at(root, count=5, extra=()):
     corpus = Corpus(root)
     for name in ('claude', 'codex', 'grok', 'workspace', 'state', 'proc', 'ids', 'trash'):
         (root/name).mkdir(parents=True, exist_ok=True)
-    for number in range(1, count + 1):
+    for number in (*range(1, count + 1), *extra):
         meta = {'id': ident(number), 'cwd': str(root/'workspace'), 'timestamp': '2026-11-01T00:00:00Z'}
         if count > 5 and number in (4, 9):
             parent = ident(2 if number == 4 else 8)
@@ -42,6 +44,41 @@ def corpus_at(root, count=5):
     return corpus
 
 
+def cli_move(page, binary, hub_url, local_url, source, source_node, target_node):
+    old_uid = scoped(source_node.nid, source.uid('90'))
+    history = '会话 90 的独立历史'
+    page.goto(hub_url, wait_until='domcontentloaded')
+    page.locator(f'#side .item[data-uid="{old_uid}"]').click()
+    expect(page.get_by_text(history, exact=True)).to_be_visible()
+
+    def move(*args):
+        return cli(binary, hub_url, source.root, local_url, 'move', old_uid, '--to', target_node.name, *args)
+
+    plan = move('--plan', '--members', old_uid)
+    operation = plan['operation_id']
+    assert plan['target_node'] == target_node.nid and plan['new_ids'] is False, plan
+    assert [row['uid'] for row in plan['sessions']] == [old_uid] and source.paths['90'].is_file(), plan
+    submitted = move('--apply', '--operation-id', operation)
+    assert submitted['request']['operation_id'] == operation, submitted
+    deadline = time.monotonic() + 45
+    while True:
+        progress = move('--status', '--operation-id', operation)
+        if progress['phase'] == 'complete':
+            break
+        assert progress['phase'] not in ('aborted', 'cleanup_pending') and time.monotonic() < deadline, progress
+        time.sleep(.15)
+
+    result = progress['result']
+    new_uid = result['target_uid']
+    assert new_uid.startswith('codex:' + target_node.nid + '~') and not source.paths['90'].exists(), result
+    assert set(result['link_map'].values()) == {'codex:' + ident(90)}, result
+    page.reload(wait_until='domcontentloaded')
+    page.locator(f'#side .item[data-uid="{new_uid}"]').click()
+    expect(page.get_by_text(history, exact=True)).to_be_visible()
+    expect(page.locator(f'#side .item[data-uid="{old_uid}"]')).to_have_count(0)
+    print('PASS CLI move --plan, --apply, --status across private hosts; same session history on destination', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
@@ -51,7 +88,7 @@ def main():
     args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sessiondock-selected-move-') as temporary, sync_playwright() as pw, ExitStack() as stack:
         root = Path(temporary)
-        source = corpus_at(root/'source', 12)
+        source = corpus_at(root/'source', 12, extra=(90,))
         third = corpus_at(root/'third', 5)
         original = source.paths['12']
         recovery = source.root/'codex/tmp/enospc-recovery.fixture'/original.name
@@ -521,6 +558,11 @@ def main():
         for text in ('会话 12 的独立历史', '续接后的独立提问'):
             expect(page.locator('#msgs')).to_contain_text(text)
         print('PASS Codex rotated history migrates without indexing or moving its scratch recovery copy', flush=True)
+        cli_page = context.new_page()
+        try:
+            cli_move(cli_page, args.binary.resolve(), f'http://127.0.0.1:{hub.port}', base, source, nodes[0], nodes[1])
+        finally:
+            cli_page.close()
         assert not errors, errors
     print('PASS selected cross-host migration with fixed identities and durable cross-node nesting')
 

@@ -42,7 +42,10 @@ pub const HELP: &str = r#"sessiondock [--hub URL] [--node NAME|ID] [--json] COMM
   tree UID | parent UID [PARENT|--clear] | group UID [NAME|--clear] | star UID | unstar UID
   usage UID | resources UID [--scope direct|inclusive]
   move UID --to NODE [--members UID,UID] [--plan | --apply --operation-id ID]
-  delete UID [--confirm] | trash [list|restore ID|purge ID --confirm [--members UID,UID]]
+  delete UID [--confirm] | delete UID --tree [--request-id ID]
+  delete UID --tree --confirm --members UID,UID --request-id ID
+  delete UID --tree --status --request-id ID
+  trash [list|restore ID|purge ID --confirm [--members UID,UID]]
 
 --hub 默认使用 SESSIONDOCK_URL，未设置时连接 http://127.0.0.1:8742/。
 通过认证代理访问时可设置 SESSIONDOCK_AUTHORIZATION 或 SESSIONDOCK_COOKIE。

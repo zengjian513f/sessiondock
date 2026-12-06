@@ -2,6 +2,7 @@
 """Whole-tree deletion through Chromium and Hub, with private native fixtures."""
 import argparse
 from contextlib import ExitStack
+from functools import partial
 import json
 from pathlib import Path
 import tempfile
@@ -11,6 +12,7 @@ from types import SimpleNamespace
 from playwright.sync_api import expect, sync_playwright
 from history_fixtures import BINARY, isolated_server
 from session_clone_browser import prepare
+from session_cli_browser import cli
 from transfer_ui import seed_names
 from session_transfer_browser import ident
 from hub_fixtures import Hub, free_port, scoped
@@ -18,6 +20,45 @@ from node_auth_fixtures import node_env, TOKEN
 from popups import on_popup
 from spawned_by_fixtures import proc_pid
 from session_files_browser import fixture, uid as file_uid
+
+
+def check_cli_tree_delete(page, cmd, uid, web_plan, corpus):
+    args = ["delete", uid, "--tree"]
+    plan = cmd(*args)
+    expected = {row["uid"] for row in web_plan["sessions"]}
+    assert plan["preview"] and plan["confirm_required"], plan
+    assert len(plan["members"]) == len(expected) and set(plan["members"]) == expected, plan
+    assert plan["session_count"] == web_plan["session_count"], plan
+    assert not cmd("trash")["items"]
+    request = ["--request-id", plan["request_id"]]
+    cmd(*args, *request, "--confirm", succeeds=False)
+    assert all(path.exists() for path in corpus.paths.values())
+    assert not cmd("trash")["items"]
+
+    confirmed = [*args, *request, "--confirm", "--members", ",".join(plan["members"])]
+    started = cmd(*confirmed)
+    assert started["request_id"] == plan["request_id"], started
+    deadline = time.monotonic() + 20
+    while True:
+        state = cmd(*args, *request, "--status")
+        if state["phase"] == "complete":
+            break
+        assert state["phase"] == "checking" and time.monotonic() < deadline, state
+        time.sleep(.1)
+    assert {row["uid"] for row in state["deleted"]} == expected, state
+    entries = cmd("trash")["items"]
+    assert len(entries) == 1 and {row["uid"] for row in entries[0]["sessions"]} == expected, entries
+    assert corpus.paths["unrelated"].exists()
+
+    page.locator("#trash-reload").click()
+    entry = page.locator(".trash-item")
+    expect(entry).to_have_count(1)
+    expect(entry).to_contain_text(f"会话树 · {web_plan['session_count']} 个会话")
+    entry.get_by_role("button", name="恢复整棵树", exact=True).click()
+    expect(entry).to_have_count(0, timeout=20000)
+    assert cmd(*confirmed)["phase"] == "complete"
+    assert not cmd("trash")["items"] and all(path.exists() for path in corpus.paths.values())
+    print("PASS CLI tree preview, explicit members, completion, browser trash restore and idempotent replay", flush=True)
 
 
 def main():
@@ -48,7 +89,7 @@ def main():
                     env['SESSIONDOCK_TRASH_DIR']=str(trash)
                     env['SESSIONDOCK_PROC_ROOT']=str(corpus.root/'proc')
                     env['SESSIONDOCK_CODEX_INDEX']=str(corpus.root/'codex/session_index.jsonl')
-                    stack.enter_context(isolated_server(corpus,args.binary,state_dir=corpus.root/'state',extra_env=env))
+                    local, _ = stack.enter_context(isolated_server(corpus,args.binary,state_dir=corpus.root/'state',extra_env=env))
                     if hub is None:hub=Hub(args.binary.resolve().with_name('sessiondock-hub'),root/'hub',[node])
                     hub.start();stack.callback(hub.stop)
                     context=browser.new_context(service_workers='block',viewport={'width':390 if restart else 1280,'height':900},has_touch=True);stack.callback(context.close)
@@ -227,6 +268,9 @@ def main():
                     assert (corpus.root/'state/session-metadata.json').read_bytes()==meta
                     assert all(Path(p).read_bytes()==b for p,b in extra_before.items())
                     print(f'PASS {"mobile" if restart else "desktop"} tree delete: hidden ancestor, sibling, physical generations, agents, unrelated retained, monotonic progress, cross-device byte-exact restore, lost response recovery',flush=True)
+                    if not restart:
+                        cmd = partial(cli, args.binary.resolve(), f"http://127.0.0.1:{hub.port}", root, local)
+                        check_cli_tree_delete(page, cmd, uid, preview, corpus)
         finally:browser.close()
     return 0
 

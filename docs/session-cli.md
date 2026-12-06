@@ -55,16 +55,24 @@ sessiondock create cli --node build-node --source claude --cwd /work/demo --no-p
 | 查找与查看 | `nodes`、`models --node NODE --source SOURCE`、`list`、`search TEXT`、`resolve UID`、`history UID`、`status UID` |
 | 接续会话 | `resume UID`、`continue UID --node NODE` |
 | 派活及等待 | `send UID -p TEXT`、`steer UID -p TEXT --turn-id ID`、`watch UID`、`wait UID --request-id ID` |
-| 队列与交互请求 | `queue UID`、`queue UID cancel ID`、`requests UID`、`respond UID KEY --result JSON` |
-| 控制运行 | `interrupt UID`、`stop UID`、`freeze UID`、`thaw UID`、`terminal UID`（连接受控终端），`terminal UID --link`（显示网页入口） |
+| 队列与交互请求 | `queue UID`、`queue UID cancel ID`、`queue UID retry ID`、`queue UID steer ID`、`requests UID`、`respond UID KEY --result JSON` |
+| 控制运行 | `interrupt UID`、`stop UID`、`stop UID --tree`、`freeze UID`、`thaw UID`、`terminal UID`（连接受控终端），`terminal UID --link`（显示网页入口） |
 | 历史与结构 | `rename UID TITLE`、`fork UID`、`compact UID`、`rewind UID --before ID`、`tree UID`、`parent UID PARENT` |
 | 整理与资源 | `group UID NAME`、`star UID`、`unstar UID`、`usage UID`、`resources UID` |
-| 迁移与回收站 | `move UID --to NODE`、`delete UID`、`trash list --node NODE`、`trash restore ID --node NODE` |
+| 迁移与回收站 | `move UID --to NODE`、`delete UID`、`delete UID --tree`、`trash list --node NODE`、`trash restore ID --node NODE`、`trash purge ID --node NODE` |
 
 普通 `send` 根据会话状态立即发送或排队。`wait UID --request-id ID` 根据来源返回已投递状态或可核实的轮次结果。返回 `task_status: "unknown"` 表示轮次是否完成仍待确认。`queue UID` 和 `requests UID` 只读取当前状态。
 
 要干预 Codex 当前回合，带着活动回合的 ID 调用 `steer` 并检查返回的投递状态。停止单个会话或用 `stop UID --tree` 停止整棵树时，若有忙碌或状态未知的实例，先返回 `confirm_required`。核实后加 `--confirm` 执行。[投递状态](conversation.md)
 
 移动、回退及删除也先查看预览，再按回执确认。跨机移动可用 `move UID --to NODE --plan` 查看清单，再用 `move UID --to NODE --apply --operation-id ID` 执行同一清单。[会话移动](session-move.md)
+
+`delete UID --tree` 预览该会话所在节点的整棵原生会话树。选中子会话时，清单也可能包含祖先、兄弟分支和隐藏的历史代次。其他节点的挂载会话保留在各自节点。核对预览中的 `members` 后，将完整 UID 用逗号连接，连同预览的 `request_id` 一起确认。节点会重新检查成员和运行状态。用同一请求 ID 查询结果或重试，完成后可从回收站恢复整棵树。[树删除合同](trash.md#whole-session-trees)
+
+```sh
+sessiondock delete "$uid" --tree
+sessiondock delete "$uid" --tree --confirm --request-id "$request_id" --members "$members"
+sessiondock delete "$uid" --tree --status --request-id "$request_id"
+```
 
 清空一个回收站条目时先用 `trash purge ID` 查看影响范围。若预览返回级联成员，用 `--members UID,UID` 和 `--confirm` 确认该清单。[回收站](trash.md)
