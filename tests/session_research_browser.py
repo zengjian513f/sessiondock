@@ -22,6 +22,7 @@ MOVED = '15badaae-951a-4fa2-b3fc-d6a7790c9600'
 REFERENCES = '''请先看M2-E014，再打开（M2-E014/S002）。也可查 `N15-E21/S003` 和 **M1-E01**。
 
 也可查看 N16-E006，打开 `n16-e006 / s001` 和 N16-E006/S002。
+研究条目 ENH-D012 和新增项目 ZX-E021/S003。
 
 现有链接 [M2-E014](https://example.test/research/M2-E014) 与 https://example.test/?eid=M2-E014。
 保留文件 `M2-E014/notes.md`、`M2-E014.json`，以及 xM2-E014、M2-E014/S002/tmp、M2-E014/S002a、ZZ-E014。
@@ -84,15 +85,15 @@ def conversation_links(page, messages, shot, label):
     body = messages.locator('.msg[data-role="assistant"] .mb')
     expect(body).to_contain_text('请先看M2-E014，再打开（M2-E014/S002）。')
     research = body.locator('a[href*="/research-ledger/experiments?"]')
-    assert research.all_text_contents() == [
+    expect(research).to_have_text([
         'M2-E014', 'M2-E014/S002', 'N15-E21/S003', 'M1-E01',
-        'N16-E006', 'n16-e006 / s001', 'N16-E006/S002',
-    ]
+        'N16-E006', 'n16-e006 / s001', 'N16-E006/S002', 'ENH-D012',
+    ])
     for link, (project, experiment, step) in zip(research.all(), [
             ('m2', 'M2-E014', None), ('m2', 'M2-E014', 'S002'),
             ('n15.05pq', 'N15-E21', 'S003'), ('m1.05pq', 'M1-E01', None),
             ('n16', 'N16-E006', None), ('n16', 'N16-E006', 'S001'),
-            ('n16', 'N16-E006', 'S002')], strict=True):
+            ('n16', 'N16-E006', 'S002'), ('enhance', 'ENH-D012', None)], strict=True):
         with page.expect_popup() as pop:
             link.click()
         popup = pop.value
@@ -153,6 +154,22 @@ def main():
         page=context.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
         mode={'value':'normal'}; requests=[]; held=[]; expected_project={'value':'synthetic-research'}
         moved_registration = {'node': original}
+        projects = {'m1.05pq': 'm1', 'm2': 'm2', 'n15.05pq': 'n15', 'n16': 'n16', 'enhance': 'enh'}
+        project_requests = []
+        project_mode = 'hold'
+
+        def route_projects(route):
+            project_requests.append(route)
+            if project_mode == 'hold':
+                return
+            if project_mode == 'failure':
+                route.fulfill(status=503, json={'error': 'synthetic catalog outage'})
+                return
+            route.fulfill(json={
+                'research_projects': list(projects),
+                'projects_meta': {key: {'key': key, 'short': short} for key, short in projects.items()},
+            })
+
         def route_research(route):
             query=parse_qs(urlsplit(route.request.url).query);requests.append(query)
             if query['session_uid'] == ['codex:'+MOVED]:
@@ -183,6 +200,8 @@ def main():
             if not status and query['session_uid']!=['codex:'+SID]:status='ok' if query['session_uid']==['codex:empty'] else 'unregistered'
             route.fulfill(json=dict(status=status,experiments=[],reports=[],related_reports=[]) if status else synthetic())
         context.route('**/research-ledger/api/session-research?*',route_research)
+        projects_pattern = '**/research-ledger/api/overview'
+        context.route(projects_pattern, route_projects)
         context.route('**/research-ledger/experiments?*',lambda r:r.fulfill(content_type='text/html; charset=utf-8',body='<h1>实验步骤目标页</h1>'))
         context.route('**/research-ledger/reports?*',lambda r:r.fulfill(content_type='text/html',body='<h1>研报目标页</h1>'))
         def shot(name):
@@ -204,14 +223,51 @@ def main():
             body = page.locator('#msgs .msg[data-role="assistant"] .mb')
             expect(body).to_contain_text('请先看M2-E014，再打开（M2-E014/S002）。')
             expect(body.locator('a')).to_have_count(4)  # Two existing web links and two file links.
+            assert project_requests == []
         shot('disabled')
+        page.clock.install()
         page.goto(base)
         expect(page.locator(f'#side .item[data-uid="{scoped(node.nid,corpus.uid(SID))}"]')).to_be_visible()
         open_item_menu(page,scoped(node.nid,corpus.uid(SID)))
         assert page.locator('#item-menu [data-act="info"]').count() == 0
         page.keyboard.press('Escape')
-        page.locator(f'#side .item[data-uid="{scoped(node.nid,corpus.uid(SID))}"]').locator('.body').click()
+        with page.expect_request(projects_pattern):
+            page.locator(f'#side .item[data-uid="{scoped(node.nid,corpus.uid(SID))}"]').locator('.body').click()
+        body = page.locator('#msgs .msg[data-role="assistant"] .mb')
+        expect(body).to_contain_text('研究条目 ENH-D012 和新增项目 ZX-E021/S003。')
+        expect(body.get_by_role('link', name='N16-E006', exact=True)).to_have_count(0)
+        assert len(project_requests) == 1
+        project_mode = 'normal'
+        initial = project_requests.pop()
+        route_projects(initial)
         conversation_links(page, page.locator('#msgs'), shot, 'chat-hub-wide-light')
+        added = body.get_by_role('link', name='ZX-E021/S003', exact=True)
+        expect(added).to_have_count(0)
+        projects['zx-research'] = 'zx'
+        with page.expect_response(projects_pattern):
+            page.clock.fast_forward(61_000)
+        expect(added).to_be_visible()
+        with page.expect_popup() as opened:
+            added.click()
+        popup = opened.value
+        expect(popup.get_by_role('heading', name='实验步骤目标页')).to_be_visible()
+        assert parse_qs(urlsplit(popup.url).query) == {
+            'eid': ['ZX-E021'], 'project': ['zx-research'], 'step': ['S003'],
+        }
+        popup.close()
+        if args.screenshots:
+            body.screenshot(path=str(args.screenshots / 'chat-hub-project-added-message.png'))
+        project_mode = 'failure'
+        with page.expect_response(projects_pattern) as failed:
+            page.clock.fast_forward(61_000)
+        assert failed.value.status == 503
+        expect(added).to_be_visible()
+        project_mode = 'normal'
+        projects.pop('zx-research')
+        with page.expect_response(projects_pattern):
+            page.clock.fast_forward(61_000)
+        expect(added).to_have_count(0)
+        expect(body).to_contain_text('ZX-E021/S003')
         assert requests == [], requests
         page.locator('#a-info').click()
         expect(page.frame_locator('#session-content-view iframe').locator('#info-summary')).to_be_visible()

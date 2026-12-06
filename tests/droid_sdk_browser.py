@@ -48,6 +48,8 @@ def check(fixture,base,screenshots):
     with sync_playwright() as p:
         browser=p.chromium.launch(headless=True)
         page=browser.new_page(viewport={'width':1280,'height':900},color_scheme='light')
+        page.context.route('**/research-ledger/api/overview', lambda route: route.fulfill(
+            json={'research_projects': ['m2'], 'projects_meta': {'m2': {'short': 'm2'}}}))
         page.context.route('**/research-ledger/experiments?*', lambda route: route.fulfill(
             content_type='text/html; charset=utf-8', body='<h1>Labdesk 详情</h1>'))
         page.goto(base,wait_until='networkidle')

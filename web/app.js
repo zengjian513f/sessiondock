@@ -12539,21 +12539,90 @@ const RE_REFERENCE = /(?<![A-Za-z0-9_@/\\:.-])(?:(?:https?:\/\/|www\.)[^\s<>"'`\
 // and Chinese prose delimiters outside the destination.
 const RE_WEB_REFERENCE = /(?<![A-Za-z0-9_@/\\:.-])(?:https?:\/\/|www\.)[^\s<>"'`*\u0000，。；、！？（）【】“”‘’：]+/gi;
 const labdeskBase = SessionDockCapabilities.integration('labdesk');
-const labdeskExperimentProjects = new Map([['M1', 'm1.05pq'], ['M2', 'm2'], ['N15', 'n15.05pq'], ['N16', 'n16']]);
-const experimentIdPattern = String.raw`((${[...labdeskExperimentProjects.keys()].join('|')})-E\d+)(?:[ \t]*/[ \t]*(S\d+))?`;
+const experimentIdPattern = String.raw`(([A-Z0-9][A-Z0-9_-]*)-[ED]\d+)(?:[ \t]*/[ \t]*(S\d+))?`;
 const RE_EXPERIMENT_ID = new RegExp(`^${experimentIdPattern}$`, 'i');
 const RE_EXPERIMENT_REFERENCE = new RegExp(String.raw`(?<![\w@/\\:.#?&=%-])${experimentIdPattern}(?![\w@/\\#-]|\.\w|:\d)`, 'gi');
+let labdeskProjects = new Map();
+let labdeskRefreshTimer = null;
 
-function labdeskExperimentUrl(ref) {
-  if (!labdeskBase) return '';
-  const match = ref.match(RE_EXPERIMENT_ID);
-  if (!match) return '';
-  const [, eid, prefix, step] = match;
-  const project = labdeskExperimentProjects.get(prefix.toUpperCase());
-  const url = new URL('experiments', labdeskBase);
-  url.search = new URLSearchParams({eid: eid.toUpperCase(), project});
-  if (step) url.searchParams.set('step', step.toUpperCase());
-  return url.href;
+function scheduleLabdeskProjects() {
+  if (labdeskRefreshTimer === null && !document.hidden && !SessionDockNetwork.paused
+      && document.querySelector('sd-labdesk-ref')) {
+    labdeskRefreshTimer = setTimeout(refreshLabdeskProjects, 0);
+  }
+}
+
+async function refreshLabdeskProjects() {
+  if (document.hidden || SessionDockNetwork.paused || !document.querySelector('sd-labdesk-ref')) {
+    labdeskRefreshTimer = null;
+    return;
+  }
+  try {
+    const response = await fetch(new URL('api/overview', labdeskBase), {
+      cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) return;
+    const {research_projects, projects_meta} = await response.json();
+    if (!Array.isArray(research_projects) || !projects_meta || typeof projects_meta !== 'object') return;
+    const projects = new Map();
+    for (const project of new Set(research_projects)) {
+      if (typeof project !== 'string' || !project || !Object.hasOwn(projects_meta, project)) continue;
+      const short = projects_meta[project]?.short;
+      if (typeof short !== 'string' || !/^[A-Z0-9][A-Z0-9_-]*$/i.test(short)) continue;
+      const prefix = short.toUpperCase();
+      // Ambiguous abbreviations cannot safely identify a Labdesk route.
+      projects.set(prefix, projects.has(prefix) ? null : project);
+    }
+    if (projects.size === labdeskProjects.size
+        && [...projects].every(([prefix, project]) => labdeskProjects.get(prefix) === project)) return;
+    labdeskProjects = projects;
+    document.querySelectorAll('sd-labdesk-ref').forEach(ref => ref.updateLink());
+  } catch {
+    // Preserve the last successful list when Labdesk is unavailable.
+  } finally {
+    labdeskRefreshTimer = setTimeout(refreshLabdeskProjects, 60000);
+  }
+}
+
+if (labdeskBase) {
+  customElements.define('sd-labdesk-ref', class extends HTMLElement {
+    connectedCallback() {
+      this.updateLink();
+      scheduleLabdeskProjects();
+    }
+
+    updateLink() {
+      const match = this.getAttribute('data-ref')?.match(RE_EXPERIMENT_ID);
+      if (!match) return;
+      const [, eid, prefix, step] = match;
+      const project = labdeskProjects.get(prefix.toUpperCase());
+      const link = this.firstElementChild?.matches('a') ? this.firstElementChild : null;
+      if (!project) {
+        if (link) link.replaceWith(...link.childNodes);
+        return;
+      }
+      const url = new URL('experiments', labdeskBase);
+      url.search = new URLSearchParams({eid: eid.toUpperCase(), project});
+      if (step) url.searchParams.set('step', step.toUpperCase());
+      if (link) {
+        if (link.href !== url.href) link.href = url.href;
+        return;
+      }
+      const anchor = document.createElement('a');
+      anchor.href = url.href;
+      anchor.dataset.referenceKind = 'web';
+      anchor.target = '_blank';
+      anchor.rel = 'noopener noreferrer';
+      anchor.append(...this.childNodes);
+      this.append(anchor);
+    }
+  });
+  document.addEventListener('visibilitychange', scheduleLabdeskProjects);
+  addEventListener('sessiondock-network-resumed', scheduleLabdeskProjects);
+}
+
+function labdeskExperimentReference(ref, label) {
+  return `<sd-labdesk-ref data-ref="${esc(ref)}">${label}</sd-labdesk-ref>`;
 }
 
 const isWindowsDrivePath = path => /^[A-Za-z]:[/\\]/.test(path);
@@ -12786,7 +12855,8 @@ function inline(s, media = [], context = {}) {
   };
   const keepCodeReference = (_raw, i) => {
     const ref = codeText[+i], code = codeLabels[+i];
-    return keepLink(referenceLink(labdeskExperimentUrl(ref) || ref, code, context) || code);
+    if (labdeskBase && RE_EXPERIMENT_ID.test(ref)) return keepLink(labdeskExperimentReference(ref, code));
+    return keepLink(referenceLink(ref, code, context) || code);
   };
   const emphasis = text => text
     .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
@@ -12813,10 +12883,7 @@ function inline(s, media = [], context = {}) {
   // so web linkification cannot rewrite their labels or destinations.
   s = s.replace(RE_WEB_REFERENCE, linkCandidate);
   if (labdeskBase) {
-    s = s.replace(RE_EXPERIMENT_REFERENCE, ref => {
-      const href = labdeskExperimentUrl(ref);
-      return href ? keepLink(referenceLink(href, esc(ref), context)) : ref;
-    });
+    s = s.replace(RE_EXPERIMENT_REFERENCE, ref => keepLink(labdeskExperimentReference(ref, esc(ref))));
   }
   // Parentheses opt file references in prose into linkification. Code spans
   // are explicit references too, including outside parentheses.
