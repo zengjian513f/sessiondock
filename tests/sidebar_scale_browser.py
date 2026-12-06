@@ -450,6 +450,7 @@ def check_pick_delete_confirm_cancel(page, listed):
         for uid in ('tmux:mix-pending-a', 'opencode:mix-c', 'agy:mix-d', 'codex:mix-e', 'tmux:mix-pending-b'):
             row(page, uid).locator('.t').click()
         expect(page.locator('#side-picked')).to_have_text('已选 6 项')
+        row(page, 'claude:mix-a').click(button='right')
         expect(page.locator('#side-pick-delete')).to_have_text('删除 / 丢弃 (6)')
         page.locator('#side-pick-delete').click()
         cancel_confirm(
@@ -464,6 +465,7 @@ def check_pick_delete_confirm_cancel(page, listed):
                     'tmux:mix-pending-a', 'tmux:mix-pending-b'):
             expect(row(page, uid)).to_be_visible()
         assert calls == [], calls
+        row(page, 'claude:mix-a').click(button='right')
         page.locator('#side-pick-delete').click()
         confirm_dialog(page).locator('[data-popup-action="ok"]').click()
         alert = page.locator('dialog.app-popup')

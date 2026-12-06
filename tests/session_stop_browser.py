@@ -299,11 +299,22 @@ def main():
                         page.locator("#a-term").click()
                     wait_xterm(page, "RS_SHELL_READY")
                     page.wait_for_function("uid => sessionStoppable(uid)", arg=codex_uid)
-                    page.evaluate("uid => { S.live.add(uid); paintLive(); }", other_uid)
+                    show_other_live = True
+                    def live_with_other(route):
+                        response = route.fetch()
+                        data = response.json()
+                        if show_other_live and other_uid not in data["uids"]:
+                            data["uids"].append(other_uid)
+                        route.fulfill(response=response, json=data)
+                    context.route("**/api/live*", live_with_other)
+                    page.evaluate("refreshLive(true)")
                     page.locator(f'#side .item[data-uid="{codex_uid}"]').click(button="right")
                     page.locator('#item-menu [data-act="pick"]').click()
                     page.locator(f'#side .item[data-uid="{other_uid}"]').click()
+                    menu_row = page.locator(f'#side .item[data-uid="{other_uid}"]')
+                    menu_row.click(button="right")
                     bulk = page.locator("#side-pick-stop")
+                    count = page.locator("#side-stop-count")
                     expect(bulk).to_have_text("停止 (2)")
                     before = len(dialogs)
                     before_stops = len(stops)
@@ -315,7 +326,7 @@ def main():
                             route.continue_()
                     context.route("**/api/session/stop", fail_other)
                     bulk.click()
-                    expect(bulk).to_have_text("已停止 1/2")
+                    expect(count).to_have_text("已停止 1/2")
                     expect(notice).to_have_count(0)
                     page.locator("#side-stop-summary").click()
                     expect(page.locator("#side-stop-errors")).to_contain_text("synthetic unknown host state")
@@ -329,24 +340,33 @@ def main():
                     context.unroute("**/api/session/stop", fail_other)
                     # Exited session remains selected, but is skipped on retry.
                     page.wait_for_function("uid => !sessionStoppable(uid)", arg=codex_uid)
-                    expect(bulk).to_have_text("已停止 1/2")
+                    expect(count).to_have_text("已停止 1/2")
                     def uncertain_stop(route):
                         route.fulfill(status=200, content_type="application/json",
                                       body=json.dumps({"ok": True, "stopped": False, "stage": "uncertain"}))
                     context.route("**/api/session/stop", uncertain_stop)
+                    menu_row.click(button="right")
                     bulk.click()
-                    expect(bulk).to_have_text("已停止 0/1")
+                    expect(count).to_have_text("已停止 0/1")
                     expect(page.locator("#side-stop-summary")).to_have_text("未确认 1")
                     expect(notice).to_have_count(0)
                     page.wait_for_function("!sessionStopBusy")
                     assert len(stops) == before_stops + 3, "uncertain stop must not retry itself"
                     context.unroute("**/api/session/stop", uncertain_stop)
-                    page.evaluate("uid => { S.live.add(uid); paintLive(); }", other_uid)
+                    def clear_other_live(route):
+                        nonlocal show_other_live
+                        show_other_live = False
+                        route.continue_()
+                    context.route("**/api/session/stop", clear_other_live)
+                    menu_row.click(button="right")
                     bulk.click()
-                    expect(bulk).to_have_text("已停止 1/1")
+                    expect(count).to_have_text("已停止 1/1")
                     expect(notice).to_have_count(0)
                     assert len(stops) == before_stops + 4 and stops[-1]["uid"] == other_uid
+                    context.unroute("**/api/session/stop", clear_other_live)
+                    context.unroute("**/api/live*", live_with_other)
                     page.evaluate("() => { S.live.clear(); paintLive(); }")
+                    menu_row.click(button="right")
                     expect(bulk).to_be_disabled()
                     expect(page.locator("#side-pick-delete")).to_be_enabled()
                     page.locator("#side-pick-cancel").click()
@@ -354,10 +374,12 @@ def main():
                     assert not errors, errors
                     # Pending shell receipts use instance identity and remain listed.
                     receipt, pending_uid = create_source(page, "shell", root / "work")
+                    pending_row = page.locator(f'#side .item[data-uid="{pending_uid}"]')
                     pending_status = page.locator(f'#side .item[data-uid="{pending_uid}"] > .ico > .item-status')
                     expect(pending_status).to_have_class("item-status visible tmux")
-                    page.locator(f'#side .item[data-uid="{pending_uid}"]').click(button="right")
+                    pending_row.click(button="right")
                     page.locator('#item-menu [data-act="pick"]').click()
+                    pending_row.click(button="right")
                     expect(bulk).to_have_text("停止 (1)")
                     before = len(dialogs)
                     with page.expect_response(lambda response: urlsplit(response.url).path == "/api/term/kill") as killed:
@@ -365,11 +387,12 @@ def main():
                     result = killed.value.json()
                     assert killed.value.status == 200 and result["state"] == "exited", result
                     assert result["record_id"] == receipt["record_id"] and result["instance_id"] == receipt["instance_id"]
-                    expect(bulk).to_have_text("已停止 1/1")
+                    expect(count).to_have_text("已停止 1/1")
                     expect(notice).to_have_count(0)
                     page.wait_for_function("!sessionStopBusy")
+                    pending_row.click(button="right")
                     expect(bulk).to_be_disabled()
-                    expect(page.locator(f'#side .item[data-uid="{pending_uid}"]')).to_be_visible()
+                    expect(pending_row).to_be_visible()
                     # The exited row keeps its entry but loses the running (blue) dot.
                     page.wait_for_function("uid => !document.querySelector(`#side .item[data-uid=\"${uid}\"]`).classList.contains('live')", arg=pending_uid)
                     expect(pending_status).to_be_hidden()
@@ -395,6 +418,8 @@ def main():
                     page.locator('#item-menu [data-act="pick"]').click()
                     for uid in slow_uids[1:]:
                         page.locator(f'#side .item[data-uid="{uid}"]').click()
+                    slow_row = page.locator(f'#side .item[data-uid="{slow_uids[0]}"]')
+                    slow_row.click(button="right")
                     expect(bulk).to_have_text("停止 (8)")
                     before_stops = len(stops)
                     outstanding, peak = set(), [0]
@@ -410,13 +435,13 @@ def main():
                     context.on("response", on_stop_response)
                     started = time.monotonic()
                     bulk.click()
-                    expect(bulk).to_have_text("已停止 0/8")
-                    expect(bulk).to_have_attribute("aria-busy", "true")
+                    expect(count).to_have_text("已停止 0/8")
+                    expect(page.locator("#side-stop-status")).to_have_attribute("aria-busy", "true")
                     expect(page.locator("#side-pick-cancel")).to_be_disabled()
                     expect(notice).to_have_count(0)
                     # Observe the rendered UI, not an earlier state mutation.
-                    expect(bulk).to_have_text(re.compile(r"已停止 [1-7]/8"), timeout=15000)
-                    expect(bulk).to_have_text("已停止 8/8", timeout=15000)
+                    expect(count).to_have_text(re.compile(r"已停止 [1-7]/8"), timeout=15000)
+                    expect(count).to_have_text("已停止 8/8", timeout=15000)
                     page.wait_for_function("!sessionStopBusy")
                     elapsed = time.monotonic() - started
                     assert len(stops) == before_stops + 8 and peak[0] == 4, (stops[before_stops:], peak)
@@ -427,11 +452,14 @@ def main():
                     ordered = sorted(events, key=lambda ticks: ticks[0])
                     assert ordered[1][0] < ordered[0][1], events
                     assert elapsed < 16, elapsed  # Serial escalation requires at least 8 * 2.4 seconds.
+                    slow_row.click(button="right")
                     expect(bulk).to_be_disabled()
                     expect(notice).to_have_count(0)
                     expect(page.locator("#side-stop-details")).to_be_hidden()
                     expect(page.locator("#side-picked")).to_have_text("已选 8 项")
-                    page.locator(f'#side .item[data-uid="{slow_uids[0]}"]').click()
+                    slow_row.click()
+                    expect(count).to_be_hidden()
+                    slow_row.click(button="right")
                     expect(bulk).to_have_text("停止")
                     context.remove_listener("request", on_stop_request)
                     context.remove_listener("response", on_stop_response)
@@ -575,26 +603,30 @@ def main():
                     wait_xterm(page, "RS_SHELL_READY")
                     page.wait_for_function("uid => sessionStoppable(uid)", arg=codex_uid)
                     page.locator(".mobile-back").first.click()
-                    # The multi-select stop action fits the mobile toolbar.
+                    # The multi-select action menu fits the mobile viewport.
                     item.click(button="right")
                     page.locator('#item-menu [data-act="pick"]').click()
+                    item.click(button="right")
                     expect(page.locator("#side-pick-stop")).to_be_visible()
                     expect(page.locator("#side-pick-stop")).to_be_enabled()
-                    page.locator("#side-pick-stop").click()
-                    expect(page.locator("#side-pick-stop")).to_have_text("已停止 1/1")
-                    page.wait_for_function("!sessionStopBusy")
-                    expect(page.locator("#float-stack > :visible")).to_have_count(0)
-                    for selector in ("#side-pick-stop", "#side-pick-delete", "#side-pick-cancel"):
+                    for selector in ("#pick-menu", "#side-pick-cancel"):
                         bounds = page.locator(selector).bounding_box()
                         assert bounds and bounds["x"] >= 0 and bounds["x"] + bounds["width"] <= 391, bounds
+                    if args.screenshots:
+                        page.screenshot(path=str(args.screenshots / "mobile-bulk-stop-menu-dark.png"))
+                    page.locator("#side-pick-stop").click()
+                    expect(page.locator("#side-stop-count")).to_have_text("已停止 1/1")
+                    page.wait_for_function("!sessionStopBusy")
+                    expect(page.locator("#float-stack > :visible")).to_have_count(0)
                     page.locator("#side-pick-cancel").click()
                     # Resume once more, then stop the real private host via the
                     # cleanup dialog. Age only the synthetic transcript mtime.
                     old_time = time.time() - 3 * 86400
                     os.utime(corpus.paths[CODEX_SID], (old_time, old_time))
                     item.click()
-                    session_action(page).click()
-                    wait_xterm(page, "RS_SHELL_READY")
+                    with page.expect_response(lambda response: urlsplit(response.url).path == "/api/term/takeover") as taken:
+                        session_action(page).click()
+                    assert taken.value.status == 200, taken.value.text()
                     page.wait_for_function("uid => sessionStoppable(uid)", arg=codex_uid)
                     page.locator(".mobile-back").first.click()
                     page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')

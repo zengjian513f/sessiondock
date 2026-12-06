@@ -874,8 +874,8 @@ main { display: flex; flex: 1; min-height: 0; }
   box-shadow: 0 10px 30px rgba(0, 0, 0, .26), 0 2px 6px rgba(0, 0, 0, .12);
 }
 .ctx-menu[hidden] { display: none; }
-#item-menu { max-height: calc(100dvh / var(--interface-scale, 1) - 16px); overflow-y: auto; }
-#item-menu [role="separator"] { border: 0; border-top: 1px solid var(--border); margin: 4px 6px; }
+:is(#item-menu, #pick-menu) { max-height: calc(100dvh / var(--interface-scale, 1) - 16px); overflow-y: auto; }
+:is(#item-menu, #pick-menu) [role="separator"] { border: 0; border-top: 1px solid var(--border); margin: 4px 6px; }
 #file-menu { width: min(380px, calc(100vw / var(--interface-scale, 1) - 16px)); max-height: calc(100dvh / var(--interface-scale, 1) - 16px); overflow-y: auto; }
 .ctx-menu-target {
   padding: 8px 10px; margin-bottom: 4px; border-bottom: 1px solid var(--border);
@@ -913,7 +913,7 @@ main { display: flex; flex: 1; min-height: 0; }
 .side-tools[hidden] { display: none; }   /* display:flex 会盖掉 hidden 的默认样式 */
 .side-tools #side-picked { min-width: 0; margin-right: auto; }
 .side-tools .btn { flex: none; padding: 3px 9px; font-size: 12px; }
-#side-stop-details { flex-basis: 100%; min-width: 0; color: var(--muted); }
+#side-stop-status { margin-top: 4px; color: var(--muted); font-size: 12px; }
 #side-stop-summary { cursor: pointer; }
 #side-stop-errors { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow: auto; }
 .ghead-pick {
@@ -2667,7 +2667,7 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 .session-row-group:empty { display: none; }
 #session-group-status { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 #session-group-status:empty { display: none; }
-#item-menu [data-act="group"], #item-menu [data-act="stop"][aria-haspopup="menu"] { display: flex; justify-content: space-between; align-items: center; gap: 20px; }
+:is(#item-menu, #pick-menu) [data-act="group"]:not([hidden]), #item-menu [data-act="stop"][aria-haspopup="menu"] { display: flex; justify-content: space-between; align-items: center; gap: 20px; }
 #session-group-menu { min-width: 170px; max-width: min(280px, calc(100vw / var(--interface-scale, 1) - 16px)); max-height: calc(100dvh / var(--interface-scale, 1) - 16px); overflow-y: auto; }
 #session-group-menu button { display: flex; gap: 8px; align-items: baseline; overflow-wrap: anywhere; }
 #session-group-menu [role="separator"] { border-top: 1px solid var(--border); margin: 4px 6px; }

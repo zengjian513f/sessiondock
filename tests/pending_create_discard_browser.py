@@ -184,6 +184,7 @@ def assert_pending_stop_disabled(page, context, base, receipt, uid, width):
     stop.focus()
     page.keyboard.press("Enter")
     page.locator('#item-menu [data-act="pick"]').click()
+    row.click(button="right")
     expect(page.locator("#side-pick-stop")).to_be_disabled()
     page.locator("#side-pick-stop").click(force=True)
     page.locator("#side-pick-cancel").click()
