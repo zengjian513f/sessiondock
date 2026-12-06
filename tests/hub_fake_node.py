@@ -124,7 +124,7 @@ class NodeHandler(BaseHTTPRequestHandler):
                 rows = [{**row, "pad": "x" * int(s["pad"])} for row in rows]
             return self._json({"sessions": rows, "sig": sig, "built_at": 0})
         if u.path == "/api/live":
-            return self._json({"uids": [], "tmux_uids": [], "started_at": {}})
+            return self._json({"uids": [], "tmux_uids": [], "started_at": {}, **s.get("live", {})})
         if u.path == "/api/search":
             return self.search(q)
         if u.path == "/api/term/list":

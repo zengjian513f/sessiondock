@@ -67,6 +67,63 @@ class Injector:
         route.fulfill(status=response.status, headers={"content-type": "application/json"}, body=json.dumps(data))
 
 
+def check_live_during_node_restart(browser, hub, nodes, screenshot):
+    managed, external = nodes[:2]
+    native_uid = "agy:restart-test"
+    row = managed.state()["row"]
+    managed_uid = scoped(managed.nid, native_uid)
+    external_uid = scoped(external.nid, external.state()["row"]["uid"])
+    for width, theme in ((1280, "light"), (390, "dark")):
+        managed.set(row={**row, "uid": native_uid, "source": "agy", "turn": "working"},
+                    live={"uids": [native_uid], "tmux_uids": [native_uid]})
+        external.set(live={"uids": [external.state()["row"]["uid"]]})
+        context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme)
+        try:
+            page = context.new_page()
+            page.goto(f"http://127.0.0.1:{hub.port}/", wait_until="domcontentloaded")
+            managed_row = page.locator(f'#side .item[data-uid="{managed_uid}"]')
+            other_dot = page.locator(f'#side .item[data-uid="{external_uid}"] .item-status')
+            dot = managed_row.locator(".item-status")
+            header = page.locator("#dlive")
+            expect(dot).to_have_class(re.compile(r"visible tmux.*turn-working"))
+            expect(other_dot).to_be_visible()
+            managed_row.click()
+            expect(header).to_have_class(re.compile(r"visible tmux.*turn-working"))
+
+            managed.set(offline=True)
+            expect(header).to_have_attribute("title", "运行状态暂不可用 · 上次确认运行中", timeout=20000)
+            expect(header).to_have_class(re.compile(r"\blive-unconfirmed\b"))
+            expect(header).not_to_have_class(re.compile(r"\bturn-working\b"))
+            expect(page.locator("#conversation-status [role=status]")).to_have_text("状态待确认")
+            expect(dot).to_have_class(re.compile(r"\blive-unconfirmed\b"))
+            expect(dot).to_have_class(re.compile(r"\btmux\b"))
+            expect(other_dot).not_to_have_class(re.compile(r"\blive-unconfirmed\b"))
+            assert page.evaluate("uid => !S.live.has(uid) && !S.liveTmux.has(uid)", managed_uid)
+            if screenshot:
+                page.screenshot(path=Path(screenshot).with_stem(f"live-{width}-detail"))
+            if width < 720:
+                page.locator("#detail .mobile-back").click()
+            expect(dot).to_be_visible()
+            expect(other_dot).to_be_visible()
+            if screenshot:
+                page.screenshot(path=Path(screenshot).with_stem(f"live-{width}-list"))
+
+            managed.set(offline=False)
+            expect(dot).to_have_class(re.compile(r"visible tmux.*turn-working"), timeout=25000)
+            if width < 720:
+                managed_row.click()
+            expect(header).to_have_class(re.compile(r"visible tmux.*turn-working"))
+            managed.set(live={})
+            expect(header).to_have_attribute("title", "会话已退出", timeout=15000)
+            expect(header).to_be_hidden()
+            expect(dot).to_be_hidden()
+        finally:
+            context.close()
+            managed.set(offline=False, row=row, live={})
+            external.set(live={})
+    print("PASS Hub live status: managed node outage, healthy peer, recovery and confirmed exit", flush=True)
+
+
 def check_linked_reload(browser, hub, nodes, screenshot):
     """Runtime rows arrive first, while the linked reload's catalog is held."""
     base = f"http://127.0.0.1:{hub.port}/"
@@ -416,7 +473,7 @@ def check_page(page, nodes, hub, screenshot=None):
     assert page.evaluate("SessionDockCapabilities.namespace") == "sessiondock.hub./."
     assert page.evaluate("STORAGE_PREFIX") == "sessiondock.hub./."
     assert page.evaluate("document.querySelector('meta[name=sessiondock-mode]').content") == "hub"
-    assert "SessionDock" in page.title()
+    expect(page).to_have_title("会话管理")
     side = page.locator("#side").inner_text()
     assert all(name in side for name in ("NodeA", "NodeB", "Vega")), side
     assert len(set(page.evaluate("S.sessions.map(s => s.uid)"))) == 3
@@ -704,6 +761,7 @@ def main():
                     if executable:
                         launch["executable_path"] = executable
                     browser = playwright.chromium.launch(**launch)
+                    check_live_during_node_restart(browser, hub, nodes, args.screenshot)
                     check_linked_reload(browser, hub, nodes, args.screenshot)
                     check_moved_search(browser, hub, nodes[0])
                     check_directory_view(browser, hub, args.screenshot)
