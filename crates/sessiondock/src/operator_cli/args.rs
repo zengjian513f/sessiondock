@@ -61,6 +61,47 @@ const VALUES: &[&str] = &[
     "sid",
 ];
 
+pub(super) fn command_options(cmd: &str, tree: bool) -> Result<&'static str> {
+    Ok(match cmd {
+        "nodes" => "",
+        "models" => "mode source cwd",
+        "list" => "source project force active since",
+        "search" => "source limit regex case word",
+        "resolve" => "source sid",
+        "continue" => {
+            "mode source cwd prompt prompt-file parent no-parent model effort request-id wait timeout create-cwd"
+        }
+        "create" => {
+            "mode source cwd prompt prompt-file parent no-parent model effort request-id ephemeral detach wait timeout create-cwd"
+        }
+        "resume" => "mode prompt prompt-file request-id wait timeout",
+        "status" => "job-id request-id mode agent",
+        "history" => "agent cursor limit start",
+        "watch" => "agent once timeout mode",
+        "wait" => "job-id mode agent request-id turn-id timeout",
+        "send" => "mode prompt prompt-file model effort request-id wait timeout agent",
+        "steer" => "mode prompt prompt-file model effort request-id turn-id wait timeout agent",
+        "queue" => "confirm request-id",
+        "requests" => "",
+        "respond" => "result request-id",
+        "interrupt" => "request-id",
+        "stop" => "tree mode request-id confirm",
+        "freeze" | "thaw" => "instance-id",
+        "terminal" => "link force",
+        "tree" | "star" | "unstar" | "usage" => "",
+        "rename" | "compact" => "request-id",
+        "fork" => "before request-id",
+        "rewind" => "before last-seen confirm request-id",
+        "parent" | "group" => "clear",
+        "resources" => "scope",
+        "move" => "to members confirm operation-id status cancel plan",
+        "delete" if tree => "tree confirm members request-id status",
+        "delete" => "confirm",
+        "trash" => "confirm members",
+        _ => return Err(format!("未知的会话命令 {cmd}").into()),
+    })
+}
+
 impl Args {
     pub fn parse(arguments: &[OsString]) -> Result<Self> {
         let mut args = Self {
@@ -151,42 +192,7 @@ impl Args {
         Ok(())
     }
     pub fn check(&self) -> Result<()> {
-        let allowed = match self.cmd.as_str() {
-            "nodes" => "",
-            "models" => "mode source cwd",
-            "list" => "source project force active since",
-            "search" => "source limit regex case word",
-            "resolve" => "source sid",
-            "create" | "continue" => {
-                "mode source cwd prompt prompt-file parent no-parent model effort request-id ephemeral detach wait timeout create-cwd"
-            }
-            "resume" => "mode prompt prompt-file request-id wait timeout",
-            "status" => "job-id request-id mode agent",
-            "history" => "agent cursor limit start",
-            "watch" => "agent once timeout mode",
-            "wait" => "job-id mode agent request-id turn-id timeout",
-            "send" | "steer" => {
-                "mode prompt prompt-file model effort request-id turn-id wait timeout agent"
-            }
-            "queue" => "confirm request-id",
-            "requests" => "",
-            "respond" => "result request-id",
-            "interrupt" => "request-id",
-            "stop" => "tree mode request-id confirm",
-            "freeze" | "thaw" => "instance-id",
-            "terminal" => "link force",
-            "tree" | "star" | "unstar" | "usage" => "",
-            "rename" | "compact" => "request-id",
-            "fork" => "before request-id",
-            "rewind" => "before last-seen confirm request-id",
-            "parent" | "group" => "clear",
-            "resources" => "scope",
-            "move" => "to members confirm operation-id status cancel plan",
-            "delete" if self.flag("tree") => "tree confirm members request-id status",
-            "delete" => "confirm",
-            "trash" => "confirm members",
-            _ => return Err(format!("未知的会话命令 {}", self.cmd).into()),
-        };
+        let allowed = command_options(&self.cmd, self.flag("tree"))?;
         for key in self.opts.keys() {
             if !["json", "hub", "node", "help"].contains(&key.as_str())
                 && !allowed.split_whitespace().any(|x| key == x)

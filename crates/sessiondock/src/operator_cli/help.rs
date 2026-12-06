@@ -1,0 +1,474 @@
+//! Offline command help. The option list is also used to validate invocations.
+use super::{Args, HELP, Result, args::command_options};
+use std::io::{self, Write};
+
+const MODE_CHOICE: &str = "新建默认用 SDK。步骤少、输入和交付物明确、只需最终结果时适合 create exec --ephemeral，例如一次性文档改写、对一批独立条目逐条提取字段。需要追问、分轮修改、回查过程或恢复会话时用 SDK。批量任务也按每项工作的性质选择模式。";
+const PARENT: &str = "从可识别的会话发起时自动记录父会话。--parent UID 显式指定，--no-parent 关闭关联，两者互斥。无痕作业的父级只记在回执 nest_parent 中。";
+
+struct Topic {
+    usage: &'static str,
+    modes: &'static str,
+    detail: &'static str,
+    example: &'static str,
+}
+
+fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
+    let (usage, modes, detail, example) = match (cmd, sub) {
+        ("nodes", _) => (
+            "nodes",
+            "节点目录，独立于会话模式。",
+            "列出注册节点的名称与 ID。跨机新建时用 --node 选择目标。",
+            "nodes",
+        ),
+        ("models", _) => (
+            "models --source SOURCE [--mode sdk|cli]",
+            "SDK（默认）或交互式 CLI。",
+            "查询指定来源在目标节点公布的模型与设置。非 Codex 的 SDK 可用 --cwd 指定查询目录。",
+            "models --node NODE --source claude --mode sdk",
+        ),
+        ("list", _) => (
+            "list [--active] [--since TIME] [--project PATH]",
+            "会话目录；有记录的会话可查。",
+            "返回会话 UID 和元数据。--active 用当前活动清单过滤，--since 按更新时间过滤。",
+            "list --node NODE --source codex --since 7d",
+        ),
+        ("search", _) => (
+            "search QUERY",
+            "可索引的会话历史，涵盖 SDK、CLI 与产生历史的普通 exec。",
+            "在原文中搜索，返回命中片段及会话身份。用引号包住带空格的表达式。",
+            "search '测试失败' --source codex --limit 20",
+        ),
+        ("resolve", _) => (
+            "resolve SID_OR_UID | resolve --sid SID",
+            "会话目录，与运行模式无关。",
+            "把原生 SID 或 UID 解析为列表中的完整 UID。无法唯一定位时检查候选，用来源或节点缩小范围。",
+            "resolve --sid SID --source codex --node NODE",
+        ),
+        ("create", None) => (
+            "create [sdk|cli|exec] --cwd DIR [OPTIONS]",
+            "SDK（默认）、交互式 CLI、一次性 exec、无痕 exec。",
+            "sdk / cli 可空建，也可提交首条提示词。exec 需要已有目录及非空提示词，支持 Codex、Claude。通过 Hub 新建必须指定 --node。按模式查参数可用 create sdk --help、create cli --help 或 create exec --help。",
+            "create --node NODE --cwd /work/demo -p '列出测试入口'",
+        ),
+        ("create", Some("sdk")) => (
+            "create sdk --cwd DIR [OPTIONS]",
+            "SDK，省略创建模式时使用。",
+            "在目标节点打开可继续对话的 SDK 会话，返回 uid。提供提示词时另有 submission 回执。后续可用 send 发送、history 查看、requests 查交互请求。通过 Hub 创建须带 --node。",
+            "create sdk --node NODE --cwd /work/demo --prompt-file task.txt --wait",
+        ),
+        ("create", Some("cli")) => (
+            "create cli --cwd DIR [OPTIONS]",
+            "交互式 CLI；目标节点需要已配置的启动器。",
+            "启动受控终端。可提交首条提示词，原生历史绑定前可用返回的 tmux: 身份查询 status。连接终端用 terminal。通过 Hub 创建须带 --node。",
+            "create cli --node NODE --source claude --cwd /work/demo -p '检查构建'",
+        ),
+        ("create", Some("exec")) => (
+            "create exec --cwd DIR (-p TEXT | --prompt-file FILE) [--ephemeral] [--detach]",
+            "普通 exec 或无痕 exec，只支持 Codex 和 Claude。",
+            "在目标节点已有的目录执行一次，默认等待退出并输出结果。普通 exec 可产生原生历史；无痕 exec 没有可恢复历史，任务写入工作目录的文件仍会保留。--detach 立即返回 job_ref；用 status --job-id 查状态，wait --job-id 取输出。无痕输出只在内存暂存，完成后最多五分钟，客户端成功输出并确认后释放。通过 Hub 创建须带 --node。",
+            "create exec --node NODE --source codex --cwd /work/demo --ephemeral --prompt-file task.txt --detach",
+        ),
+        ("resume", _) => (
+            "resume UID [--mode sdk|cli] [-p TEXT]",
+            "恢复已有历史为 SDK（默认）或交互式 CLI。",
+            "沿用原会话身份。--mode cli 可能需要用户确认接管外部终端。可同时提交下一条提示词；用户停止的会话须由用户显式要求恢复。",
+            "resume UID --mode sdk -p '继续分析' --wait",
+        ),
+        ("continue", _) => (
+            "continue PREDECESSOR [--mode sdk|cli] [-p TEXT]",
+            "新建 SDK（默认）或交互式 CLI 后继会话。",
+            "以 PREDECESSOR 为前序，新建具有独立身份的后继。默认沿用前序来源和工作目录；可分别覆盖。通过 Hub 须指定新会话的 --node。前序关系和发起者的父子关系分开记录。",
+            "continue PREDECESSOR --node NODE --cwd /work/demo --prompt-file task.txt",
+        ),
+        ("send", _) => (
+            "send UID [TEXT | -p TEXT | --prompt-file FILE]",
+            "运行中的 SDK 或交互式 CLI，默认根据运行状态选择。",
+            "提交普通消息，按运行状态立即投递或排队。三种正文写法任选一种。逐轮 --model、--effort 和子代理 --agent 仅用于 SDK。保存 request_id 供 status / wait 查询。向任务树外发送须用户主动提出或明确批准。",
+            "send UID --prompt-file task.txt --request-id review-01 --wait",
+        ),
+        ("steer", _) => (
+            "steer UID [TEXT | -p TEXT | --prompt-file FILE]",
+            "仅 SDK，需要来源能引导当前活动轮次。",
+            "把补充指令送入正在进行的轮次。Codex 主会话可自动取得活动轮次 ID；引导 Codex 子代理须同时给 --agent 和 --turn-id。其他来源由其引导能力决定，按 turn ID 定位仅限 Codex。",
+            "steer UID -p '先检查测试输出' --turn-id TURN_ID",
+        ),
+        ("status", _) => (
+            "status UID [--request-id ID] | status --job-id JOB_REF | status exec JOB_REF",
+            "SDK、交互式 CLI；普通和无痕 exec 使用 job_ref。",
+            "只读。UID 查询运行状态，tmux: 身份可查启动和绑定进度。带 --request-id 查投递回执；--mode、--agent 用于选择回执。exec 状态查询保留输出，取正文用 wait。",
+            "status --job-id JOB_REF",
+        ),
+        ("history", _) => (
+            "history UID [--start OFFSET | --cursor CURSOR [--limit N]]",
+            "有原生历史的会话；可在停止后读取。",
+            "读取会话原文。--start 从偏移读取，分页时传 --cursor，可同时指定 --limit。--agent 选择有单独历史的子代理。无痕 exec 的输出用 wait 获取。",
+            "history UID --start 0",
+        ),
+        ("watch", _) => (
+            "watch UID [--mode sdk|cli] [--once] [--timeout SECONDS]",
+            "SDK 事件或 CLI 会话历史变化，默认根据运行状态选择。",
+            "只读跟随事件。--once 输出首个数据事件后退出。断线重连会报告 reconnecting，resync 表示可能存在重复或空缺。",
+            "watch UID --once --timeout 15",
+        ),
+        ("wait", _) => (
+            "wait UID (--request-id ID | --turn-id ID) | wait --job-id JOB_REF | wait exec JOB_REF",
+            "SDK、交互式 CLI、普通及无痕 exec。按轮次等待仅限 Codex SDK。",
+            "带 request_id 等本次投递。Codex 有关联轮次时等到轮次结束；CLI 和其他仅能证实投递的来源返回 task_status=unknown。exec 等到进程退出并输出结果；读取无痕结果后确认释放输出。超时可带相同回执继续等。",
+            "wait UID --request-id review-01 --timeout 120",
+        ),
+        ("queue", Some("cancel")) => (
+            "queue UID cancel ITEM",
+            "仅 SDK，条目须仍可撤销。",
+            "用队列条目 ID 取消待投递输入。处置他人的队列须用户授权。",
+            "queue UID cancel ITEM",
+        ),
+        ("queue", Some("retry")) => (
+            "queue UID retry ITEM [--confirm]",
+            "仅 SDK，重试能力取决于来源及条目状态。",
+            "用 queue UID 查条目状态。状态不明时有重复投递的可能，核实后按来源要求加 --confirm。",
+            "queue UID retry ITEM",
+        ),
+        ("queue", Some("steer")) => (
+            "queue UID steer ITEM",
+            "仅 SDK，来源须支持把待投递项转为进行中轮次的引导。",
+            "使用队列里的条目 ID，引导内容取自该条消息。",
+            "queue UID steer ITEM",
+        ),
+        ("queue", None) => (
+            "queue UID [cancel ITEM | retry ITEM | steer ITEM]",
+            "仅 SDK；可执行的队列操作随来源及条目状态变化。",
+            "只给 UID 读取当前队列。ITEM 取自队列返回的条目 ID。cancel 撤销待投递项，retry 重试，steer 将可引导的条目送入当前轮。对投递状态不明的原生队列项重试可能需要 --confirm。",
+            "queue UID",
+        ),
+        ("requests", _) => (
+            "requests UID",
+            "仅 SDK，来源须支持待处理交互。",
+            "读取当前 SDK 快照中的请求，列出供 respond 使用的 KEY 和请求内容。查看不会替用户答复。",
+            "requests UID",
+        ),
+        ("respond", _) => (
+            "respond UID KEY --result JSON",
+            "仅 SDK，且指定请求仍在等待答复。",
+            "KEY 来自 requests。按该请求描述构造 JSON 结果，提交会解除对应等待。权限审批的决定须由用户作出或明确授权。",
+            "respond UID KEY --result \"$result_json\"",
+        ),
+        ("interrupt", _) => (
+            "interrupt UID",
+            "仅 SDK，需要正在运行且支持中断的轮次。",
+            "请求中断当前轮次，会话保留。执行前须取得用户授权。",
+            "interrupt UID",
+        ),
+        ("stop", _) => (
+            "stop UID [--mode sdk|cli] [--confirm] | stop UID --tree [--confirm]",
+            "SDK、交互式 CLI。exec 作业用 status 或 wait 查询。",
+            "停止会话实例。确认空闲时可立即停止；忙碌或状态不明时先返回确认提示。--tree 遍历可见挂载树，可能跨节点，不能同时指定 --mode。读树用 tree；执行 stop 前须取得用户授权。",
+            "stop UID --tree",
+        ),
+        ("freeze", _) => (
+            "freeze UID [--instance-id ID]",
+            "支持冻结的受控终端实例。",
+            "冻结当前终端进程，保留实例。存在多个匹配项时须指定实例 ID。解冻用 thaw；该操作须用户授权。",
+            "freeze UID --instance-id INSTANCE_ID",
+        ),
+        ("thaw", _) => (
+            "thaw UID [--instance-id ID]",
+            "支持冻结的受控终端实例。",
+            "解冻并继续运行已有实例。多个终端同时匹配时指定实例 ID。该操作须用户授权。",
+            "thaw UID --instance-id INSTANCE_ID",
+        ),
+        ("terminal", _) => (
+            "terminal UID [--link | --force]",
+            "交互连接需要运行中的受控终端和本地 TTY。",
+            "默认申请终端控制权并连接。Ctrl+] 离开连接，会话继续运行。--link 或 --json 只返回浏览器入口。--force 会接管已有控制权，须用户授权。",
+            "terminal UID --link",
+        ),
+        ("rename", _) => (
+            "rename UID TITLE",
+            "经 SDK 原生改名接口，需要来源支持。",
+            "更改指定会话的标题。含空格的标题作为一个参数传入。",
+            "rename UID '构建回归检查'",
+        ),
+        ("fork", _) => (
+            "fork UID [--before POINT]",
+            "经 SDK 原生分支接口，需要来源支持。",
+            "从原会话创建有独立身份的分支。--before 选择来源接受的历史点，例如 Codex 的轮次 ID、Grok 的提示序号或 Kiro 的消息 ID。",
+            "fork UID",
+        ),
+        ("compact", _) => (
+            "compact UID",
+            "仅有原生压缩能力的 SDK。",
+            "请求来源压缩该会话的上下文，会改变后续轮次使用的历史。执行前须取得用户授权。",
+            "compact UID",
+        ),
+        ("rewind", _) => (
+            "rewind UID --before POINT [--last-seen UUID] [--confirm]",
+            "经 SDK 操作，需要来源提供回退或分支能力。",
+            "默认预览目标点，加 --confirm 执行。Codex 用轮次 ID，Grok 用提示序号，Claude 用消息 UUID，Kiro 从指定消息分支并调整原会话可见性。该操作须用户授权。",
+            "rewind UID --before POINT",
+        ),
+        ("tree", _) => (
+            "tree UID",
+            "挂载会话目录，与启动模式无关。",
+            "只读，列出以 UID 为根的可见挂载树和运行状态。partial 或节点错误表示结果可能不完整。整树删除使用的原生关系范围见 delete --help。",
+            "tree UID",
+        ),
+        ("parent", _) => (
+            "parent UID [PARENT_UID | --clear]",
+            "会话挂载关系，与运行模式无关。",
+            "只给 UID 读取父级；提供 PARENT_UID 重新挂载，--clear 解除挂载。跨机父级可用完整节点 UID。改变或解除归属须用户授权。",
+            "parent UID",
+        ),
+        ("group", _) => (
+            "group UID [NAME | --clear]",
+            "有目录记录的会话，与运行模式无关。",
+            "只给 UID 读取当前分组；传名称设置分组，--clear 移出分组。",
+            "group UID '回归检查'",
+        ),
+        ("star", _) => (
+            "star UID",
+            "会话目录，与运行模式无关。",
+            "把会话标为星标，会更改目录元数据。",
+            "star UID",
+        ),
+        ("unstar", _) => (
+            "unstar UID",
+            "会话目录，与运行模式无关。",
+            "移除指定会话的星标。",
+            "unstar UID",
+        ),
+        ("usage", _) => (
+            "usage UID",
+            "Codex 可查已记录的用量；其他来源走 SDK 的 usage 能力。",
+            "读取已有的用量或配额数据，具体字段随来源变化。",
+            "usage UID",
+        ),
+        ("resources", _) => (
+            "resources UID [--scope direct|inclusive]",
+            "有可观察资源的会话，与创建模式无关。",
+            "读取会话的资源占用。direct 只取自身；inclusive（默认）计入关联范围。",
+            "resources UID --scope direct",
+        ),
+        ("move", _) => (
+            "move UID --to NODE [--plan [--members UID,UID] | (--apply | --status | --cancel) --operation-id ID]",
+            "跨机 Hub 操作，支持已停止的 Claude、Codex、Grok 和 Droid 会话。",
+            "默认准备迁移计划，会写入操作记录。--members 选择源节点成员。核对计划后用同一目标和 operation_id 提交、查询或取消；提交后保留原 SID。准备或执行迁移须用户授权。",
+            "move UID --to NODE --status --operation-id OP_ID",
+        ),
+        ("delete", _) => (
+            "delete UID [--confirm] | delete UID --tree [--confirm --members UID,UID | --status] [--request-id ID]",
+            "有记录的会话；单项删除效果取决于来源。",
+            "默认预览。单项删除时，OpenCode 永久删除并包含原生子会话，Agy/Kiro 永久删除，其他来源移入回收站。--tree 预览所属节点的整棵原生树，可能包含祖先、同级和隐藏历史。执行时原样传回预览的 request_id、完整 members 和 --confirm。用 --tree --status --request-id 查询进度。执行删除须用户授权。",
+            "delete UID --tree",
+        ),
+        ("trash", Some("list")) => (
+            "trash list",
+            "回收站目录。",
+            "只读。列出条目 ID、来源和可能受影响的会话；--node 只查看该节点。",
+            "trash list --node NODE",
+        ),
+        ("trash", Some("restore")) => (
+            "trash restore ENTRY_ID",
+            "可恢复的回收站条目。",
+            "使用 list 返回的条目 ID 恢复。命令提交后立即执行，须事先取得用户授权。",
+            "trash restore ENTRY_ID --node NODE",
+        ),
+        ("trash", Some("purge")) => (
+            "trash purge ENTRY_ID [--confirm [--members UID,UID]]",
+            "回收站条目。",
+            "先读预览中的 uids。用户批准永久清除后，加 --confirm；有级联影响时同时传回完整成员清单。",
+            "trash purge ENTRY_ID --node NODE",
+        ),
+        ("trash", None) => (
+            "trash [list | restore ENTRY_ID | purge ENTRY_ID [--confirm [--members UID,UID]]]",
+            "回收站条目，与会话运行模式无关。",
+            "默认 list。restore 按条目 ID 立即恢复；purge 先预览，核对后用 --confirm 永久清除。有级联成员时必须同时传回预览中的完整 uids。恢复和永久清除都须用户授权。",
+            "trash list --node NODE",
+        ),
+        _ => return Err(format!("未知的帮助主题 {cmd} {}", sub.unwrap_or("")).into()),
+    };
+    Ok(Topic {
+        usage,
+        modes,
+        detail,
+        example,
+    })
+}
+
+fn option(cmd: &str, key: &str) -> Result<&'static str> {
+    let line = match key {
+        "hub" => {
+            "--hub URL              Hub 或节点地址，默认使用 SESSIONDOCK_URL 或本机 8742 端口。"
+        }
+        "node" => "--node NAME|ID         选目标节点。名称不唯一时使用节点 ID。",
+        "json" => "--json                 以紧凑 JSON 输出；terminal 用此选项只返回入口。",
+        "help" => "-h, --help             显示本页，可离线查看。",
+        "mode" if cmd == "create" => {
+            "--mode sdk|cli|exec    等同于位置模式，二者只选一种，默认 sdk。"
+        }
+        "mode" if cmd == "steer" => "--mode sdk             指定 SDK 引导通道。",
+        "mode" if matches!(cmd, "wait" | "status") => {
+            "--mode auto|sdk|cli    选择投递回执通道，默认 auto。"
+        }
+        "mode" => "--mode sdk|cli         选择 SDK 或交互式 CLI 通道。",
+        "source" => {
+            "--source, --agent SOURCE  来源名，如 codex、claude。create 默认 codex；continue 默认沿用前序。"
+        }
+        "cwd" => "--cwd DIR              目标节点上的工作目录。",
+        "prompt" => "-p, --prompt TEXT      提示词原文，与 --prompt-file 互斥。",
+        "prompt-file" => {
+            "--prompt-file FILE|-   读取调用端 UTF-8 文件；用 - 从标准输入读取并保留换行。"
+        }
+        "parent" => "--parent UID           显式指定父会话，允许完整跨节点 UID。",
+        "no-parent" => "--no-parent            关闭自动父子关联，与 --parent 互斥。",
+        "create-cwd" => "--create-cwd           SDK / CLI 工作目录不存在时创建。",
+        "model" => "--model MODEL          选择来源支持的模型。交互式 CLI 在创建时指定。",
+        "effort" => "--effort LEVEL         来源支持的推理强度，可用 models 查看。",
+        "ephemeral" => {
+            "--ephemeral            仅 exec。使用提供方的无痕执行，保留作业回执，输出临时存于内存。"
+        }
+        "detach" => {
+            "--detach               仅 exec。先返回 job_ref，稍后用 wait --job-id JOB_REF 取结果。"
+        }
+        "wait" => "--wait                 提交提示词后按该请求等待。CLI 回执仅能证实投递。",
+        "timeout" => "--timeout SECONDS      本次等待上限，单位为秒。到期后可用原回执继续查询。",
+        "once" => "--once                 输出首个数据事件后退出。",
+        "request-id" if cmd == "stop" => {
+            "--request-id, --request ID  接受此参数；停止以目标实例当前的状态为准。"
+        }
+        "request-id" if matches!(cmd, "wait" | "status") => {
+            "--request-id, --request ID  查原投递回执，使用提交时返回的 request_id。"
+        }
+        "request-id" => {
+            "--request-id, --request ID  本次请求的标识；重试同一操作沿用原 ID 和参数。"
+        }
+        "job-id" => {
+            "--job-id JOB_REF       exec 创建回执中的 job_ref。用裸 job_id 访问 Hub 时须带 --node。"
+        }
+        "turn-id" => "--turn-id, --turn ID   Codex SDK 活动或已提交轮次的 ID。",
+        "agent" => "--agent AGENT_ID       指定子代理身份；依赖该来源提供子代理数据。",
+        "cursor" => "--cursor CURSOR        使用历史结果中的 partial.cursor 或上一页的 page.next。",
+        "limit" if cmd == "history" => "--limit N              每页条数，须和 --cursor 同用。",
+        "limit" => "--limit N              最多返回的搜索结果数。",
+        "start" => "--start OFFSET         从历史偏移读取，与 --cursor 互斥。",
+        "since" => {
+            "--since TIME           按最后更新时间过滤，如 7d、24h、UTC 日期或 RFC3339 时间。"
+        }
+        "project" => "--project PATH         只列出指定项目的会话。",
+        "active" => "--active               只列出当前活动的会话。",
+        "force" if cmd == "terminal" => {
+            "--force                强制接管已有终端控制权，须用户授权。"
+        }
+        "force" => "--force                强制刷新会话清单。",
+        "link" => "--link                 只输出浏览器入口，不申请终端控制权。",
+        "regex" => "--regex                把 QUERY 按正则表达式匹配。",
+        "case" => "--case                 区分大小写。",
+        "word" => "--word                 匹配完整单词。",
+        "sid" => "--sid SID              原生会话标识，与位置参数二选一。",
+        "result" => "--result JSON          该交互请求所需的 JSON 答复，作为一个参数传入。",
+        "instance-id" => "--instance-id ID       选择确切的受控终端实例。",
+        "scope" => "--scope direct|inclusive  自身或包含关联资源的范围，默认 inclusive。",
+        "tree" if cmd == "stop" => {
+            "--tree                 停止可见挂载树中的活动实例，不能与 --mode 同用。"
+        }
+        "tree" => "--tree                 在所属节点操作整棵原生会话树。",
+        "clear" => "--clear                清除现有值，不能同时指定新值。",
+        "before" => "--before POINT         来源识别的历史位置，格式见上面的操作说明。",
+        "last-seen" => "--last-seen UUID       仅 Claude。调用者最后看到的用户消息 UUID。",
+        "to" => "--to NODE              迁移的目标节点，须与源节点不同。",
+        "plan" => "--plan                 准备迁移清单并返回 operation_id（默认动作）。",
+        "operation-id" => "--operation-id ID      指定已有迁移计划，用于提交、查询或取消。",
+        "members" => "--members UID,UID      用逗号连接的成员 UID，范围须与当前操作的清单一致。",
+        "confirm" if cmd == "move" => {
+            "--apply, --confirm     向同一目标提交已有 operation_id 的计划。"
+        }
+        "confirm" => "--confirm, --apply     确认并执行上文所述的操作。",
+        "status" if cmd == "move" => "--status               查询 --operation-id 对应的迁移状态。",
+        "status" => "--status               使用 --tree 和原 --request-id 查询删除进度。",
+        "cancel" => "--cancel               请求取消指定 operation_id，结果取决于所在阶段。",
+        _ => return Err(format!("缺少 {cmd} --{key} 的帮助").into()),
+    };
+    Ok(line)
+}
+
+pub(super) fn show(args: &Args) -> Result<()> {
+    match write_help(args, io::stdout().lock()) {
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn write_help(args: &Args, mut out: impl Write) -> Result<()> {
+    let (cmd, pos) = if args.cmd == "help" {
+        args.pos
+            .split_first()
+            .map_or(("", &[][..]), |(cmd, rest)| (cmd.as_str(), rest))
+    } else {
+        (args.cmd.as_str(), args.pos.as_slice())
+    };
+    if cmd.is_empty() {
+        write!(out, "{HELP}")?;
+        return Ok(());
+    }
+    let keys = command_options(cmd, true)?;
+    let sub = match cmd {
+        "create" => {
+            if pos.len() > 1 || !pos.is_empty() && args.flag("mode") {
+                return Err("使用 create [sdk|cli|exec] --help 查看一种创建模式".into());
+            }
+            pos.first().map(String::as_str).or(args.value("mode"))
+        }
+        "trash" => pos.first().map(String::as_str),
+        "queue" if args.cmd == "help" => pos.first().map(String::as_str),
+        "queue" => pos
+            .get(1)
+            .or_else(|| {
+                pos.first()
+                    .filter(|s| matches!(s.as_str(), "retry" | "cancel" | "steer"))
+            })
+            .map(String::as_str),
+        _ if args.cmd == "help" && !pos.is_empty() => {
+            return Err(format!("使用 sessiondock help {cmd} 查看该命令").into());
+        }
+        _ => None,
+    };
+    let page = topic(cmd, sub)?;
+    writeln!(
+        out,
+        "用法  sessiondock {}\n\n适用模式  {}\n\n{}",
+        page.usage, page.modes, page.detail
+    )?;
+    if cmd == "create" {
+        writeln!(out, "{MODE_CHOICE}")?;
+    }
+    if matches!(cmd, "create" | "continue") {
+        writeln!(out, "{PARENT}")?;
+    }
+    let relevant: Vec<_> = keys
+        .split_whitespace()
+        .filter(|key| match sub {
+            Some("list" | "restore") => false,
+            Some("cancel" | "steer") => *key != "confirm",
+            Some("exec") => !matches!(*key, "mode" | "create-cwd" | "wait"),
+            Some("sdk" | "cli") => !matches!(*key, "mode" | "ephemeral" | "detach"),
+            _ => true,
+        })
+        .collect();
+    if !relevant.is_empty() {
+        writeln!(out, "\n命令参数")?;
+        for key in relevant {
+            writeln!(out, "  {}", option(cmd, key)?)?;
+        }
+    }
+    writeln!(out, "\n公共选项")?;
+    for key in ["hub", "node", "json", "help"] {
+        writeln!(out, "  {}", option(cmd, key)?)?;
+    }
+    writeln!(out, "\n示例  sessiondock {}", page.example)?;
+    Ok(())
+}
