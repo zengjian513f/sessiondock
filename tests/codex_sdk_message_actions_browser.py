@@ -138,6 +138,14 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     check_steer()
     page.reload(wait_until='networkidle')
     check_steer()
+    page.locator('#sdk-input').fill('/revert')
+    page.locator('#sdk-send').click()
+    choices = page.locator('#sdk-revert-turn option')
+    expect(choices).to_have_count(3)
+    assert choices.evaluate_all('(options) => options.map(option => option.value)') == [TURN3, TURN2, TURN1]
+    if screenshots: page.screenshot(path=str(screenshots/f'{label}-revert-list.png'))
+    page.locator('#sdk-action-dialog').get_by_role('button', name='取消', exact=True).click()
+    assert not fake.methods('thread/revert')
     def bubble():
         return page.locator('.sdk-history .msg[data-role="user"]').filter(has_text='第二轮 remove this question')
     def menu():
@@ -277,9 +285,12 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     # /revert without argument selects a native turn via dialog and clears the command.
     page.locator('#sdk-input').fill('/revert')
     page.locator('#sdk-send').click()
-    page.locator('#sdk-action-dialog').get_by_role('button', name='回退', exact=True).click()
-    page.wait_for_function('uid => S.sel !== uid && CodexSdkView.connected', arg=command_uid)
-    expect(page.locator('#sdk-input')).to_have_value('')
+    # The rewound tail has no bubble and disappears from the chooser too.
+    expect(page.locator('#sdk-revert-turn')).to_have_value(TURN1)
+    expect(page.locator('#sdk-revert-turn option')).to_have_count(1)
+    page.locator('#sdk-action-dialog').get_by_role('button', name='取消', exact=True).click()
+    assert page.evaluate('S.sel') == command_uid
+    page.locator('#sdk-input').fill('')
     expect(page.locator('.dhead h2')).to_have_text(explicit_title)
     # A user message started by another client uses the same menu on a live bubble.
     async def live_message():

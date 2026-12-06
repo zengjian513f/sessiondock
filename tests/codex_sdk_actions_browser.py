@@ -35,15 +35,18 @@ def build(root):
     corpus = Corpus(root)
     for source in ("claude", "codex", "grok"):
         (root / source).mkdir()
+    first, second = (codex_message("user", text) for text in
+                     ("第一轮 retained question with enough context", "第二轮 remove this question"))
+    first["payload"]["turn_id"], second["payload"]["turn_id"] = TURN1, TURN2
     rows = [codex_row("session_meta", {"id": THREAD, "cwd": "/synthetic/sdk-actions/项目-long-workspace",
                                       "timestamp": "2026-09-11T10:00:00Z"}),
             codex_row("compacted", {}, ordinal=10),
             codex_row("turn_context", {"turn_id": TURN1}),
-            codex_message("user", "第一轮 retained question with enough context"),
+            first,
             codex_message("assistant", "retained answer")]
     retained = b"".join(encoded(row) for row in rows)
     rows += [codex_row("turn_context", {"turn_id": TURN2}),
-             codex_message("user", "第二轮 remove this question"),
+             second,
              codex_message("assistant", "remove this answer")]
     corpus.put("sdk", "codex", rows, [])
     return corpus, retained
@@ -184,13 +187,15 @@ def exercise(browser, base, corpus, fake, width, theme, screenshots, mode="node"
     expect(box).to_have_value('气泡分支取消后保留草稿')
     assert page.evaluate('S.sel') == source_uid and not fake.methods('thread/fork')
     box.fill('/revert')
-    # /revert without argument selects actual native turn IDs, including additional pages.
+    # /revert without argument lists the same native boundaries as the bubbles.
     send.click()
     dialog = page.locator("#sdk-action-dialog")
     expect(dialog).to_contain_text("不回滚工作区文件")
     expect(dialog.locator("#sdk-revert-turn")).to_have_value(TURN2)
-    dialog.get_by_role("button", name="加载更早轮次").click()
     expect(dialog.locator("#sdk-revert-turn option")).to_have_count(2)
+    assert dialog.locator("#sdk-revert-turn option").evaluate_all(
+        "(options) => options.map(option => option.value)") == [TURN2, TURN1]
+    expect(dialog.get_by_role("button", name="加载更多历史")).to_be_hidden()
     if screenshots:
         page.screenshot(path=str(screenshots / f"actions-{label}-revert.png"))
     dialog.get_by_role("button", name="回退", exact=True).click()

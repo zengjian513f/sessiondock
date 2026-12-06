@@ -368,7 +368,10 @@ message-bubble revert and fork before the first user input of a turn, skipping
 native records that contain only hidden startup context. An input
 steered into an existing turn is still shown and can be copied. It does not
 offer a separate boundary, even when the first input is outside the loaded
-history window. The explicit `/revert` command continues to select a native turn.
+history window. The `/revert` chooser lists exactly the turns with a revert
+button in the current SDK view. Loading more history in the chooser adds the
+same inputs to the conversation and the picker. `/revert <turn-id>` addresses
+a native turn directly.
 
 | Route | Effect |
 | --- | --- |
