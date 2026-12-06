@@ -119,6 +119,8 @@ def exercise(browser, base, source, width, theme, screenshots, label, report_onl
     if source == 'agy':
         messages[-3]['text'] += '\n\n检查 `N16-E006 / S001` 的步骤。'
         messages[-2]['text'] += '\n\n可查看实验 N16-E006。'
+        context.route('**/research-ledger/api/overview', lambda route: route.fulfill(
+            json={'research_projects': ['n16'], 'projects_meta': {'n16': {'short': 'n16'}}}))
         context.route('**/research-ledger/experiments?*', lambda route: route.fulfill(
             content_type='text/html; charset=utf-8', body='<h1>Labdesk 详情</h1>'))
 
