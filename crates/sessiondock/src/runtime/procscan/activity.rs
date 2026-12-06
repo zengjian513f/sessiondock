@@ -29,6 +29,39 @@ fn infrastructure(tree: &ProcTree, pid: u32, cmd: &str) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+enum AncestorOutcome<'a> {
+    Owner(&'a str),
+    Transport,
+    Blocked,
+}
+
+#[cfg(unix)]
+fn real_proc_nonroot_euid(root: &std::path::Path) -> Option<u32> {
+    if root != std::path::Path::new("/proc") {
+        return None;
+    }
+    // SAFETY: `geteuid` has no preconditions or memory side effects.
+    let euid = unsafe { libc::geteuid() };
+    (euid != 0).then_some(euid)
+}
+
+#[cfg(not(unix))]
+fn real_proc_nonroot_euid(_root: &std::path::Path) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn pid_matches_uid(root: &std::path::Path, pid: u32, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(root.join(pid.to_string())).is_ok_and(|meta| meta.uid() == uid)
+}
+
+#[cfg(not(unix))]
+fn pid_matches_uid(_root: &std::path::Path, _pid: u32, _uid: u32) -> bool {
+    true
+}
+
 impl ProcTree {
     /// Sessions on other machines with live work here: the bound process is
     /// still the same incarnation, has a command line, and is neither a
@@ -81,6 +114,68 @@ impl ProcTree {
         true
     }
 
+    fn resolve_ancestor<'a>(
+        &self,
+        start_pid: u32,
+        by_pid: &HashMap<u32, &'a str>,
+        memo: &mut HashMap<u32, AncestorOutcome<'a>>,
+        seen: &mut HashSet<u32>,
+        chain: &mut Vec<u32>,
+    ) -> AncestorOutcome<'a> {
+        if start_pid <= 1 {
+            return AncestorOutcome::Blocked;
+        }
+        let Some(first_parent) = self.parent(start_pid) else {
+            return AncestorOutcome::Blocked;
+        };
+        if first_parent.name.starts_with("tmux") || first_parent.ppid <= 1 {
+            return AncestorOutcome::Blocked;
+        }
+        seen.clear();
+        seen.insert(start_pid);
+        chain.clear();
+        let mut current = first_parent.ppid;
+        let mut hit_cycle = false;
+        let outcome = loop {
+            if current <= 1 {
+                break AncestorOutcome::Blocked;
+            }
+            if !seen.insert(current) {
+                hit_cycle = true;
+                break AncestorOutcome::Blocked;
+            }
+            if let Some(&known) = memo.get(&current) {
+                break known;
+            }
+            chain.push(current);
+            if let Some(&uid) = by_pid.get(&current) {
+                break AncestorOutcome::Owner(uid);
+            }
+            if let Some(cmd) = self.cmdline(current) {
+                let code_mode = cli_name(argv0_of(&cmd)) == "codex-code-mode-host";
+                if !code_mode && infrastructure(self, current, &cmd) {
+                    break AncestorOutcome::Transport;
+                }
+                if !code_mode && super::is_cli(&cmd) {
+                    break AncestorOutcome::Blocked; // Do not cross a CLI with unknown identity.
+                }
+            }
+            let Some(parent) = self.parent(current) else {
+                break AncestorOutcome::Blocked;
+            };
+            if parent.name.starts_with("tmux") {
+                break AncestorOutcome::Blocked;
+            }
+            current = parent.ppid;
+        };
+        if !hit_cycle {
+            for &node in &*chain {
+                memo.insert(node, outcome);
+            }
+        }
+        outcome
+    }
+
     pub fn working_uids(
         &self,
         sessions: &[SessionRow],
@@ -105,7 +200,11 @@ impl ProcTree {
             .collect();
         let by_sid: HashMap<_, _> = sessions
             .iter()
-            .filter(|row| live.contains(row.uid.as_str()))
+            .filter(|row| {
+                live.contains(row.uid.as_str())
+                    && !row.sid.is_empty()
+                    && matches!(row.source.as_str(), "claude" | "codex" | "grok")
+            })
             .map(|row| {
                 (
                     (row.source.as_str(), row.sid.to_ascii_lowercase()),
@@ -117,7 +216,10 @@ impl ProcTree {
             return Vec::new();
         }
         let mut working = BTreeSet::new();
+        let mut ancestor_memo = HashMap::new();
         let mut seen = HashSet::new();
+        let mut chain = Vec::new();
+        let mut detached_candidates = Vec::new();
         for pid in self.pids() {
             if by_pid.contains_key(&pid) {
                 continue; // CLI main processes are alive, not necessarily working.
@@ -128,56 +230,55 @@ impl ProcTree {
             if infrastructure(self, pid, &cmd) {
                 continue;
             }
-            let mut current = pid;
-            seen.clear();
-            let mut owner = None;
-            let mut transport = false;
             // Nearest positively owned CLI wins over inherited root identity.
             // A code-mode host is transparent to commands it launches; an MCP
             // server's own descendants belong to its persistent transport.
             // A terminal host is likewise a boundary: its idle shell/CLI
             // must not keep the session that launched the host working.
-            while current > 1 && seen.insert(current) {
-                if let Some(uid) = by_pid.get(&current) {
-                    owner = Some(*uid);
-                    break;
-                }
-                if let Some(cmd) = self.cmdline(current) {
-                    if infrastructure(self, current, &cmd)
-                        && cli_name(argv0_of(&cmd)) != "codex-code-mode-host"
-                    {
-                        transport = true;
-                        break;
-                    }
-                    if current != pid
-                        && self.is_cli_process(current)
-                        && cli_name(argv0_of(&cmd)) != "codex-code-mode-host"
-                    {
-                        break; // Do not cross a CLI with unknown identity.
+            match self.resolve_ancestor(pid, &by_pid, &mut ancestor_memo, &mut seen, &mut chain) {
+                AncestorOutcome::Owner(uid) => {
+                    if live.contains(uid) {
+                        working.insert(uid.to_owned());
+                        if working.len() == live.len() {
+                            return working.into_iter().collect();
+                        }
                     }
                 }
-                let Some(parent) = self.parent(current) else {
-                    break;
-                };
-                if parent.name.starts_with("tmux") {
-                    break;
+                AncestorOutcome::Transport => {}
+                AncestorOutcome::Blocked => {
+                    if !by_sid.is_empty() && !super::is_cli(&cmd) {
+                        detached_candidates.push(pid);
+                    }
                 }
-                current = parent.ppid;
             }
-            if transport {
-                continue;
-            }
-            if owner.is_none() && !by_sid.is_empty() && !self.is_cli_process(pid) {
+        }
+        if !by_sid.is_empty()
+            && !detached_candidates.is_empty()
+            && !by_sid.values().all(|uid| working.contains(*uid))
+        {
+            let filter_uid = real_proc_nonroot_euid(self.root());
+            for pid in detached_candidates {
+                if let Some(expected_uid) = filter_uid
+                    && !pid_matches_uid(self.root(), pid, expected_uid)
+                {
+                    continue;
+                }
                 let env = self.spawn_env(pid);
                 // Thread identity precedes the Codex root; an unresolved
                 // subagent may still use its known root session.
-                owner = SPAWN_ENV.iter().find_map(|(key, source)| {
+                let owner = SPAWN_ENV.iter().find_map(|(key, source)| {
                     let sid = env.get(*key)?.to_ascii_lowercase();
                     by_sid.get(&(*source, sid)).copied()
                 });
-            }
-            if let Some(uid) = owner.filter(|uid| live.contains(uid)) {
-                working.insert(uid.to_owned());
+                if let Some(uid) = owner.filter(|uid| live.contains(uid))
+                    && working.insert(uid.to_owned())
+                    && (working.len() == live.len()
+                        || by_sid
+                            .values()
+                            .all(|candidate| working.contains(*candidate)))
+                {
+                    break;
+                }
             }
         }
         working.into_iter().collect()

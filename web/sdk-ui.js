@@ -5,11 +5,46 @@
 const SdkUI = {
   historyViews: new Map(),
   processChoiceVersion: 0,
-  characterCount(text) {
-    let count = 0;
-    for (const character of text) count++;
-    return count;
-  },
+  characterCount: (() => {
+    const cache = new Map();
+    let streamText = '', streamCount = 0;
+    const countRange = (str, start) => {
+      let count = 0;
+      for (let i = start; i < str.length; i++) {
+        const code = str.charCodeAt(i);
+        if (code >= 0xD800 && code <= 0xDBFF && i + 1 < str.length) {
+          const next = str.charCodeAt(i + 1);
+          if (next >= 0xDC00 && next <= 0xDFFF) i++;
+        }
+        count++;
+      }
+      return count;
+    };
+    return function characterCount(text) {
+      if (typeof text !== 'string') {
+        let count = 0;
+        for (const _ of text) count++;
+        return count;
+      }
+      const cached = cache.get(text);
+      if (cached !== undefined) return cached;
+      let count;
+      const prevLen = streamText.length;
+      if (prevLen > 0 && text.length > prevLen && (streamText.charCodeAt(prevLen - 1) & 0xFC00) !== 0xD800
+          && text.startsWith(streamText)) {
+        count = streamCount + countRange(text, prevLen);
+      } else {
+        count = countRange(text, 0);
+      }
+      streamText = text;
+      streamCount = count;
+      if (text.length <= 262144) {
+        if (cache.size >= 32) cache.delete(cache.keys().next().value);
+        cache.set(text, count);
+      }
+      return count;
+    };
+  })(),
   recordedTurnOutcome(view, activity, {idle, completed = false}) {
     if (activity?.state === 'aborted') return 'interrupted';
     if (activity?.state === 'failed') return 'failed';

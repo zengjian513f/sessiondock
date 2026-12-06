@@ -238,12 +238,10 @@ impl Mirror {
 
     fn sync_snapshot(&mut self, connection: &Connection) -> io::Result<()> {
         let has_v2: bool = connection
-            .query_row(
+            .prepare_cached(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_v2'",
-                [],
-                |_| Ok(true),
             )
-            .optional()
+            .and_then(|mut statement| statement.query_row([], |_| Ok(true)).optional())
             .map_err(sql)?
             .unwrap_or(false);
         if !has_v2 {
@@ -352,7 +350,7 @@ struct SessionRow {
 
 fn read_projects(connection: &Connection) -> io::Result<HashMap<String, String>> {
     let mut statement = connection
-        .prepare("SELECT id, worktree FROM project")
+        .prepare_cached("SELECT id, worktree FROM project")
         .map_err(sql)?;
     let rows = statement
         .query_map([], |row| {
@@ -397,7 +395,7 @@ const SESSION_COLUMNS: &[(&str, bool)] = &[
 
 fn read_sessions(connection: &Connection) -> io::Result<Vec<SessionRow>> {
     let available: HashSet<String> = connection
-        .prepare("SELECT name FROM pragma_table_info('session_v2')")
+        .prepare_cached("SELECT name FROM pragma_table_info('session_v2')")
         .map_err(sql)?
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(sql)?
@@ -421,7 +419,7 @@ fn read_sessions(connection: &Connection) -> io::Result<Vec<SessionRow>> {
         .collect::<Vec<_>>()
         .join(", ");
     let mut statement = connection
-        .prepare(&format!("SELECT {list} FROM session_v2"))
+        .prepare_cached(&format!("SELECT {list} FROM session_v2"))
         .map_err(sql)?;
     let rows = statement
         .query_map([], |row| {
@@ -504,7 +502,7 @@ fn sync_messages(
 ) -> io::Result<()> {
     let path = dir.join(MESSAGES_FILE);
     let mut statement = connection
-        .prepare(
+        .prepare_cached(
             "SELECT id, type, seq, time_created, time_updated FROM session_message \
              WHERE session_id = ?1 ORDER BY seq, id",
         )
@@ -533,37 +531,39 @@ fn sync_messages(
             .all(|((id, updated), meta)| *id == meta.id && *updated == meta.updated);
     let rebuild = !exported.initialized || !prefix_intact || !path.is_file();
     let start = if rebuild { 0 } else { exported.rows.len() };
-    let mut data_statement = connection
-        .prepare("SELECT data FROM session_message WHERE id = ?1")
-        .map_err(sql)?;
     let mut lines = Vec::new();
     let mut rows = Vec::new();
-    for (index, meta) in metas.iter().enumerate().skip(start) {
-        let data: String = data_statement
-            .query_row([&meta.id], |row| row.get(0))
+    if start < metas.len() {
+        let mut data_statement = connection
+            .prepare_cached("SELECT data FROM session_message WHERE id = ?1")
             .map_err(sql)?;
-        let parsed: Value = match serde_json::from_str(&data) {
-            Ok(value) => value,
-            Err(_) => break,
-        };
-        if !settled(&meta.kind, &parsed, &metas[index + 1..]) {
-            break;
+        for (index, meta) in metas.iter().enumerate().skip(start) {
+            let data: String = data_statement
+                .query_row([&meta.id], |row| row.get(0))
+                .map_err(sql)?;
+            let parsed: Value = match serde_json::from_str(&data) {
+                Ok(value) => value,
+                Err(_) => break,
+            };
+            if !settled(&meta.kind, &parsed, &metas[index + 1..]) {
+                break;
+            }
+            let mut line = json!({
+                "id": meta.id,
+                "type": meta.kind,
+                "seq": meta.seq,
+                "time_created": meta.created,
+                "time_updated": meta.updated,
+                "data": parsed,
+            });
+            if meta.kind == "user" {
+                line["content"] = user_content(&mut line["data"]);
+            }
+            let mut text = serde_json::to_string(&line).map_err(io::Error::other)?;
+            text.push('\n');
+            lines.push(text);
+            rows.push((meta.id.clone(), meta.updated));
         }
-        let mut line = json!({
-            "id": meta.id,
-            "type": meta.kind,
-            "seq": meta.seq,
-            "time_created": meta.created,
-            "time_updated": meta.updated,
-            "data": parsed,
-        });
-        if meta.kind == "user" {
-            line["content"] = user_content(&mut line["data"]);
-        }
-        let mut text = serde_json::to_string(&line).map_err(io::Error::other)?;
-        text.push('\n');
-        lines.push(text);
-        rows.push((meta.id.clone(), meta.updated));
     }
     if rebuild {
         write_if_changed(&path, lines.concat().as_bytes())?;

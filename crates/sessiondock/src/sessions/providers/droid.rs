@@ -32,20 +32,17 @@ pub(crate) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) ->
         .as_str()
         .or_else(|| head["sessionId"].as_str())
         .unwrap_or_else(|| path.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
-    let mut model = Value::Null;
-    let mut created = json!(fallback);
-    let mut updated = created.clone();
-    for (v, _) in records {
-        let ts = normalized(&v["timestamp"]);
-        if !ts.is_null() {
-            if created == fallback {
-                created = ts.clone();
-            }
-            updated = ts;
-        }
-        if let Some(m) = v["message"]["modelId"].as_str() {
-            model = json!(m);
-        }
+    let model = records
+        .iter()
+        .rev()
+        .find_map(|(v, _)| v["message"]["modelId"].as_str())
+        .map_or(Value::Null, |m| json!(m));
+    let (mut created, mut updated) = super::boundary_timestamps(records);
+    if created.is_null() {
+        created = json!(fallback);
+    }
+    if updated.is_null() {
+        updated = created.clone();
     }
     json!({"sid":sid,"title":head["title"].as_str().unwrap_or("新建 Droid 会话"),"cwd":head["cwd"].as_str().unwrap_or("(未知)"),"created":created,"updated":updated,"model":model,"branch":null})
 }

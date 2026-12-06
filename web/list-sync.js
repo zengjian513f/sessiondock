@@ -33,6 +33,19 @@ globalThis.SessionDockNetwork = (() => {
     if (!stopped) dispatchEvent(new Event('sessiondock-network-resumed'));
   }
 
+  const isolateRow = row => row && typeof row === 'object'
+    ? (Array.isArray(row.agent_items) ? {...row, agent_items: row.agent_items.map(item => ({...item}))} : {...row})
+    : row;
+
+  function isolateList(data) {
+    if (!data || typeof data !== 'object') return data;
+    const copy = {...data};
+    for (const key of ['sessions', 'pending', 'sdk_sessions']) {
+      if (Array.isArray(copy[key])) copy[key] = copy[key].map(isolateRow);
+    }
+    return copy;
+  }
+
   function expand(wire, baseline) {
     const delta = wire.list_delta;
     if (!delta) return wire;
@@ -105,7 +118,7 @@ globalThis.SessionDockNetwork = (() => {
     }
     // Callers own the parsed rows. Keep the wire baseline isolated from cursor
     // and presentation updates, without encoding and decoding another body.
-    if (readList) return {response, data: structuredClone(output)};
+    if (readList) return {response, data: isolateList(output)};
     const resultHeaders = new Headers(response.headers);
     resultHeaders.delete('Content-Length'); resultHeaders.delete('Content-Encoding');
     return new Response(JSON.stringify(output), {status:response.status, statusText:response.statusText, headers:resultHeaders});

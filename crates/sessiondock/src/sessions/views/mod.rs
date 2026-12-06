@@ -911,6 +911,7 @@ pub(crate) fn parse_candidate_retaining(
         // Lines the scanner skipped are a whole-file note the
         // projection cannot see in `records`.
         invalid_lines: record_batch.invalid,
+        unretained: !retain,
     };
     let (mut meta, events, provider_error, append_projection) = if candidate.source == "agy"
         && record_batch.sidecars.is_empty()
@@ -1616,7 +1617,7 @@ impl Views {
             eviction,
             files: BTreeMap::new(),
             records: Vec::new(),
-            fresh: false,
+            trim: Trim::None,
         };
         let cached = if let Some(cached) = previous.as_ref()
             && cached
@@ -1967,19 +1968,28 @@ impl PendingView<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Trim {
+    None,
+    Soon,
+    Now,
+}
+
 struct CachedFiles<'a> {
     shared: &'a Mutex<Views>,
     eviction: u64,
     files: BTreeMap<String, FileEntry>,
     records: Vec<records::RecordCache>,
-    fresh: bool,
+    trim: Trim,
 }
 impl Drop for CachedFiles<'_> {
     fn drop(&mut self) {
         self.records.clear();
         self.files.clear();
-        if self.fresh {
-            crate::sessions::memory::release();
+        match self.trim {
+            Trim::None => {}
+            Trim::Soon => crate::sessions::memory::release_soon(),
+            Trim::Now => crate::sessions::memory::release(),
         }
     }
 }
@@ -2017,13 +2027,27 @@ impl FileSource for CachedFiles<'_> {
         let parsed = match deps.parsed(&candidate, pin) {
             Some(parsed) => parsed,
             None => {
-                self.fresh = true;
-                Arc::new(parse_candidate(
+                let previous_parsed = previous.as_ref().map(|entry| entry.parsed.as_ref());
+                self.trim = match (previous_parsed, self.trim) {
+                    (Some(_), Trim::None) => Trim::Soon,
+                    (Some(_), current) => current,
+                    (None, _) => Trim::Now,
+                };
+                let parsed = Arc::new(parse_candidate(
                     candidate,
-                    previous.as_ref().map(|entry| entry.parsed.as_ref()),
+                    previous_parsed,
                     &mut records,
                     pin.cloned(),
-                )?)
+                )?);
+                let small_append = previous_parsed.is_some_and(|old| {
+                    old.committed > 0
+                        && parsed.raw_index.probe_digest() == Some(old.raw_index.committed_digest())
+                        && parsed.committed.saturating_sub(old.committed) <= 256 * 1024
+                });
+                if !small_append {
+                    self.trim = Trim::Now;
+                }
+                parsed
             }
         };
         let encoded = parsed.encoded_bytes();

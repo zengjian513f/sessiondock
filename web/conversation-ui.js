@@ -168,19 +168,26 @@ const ConversationUI = {
 
   refreshToolTails(box) {
     if (!box) return;
-    const groups = box.querySelectorAll('.grp');
-    if (!groups.length) return;
-    // Use message order across history/live and turn wrappers, not execution state.
-    const all = box.querySelectorAll('.msg, [data-sdk-item]');
-    let last = null;
-    for (let i = all.length - 1; i >= 0; i--) {
-      if (!all[i].closest('.silent-tool-result, .question-live-shadowed, [hidden], .hidden')) {
-        last = all[i];
-        break;
+    const hiddenSelector = '.silent-tool-result, .question-live-shadowed, [hidden], .hidden';
+    const isHiddenNode = node => node.hasAttribute('hidden') || node.classList.contains('hidden')
+      || node.classList.contains('silent-tool-result') || node.classList.contains('question-live-shadowed');
+    const findLastVisible = parent => {
+      for (let child = parent.lastElementChild; child; child = child.previousElementSibling) {
+        if (isHiddenNode(child)) continue;
+        const inner = child.lastElementChild ? findLastVisible(child) : null;
+        if (inner) return inner;
+        if (child.classList.contains('msg') || child.hasAttribute('data-sdk-item')) return child;
       }
-    }
+      return null;
+    };
+    const last = box.closest(hiddenSelector) ? null : findLastVisible(box);
     const tailGroup = last?.closest('.grp') || null;
-    for (const group of groups) group._setTailAtEnd?.(group === tailGroup);
+    if (box._tailGroup && box._tailGroup !== tailGroup) box._tailGroup._setTailAtEnd?.(false);
+    for (const group of box.querySelectorAll('.grp.has-active-tool')) {
+      if (group !== tailGroup) group._setTailAtEnd?.(false);
+    }
+    tailGroup?._setTailAtEnd?.(true);
+    box._tailGroup = tailGroup;
   },
 
   toolComplete(message) {

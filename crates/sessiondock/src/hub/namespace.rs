@@ -104,11 +104,16 @@ pub fn try_public_payload(data: Value, node: &Node, path: &str) -> Result<Value,
     rewrite(data, node, path, true)
 }
 
-fn rewrite(data: Value, node: &Node, path: &str, strict: bool) -> Result<Value, NamespaceError> {
+fn rewrite(
+    mut data: Value,
+    node: &Node,
+    path: &str,
+    strict: bool,
+) -> Result<Value, NamespaceError> {
     let nid = node.id.as_str();
-    let scoped = walk(data, nid, strict)?;
-    let Value::Object(mut result) = scoped else {
-        return Ok(scoped);
+    walk_in_place(&mut data, nid, strict)?;
+    let Value::Object(result) = &mut data else {
+        return Ok(data);
     };
     if path == "/api/sessions" || path == "/api/search" {
         // `sessions` if present, otherwise `results`.
@@ -131,29 +136,42 @@ fn rewrite(data: Value, node: &Node, path: &str, strict: bool) -> Result<Value, 
             "external_sdk_uids",
             "working_uids",
         ] {
-            let mut scoped = Vec::new();
-            if let Some(items) = result.get(key).and_then(Value::as_array) {
-                for item in items {
-                    scoped.push(match item.as_str() {
-                        Some(text) => {
-                            Value::String(lenient(qualify(nid, text, true), text, strict)?)
+            match result.get_mut(key) {
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        if let Value::String(text) = item
+                            && !text.is_empty()
+                            && let Some(scoped) = lenient_opt(qualify(nid, text, true), strict)?
+                        {
+                            *text = scoped;
                         }
-                        None => item.clone(),
-                    });
+                    }
+                }
+                Some(slot) => *slot = Value::Array(Vec::new()),
+                None => {
+                    result.insert(key.to_string(), Value::Array(Vec::new()));
                 }
             }
-            result.insert(key.to_string(), Value::Array(scoped));
         }
-        let mut started = Map::new();
-        if let Some(entries) = result.get("started_at").and_then(Value::as_object) {
-            for (uid, value) in entries {
-                started.insert(
-                    lenient(qualify(nid, uid, true), uid, strict)?,
-                    value.clone(),
-                );
+        match result.get_mut("started_at") {
+            Some(Value::Object(entries)) => {
+                if !entries.is_empty() {
+                    let cap = entries.len();
+                    let previous = std::mem::replace(entries, Map::with_capacity(cap));
+                    for (uid, value) in previous {
+                        let key = match lenient_opt(qualify(nid, &uid, true), strict)? {
+                            Some(scoped) => scoped,
+                            None => uid,
+                        };
+                        entries.insert(key, value);
+                    }
+                }
+            }
+            Some(slot) => *slot = Value::Object(Map::new()),
+            None => {
+                result.insert("started_at".to_string(), Value::Object(Map::new()));
             }
         }
-        result.insert("started_at".to_string(), Value::Object(started));
     }
     if path == "/api/term/list" {
         for key in ["sessions", "pending"] {
@@ -176,7 +194,7 @@ fn rewrite(data: Value, node: &Node, path: &str, strict: bool) -> Result<Value, 
         decorate_row(row, node, false, false)?;
     }
     if matches!(path, "/api/term/create" | "/api/term/takeover") {
-        decorate_row(&mut result, node, true, false)?;
+        decorate_row(result, node, true, false)?;
         if let Some(session) = result
             .get_mut("session")
             .filter(|session| truthy(session))
@@ -186,7 +204,7 @@ fn rewrite(data: Value, node: &Node, path: &str, strict: bool) -> Result<Value, 
         }
     }
     if path == "/api/session/conversation/restart" {
-        decorate_row(&mut result, node, true, false)?;
+        decorate_row(result, node, true, false)?;
     }
     if path == "/api/bug-report"
         && let Some(worker) = result
@@ -234,67 +252,64 @@ fn rewrite(data: Value, node: &Node, path: &str, strict: bool) -> Result<Value, 
     {
         decorate_row(meta, node, false, false)?;
     }
-    Ok(Value::Object(result))
+    Ok(data)
 }
 
-/// Scope reference keys, media `src` and `epoch` everywhere
+/// Scope reference keys, media `src` and `epoch` in place everywhere
 /// except inside opaque subtrees.
-fn walk(value: Value, nid: &str, strict: bool) -> Result<Value, NamespaceError> {
+fn walk_in_place(value: &mut Value, nid: &str, strict: bool) -> Result<(), NamespaceError> {
     match value {
-        Value::Array(items) => items
-            .into_iter()
-            .map(|item| walk(item, nid, strict))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array),
+        Value::Array(items) => {
+            for item in items {
+                walk_in_place(item, nid, strict)?;
+            }
+            Ok(())
+        }
         Value::Object(map) => {
-            let mut result = Map::with_capacity(map.len());
-            for (key, value) in map {
-                let value = match (&key[..], &value) {
-                    ("required_uids", Value::Array(items)) => Value::Array(
-                        items
-                            .iter()
-                            .map(|item| {
-                                item.as_str()
-                                    .map(|uid| {
-                                        Value::String(
-                                            qualify(nid, uid, true)
-                                                .unwrap_or_else(|_| uid.to_owned()),
-                                        )
-                                    })
-                                    .unwrap_or_else(|| item.clone())
-                            })
-                            .collect(),
-                    ),
+            for (key, value) in map.iter_mut() {
+                match (key.as_str(), value) {
+                    ("required_uids", Value::Array(items)) => {
+                        for item in items {
+                            if let Value::String(uid) = item
+                                && !uid.is_empty()
+                                && let Ok(scoped) = qualify(nid, uid, true)
+                            {
+                                *uid = scoped;
+                            }
+                        }
+                    }
                     (key, Value::String(text))
                         if REFERENCE_KEYS.contains(&key) && !text.is_empty() =>
                     {
-                        Value::String(lenient(qualify(nid, text, true), text, strict)?)
+                        if let Some(scoped) = lenient_opt(qualify(nid, text, true), strict)? {
+                            *text = scoped;
+                        }
                     }
                     ("src", Value::String(text)) if text.starts_with(MEDIA_PREFIX) => {
-                        Value::String(format!("/api/nodes/{nid}{text}"))
+                        *text = format!("/api/nodes/{nid}{text}");
                     }
-                    ("epoch", Value::String(text)) => Value::String(qualify(nid, text, false)?),
-                    (key, _) if OPAQUE_KEYS.contains(&key) => value,
-                    _ => walk(value, nid, strict)?,
-                };
-                result.insert(key, value);
+                    ("epoch", Value::String(text)) => {
+                        *text = qualify(nid, text, false)?;
+                    }
+                    (key, _) if OPAQUE_KEYS.contains(&key) => {}
+                    (_, other) => walk_in_place(other, nid, strict)?,
+                }
             }
-            Ok(Value::Object(result))
+            Ok(())
         }
-        other => Ok(other),
+        _ => Ok(()),
     }
 }
 
 /// In lenient mode an unscopable reference stays as the node sent it.
-fn lenient(
+fn lenient_opt(
     scoped: Result<String, NamespaceError>,
-    original: &str,
     strict: bool,
-) -> Result<String, NamespaceError> {
+) -> Result<Option<String>, NamespaceError> {
     match scoped {
-        Ok(value) => Ok(value),
+        Ok(value) => Ok(Some(value)),
         Err(error) if strict => Err(error),
-        Err(_) => Ok(original.to_string()),
+        Err(_) => Ok(None),
     }
 }
 

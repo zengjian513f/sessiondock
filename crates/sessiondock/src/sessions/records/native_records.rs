@@ -25,6 +25,10 @@ const CODEX_HISTORY: Projection = Projection::Except(&[(
     ])),
 )]);
 
+// Claude and CodeBuddy `file-history-snapshot` rows store file backup maps
+// under top-level `snapshot` that no view, summary or media reader consumes.
+const SNAPSHOT_HISTORY: Projection = Projection::Except(&[("snapshot", None)]);
+
 /// Why a complete line produced no row: not a JSON object (skipped and
 /// counted), or a media failure that still fails the
 /// session (KEEP).
@@ -99,8 +103,11 @@ pub(in crate::sessions) fn scan_native_records(
 ) -> Result<RawIndex, SessionError> {
     let mut index = super::super::native_input::RawIndexBuilder::new(probe)?;
     let codex = candidate.source == "codex";
+    let snapshot_source = matches!(candidate.source, "claude" | "codebuddy");
     let projection = if codex {
         CODEX_HISTORY
+    } else if snapshot_source {
+        SNAPSHOT_HISTORY
     } else {
         Projection::All
     };
@@ -149,11 +156,14 @@ pub(in crate::sessions) fn scan_native_records(
                 // literal keys only select the decoder for bulky rows. The
                 // structural parser decides which fields are actually at the
                 // discarded position, including escaped and duplicate keys.
-                (if codex
-                    && prefix.len() >= 1024
-                    && (memchr::memmem::find(&prefix, b"\"encrypted_content\"").is_some()
-                        || memchr::memmem::find(&prefix, b"\"item\"").is_some()
-                        || memchr::memmem::find(&prefix, b"\"replacement_history\"").is_some())
+                (if prefix.len() >= 1024
+                    && ((codex
+                        && (memchr::memmem::find(&prefix, b"\"encrypted_content\"").is_some()
+                            || memchr::memmem::find(&prefix, b"\"item\"").is_some()
+                            || memchr::memmem::find(&prefix, b"\"replacement_history\"")
+                                .is_some()))
+                        || (snapshot_source
+                            && memchr::memmem::find(&prefix, b"\"snapshot\"").is_some()))
                 {
                     scanner::scan_selected(&prefix[..], record_limits(), projection)
                         .and_then(scanner::Document::into_value)

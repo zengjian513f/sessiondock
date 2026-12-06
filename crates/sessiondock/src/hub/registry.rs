@@ -338,15 +338,20 @@ pub(crate) struct SessionsSlotKey {
 
 pub(crate) struct MergedSessions {
     pub sessions: Vec<Value>,
+    pub sessions_bytes: Box<[u8]>,
     pub truncated: bool,
     pub truncated_nodes: Vec<Value>,
     pub total_pool: Value,
+    pub built_at: f64,
 }
+
+pub(crate) type CachedSessionsBytes = (Vec<Value>, axum::body::Bytes);
 
 struct SessionsSigEntry {
     reduced_nodes: Vec<Value>,
     errors: Vec<Value>,
     sig: String,
+    full_bytes: Option<CachedSessionsBytes>,
 }
 
 struct SessionsAggSlot {
@@ -361,6 +366,7 @@ pub(crate) enum SessionsAggLookup {
     Full {
         merged: Arc<MergedSessions>,
         sig: String,
+        full_bytes: Option<CachedSessionsBytes>,
     },
     MergedOnly(Arc<MergedSessions>),
     Miss,
@@ -1540,11 +1546,13 @@ impl Registry {
             return SessionsAggLookup::Full {
                 merged: slot.merged.clone(),
                 sig: sig_entry.sig.clone(),
+                full_bytes: sig_entry.full_bytes.clone(),
             };
         }
         SessionsAggLookup::MergedOnly(slot.merged.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn store_sessions_agg_sig(
         &self,
         key: &SessionsSlotKey,
@@ -1553,6 +1561,7 @@ impl Registry {
         reduced_nodes: Vec<Value>,
         errors: Vec<Value>,
         sig: String,
+        full_bytes: Option<CachedSessionsBytes>,
     ) {
         let mut cache = self
             .sessions_agg_cache
@@ -1565,7 +1574,33 @@ impl Registry {
                 reduced_nodes,
                 errors,
                 sig,
+                full_bytes,
             });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn store_sessions_agg_bytes(
+        &self,
+        key: &SessionsSlotKey,
+        node_gens: &[u64],
+        nesting_rev: u64,
+        errors: &[Value],
+        sig: &str,
+        nodes: Vec<Value>,
+        bytes: axum::body::Bytes,
+    ) {
+        let mut cache = self
+            .sessions_agg_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = cache.iter_mut().find(|slot| {
+            &slot.key == key && slot.node_gens == node_gens && slot.nesting_rev == nesting_rev
+        }) && let Some(entry) = &mut slot.sig_entry
+            && entry.sig == sig
+            && entry.errors == errors
+        {
+            entry.full_bytes = Some((nodes, bytes));
         }
     }
 
@@ -1579,6 +1614,7 @@ impl Registry {
         reduced_nodes: Vec<Value>,
         errors: Vec<Value>,
         sig: String,
+        full_bytes: Option<CachedSessionsBytes>,
     ) {
         let mut cache = self
             .sessions_agg_cache
@@ -1593,6 +1629,7 @@ impl Registry {
                 reduced_nodes,
                 errors,
                 sig,
+                full_bytes,
             }),
         };
         if let Some(index) = cache.iter().position(|slot| slot.key == next.key) {

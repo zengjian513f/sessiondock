@@ -1587,6 +1587,18 @@ async fn handle(
     Ok(response)
 }
 
+fn json_bytes_response(status: StatusCode, bytes: axum::body::Bytes) -> Response {
+    let length = bytes.len();
+    let mut response = (status, Body::from(bytes)).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    headers.insert("x-sessiondock-decoded-length", HeaderValue::from(length));
+    response
+}
+
 /// `HubHandler.aggregate`: the merged read, or the NDJSON search stream.
 async fn aggregated(
     state: &HubState,
@@ -1596,10 +1608,12 @@ async fn aggregated(
 ) -> Result<Response, Reply> {
     let registry = &state.registry;
     let client = &state.client;
+    if path == "/api/sessions" {
+        let bytes =
+            aggregate::observed_sessions_bytes(registry, client, query, observation).await?;
+        return Ok(json_bytes_response(StatusCode::OK, bytes));
+    }
     let value = match path {
-        "/api/sessions" => {
-            aggregate::observed_sessions(registry, client, query, observation).await?
-        }
         "/api/search" if aggregate::progress_requested(query) => {
             let stream = aggregate::search_stream(registry.clone(), client.clone(), query)?;
             let body = Body::from_stream(
@@ -1625,9 +1639,6 @@ async fn aggregated(
         }
         _ => aggregate::trash(registry, client, query).await?,
     };
-    if path == "/api/sessions" && value.get("unchanged") == Some(&Value::Bool(true)) {
-        return Ok(json_response(StatusCode::OK, &value));
-    }
     client
         .work(move || json_response(StatusCode::OK, &value))
         .await

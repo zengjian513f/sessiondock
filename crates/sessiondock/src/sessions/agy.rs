@@ -429,6 +429,97 @@ fn deleted_receipt(home: &Path, root: &Path, sid: &str) -> io::Result<bool> {
 
 type Exports = BTreeMap<String, (Value, Option<Stamp>, PathBuf)>;
 
+#[derive(Default)]
+struct DeletedReceipts {
+    cached: Option<(Option<Stamp>, BTreeSet<String>)>,
+}
+
+impl DeletedReceipts {
+    fn refresh(&mut self, root: &Path) -> io::Result<()> {
+        let directory = root.join("deleted");
+        let current = match stamp(&directory) {
+            Ok(stamp) => Some(stamp),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let recent = current
+            .as_ref()
+            .and_then(|s| s.modified)
+            .is_some_and(
+                |modified| match std::time::SystemTime::now().duration_since(modified) {
+                    Ok(age) => age < Duration::from_millis(50),
+                    Err(_) => true,
+                },
+            );
+        if !recent
+            && self
+                .cached
+                .as_ref()
+                .is_some_and(|(saved, _)| *saved == current)
+        {
+            return Ok(());
+        }
+        let mut sids = BTreeSet::new();
+        if current.is_some() {
+            match fs::read_dir(&directory) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry?;
+                        if let Some(name) = entry.file_name().to_str() {
+                            sids.insert(name.to_owned());
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+        }
+        self.cached = Some((current, sids));
+        Ok(())
+    }
+
+    fn contains(&mut self, home: &Path, root: &Path, sid: &str) -> io::Result<bool> {
+        let listed = self
+            .cached
+            .as_ref()
+            .is_some_and(|(_, sids)| sids.contains(sid));
+        if !listed {
+            return Ok(false);
+        }
+        let active = deleted_receipt(home, root, sid)?;
+        if !active {
+            self.cached = None;
+        }
+        Ok(active)
+    }
+}
+
+fn catalog_session_matches(
+    last_session: &Value,
+    session: &Value,
+    database_version: &Value,
+) -> bool {
+    let (Some(last_map), Some(cur_map)) = (last_session.as_object(), session.as_object()) else {
+        return false;
+    };
+    let activity_projection = Value::from(9);
+    if last_map.get("native_database_version") != Some(database_version)
+        || last_map.get("activity_projection") != Some(&activity_projection)
+    {
+        return false;
+    }
+    let expected_len = cur_map.len()
+        + usize::from(!cur_map.contains_key("native_database_version"))
+        + usize::from(!cur_map.contains_key("activity_projection"));
+    last_map.len() == expected_len
+        && cur_map
+            .iter()
+            .filter(|(key, _)| {
+                key.as_str() != "native_database_version" && key.as_str() != "activity_projection"
+            })
+            .all(|(key, value)| last_map.get(key) == Some(value))
+}
+
 pub struct Mirror {
     home: PathBuf,
     transcript_home: Option<PathBuf>,
@@ -439,6 +530,7 @@ pub struct Mirror {
     sessions: BTreeMap<String, Value>,
     exported: Exports,
     projections: projection::Cache,
+    deleted: DeletedReceipts,
 }
 
 impl Mirror {
@@ -453,6 +545,7 @@ impl Mirror {
             sessions: BTreeMap::new(),
             exported: BTreeMap::new(),
             projections: projection::Cache::default(),
+            deleted: DeletedReceipts::default(),
         }
     }
 
@@ -567,10 +660,11 @@ impl Mirror {
         } else {
             None
         };
+        self.deleted.refresh(&self.root)?;
         let sessions = fresh.as_ref().unwrap_or(&self.sessions);
         let mut known = BTreeSet::new();
         for (sid, session) in sessions {
-            if !deleted_receipt(&self.home, &self.root, sid)? {
+            if !self.deleted.contains(&self.home, &self.root, sid)? {
                 Self::export(
                     &self.home,
                     self.transcript_home.as_deref(),
@@ -629,10 +723,6 @@ impl Mirror {
         let database = home.join("conversations").join(format!("{sid}.db"));
         let database_stamps = projection::database_version(&database);
         let database_version = json!(database_stamps);
-        let mut cache_session = session.clone();
-        cache_session["native_database_version"] = database_version.clone();
-        // Recompute existing mirrors when the transcript projection changes.
-        cache_session["activity_projection"] = json!(9);
         let directory = root.join("cli").join(sid);
         let mut native = home
             .join("brain")
@@ -662,7 +752,6 @@ impl Mirror {
                 }
             }
         }
-        private_dir(&directory)?;
         let messages = directory.join(MESSAGES_FILE);
         let summary = directory.join(SUMMARY_FILE);
         let version_path = directory.join("mirror-version.json");
@@ -694,12 +783,19 @@ impl Mirror {
         }
         let cached = exported.get(sid);
         if cached.is_some_and(|(last_session, last_stamp, last_path)| {
-            last_session == &cache_session && *last_stamp == current && *last_path == native
+            catalog_session_matches(last_session, session, &database_version)
+                && *last_stamp == current
+                && *last_path == native
         }) && messages.is_file()
             && summary.is_file()
         {
             return Ok(());
         }
+        private_dir(&directory)?;
+        let mut cache_session = session.clone();
+        cache_session["native_database_version"] = database_version.clone();
+        // Recompute existing mirrors when the transcript projection changes.
+        cache_session["activity_projection"] = json!(9);
         let mut value = session.clone();
         let transcript_missing = current.is_none();
         let previous_bytes = fs::read(&summary).ok();

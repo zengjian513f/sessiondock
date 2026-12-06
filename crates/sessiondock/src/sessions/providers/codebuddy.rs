@@ -29,9 +29,8 @@ pub(super) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) ->
     let mut sid = stem.clone();
     let mut sid_seen = false;
     let mut cwd = String::new();
-    let mut created = Value::Null;
-    let mut updated = Value::Null;
-    let mut model = Value::Null;
+    let (mut created, mut updated) = super::boundary_timestamps(records);
+    let mut model_ref: Option<&Value> = None;
     let mut first_user = String::new();
     let mut custom = String::new();
     let mut ai = String::new();
@@ -43,18 +42,11 @@ pub(super) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) ->
         if cwd.is_empty() {
             cwd = string(&record["cwd"]);
         }
-        let ts = normalized(&record["timestamp"]);
-        if !ts.is_null() {
-            if created.is_null() {
-                created = ts.clone();
-            }
-            updated = ts;
-        }
         let candidate = &record["providerData"]["model"];
         if crate::sessions::providers::valid_native_model(candidate)
             && (record["type"] != "message" || record["role"] == "assistant")
         {
-            model = candidate.clone();
+            model_ref = Some(candidate);
         }
         match record["type"].as_str().unwrap_or("") {
             "custom-title" => custom = string(&record["customTitle"]),
@@ -67,6 +59,7 @@ pub(super) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) ->
             _ => {}
         }
     }
+    let model = model_ref.cloned().unwrap_or(Value::Null);
     if let Some(identity) = records
         .iter()
         .rev()
