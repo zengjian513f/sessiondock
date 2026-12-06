@@ -43,7 +43,7 @@ pub struct Read {
 }
 pub async fn get(State(s): State<AppState>, Query(q): Query<Read>) -> Result<Response, ApiError> {
     let service = enabled(&s)?;
-    let identity = service.identity(&q.uid).await.map_err(error)?;
+    let identity = service.storage_identity(&q.uid).await.map_err(error)?;
     let value = if !q.report_request_id.is_empty() {
         let row = service
             .store
@@ -139,7 +139,7 @@ pub async fn save(
     Json(mut q): Json<Save>,
 ) -> Result<Response, ApiError> {
     let service = enabled(&s)?;
-    let identity = service.identity(&q.uid).await.map_err(error)?;
+    let identity = service.storage_identity(&q.uid).await.map_err(error)?;
     normalize_draft(&mut q.value, &identity);
     let store = service.store.clone();
     let draft = tokio::task::spawn_blocking(move || store.save(&identity.key, q.revision, q.value))
@@ -296,7 +296,7 @@ pub async fn upload(State(s): State<AppState>, request: Request) -> Result<Respo
     let service = enabled(&s)?;
     let Query(q) = Query::<UploadQuery>::try_from_uri(request.uri())
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "attachment_query", "附件请求无效"))?;
-    let identity = service.identity(&q.uid).await.map_err(error)?;
+    let identity = service.storage_identity(&q.uid).await.map_err(error)?;
     let limit = crate::files::WriteService::BUG_REPORT_ATTACHMENT_MAX_BYTES as u64;
     let too_large = || {
         ApiError::new(
@@ -523,7 +523,7 @@ pub async fn upload_status(
     Query(q): Query<Staged>,
 ) -> Result<Response, ApiError> {
     let service = enabled(&s)?;
-    let identity = service.identity(&q.uid).await.map_err(error)?;
+    let identity = service.storage_identity(&q.uid).await.map_err(error)?;
     let lock = service.upload_lock(&identity.key, &q.id);
     let _guard = lock.lock().await;
     let value = crate::conversation::uploads::status(&service, &identity.key, &q.id)
@@ -551,7 +551,7 @@ pub async fn staged(
     Query(q): Query<Staged>,
 ) -> Result<Response, ApiError> {
     let service = enabled(&s)?;
-    let identity = service.identity(&q.uid).await.map_err(error)?;
+    let identity = service.storage_identity(&q.uid).await.map_err(error)?;
     let upload = service.store.upload(&identity.key, &q.id).map_err(error)?;
     let missing = || {
         ApiError::new(
@@ -627,7 +627,7 @@ pub async fn import(
     Json(q): Json<Import>,
 ) -> Result<Response, ApiError> {
     let service = enabled(&s)?;
-    let identity = service.identity(&q.uid).await.map_err(error)?;
+    let identity = service.storage_identity(&q.uid).await.map_err(error)?;
     service
         .store
         .import(&identity.key, q.value)
@@ -713,7 +713,7 @@ pub async fn complete_path(
     Query(q): Query<PathQuery>,
 ) -> Result<Response, ApiError> {
     let service = enabled(&s)?;
-    let identity = service.identity(&q.uid).await.map_err(error)?;
+    let identity = service.storage_identity(&q.uid).await.map_err(error)?;
     let permit = crate::state::admit(&s.file_jobs, "files_busy").await?;
     let rows = tokio::task::spawn_blocking(move || {
         let _permit = permit;

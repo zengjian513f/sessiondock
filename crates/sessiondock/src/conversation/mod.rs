@@ -395,6 +395,12 @@ impl Conversations {
         Ok(())
     }
     pub async fn identity(&self, uid: &str) -> Result<Identity, Failure> {
+        self.resolve_identity(uid, true).await
+    }
+    pub async fn storage_identity(&self, uid: &str) -> Result<Identity, Failure> {
+        self.resolve_identity(uid, false).await
+    }
+    async fn resolve_identity(&self, uid: &str, needs_terminal: bool) -> Result<Identity, Failure> {
         if let Some(row) = self.native_sdks.as_ref().and_then(|sdks| sdks.receipt(uid)) {
             return Ok(Identity {
                 key: self.store.canonical(uid),
@@ -462,7 +468,7 @@ impl Conversations {
             });
         }
         let requested = uid.to_owned();
-        let (native, cwd) = if let Some(entry) = self
+        let (native, cwd, independent_codex) = if let Some(entry) = self
             .native_sdks
             .as_ref()
             .and_then(|sdks| sdks.kiro_identity(uid))
@@ -475,19 +481,47 @@ impl Conversations {
                     agent_id: None,
                 },
                 PathBuf::from(entry.cwd),
+                false,
             )
         } else {
             self.reader
                 .run(move |s| {
                     let view = s.snapshot(&requested, "")?;
+                    let native = view.native_scope()?;
+                    let meta = view.metadata();
+                    let independent_codex = native.source == "codex"
+                        && (meta["forked_from_id"].is_null() || meta["forked_from_id"] == "")
+                        && meta["history_base"].is_null();
                     Ok((
-                        view.native_scope()?,
-                        PathBuf::from(view.metadata()["cwd"].as_str().unwrap_or("")),
+                        native,
+                        PathBuf::from(meta["cwd"].as_str().unwrap_or("")),
+                        independent_codex,
                     ))
                 })
                 .await
                 .map_err(|e| Failure::new(e.status.as_u16(), e.code, e.message))?
         };
+        let confirmed_record = |bound_uid: &str| {
+            records.iter().find(|r| {
+                r.binding().is_some_and(|b| {
+                    b.state() == BindingState::Confirmed && b.spec().uid() == bound_uid
+                })
+            })
+        };
+        // A non-fork Codex rollout with no confirmed launch binding can only
+        // use its own draft (including a previously persisted alias). A TUI
+        // currently displaying it may still be bound to an unrelated thread.
+        if !needs_terminal && independent_codex && confirmed_record(&native.uid).is_none() {
+            return Ok(Identity {
+                key: self.store.canonical(&native.uid),
+                uid: native.uid,
+                source: native.source,
+                sid: native.session_id,
+                cwd,
+                record: None,
+                resolved: None,
+            });
+        }
         let resolution = self.resolver.resolve(&native.uid).await;
         let resolved = resolution.as_ref().ok();
         let bound_uid = resolved
@@ -501,13 +535,7 @@ impl Conversations {
                     .as_ref()
                     .is_some_and(|target| r.instance_id() == target.instance_id)
             })
-            .or_else(|| {
-                records.iter().find(|r| {
-                    r.binding().is_some_and(|b| {
-                        b.state() == BindingState::Confirmed && b.spec().uid() == bound_uid
-                    })
-                })
-            })
+            .or_else(|| confirmed_record(bound_uid))
             .cloned();
         // Sharing a TUI after /new is not sharing a draft. Only the existing
         // fork relationship may carry the ancestor's conversation identity.
@@ -714,7 +742,7 @@ impl Conversations {
     }
     /// Drops staged bytes the editor removed before SEND published them.
     pub async fn discard_upload(&self, uid: &str, id: &str) -> Result<bool, Failure> {
-        let identity = self.identity(uid).await?;
+        let identity = self.storage_identity(uid).await?;
         let lock = self.upload_lock(&identity.key, id);
         let _guard = lock.lock().await;
         let removed = self.store.discard_upload(&identity.key, id)?;
@@ -799,7 +827,7 @@ impl Conversations {
         draft: &Value,
         result: Value,
     ) -> Result<(), Failure> {
-        let identity = self.identity(uid).await?;
+        let identity = self.storage_identity(uid).await?;
         self.sdk_accepted_for_draft(&identity.key, id, draft, result)
     }
 
