@@ -13,6 +13,10 @@ const PROJECT_VIEW = (() => {
     const path = String(row?.cwd || '').replace(/\/+$/, '');
     return path === cwd || path.startsWith(cwd + '/');
   };
+  // The embedding page may name what it is showing; new sessions start with
+  // this text in the composer (never sent automatically).
+  const prompt = cwd ? String(new URLSearchParams(location.search).get('embedded_prompt') || '')
+    .replace(/\r\n?/g, '\n').trim().slice(0, 4000) : '';
   const rows = items => cwd ? items.filter(match) : items;
   const scope = query => { if (cwd) query.set('project', cwd); return query; };
   const inheritPreference = key => /^(theme|font|newNode|newModel[\w]*\..+|agentStartMode\..+)$/.test(key);
@@ -69,5 +73,5 @@ const PROJECT_VIEW = (() => {
     });
   }
 
-  return {cwd, match, rows, scope, inheritPreference, error, bindListButton, setListOpen};
+  return {cwd, prompt, match, rows, scope, inheritPreference, error, bindListButton, setListOpen};
 })();

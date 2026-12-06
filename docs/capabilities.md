@@ -79,6 +79,10 @@ At 720 CSS pixels or below, the session list opens from the conversation
 header as a drawer. Opening or closing it preserves the active view and draft.
 Widening the frame restores the split view.
 Unavailable session links keep the list accessible so users can open another project session.
+An optional `embedded_prompt` (plain text, at most 4000 characters) is placed in
+the composer of each SDK-mode session created from the frame, for example to
+name the page item being discussed. It is never sent automatically and is
+ignored outside a same-origin project view; terminal-mode sessions start empty.
 
 ## Group cloning
 

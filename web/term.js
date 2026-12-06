@@ -2448,6 +2448,8 @@ async function createNewSession(e) {
         await SdkView.startSession(d.uid);
         if (origin) {
           await CodexSdkCompose.sendInitial(SdkView.active, d.uid);
+        } else if (PROJECT_VIEW.prompt && SdkView.uid === d.uid && !SdkView.active?.input?.value.trim()) {
+          await CodexSdkActions.restoreInput(SdkView.active, PROJECT_VIEW.prompt + '\n\n');
         }
       } finally {
         ConsoleUI.busy.delete(d.uid);
@@ -2460,6 +2462,7 @@ async function createNewSession(e) {
     await openPendingSession(d);
     if (origin && composerDraftOwner(S.sel) === composerDraftOwner(pendingUid(d.name)))
       await submitComposer({initial: true});
+
     // The backend instance is ready; list refresh must not block the conversation.
     void loadTermList();
   } catch (err) {

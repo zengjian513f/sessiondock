@@ -100,7 +100,8 @@ def exercise(browser, base, project, width, theme, screenshots):
           unregister: async () => window.removedWorkerScopes.push(path),
         }));
     })()""")
-    project_url = base + '/?' + urlencode({'embedded_project': str(project)})
+    prompt = f'Labdesk 实验 N16-E006（{width} {theme}）'
+    project_url = base + '/?' + urlencode({'embedded_project': str(project), 'embedded_prompt': prompt})
     scoped_requests = set()
 
     def track_scope(request):
@@ -150,6 +151,12 @@ def exercise(browser, base, project, width, theme, screenshots):
     assert created.value.ok, created.value.text()
     assert created.value.request.post_data_json['cwd'] == str(project)
     expect(frame.locator('#sdk-input')).to_be_visible()
+    # The embedding page's context is prefilled into the new session, never sent.
+    expect(frame.locator('#sdk-input')).to_have_value(prompt + '\n\n')
+    expect(frame.locator('#sdk-input')).to_be_focused()
+    expect(frame.locator('.sdk-live')).not_to_contain_text(prompt)
+    if screenshots:
+        page.screenshot(path=str(screenshots / f'{width}-{theme}-prefill.png'))
     expect(frame.locator('#detail .meta-cwd').first).not_to_be_visible()
     frame.locator('#sdk-input').fill(f'Project reply fixture {width} {theme}')
     frame.locator('#sdk-send').click()
