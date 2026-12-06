@@ -16,10 +16,10 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
+pub(crate) use swarm::read_board;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use transport::{Native, ProcessConfig};
-pub(crate) use swarm::read_board;
 
 pub struct Bridge {
     process: Arc<ProcessConfig>,
