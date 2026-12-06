@@ -363,6 +363,12 @@ native thread ID. Other sources answer `400 codex_sdk_unsupported`. The
 mode is declared by `capabilities.codex_sdk` (node: endpoint configured; Hub:
 always, per-node failures degrade per request with `501 codex_sdk_disabled`).
 
+Codex's native revert and fork boundaries are whole turns. The SDK offers
+message-bubble revert and fork before the first user input of a turn. An input
+steered into an existing turn is still shown and can be copied. It does not
+offer a separate boundary, even when the first input is outside the loaded
+history window. The explicit `/revert` command continues to select a native turn.
+
 | Route | Effect |
 | --- | --- |
 | POST `/api/codex-sdk/create` `{request_id, cwd, create_cwd?, model?, effort?, service_tier?}` | `thread/start`, with `serviceTier` for an explicit tier; returns `{uid, session, cwd, thread_id, raw}`; a missing directory returns `needs_create` before starting anything |

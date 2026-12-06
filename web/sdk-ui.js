@@ -271,7 +271,7 @@ const SdkUI = {
     for (const entry of entries) {
       // A receipt belongs before the next input, whether it is live or has
       // joined history. Older receipts only have the recorded operation time.
-      const index = entry.after ? inputs.findIndex(input => input.key === entry.after) : -1;
+      const index = entry.after ? inputs.findLastIndex(input => input.key === entry.after) : -1;
       const next = entry.after === null ? inputs[0]
         : index >= 0 ? inputs[index + 1]
         : inputs.find(input => input.time > entry.at);
@@ -559,9 +559,9 @@ const SdkUI = {
     for (const folded of view.live.querySelectorAll('.turn-process .msg[data-role="assistant"].sdk-user-actions')) clear(folded);
     const tailComplete = !codex && !view.connected
       ? view.historyTailComplete !== false : view.turnTailComplete();
-    const canForkBefore = userNode => {
+    const canForkBefore = (userNode, assistantNode) => {
       const msg = userNode?._sdkMessage;
-      if (codex) return Boolean(msg?.turn_id || userNode?.dataset.turnId);
+      if (codex) return msg?.codex_turn_start === true && msg.turn_id !== assistantNode._sdkMessage?.turn_id;
       const id = NativeSdkControls.messageIdentity(view, msg);
       return Boolean(id) && (!String(view.uid || '').startsWith('droid:') || Boolean(view.capabilities?.fork_before));
     };
@@ -578,7 +578,7 @@ const SdkUI = {
       } else if (node.matches?.('.msg[data-role="assistant"]')) {
         const isTurnConclusion = !seenAssistantInTurn;
         seenAssistantInTurn = true;
-        const eligible = isTurnConclusion && !blockedByGap && (nextUser ? canForkBefore(nextUser) : tailComplete);
+        const eligible = isTurnConclusion && !blockedByGap && (nextUser ? canForkBefore(nextUser, node) : tailComplete);
         if (eligible) {
           if (codex) CodexSdkActions.decorateAssistant(view, node);
           else NativeSdkControls.decorateAssistant(view, node);

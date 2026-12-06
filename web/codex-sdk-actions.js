@@ -157,12 +157,12 @@ const CodexSdkActions = {
   },
 
   decorate(view, node, message) {
-    if (message?.role !== 'user' || !message.turn_id) return;
+    if (message?.role !== 'user' || message.codex_turn_start !== true) return;
     SdkUI.decorateUserBubble(view, node, [
-      ['回退', () => this.messageAction(view, message, 'revert'),
-        '回退到此消息前：移除此条及之后的对话并将消息放回输入框，工作区文件保持不变'],
-      ['分支', () => this.messageAction(view, message, 'fork'),
-        '从此处之前创建分支：在此消息之前分出新会话并带回此条输入，原会话保持不变'],
+      ['回退', () => this.messageAction(view, node._sdkMessage, 'revert'),
+        '回退到本轮开始前：移除本轮及之后的对话并将首条输入放回输入框'],
+      ['分支', () => this.messageAction(view, node._sdkMessage, 'fork'),
+        '从本轮开始前创建分支，并把首条输入带到新会话'],
     ]);
   },
 
@@ -182,9 +182,10 @@ const CodexSdkActions = {
     }
     let beforeTurn = null;
     if (nextUser) {
-      beforeTurn = nextUser._sdkMessage?.turn_id || nextUser.dataset.turnId || null;
-      if (!beforeTurn) {
-        view.setFeedback('后续消息尚未分配原生轮次标识；可在最后一轮回复上创建分支。', true);
+      const message = nextUser._sdkMessage;
+      beforeTurn = message?.turn_id;
+      if (message?.codex_turn_start !== true || !beforeTurn || beforeTurn === node._sdkMessage?.turn_id) {
+        view.setFeedback('此处没有可用的轮次分界，请在完整轮次的最终回复上创建分支。', true);
         return;
       }
     } else if (view.turn) {
@@ -247,13 +248,13 @@ const CodexSdkActions = {
   },
 
   async messageAction(view, message, action) {
-    if (this.pending) return;
+    if (this.pending || message?.codex_turn_start !== true || !message.turn_id) return;
     const generation = view.generation, uid = view.uid, operation = {};
     const current = () => view.current(generation) && view.uid === uid;
     this.pending = operation; this.paint(view);
     try {
       if (action === 'revert') {
-        if (!await appConfirm('回退到这条消息之前？该条及之后的对话会被移除，消息内容将放回输入框。工作区文件保持原样。', {ok:'回退'})) return;
+        if (!await appConfirm('回退到本轮开始前？本轮及之后的对话会被移除，首条输入将放回输入框。工作区文件保持原样。', {ok:'回退'})) return;
         if (!current()) return;
         operation.timelineUid = uid;
         const boundary = {after: SdkUI.operationBoundary(view, message.turn_id)};
@@ -265,7 +266,7 @@ const CodexSdkActions = {
           if (view.current(resultGeneration) && view.uid === resultUid) SdkUI.logOperation(view, '回退完成。', false, boundary);
         }
       } else {
-        if (!await appConfirm('从这条消息之前创建分支？原会话保持不变，消息内容将追加到新分支的输入框。', {ok:'分支'})) return;
+        if (!await appConfirm('从本轮开始前创建分支？原会话保持不变，首条输入将追加到新分支的输入框。', {ok:'分支'})) return;
         if (!current()) return;
         const response = await view.request('api/codex-sdk/fork', {uid, last_turn_id:message.turn_id, before_turn_id:message.turn_id});
         if (!current()) return;
