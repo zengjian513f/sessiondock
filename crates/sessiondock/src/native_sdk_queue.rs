@@ -137,7 +137,8 @@ impl Journal {
                 "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS inputs(scope TEXT NOT NULL, id TEXT NOT NULL,
             active INTEGER NOT NULL, row TEXT NOT NULL, PRIMARY KEY(scope,id));
-            CREATE INDEX IF NOT EXISTS active_inputs ON inputs(active);",
+            CREATE INDEX IF NOT EXISTS active_inputs ON inputs(active);
+            CREATE TABLE IF NOT EXISTS create_origins(key TEXT PRIMARY KEY, context TEXT NOT NULL);",
             )
             .map_err(io::Error::other)?;
         // One-time import. Commit before unlinking; INSERT OR IGNORE makes a
@@ -456,5 +457,114 @@ impl Journal {
         result["cancelled"] = json!(input.state == "cancelled");
         result["error"] = json!(input.error);
         result
+    }
+}
+
+impl super::NativeSdks {
+    pub(crate) fn create_key(&self, source: &str, cwd: &Value, request: &Value) -> Option<String> {
+        let scope = (source == "kiro")
+            .then(|| self.kiro_catalog.as_ref().map(|c| &c.scope))
+            .flatten();
+        Some(json!([source, scope, cwd, request.as_str()?]).to_string())
+    }
+
+    fn create_receipt_key(&self, row: &Value) -> Option<String> {
+        if row["sdk_operation"].as_str().unwrap_or("create") != "create" || !self.current_scope(row)
+        {
+            return None;
+        }
+        self.create_key(row["source"].as_str()?, &row["cwd"], &row["request_id"])
+    }
+
+    pub(crate) fn has_create_receipt(&self, key: &str) -> bool {
+        self.receipts
+            .lock()
+            .expect("SDK receipts")
+            .values()
+            .any(|row| self.create_receipt_key(row).as_deref() == Some(key))
+    }
+
+    pub(crate) fn create_origin(
+        &self,
+        key: &str,
+    ) -> Result<Option<crate::runtime::sdk_spawn::CreateContext>, String> {
+        use rusqlite::OptionalExtension;
+        let db = self.input_queue.database.lock().expect("SDK journal");
+        let value: Option<String> = db
+            .query_row(
+                "SELECT context FROM create_origins WHERE key=?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        value
+            .map(|v| serde_json::from_str(&v))
+            .transpose()
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn save_create_origin(
+        &self,
+        key: &str,
+        context: &crate::runtime::sdk_spawn::CreateContext,
+    ) -> Result<(), String> {
+        self.input_queue
+            .database
+            .lock()
+            .expect("SDK journal")
+            .execute(
+                "INSERT INTO create_origins(key,context) VALUES (?1,?2)",
+                rusqlite::params![
+                    key,
+                    serde_json::to_string(context).map_err(|e| e.to_string())?
+                ],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn finish_create_origin(&self, key: &str) -> Result<(), String> {
+        self.input_queue
+            .database
+            .lock()
+            .expect("SDK journal")
+            .execute("DELETE FROM create_origins WHERE key=?1", [key])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    // Only join an interrupted metadata write to the provider's durable receipt.
+    // Background recovery never starts a provider or submits a native operation.
+    pub(crate) fn recover_create_origins(
+        &self,
+        store: &crate::metadata::MetadataStore,
+    ) -> Result<(), String> {
+        let pending: BTreeMap<String, String> = {
+            let db = self.input_queue.database.lock().expect("SDK journal");
+            let mut stmt = db
+                .prepare("SELECT key, context FROM create_origins")
+                .map_err(|e| e.to_string())?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .and_then(Iterator::collect)
+                .map_err(|e| e.to_string())?
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let receipts = self.receipts.lock().expect("SDK receipts");
+        for row in receipts.values() {
+            let Some(key) = self.create_receipt_key(row) else {
+                continue;
+            };
+            let Some(raw) = pending.get(&key) else {
+                continue;
+            };
+            let context = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            crate::runtime::sdk_spawn::record_create_context(Some(store), row, context)
+                .map_err(|e| e.message)?;
+            self.finish_create_origin(&key)?;
+        }
+        Ok(())
     }
 }

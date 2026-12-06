@@ -274,13 +274,13 @@ def external_launch_receipts(browser, root, binary, screenshots):
     env = {'SESSIONDOCK_PROC_ROOT': proc, 'SESSIONDOCK_STATE_DIR': state,
            'SESSIONDOCK_GROK_ACTIVE': root / 'absent'}
     with server_with_env(corpus, env, binary) as (base, _):
-        def report(*ids, identified=True):
+        def report(*ids, identified=True, inode=900):
             port = urlsplit(base).port
             conn = http.client.HTTPConnection('127.0.0.1', port, timeout=20)
             try:
                 conn.connect()
                 local = conn.sock.getsockname()[1]
-                socket_row = f' 0: 0100007F:{local:04X} 0100007F:{port:04X} 01 0 0 0 0 0 900\n'
+                socket_row = f' 0: 0100007F:{local:04X} 0100007F:{port:04X} 01 0 0 0 0 0 {inode}\n'
                 (proc / 'net/tcp').write_text('header\n' + (socket_row if identified else ''))
                 conn.request('POST', '/api/codex-sdk/record-launches',
                              json.dumps({'thread_ids': ids}), {'Content-Type': 'application/json'})
@@ -301,16 +301,24 @@ def external_launch_receipts(browser, root, binary, screenshots):
         expect(item('failed-worker')).to_have_attribute('data-depth', '0')
         status, refusal = report('failed-worker', identified=False)
         assert status == 409 and refusal['code'] == 'sdk_launch_parent_unknown', refusal
-        assert report('failed-worker', 'late-worker', 'older-session', 'report-parent') == (200, {
-            'recorded': ['failed-worker'], 'pending': ['late-worker'],
+        assert report('failed-worker', 'late-worker', 'post-restart', 'older-session', 'report-parent') == (200, {
+            'recorded': ['failed-worker'], 'pending': ['late-worker', 'post-restart'],
             'skipped': ['older-session', 'report-parent'],
         })
+        proc_pid(proc, 300, 'node', ['node', 'second.mjs'], 1,
+                 env=[('CODEX_THREAD_ID', 'same-directory')], fds={4:'socket:[901]'})
+        assert report('conflicting')[1]['pending'] == ['conflicting']
+        assert report('conflicting', inode=901)[1]['pending'] == ['conflicting']
+        put('conflicting', 403)
+        assert report('conflicting')[1]['skipped'] == ['conflicting']
+        assert report('conflicting', inode=901)[1]['skipped'] == ['conflicting']
+        shutil.rmtree(proc / '300')
         put('late-worker', 402)
-        assert report('late-worker') == (200, {'recorded': ['late-worker'], 'pending': [], 'skipped': []})
         page.reload()
         expect(item('failed-worker')).to_have_attribute('data-depth', '1')
         expect(item('late-worker')).to_have_attribute('data-depth', '1')
         expect(item('same-directory')).to_have_attribute('data-depth', '0')
+        expect(item('conflicting')).to_have_attribute('data-depth', '0')
         open_history(page, item('late-worker'), 'Inspect late-worker')
         if screenshots:
             screenshots.mkdir(parents=True, exist_ok=True)
@@ -324,6 +332,7 @@ def external_launch_receipts(browser, root, binary, screenshots):
         page.close()
 
     shutil.rmtree(proc / '200')
+    put('post-restart', 403)
     with server_with_env(corpus, env, binary) as (base, _):
         page = browser.new_page(viewport={'width': 390, 'height': 844}, color_scheme='dark')
         page.goto(base)
@@ -332,6 +341,7 @@ def external_launch_receipts(browser, root, binary, screenshots):
             page.locator('#nest-toggle').click()
         expect(item('failed-worker')).to_have_attribute('data-depth', '0')
         expect(item('late-worker')).to_have_attribute('data-depth', '1')
+        expect(item('post-restart')).to_have_attribute('data-depth', '1')
         if screenshots:
             page.screenshot(path=screenshots / 'external-launch-narrow.png', full_page=True)
         open_history(page, item('late-worker'), 'Inspect late-worker')

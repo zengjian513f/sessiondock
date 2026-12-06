@@ -71,27 +71,11 @@ pub async fn call(
         } else {
             None
         };
-        let initiator = if method == "create" && continuation.is_none() && hub.is_none() {
-            crate::runtime::sdk_spawn::capture(&state, peer.map(|Extension(ConnectInfo(p))| p))
-                .await?
-        } else {
-            None
-        };
-        let creating = method == "create";
-        let mut result = execute(state.clone(), method, body).await?;
-        if let Some(uid) = result.0["uid"].as_str() {
-            super::relations::record_sdk_continuation(&state, uid, continuation)?;
-            if creating {
-                let row = &result.0["session"];
-                crate::runtime::sdk_spawn::record(
-                    &state,
-                    uid,
-                    row["source"].as_str().unwrap_or(""),
-                    row["sid"].as_str().unwrap_or(""),
-                    initiator,
-                )?;
-            }
-        }
+        let caller = hub
+            .is_none()
+            .then(|| peer.map(|Extension(ConnectInfo(p))| p))
+            .flatten();
+        let mut result = execute(state.clone(), method, body, caller, continuation).await?;
         if let (Some(metadata), Some(row)) = (&state.metadata, result.0.get_mut("session")) {
             metadata.snapshot().enrich(std::slice::from_mut(row));
         }
@@ -144,6 +128,8 @@ async fn execute(
     state: AppState,
     method: String,
     mut body: Value,
+    caller: Option<std::net::SocketAddr>,
+    continuation: Option<crate::metadata::Predecessor>,
 ) -> Result<Json<Value>, ApiError> {
     if !body.is_object() {
         return Err(ApiError::new(
@@ -387,7 +373,7 @@ async fn execute(
             .await
             .map_err(failure)?;
         if let Some(draft) = draft {
-            return Box::pin(execute(state, "turn".into(), draft)).await;
+            return Box::pin(execute(state, "turn".into(), draft, None, None)).await;
         }
         return Ok(Json(response(result)));
     }
@@ -506,6 +492,68 @@ async fn execute(
     if method == "rename" {
         crate::log::transition("info", "native_sdk.rename.requested", rename_audit.clone());
     }
+    if method == "create" {
+        let key = state
+            .native_sdks
+            .create_key(source, &target["cwd"], &body["request_id"]);
+        let _admission = match &key {
+            Some(key) => Some(
+                state
+                    .native_sdks
+                    .submission(&target, &format!("create:{key}"))
+                    .lock_owned()
+                    .await,
+            ),
+            None => None,
+        };
+        let mut origin = None;
+        let mut existing = false;
+        if let Some(key) = &key {
+            origin = state.native_sdks.create_origin(key).map_err(failure)?;
+            existing = state.native_sdks.has_create_receipt(key);
+        }
+        if origin.is_none() && !existing {
+            let initiator = if continuation.is_none() {
+                crate::runtime::sdk_spawn::capture(&state, caller).await?
+            } else {
+                None
+            };
+            let context = crate::runtime::sdk_spawn::CreateContext {
+                initiator,
+                continuation,
+            };
+            if let Some(key) = &key {
+                state
+                    .native_sdks
+                    .save_create_origin(key, &context)
+                    .map_err(failure)?;
+            }
+            origin = Some(context);
+        }
+        let mut result = state
+            .native_sdks
+            .call(source, &method, target.clone(), body)
+            .await
+            .map_err(failure)?;
+        if let Some(context) = origin {
+            if crate::runtime::sdk_spawn::record_create_context(
+                state.metadata.as_deref(),
+                &result["session"],
+                context,
+            )? {
+                state.ui_events.publish_sessions();
+            }
+            if let Some(key) = key {
+                state
+                    .native_sdks
+                    .finish_create_origin(&key)
+                    .map_err(failure)?;
+            }
+        }
+        state.reader.store.invalidate_inventory();
+        result["ok"] = json!(true);
+        return Ok(Json(result));
+    }
     let native_result = state
         .native_sdks
         .call(source, &method, target.clone(), body)
@@ -533,7 +581,7 @@ async fn execute(
     if method == "rename" || (source == "droid" && method == "compact") {
         state.reader.store.invalidate_inventory();
     }
-    if matches!(method.as_str(), "create" | "fork") {
+    if method == "fork" {
         state.reader.store.invalidate_inventory();
         result["ok"] = json!(true);
         return Ok(Json(result));

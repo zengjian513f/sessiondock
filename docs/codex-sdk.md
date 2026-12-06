@@ -542,9 +542,10 @@ const { recorded, pending, skipped } = await response.json();
 `nodeUrl` is the local node listener, for example `http://127.0.0.1:8741`.
 SessionDock derives the parent from the dispatcher's live socket and process
 ancestry or inherited session identity. The child may have already exited.
-`recorded` contains IDs with the expected parent. Retry the exact `pending` IDs
-when their native entries become visible, or resend the same batch after a lost
-response. `skipped` covers existing parent decisions and conflicting identities.
+`recorded` contains IDs with the expected parent. The node persists `pending` IDs with their verified local dispatcher.
+Inventory publication or background discovery completes them when native history
+appears, including after a restart. The dispatcher can exit after acknowledgement
+and can resend the same batch after a lost response. `skipped` covers existing parent decisions and conflicting identities.
 A dispatcher with no verifiable parent receives HTTP 409.
 
 ## View

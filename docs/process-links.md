@@ -310,6 +310,14 @@ The matcher sorts observed connect times per tuple/node/boot and uses the first
 strictly later time for unfinished spans. Reused tuples do not require a
 quadratic pairwise scan; equal-time ambiguity is unchanged.
 
+With `sdk_launches=1`, the coordinator also receives the original destination
+observations for unresolved SDK creates on the reported boot. These observations
+can outlive the HTTP caller. The `X-SessionDock-Pending-Launches` response header
+asks the Hub to publish a verified match even if it already sent the live process
+binding. The node consumes a match only for the original process incarnation and
+tuple. Ordinary resource reports continue to list live processes. See the
+[SDK creation metadata contract](metadata.md).
+
 Each node listener keeps the current connection records with their last-change
 sequence and retained deletion sequences. The 32-character hexadecimal cursor
 identifies the listener's journal and a sequence. Missed replies and intervening

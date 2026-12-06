@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub struct SyncQuery {
     connection_sync: Option<String>,
     since: Option<String>,
+    sdk_launches: Option<String>,
 }
 
 pub async fn get(
@@ -25,11 +26,16 @@ pub async fn get(
         None
     };
     let cursor = guard.as_ref().map(|g| g.as_deref().unwrap_or(""));
-    let (report, revision) =
+    let (mut report, revision) =
         crate::runtime::process_links::catalog_exchange(&state, true, cursor).await?;
     let unchanged = revision.is_some() && revision.as_deref() == cursor;
     tokio::task::spawn_blocking(move || {
-        if let Some(mut guard) = guard.take() {
+        let pending = query.sdk_launches.as_deref() == Some("1")
+            && state
+                .metadata
+                .as_ref()
+                .is_some_and(|store| store.snapshot().add_launch_observations(&mut report));
+        let mut response = if let Some(mut guard) = guard.take() {
             let result = store.update(report, query.since.as_deref(), unchanged);
             *guard = if result.is_ok() { revision } else { None };
             drop(guard);
@@ -39,7 +45,14 @@ pub async fn get(
             }
         } else {
             Json(report).into_response()
+        };
+        if pending {
+            response.headers_mut().insert(
+                sync::SDK_LAUNCHES,
+                axum::http::HeaderValue::from_static("1"),
+            );
         }
+        response
     })
     .await
     .map_err(|_| {
@@ -62,6 +75,17 @@ pub async fn post(
             "node_auth_required",
             "进程关联仅接受经过认证的 Hub",
         ));
+    }
+    if let (Some(metadata), Some(node)) = (&state.metadata, state.local_node_id.as_deref()) {
+        let resolved = metadata.resolve_ssh_launches(node, &body)?;
+        if !resolved.is_empty() {
+            crate::log::transition(
+                "info",
+                "sdk.launch_resolved",
+                serde_json::json!({"uids":resolved}),
+            );
+            state.ui_events.publish_sessions();
+        }
     }
     let count = crate::runtime::process_links::publish(&state, body).await?;
     Ok(Json(serde_json::json!({"linked":count})))

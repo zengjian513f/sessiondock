@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub const SDK_LAUNCHES: &str = "x-sessiondock-pending-launches";
 pub const HEADER: &str = "x-sessiondock-connections";
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key(Process, Connection, u64);

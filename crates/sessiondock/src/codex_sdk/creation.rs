@@ -1,16 +1,11 @@
 //! Bind a create intent to one hosted RPC before sending it. A late reply owns
 //! the same receipt and display parent even after its HTTP/RPC waiter is gone.
 use super::{Inner, RpcError};
-use crate::{metadata::Predecessor, runtime::sdk_spawn::Initiator, sdk_common::save_atomic};
+pub(crate) use crate::runtime::sdk_spawn::CreateContext as Context;
+use crate::sdk_common::save_atomic;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub(crate) struct Context {
-    pub initiator: Option<Initiator>,
-    pub continuation: Option<Predecessor>,
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Attempt {

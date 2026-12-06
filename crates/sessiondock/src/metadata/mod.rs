@@ -3,6 +3,7 @@
 mod disk;
 mod model;
 pub mod relations;
+pub(crate) use model::launches::{Reporter, SshLaunch, ThreadDecision};
 pub use relations::Predecessor;
 
 use std::{
