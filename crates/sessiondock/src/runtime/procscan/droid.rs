@@ -88,3 +88,23 @@ pub(super) fn identities(
         .map(|(pid, (_, sid))| (pid, sid))
         .collect()
 }
+
+/// Droid exec resumes with -s/--session-id; TUI uses -r/--resume.
+/// Keep short options source-specific so unrelated CLI flags are not identities.
+pub(super) fn command_sids(cmd: &str) -> std::collections::BTreeSet<String> {
+    let mut ids = super::command_sids(cmd);
+    let args: Vec<_> = cmd.split_ascii_whitespace().collect();
+    for (index, arg) in args.iter().enumerate().skip(1) {
+        let value = if matches!(*arg, "-s" | "-r") {
+            args.get(index + 1).copied()
+        } else {
+            arg.strip_prefix("-s=").or_else(|| arg.strip_prefix("-r="))
+        };
+        if let Some(value) = value {
+            // Reuse the existing full UUID/SID validator, without interpreting
+            // short options on any other source.
+            ids.extend(super::command_sids(&format!("--session-id={value}")));
+        }
+    }
+    ids
+}

@@ -342,12 +342,18 @@ async fn run(
     }
     .await;
     sender.closed.store(true, Ordering::Release);
+    // Retain the local ownership fix: only release a drained, exited host.
+    let exited = client
+        .status()
+        .await
+        .ok()
+        .is_some_and(|s| s.exit.is_some() && s.stdout_eof && s.stderr_eof);
     let mut live = lock(&session.live);
     live.outbound = None;
     live.pid = None;
     live.runtime_stop = None;
     live.runtime_done = None;
-    if !end.detached && (end.retired || end.deliberate) {
+    if !end.detached && end.retired && exited {
         live.host_key = None;
         live.ready = false;
         if let Err(error) = &outcome {

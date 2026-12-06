@@ -410,36 +410,139 @@ impl Bridge {
         owners
     }
 
+    /// Admission checks ownership, not UI readiness. A lost connection or failed
+    /// initialization can leave a live sdkhost even with no loaded SDK badge.
+    pub(crate) async fn cli_available(&self, uid: &str, sid: &str) -> Result<(), String> {
+        let session = lock(&self.state).sessions.get(uid).cloned();
+        let current = session.as_ref().and_then(|session| {
+            let live = lock(&session.live);
+            live.checkpoint.as_ref().map(|_| live.host_key.clone())
+        });
+        let key = if let Some(key) = current {
+            key
+        } else if let Some(state) = &self.state_dir {
+            let path =
+                crate::sdk_common::checkpoint_file(&state.join("sdk-adapters/droid"), uid, sid);
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    serde_json::from_slice::<Live>(&bytes)
+                        .map_err(|_| "droid_sdk_session_busy: SDK 所有权检查点无法读取")?
+                        .host_key
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => return Err("droid_sdk_session_busy: SDK 所有权无法核对".into()),
+            }
+        } else {
+            None
+        };
+        if let Some(key) = key {
+            let directory = self
+                .state_dir
+                .as_ref()
+                .ok_or("droid_sdk_session_busy: SDK 宿主目录未知")?
+                .join("sdkhost");
+            let client = sdkhost_client::Client::attach(&directory, &key)
+                .await
+                .map_err(|_| "droid_sdk_session_busy: SDK 宿主失联，尚未确认退出")?;
+            let status = client
+                .status()
+                .await
+                .map_err(|_| "droid_sdk_session_busy: SDK 宿主状态未知")?;
+            if status.exit.is_none() || !status.stdout_eof || !status.stderr_eof {
+                return Err("droid_sdk_session_busy: SDK 执行者尚未退出，请先停止 SDK 会话".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn stop_target(&self, target: &Value) -> Result<bool, String> {
+        let session = self.select(target)?;
+        if lock(&session.live).checkpoint.is_none() {
+            let path = self.checkpoint_path(&session)?;
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let mut restored: Live =
+                        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                    restored.checkpoint = Some(path);
+                    *lock(&session.live) = restored;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        self.stop(&session.uid).await
+    }
+
     pub async fn stop(&self, uid: &str) -> Result<bool, String> {
         let session = {
-            let mut state = lock(&self.state);
-            let native_uid = state
-                .aliases
-                .get(uid)
-                .cloned()
-                .unwrap_or_else(|| uid.to_owned());
-            state.sessions.remove(&native_uid)
+            let state = lock(&self.state);
+            let native_uid = state.aliases.get(uid).map(String::as_str).unwrap_or(uid);
+            state.sessions.get(native_uid).cloned()
         };
         let Some(session) = session else {
             return Ok(false);
         };
-        let mut done = {
-            let live = lock(&session.live);
+        // Keep the session and its durable host key until the host proves exit.
+        // A transport task finishing (or a signal ACK) is not that proof.
+        session.stop.cancel();
+        let _operation = session.operations.lock().await;
+        let key = lock(&session.live).host_key.clone();
+        if let Some(key) = key {
+            let directory = self
+                .state_dir
+                .as_ref()
+                .ok_or("Droid SDK 宿主目录未知")?
+                .join("sdkhost");
+            let client = sdkhost_client::Client::attach(&directory, &key)
+                .await
+                .map_err(|_| "Droid SDK 宿主失联，停止尚未确认")?;
+            let status = client
+                .status()
+                .await
+                .map_err(|_| "Droid SDK 停止状态未知")?;
+            if (status.exit.is_none() || !status.stdout_eof || !status.stderr_eof)
+                && client.signal(9).await.is_err()
+            {
+                let status = client
+                    .status()
+                    .await
+                    .map_err(|_| "Droid SDK 停止尚未确认")?;
+                if status.exit.is_none() || !status.stdout_eof || !status.stderr_eof {
+                    return Err("Droid SDK 停止尚未确认".into());
+                }
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let status = client
+                        .status()
+                        .await
+                        .map_err(|_| "Droid SDK 停止状态未知")?;
+                    if status.exit.is_some() && status.stdout_eof && status.stderr_eof {
+                        return Ok::<_, String>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .map_err(|_| "Droid SDK 停止尚未确认")??;
+        }
+        let mut done = lock(&session.live).runtime_done.clone();
+        if let Some(done) = done.as_mut() {
+            tokio::time::timeout(Duration::from_secs(10), done.wait_for(|done| *done))
+                .await
+                .map_err(|_| "Droid SDK 停止尚未确认")?
+                .map_err(|_| "Droid SDK 停止确认通道已关闭")?;
+        }
+        {
+            let mut live = lock(&session.live);
+            live.host_key = None;
+            live.ready = false;
+            live.save_checkpoint().map_err(|e| e.to_string())?;
             let _ = live
                 .events
                 .send(Arc::from(json!({"method":"bridge/stopped"}).to_string()));
-            live.runtime_done.clone()
-        };
-        session.stop.cancel();
-        if let Some(done) = done.as_mut() {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                done.wait_for(|done| *done),
-            )
-            .await
-            .map_err(|_| "Droid SDK 停止尚未确认")?
-            .map_err(|_| "Droid SDK 停止确认通道已关闭")?;
         }
+        lock(&self.state).sessions.remove(&session.uid);
         Ok(true)
     }
 
@@ -450,7 +553,7 @@ impl Bridge {
             .values()
             .filter(|session| {
                 let live = lock(&session.live);
-                live.ready && live.outbound.is_some()
+                live.host_key.is_some() || live.outbound.is_some()
             })
             .flat_map(|session| {
                 let aliases: Vec<String> = state

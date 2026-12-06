@@ -537,6 +537,7 @@ struct ExternalProcesses {
     scanner: std::sync::Arc<crate::runtime::procscan::ProcScanner>,
     pids: Vec<i64>,
     raw: bool,
+    unresolved: bool,
     hosted: bool,
     tmux: bool,
     /// A running lifecycle host whose Codex process owns this thread, even
@@ -609,6 +610,7 @@ async fn external_processes_with_receipt(
             scanner,
             pids: Vec::new(),
             raw: false,
+            unresolved: false,
             hosted: hosted_by_runtime,
             tmux: false,
             managed_fork: None,
@@ -630,10 +632,19 @@ async fn external_processes_with_receipt(
             let bound = host.bound_target()?;
             Some((host.summary.name.clone(), bound.instance_id().to_owned()))
         });
+    let unresolved = target.source == "droid"
+        && scan.scan.bare_droid.iter().any(|(pid, process)| {
+            !pids.contains(&i64::from(*pid))
+                && target
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| process.cwd == crate::runtime::procscan::resolve_path(cwd))
+        });
     Ok(ExternalProcesses {
         scanner,
         pids,
         raw,
+        unresolved,
         hosted,
         tmux,
         managed_fork,
@@ -676,6 +687,30 @@ pub async fn create(
     hub: Option<Extension<super::node_auth::AuthenticatedHub>>,
     body: Result<Json<CreateRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    if !body
+        .as_ref()
+        .is_ok_and(|body| body.source == Source::Droid && body.resume_uid.is_some())
+    {
+        return create_owned(state, hub, body).await;
+    }
+    // The operation owns admission through completion, even if its HTTP caller
+    // times out while the lifecycle coordinator is still starting the host.
+    tokio::spawn(async move { create_owned(state, hub, body).await })
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "lifecycle_operation_unknown",
+                "会话操作结果未知，请核对原会话状态",
+            )
+        })?
+}
+
+async fn create_owned(
+    state: AppState,
+    hub: Option<Extension<super::node_auth::AuthenticatedHub>>,
+    body: Result<Json<CreateRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
     let service = enabled(&state)?;
     let permit = admit(&state).await?;
     let body = parse_body(body)?;
@@ -686,7 +721,7 @@ pub async fn create(
     let request_id = request_id(body.request_id, true)?;
     crate::terminal::terminal_size(body.cols.unwrap_or(120), body.rows.unwrap_or(32))?;
     let entry = select_entry(service, body.source, body.resume_uid.is_some())?.clone();
-    let mut _kiro_mode = None;
+    let mut _mode = None;
     let mut resume_model = None;
     let resume = match body.resume_uid {
         Some(uid) => {
@@ -698,14 +733,29 @@ pub async fn create(
                     "续接会话的数据源与请求来源不一致",
                 ));
             }
-            if body.source == Source::Kiro {
-                _kiro_mode = Some(
+            if matches!(body.source, Source::Kiro | Source::Droid) {
+                _mode = Some(
                     state
                         .native_sdks
-                        .kiro_mode_lock(&scope.uid)
+                        .mode_lock(&scope.source, &scope.uid)
                         .lock_owned()
                         .await,
                 );
+            }
+            if body.source == Source::Droid {
+                state
+                    .native_sdks
+                    .droid_cli_available(&scope.uid, &scope.session_id)
+                    .await
+                    .map_err(|e| ApiError::new(StatusCode::CONFLICT, "sdk_session_busy", e))?;
+                let processes = external_processes(&state, &scope.uid).await?;
+                if !processes.hosted && (!processes.pids.is_empty() || processes.unresolved) {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "session_busy",
+                        "Droid 会话仍有外部执行者或身份未确认，请通过接管入口交接",
+                    ));
+                }
             }
             if body.source == Source::Kiro && state.native_sdks.loaded_uids().contains(&scope.uid) {
                 return Err(ApiError::new(
@@ -815,7 +865,7 @@ pub async fn create(
             .release_created_for_cli("kiro", &request_id, uid)
             .await
             .map_err(|error| ApiError::new(StatusCode::CONFLICT, "kiro_cli_release", error))?;
-        _kiro_mode = Some(state.native_sdks.kiro_mode_lock(uid).lock_owned().await);
+        _mode = Some(state.native_sdks.kiro_mode_lock(uid).lock_owned().await);
         if state
             .native_sdks
             .loaded_uids()
@@ -955,17 +1005,24 @@ async fn takeover_owned(
     };
     let (scope, cwd, native_model, receipt) = resolve_resume(&state, body.uid, true).await?;
     let source = source_of(&scope).ok_or_else(invalid)?;
-    let _kiro_mode = if source == Source::Kiro {
+    let _mode = if matches!(source, Source::Kiro | Source::Droid) {
         Some(
             state
                 .native_sdks
-                .kiro_mode_lock(&scope.uid)
+                .mode_lock(&scope.source, &scope.uid)
                 .lock_owned()
                 .await,
         )
     } else {
         None
     };
+    if source == Source::Droid {
+        state
+            .native_sdks
+            .droid_cli_available(&scope.uid, &scope.session_id)
+            .await
+            .map_err(|e| ApiError::new(StatusCode::CONFLICT, "sdk_session_busy", e))?;
+    }
     if source == Source::Kiro {
         check_external_kiro(&state, &scope.session_id).await?;
     }
@@ -989,6 +1046,13 @@ async fn takeover_owned(
         ));
     }
     let processes = external_processes_with_receipt(&state, &scope.uid, receipt.as_ref()).await?;
+    if processes.unresolved && !processes.hosted {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "session_owner_unknown",
+            "Droid 执行者身份尚未确认，不能启动第二个实例；请等待原生身份可核实后重试接管",
+        ));
+    }
     if let Some((host, instance)) = &processes.managed_fork {
         let records = shared_records(&state, service, false).await?;
         let mut matches = records.iter().filter(|record| {
@@ -1046,6 +1110,18 @@ async fn takeover_owned(
                     format!("无法结束外部会话进程：{error:?}"),
                 )
             })?;
+        if source == Source::Droid {
+            // A failed signal or a new external resume cannot count as a handoff.
+            let remaining =
+                external_processes_with_receipt(&state, &scope.uid, receipt.as_ref()).await?;
+            if !outcome.remaining.is_empty() || !remaining.pids.is_empty() || remaining.unresolved {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "takeover_incomplete",
+                    "仍检测到执行者或身份未知，接管未启动新实例",
+                ));
+            }
+        }
         !outcome.killed.is_empty()
     } else {
         false

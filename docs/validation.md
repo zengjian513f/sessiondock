@@ -54,6 +54,7 @@ cycle API-equivalent cost divided by official used percentage, incremental/dedup
 settings and periodic updates on node/Hub, with eight source shapes and responsive light/dark views.
 
 [droid_external_browser.py](../tests/droid_external_browser.py) verifies external Droid green status, native log identity, SDK conflict, takeover cancellation and confirmed process termination/resume on node and Hub.
+[droid_ownership_browser.py](../tests/droid_ownership_browser.py) exercises short-option exec ownership, lost-open responses, concurrent takeover reuse, surviving broken transports, unknown stop results, restart recovery and confirmed SDK-to-CLI handoff on node and Hub.
 
 [droid_usage_browser.py](../tests/droid_usage_browser.py) covers native context, account quotas, removal of cumulative footer figures and encrypted account quota collection with Chromium.
 
