@@ -6,6 +6,13 @@
 
 The file set comes from the published inventory row. Claude and Codex transcripts
 move with their indexed agent files; Grok sessions move as whole directories.
+DELTA for Grok Unified: single and batch deletion move the verified
+`GROK_HOME/agent-host/sessions/<sid>` directory with its SQLite database and
+sidecars. Restore returns it to its native location under the same UID.
+SessionDock refreshes its private projection after either operation. The shared
+Grok database and lease files stay in place. Existing running-session protection
+applies. If both the legacy and Unified layouts claim the same SID, deletion
+refuses the ambiguous identity before moving any files.
 A finished launch receipt that declared or bound that native session is discarded
 with its retained conversation draft, so the pending row does not return after
 the native files leave the catalog. The page drops those receipts when it removes

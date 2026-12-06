@@ -257,7 +257,7 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("delete", _) => (
             "delete UID [--confirm] | delete UID --tree [--confirm --members UID,UID | --status] [--request-id ID]",
             "有记录的会话；单项删除效果取决于来源。",
-            "默认预览。单项删除时，OpenCode 永久删除并包含原生子会话，Agy/Kiro 永久删除，Claude、Codex、Grok、Droid 和 CodeBuddy 移入回收站。Grok Unified 的 SQLite 会话暂不支持单项或整树删除。--tree 适用于 Claude、Codex、Grok、Droid 的完整原生树。预览范围限所属节点，可能包含祖先、同级和隐藏历史。预览拒绝的来源没有可确认的成员清单。执行时原样传回预览的 request_id、完整 members 和 --confirm。用 --tree --status --request-id 查询进度。执行删除须用户授权。",
+            "默认预览。单项删除时，OpenCode 永久删除并包含原生子会话，Agy/Kiro 永久删除，Claude、Codex、Grok、Droid 和 CodeBuddy 移入回收站。Grok Unified 的 SQLite 会话也可按单项移入回收站。--tree 适用于 Claude、Codex、旧版目录格式的 Grok 和 Droid 的完整原生树。预览范围限所属节点，可能包含祖先、同级和隐藏历史。预览拒绝的来源没有可确认的成员清单。执行时原样传回预览的 request_id、完整 members 和 --confirm。用 --tree --status --request-id 查询进度。执行删除须用户授权。",
             "delete UID --tree",
         ),
         ("trash", Some("list")) => (
@@ -459,7 +459,7 @@ fn write_help(args: &Args, mut out: impl Write) -> Result<()> {
         if sub.is_none() || sub == Some("sdk") {
             writeln!(
                 out,
-                "订阅实测（2026-12-06）  Codex、Grok、Agy、Kiro、Droid、CodeBuddy 已通过原版 SDK 创建与收发。Claude、OpenCode 缺少可用订阅登录。OpenCode SDK 还需要目标机已启动原生共享服务。\nGrok Unified 2.0.13  create sdk --source grok 使用目标机的 Grok 订阅登录。SessionDock 只读同步 session.sqlite 中的当前会话，send、watch、history 和恢复后继续收发均可用。旧版 Grok 目录继续使用原 UID。Unified 会话暂不支持文件迁移或移入回收站。"
+                "订阅实测（2026-12-06）  Codex、Grok、Agy、Kiro、Droid、CodeBuddy 已通过原版 SDK 创建与收发。Claude、OpenCode 缺少可用订阅登录。OpenCode SDK 还需要目标机已启动原生共享服务。\nGrok Unified 2.0.13  create sdk --source grok 使用目标机的 Grok 订阅登录。SessionDock 只读同步 session.sqlite 中的当前会话，send、watch、history 和恢复后继续收发均可用。旧版 Grok 目录继续使用原 UID。Unified 会话可移入回收站并恢复，暂不支持文件迁移。"
             )?;
         }
         if sub.is_none() || sub == Some("exec") {

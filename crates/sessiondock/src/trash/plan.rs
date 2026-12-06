@@ -12,7 +12,7 @@ use super::{
     TrashError,
     manifest::{FileRole, Stamp},
 };
-use crate::sessions::SessionRoots;
+use crate::sessions::{SessionRoots, grok_unified};
 
 fn text<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or("")
@@ -78,7 +78,8 @@ impl Plan {
                 "Kiro 使用官方会话删除接口，不支持文件回收站或整树删除",
             ));
         }
-        let origin = PathBuf::from(text(row, "path"));
+        let sid = text(row, "sid");
+        let mut origin = PathBuf::from(text(row, "path"));
         if origin.as_os_str().is_empty() {
             return Err(TrashError::new(
                 409,
@@ -86,20 +87,43 @@ impl Plan {
                 "索引行没有记录原生路径",
             ));
         }
-        if source == "grok" {
+        let no_root =
+            || TrashError::new(409, "root_unconfigured", "该会话来源没有配置的数据源目录");
+        let root = if source == "grok" && row["grok_unified"] == true {
+            let home = roots.grok_home().ok_or_else(no_root)?;
+            let projection = roots.grok_unified.as_ref().ok_or_else(no_root)?;
+            let expected = projection.join("sessions").join(sid);
+            if origin != expected {
+                return Err(TrashError::new(
+                    409,
+                    "changed_since_inventory",
+                    "Grok Unified 会话投影与索引不一致",
+                ));
+            }
+            origin = grok_unified::native_session_for_trash(home, sid).map_err(|error| {
+                TrashError::new(
+                    409,
+                    "changed_since_inventory",
+                    format!("无法核对 Grok Unified 原生会话：{error}"),
+                )
+            })?;
             Self::check_projection(roots, &origin)?;
-        }
-        let root = match source.as_str() {
-            "claude" => roots.claude.as_ref(),
-            "codex" => roots.codex.as_ref(),
-            "grok" => roots.grok.as_ref(),
-            "codebuddy" => roots.codebuddy.as_ref(),
-            "droid" => roots.droid.as_ref(),
-            _ => None,
-        }
-        .ok_or_else(|| {
-            TrashError::new(409, "root_unconfigured", "该会话来源没有配置的数据源目录")
-        })?;
+            origin.parent().expect("Grok sessions root").to_path_buf()
+        } else {
+            if source == "grok" {
+                Self::check_projection(roots, &origin)?;
+            }
+            match source.as_str() {
+                "claude" => roots.claude.as_ref(),
+                "codex" => roots.codex.as_ref(),
+                "grok" => roots.grok.as_ref(),
+                "codebuddy" => roots.codebuddy.as_ref(),
+                "droid" => roots.droid.as_ref(),
+                _ => None,
+            }
+            .ok_or_else(no_root)?
+            .clone()
+        };
         let mut files = Vec::new();
         let mut push = |path: PathBuf, role: FileRole| -> Result<(), TrashError> {
             let stamp = if role == FileRole::Directory {
@@ -174,13 +198,13 @@ impl Plan {
         }
         Ok(Self {
             uid,
-            sid: text(row, "sid").to_owned(),
+            sid: sid.to_owned(),
             title: text(row, "title").to_owned(),
             cwd: text(row, "cwd").to_owned(),
             created: text(row, "created").to_owned(),
             updated: text(row, "updated").to_owned(),
             origin,
-            root: root.clone(),
+            root,
             source,
             files,
             sessions: Vec::new(),

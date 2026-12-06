@@ -17,7 +17,7 @@ use std::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::sessions::SessionRoots;
+use crate::sessions::{SessionRoots, grok_unified};
 use manifest::{
     EntryState, FILES_DIR, FileRecord, MANIFEST_NAME, MANIFEST_TEMP, Manifest, RunStateNote,
     now_unix, rfc3339,
@@ -204,8 +204,12 @@ impl TrashService {
             roots: SessionRoots {
                 claude: freeze(roots.claude),
                 codex: freeze(roots.codex),
-                grok: freeze(roots.grok),
-                grok_unified: roots.grok_unified,
+                // On a Unified-only installation the legacy sessions root
+                // may be absent, but its configured parent is still GROK_HOME.
+                grok: roots.grok.map(|path| path.canonicalize().unwrap_or(path)),
+                grok_unified: roots
+                    .grok_unified
+                    .map(|path| path.canonicalize().unwrap_or(path)),
                 opencode: freeze(roots.opencode),
                 agy: freeze(roots.agy),
                 kiro: freeze(roots.kiro),
@@ -500,6 +504,9 @@ impl TrashService {
         }
         manifest.state = EntryState::Trashed;
         manifest.write(&entry_dir)?;
+        if !deferred {
+            self.refresh_grok_projections(&manifest, false);
+        }
         Ok(Deleted {
             uid: plan.uid.clone(),
             title: plan.title.clone(),
@@ -608,6 +615,19 @@ impl TrashService {
     /// Restore to the recorded paths when those paths are available.
     fn restorable(&self, manifest: &Manifest) -> Result<(), TrashError> {
         self.check_manifest_projection(manifest)?;
+        for row in unified_rows(manifest) {
+            let dir = self
+                .roots
+                .grok_home()
+                .and_then(|home| grok_unified::session_directory(home, row["sid"].as_str()?).ok());
+            if !dir.is_some_and(|dir| manifest.files.iter().any(|file| file.origin == dir)) {
+                return Err(TrashError::new(
+                    409,
+                    "changed_since_inventory",
+                    "Grok Unified 原生会话目录与回收站清单不一致",
+                ));
+            }
+        }
         if manifest.source == "kiro" || manifest.sessions.iter().any(|row| row["source"] == "kiro")
         {
             return Err(TrashError::new(
@@ -642,6 +662,25 @@ impl TrashService {
             }
         }
         Ok(())
+    }
+
+    fn refresh_grok_projections(&self, manifest: &Manifest, restored: bool) {
+        let (Some(home), Some(root)) = (self.roots.grok_home(), &self.roots.grok_unified) else {
+            return;
+        };
+        for sid in unified_rows(manifest).filter_map(|row| row["sid"].as_str()) {
+            let result = if restored {
+                grok_unified::project_session(home, root, sid).map(|_| ())
+            } else {
+                grok_unified::retire_session(home, root, sid)
+            };
+            if let Err(error) = result {
+                crate::log::warn(
+                    "trash.grok_projection_refresh_failed",
+                    json!({"sid":sid,"error":error.to_string()}),
+                );
+            }
+        }
     }
 
     pub fn list(&self, limit: usize, cursor: Option<&str>) -> Result<Listing, TrashError> {
@@ -794,6 +833,9 @@ impl TrashService {
             }
             return Err(error);
         }
+        if !manifest.deferred {
+            self.refresh_grok_projections(&manifest, true);
+        }
         let _ = fs::remove_file(entry_dir.join(MANIFEST_TEMP));
         fs::remove_file(entry_dir.join(MANIFEST_NAME))
             .and_then(|()| fs::remove_dir(&files_dir))
@@ -845,6 +887,13 @@ impl TrashService {
             .map_err(|_| TrashError::new(500, "purge_failed", "回收站条目无法删除"))?;
         Ok(freed)
     }
+}
+
+fn unified_rows(manifest: &Manifest) -> impl Iterator<Item = &Value> {
+    manifest
+        .sessions
+        .iter()
+        .filter(|row| row["source"] == "grok" && row["grok_unified"] == true)
 }
 
 fn entry_file_name(index: usize, origin: &Path) -> String {

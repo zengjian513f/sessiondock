@@ -8,7 +8,7 @@
 
 Grok Unified 2.0.13 继续使用 ACP。SessionDock 同时识别旧版 Grok 目录与 `GROK_HOME/agent-host/sessions/<sid>/session.sqlite`。配置的 Grok 根为 `GROK_HOME/sessions` 时，即使该旧目录尚未创建，也可由 `create sdk --source grok` 启动 Unified。节点需要可写的 SessionDock 状态目录和目标机上的 Grok 登录。
 
-SessionDock 校对 `meta.json` 与原生清单中的会话 ID，从 SQLite 的同一读事务按当前根和轮次顺序生成历史，支持结构清单和线性清单。用户消息、助手回复、推理与工具记录写入节点状态目录下的私有投影。旧分支和内部模型上下文不会作为用户消息展示。列表、搜索、历史分页与 SDK 采用同一个 UID，更新当前对话会刷新投影，旧版目录的 UID 保持稳定。Unified 投影不参与旧格式的文件迁移或回收站操作。这是相对历史 Python 行为新增的存储格式支持（DELTA）。
+SessionDock 校对 `meta.json` 与原生清单中的会话 ID，从 SQLite 的同一读事务按当前根和轮次顺序生成历史，支持结构清单和线性清单。用户消息、助手回复、推理与工具记录写入节点状态目录下的私有投影。旧分支和内部模型上下文不会作为用户消息展示。列表、搜索、历史分页与 SDK 采用同一个 UID，更新当前对话会刷新投影，旧版目录的 UID 保持稳定。单项和批量删除按[回收站合同](trash.md)移动原生会话目录，可恢复到原 UID。Unified 投影保持只读，暂不支持克隆、迁移或整树删除。这是相对历史 Python 行为新增的存储格式支持（DELTA）。
 
 订阅验收使用 `grok-4.7` 和 `low`。通过 SessionDock 新建后，CLI 历史、浏览器以及 Grok 原生数据库均读到助手回复。停止再恢复后同一 UID 可继续收发。原生改名、分支、用量、可回退点查询和模型列表也已在隔离会话验收。可用 `python3 tests/grok_unified_sdk_browser_real.py` 在隔离目录复跑。
 

@@ -31,6 +31,26 @@ fn real_dir(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Resolve a native session's owned directory without following directory
+/// symlinks. Missing components are permitted when restoring a session.
+pub(crate) fn session_directory(home: &Path, sid: &str) -> io::Result<PathBuf> {
+    if !component(sid) {
+        return Err(io::Error::other("invalid Grok session ID"));
+    }
+    let host = home.join("agent-host");
+    let sessions = host.join("sessions");
+    let dir = sessions.join(sid);
+    for path in [&host, &sessions, &dir] {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Ok(_) => return Err(io::Error::other("expected a real Grok session directory")),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(dir)
+}
+
 fn open_database(path: &Path) -> io::Result<Connection> {
     // A checkpointed database has no live WAL to read. SQLite immutable mode
     // also avoids creating -shm or -wal beside a closed native database.
@@ -67,17 +87,7 @@ fn native_item(db: &Connection, key: &str) -> io::Result<Option<Value>> {
         .transpose()
 }
 
-pub(crate) fn project_session(home: &Path, root: &Path, sid: &str) -> io::Result<Option<PathBuf>> {
-    if !component(sid) {
-        return Ok(None);
-    }
-    let _guard = PUBLISH.lock().unwrap();
-    let host = home.join("agent-host");
-    let sessions = host.join("sessions");
-    let dir = sessions.join(sid);
-    if !real_dir(&host)? || !real_dir(&sessions)? || !real_dir(&dir)? {
-        return Ok(None);
-    }
+fn open_session(dir: &Path, sid: &str) -> io::Result<Option<(Connection, Value)>> {
     let path = dir.join("session.sqlite");
     if optional_stamp(&path)?.is_none() {
         return Ok(None);
@@ -92,19 +102,32 @@ pub(crate) fn project_session(home: &Path, root: &Path, sid: &str) -> io::Result
             "Grok sidecar session ID differs from its directory",
         ));
     }
-    let cwd = meta["workspacePaths"]
-        .as_array()
-        .and_then(|paths| paths.first())
-        .and_then(Value::as_str);
-    let mut db = open_database(&path)?;
-    let tx = db.transaction().map_err(io::Error::other)?;
-    let manifest = native_item(&tx, "agentHost:sessionManifest")?
+    Ok(Some((open_database(&path)?, meta)))
+}
+
+fn read_manifest(db: &Connection, sid: &str) -> io::Result<Value> {
+    let manifest = native_item(db, "agentHost:sessionManifest")?
         .ok_or_else(|| io::Error::other("missing Grok session manifest"))?;
     if manifest["sessionId"].as_str() != Some(sid) {
         return Err(io::Error::other(
             "Grok manifest session ID differs from its directory",
         ));
     }
+    Ok(manifest)
+}
+
+pub(crate) fn project_session(home: &Path, root: &Path, sid: &str) -> io::Result<Option<PathBuf>> {
+    let _guard = PUBLISH.lock().unwrap();
+    let dir = session_directory(home, sid)?;
+    let Some((mut db, meta)) = open_session(&dir, sid)? else {
+        return Ok(None);
+    };
+    let cwd = meta["workspacePaths"]
+        .as_array()
+        .and_then(|paths| paths.first())
+        .and_then(Value::as_str);
+    let tx = db.transaction().map_err(io::Error::other)?;
+    let manifest = read_manifest(&tx, sid)?;
     let history = transcript::history(&tx, &manifest)?;
     let listing = native_item(&tx, "agentHost:listingProjection")?.unwrap_or_default();
     let model = native_item(&tx, "agentHost:turnModel")?.unwrap_or_default();
@@ -128,6 +151,38 @@ pub(crate) fn project_session(home: &Path, root: &Path, sid: &str) -> io::Result
         false,
     )?;
     Ok(Some(projected))
+}
+
+pub(crate) fn native_session_for_trash(home: &Path, sid: &str) -> io::Result<PathBuf> {
+    let dir = session_directory(home, sid)?;
+    let (db, _) = open_session(&dir, sid)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Grok session files are missing"))?;
+    read_manifest(&db, sid)?;
+    Ok(dir)
+}
+
+/// Retire only mirror-owned files once the native SQLite carrier is absent.
+pub(crate) fn retire_session(home: &Path, root: &Path, sid: &str) -> io::Result<()> {
+    let _guard = PUBLISH.lock().unwrap();
+    let dir = session_directory(home, sid)?;
+    if optional_stamp(&dir.join("session.sqlite"))?.is_some() {
+        return Ok(());
+    }
+    let projected = root.join("sessions").join(sid);
+    if !real_dir(&projected)? {
+        return Ok(());
+    }
+    for name in ["summary.json", "chat_history.jsonl"] {
+        if let Err(error) = fs::remove_file(projected.join(name))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+    }
+    match fs::remove_dir(projected) {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        result => result,
+    }
 }
 
 type Stamp = (u64, SystemTime);
@@ -198,6 +253,7 @@ impl Mirror {
     fn sync(&mut self) -> io::Result<()> {
         let host = self.home.join("agent-host");
         let sessions = host.join("sessions");
+        let group = self.root.join("sessions");
         let mut seen = HashSet::new();
         let mut first_error = None;
         if real_dir(&host)? && real_dir(&sessions)? {
@@ -216,7 +272,8 @@ impl Mirror {
                         return Ok(());
                     };
                     seen.insert(id.clone());
-                    if self.versions.get(&id) != Some(&versions)
+                    if (self.versions.get(&id) != Some(&versions)
+                        || !group.join(&id).join("summary.json").is_file())
                         && project_session(&self.home, &self.root, &id)?.is_some()
                     {
                         self.versions.insert(id.clone(), versions);
@@ -234,7 +291,6 @@ impl Mirror {
         // A native removal (including one while SessionDock was stopped) retires
         // only the two files we own. Recheck under the publication lock in case
         // the SDK has just created or restored the same session.
-        let group = self.root.join("sessions");
         if real_dir(&group)? {
             for entry in fs::read_dir(&group)? {
                 let entry = entry?;
@@ -244,24 +300,7 @@ impl Mirror {
                 if !entry.file_type()?.is_dir() || seen.contains(&id) {
                     continue;
                 }
-                let _guard = PUBLISH.lock().unwrap();
-                if real_dir(&sessions.join(&id))?
-                    && optional_stamp(&sessions.join(&id).join("session.sqlite"))?.is_some()
-                {
-                    continue;
-                }
-                for name in ["summary.json", "chat_history.jsonl"] {
-                    if let Err(e) = fs::remove_file(entry.path().join(name))
-                        && e.kind() != io::ErrorKind::NotFound
-                    {
-                        return Err(e);
-                    }
-                }
-                if let Err(e) = fs::remove_dir(entry.path())
-                    && e.kind() != io::ErrorKind::DirectoryNotEmpty
-                {
-                    return Err(e);
-                }
+                retire_session(&self.home, &self.root, &id)?;
             }
         }
         first_error.map_or(Ok(()), Err)

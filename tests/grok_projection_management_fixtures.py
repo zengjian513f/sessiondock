@@ -4,9 +4,10 @@ from pathlib import Path
 import subprocess
 
 from playwright.sync_api import expect
+from trash_browser import click_delete
 
 
-def check_projection_management(page, base, unified_uid, legacy_uid, binary):
+def check_projection_management(page, base, unified_uid, legacy_uid, native, binary, screenshots):
     api = page.context.request
 
     def post(endpoint, data):
@@ -26,9 +27,6 @@ def check_projection_management(page, base, unified_uid, legacy_uid, binary):
     rows = api.get(base + '/api/sessions?force=1').json()['sessions']
     original = next(row for row in rows if row['uid'] == unified_uid)
     assert original['grok_unified'] is True
-    preview = subprocess.run([str(binary.resolve()), '--hub', base, 'delete', unified_uid],
-                             capture_output=True, text=True, timeout=10)
-    assert preview.returncode != 0 and 'grok_unified_read_only' in preview.stderr, preview
     readonly = tree(unified_uid)
     assert readonly['selectable'] is False and 'Grok Unified' in readonly['disabled_reason'], readonly
     assert tree(legacy_uid)['selectable'] is True
@@ -37,17 +35,63 @@ def check_projection_management(page, base, unified_uid, legacy_uid, binary):
     rejected(post('session/tree/plan', {'uid':unified_uid}), 'tree_incomplete')
     legacy_plan = post('session/tree/plan', {'uid':legacy_uid})
     assert legacy_plan.ok and legacy_plan.json()['file_count'] > 0, legacy_plan.text()
-    rejected(api.delete(base + '/api/session/' + unified_uid + '?force=1'), 'grok_unified_read_only')
-    result = post('sessions/delete', {'uids':[unified_uid], 'force':True}).json()
-    assert not result['deleted'] and result['errors'][0]['code'] == 'grok_unified_read_only', result
+
+    def screenshot(name):
+        if screenshots:
+            page.screenshot(path=str(screenshots / f'grok-trash-{name}.png'), full_page=True)
+
+    card = page.locator(f'#side .item[data-uid="{unified_uid}"]')
+    confirm = page.locator('dialog.app-popup[open]')
+    click_delete(page, narrow=False)
+    expect(confirm).to_contain_text('服务端回收站')
+    screenshot('confirm-desktop-light')
+    confirm.get_by_role('button', name='取消', exact=True).click()
+    assert (native / 'session.sqlite').exists()
+    click_delete(page, narrow=False)
+    confirm.get_by_role('button', name='确定', exact=True).click()
+    expect(page.locator('#detail')).to_contain_text('已移入回收站')
+    expect(card).to_have_count(0)
+    assert not native.exists() and not Path(original['path']).exists()
+    assert not any(row['uid'] == unified_uid for row in api.get(base + '/api/sessions?force=1').json()['sessions'])
+    listing = api.get(base + '/api/trash').json()
+    item = next(row for row in listing['items'] if row['uid'] == unified_uid)
+    assert item['restorable'] and item['origin'] == str(native), item
+    packed, = (Path(listing['dir']) / item['id'] / 'files').iterdir()
+    assert (packed / 'session.sqlite').is_file() and (packed / 'meta.json').is_file()
+    assert (packed / 'grok-session-model').read_text() == 'fake-grok'
+    page.locator('#detail-open-trash').click()
+    row = page.locator(f'.trash-item[data-id="{item["id"]}"]')
+    expect(row).to_be_visible()
+    screenshot('entry-desktop-light')
+    row.get_by_role('button', name='恢复', exact=True).click()
+    expect(page.locator('#trash-note')).to_contain_text('已恢复')
+    page.locator('#trash-done').click()
+    expect(card).to_have_count(1)
+    assert (native / 'session.sqlite').exists()
+
+    preview = subprocess.run([str(binary.resolve()), '--hub', base, '--json', 'delete', unified_uid],
+                             capture_output=True, text=True, timeout=10)
+    assert preview.returncode == 0 and json.loads(preview.stdout)['effect'] == 'trash', preview
+
+    # Batch uses the same native directory plan even when mixed with legacy.
+    card.click(button='right')
+    page.locator('#item-menu [data-act="pick"]').click()
+    page.locator(f'#side .item[data-uid="{legacy_uid}"] .t').click()
+    card.click(button='right')
+    page.locator('#side-pick-delete').click()
+    expect(confirm).to_contain_text('选中的 2 个会话')
+    confirm.get_by_role('button', name='确定', exact=True).click()
+    expect(card).to_have_count(0)
+    listing = api.get(base + '/api/trash').json()
+    entries = {row['uid']: row for row in listing['items']}
+    assert set(entries) == {unified_uid, legacy_uid}, entries
+    assert post('trash/restore', {'id': entries[unified_uid]['id']}).ok
+    expect(card).to_have_count(1)
 
     # Retained manifests predate a node's current projection-root configuration.
     # Verify that a restore rechecks even an absent destination, then restore
     # the genuine private legacy entry as normal.
-    deleted = api.delete(base + '/api/session/' + legacy_uid + '?force=1')
-    assert deleted.ok, deleted.text()
-    listing = api.get(base + '/api/trash').json()
-    item = next(row for row in listing['items'] if row['uid'] == legacy_uid)
+    item = entries[legacy_uid]
     manifest = Path(listing['dir']) / item['id'] / 'manifest.json'
     backup = manifest.read_bytes()
     data = json.loads(backup)
@@ -70,5 +114,5 @@ def check_projection_management(page, base, unified_uid, legacy_uid, binary):
     page.reload(wait_until='domcontentloaded')
     expect(page.locator(f'#side .item[data-uid="{unified_uid}"]')).to_have_count(1)
     expect(page.locator(f'#side .item[data-uid="{legacy_uid}"]')).to_have_count(1)
-    print('PASS file management rejects Unified projection and stale restore, legacy trash/restore still works',
+    print('PASS Grok Unified single and mixed-batch trash, restore of the same UID, and projection write protection',
           flush=True)
