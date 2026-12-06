@@ -559,6 +559,100 @@ def check_hidden_spawner(browser, binary, root, width):
         context.close()
 
 
+def check_rotated_child(browser, binary, root, width, screenshots=None):
+    """A verified Codex rollout change keeps the thread's sidebar attachment."""
+    data = Corpus(root)
+    parent_sid = "c1000000-0000-4000-8000-000000000001"
+    child_sid = "c1000000-0000-4000-8000-000000000002"
+    data.put(parent_sid, "codex", [
+        codex_row("session_meta", {"id": parent_sid, "cwd": "/proj/nest-rotation", "timestamp": stamp("09:00")}),
+        dict(codex_message("user", "Rotation parent"), timestamp=stamp("09:01")),
+    ], [])
+    parent = data.uid(parent_sid)
+
+    def rollout(hour, ordinal=0, base=None):
+        key = f"rollout-{hour}"
+        suffix = "" if hour == 10 else f"_c2000000-0000-4000-8000-{hour:012d}"
+        path = data.paths[parent_sid].parent / f"rollout-2026-09-11T{hour:02d}-00-00-{child_sid}{suffix}.jsonl"
+        meta = {"id": child_sid, "cwd": "/proj/nest-rotation", "timestamp": stamp(f"{hour:02d}:00")}
+        if base:
+            meta["history_base"] = {"thread_id": child_sid, "end_ordinal_exclusive": ordinal,
+                                    "end_byte_offset": base.stat().st_size}
+        path.write_bytes(encoded(dict(codex_row("session_meta", meta), ordinal=ordinal,
+                                      timestamp=meta["timestamp"]))
+                         + encoded(dict(codex_message("user", f"Input in rollout {hour}", ordinal + 1),
+                                        timestamp=stamp(f"{hour:02d}:01"))))
+        data.paths[key] = path
+        return data.uid(key), path
+
+    original, original_path = rollout(10)
+    state = root / "state"
+    state.mkdir(mode=0o700)
+    document = state / "session-metadata.json"
+    relation = {"source": "codex", "sid": parent_sid}
+    saved = {"schema_version": 1, "revision": 1,
+             "sessions": {original: {"nest_parent": relation, "nest_initialized": True}}}
+    document.write_text(json.dumps(saved))
+    document.chmod(0o600)
+    with isolated_server(data, binary, state_dir=state) as (base, opener):
+        context = browser.new_context(viewport={"width": width, "height": 900}, service_workers="block",
+                                      color_scheme="dark" if width < 720 else "light")
+        page = context.new_page()
+        page.goto(base, wait_until="networkidle")
+        choose_toolbar_option(page, "view", "tree")
+        choose_toolbar_option(page, "nest", "nested")
+        parent_item = page.locator(f'#side .item[data-uid="{parent}"]')
+        expect(page.locator(f'#side .item[data-uid="{original}"]')).to_have_attribute("data-depth", "1")
+
+        previous = original
+        for hour, ordinal, prefix in ((11, 2, original_path), (12, 0, None)):
+            latest, _ = rollout(hour, ordinal, prefix)
+            poll(page, (opener, base), f'S.sessions.some(s => s.uid === "{latest}")')
+            rows = {row["uid"]: row for row in get_json(opener, base, "/api/sessions")["sessions"]}
+            assert rows[original]["continued_in"] == latest, rows[original]
+            assert rows[latest].get("nest_parent") == relation, rows[latest]
+            assert rows[latest]["relations_top_level"] is False, rows[latest]
+            expect(page.locator(f'#side .item[data-uid="{previous}"]')).to_have_count(0)
+            previous = latest
+            child_item = page.locator(f'#side .item[data-uid="{latest}"]')
+            expect(child_item).to_have_attribute("data-depth", "1")
+
+        assert json.loads(document.read_text()) == saved
+        compact = get_json(opener, base, "/api/sessions?children=hidden")["sessions"]
+        assert [row["uid"] for row in compact] == [parent], compact
+        assert compact[0]["child_count"] == 1, compact
+        caret = parent_item.locator('.nest-caret')
+        caret.click()
+        expect(child_item).to_have_count(0)
+        caret.click()
+        child_item.click()
+        opened(page, latest)
+        expect(page.locator("#msgs")).to_contain_text("Input in rollout 12")
+        to_list(page)
+        if screenshots:
+            screenshots.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=str(screenshots / f'nest-rotated-child-{width}.png'))
+
+        self_attach = page.request.post(base + "/api/session/nest",
+                                        data={"uid": latest, "parent_uid": original})
+        assert self_attach.status == 400, self_attach.text()
+        cycle = page.request.post(base + "/api/session/nest",
+                                  data={"uid": parent, "parent_uid": latest})
+        assert cycle.status == 409, cycle.text()
+        child_item.click(button="right")
+        page.locator('#item-menu [data-act="detach"]').click()
+        expect(child_item).to_have_attribute("data-depth", "0")
+
+        # The newer explicit detach wins when one more rollout appears.
+        final, _ = rollout(13)
+        page.reload(wait_until="networkidle")
+        expect(page.locator(f'#side .item[data-uid="{final}"]')).to_have_attribute("data-depth", "0")
+        persisted = json.loads(document.read_text())["sessions"]
+        assert persisted[latest] == {"nest_initialized": True}, persisted
+        assert persisted[original] == saved["sessions"][original], persisted
+        context.close()
+
+
 def check_detail_parent_sync(browser, binary, root, width, theme, screenshots=None):
     """A fresh detail read repairs a stale catalog even with no SSE notification."""
     data = Corpus(root)
@@ -714,6 +808,7 @@ def main():
                     assert not failed, failed
                     context.close()
                     check_hidden_spawner(browser, args.binary, root / f"rewind-{width}", width)
+                    check_rotated_child(browser, args.binary, root / f"rotation-{width}", width, args.screenshots)
             finally:
                 browser.close()
     print("PASS nest tree browser: tree/order/carets/marks from the backend's nest_parent, active and continued_in, "

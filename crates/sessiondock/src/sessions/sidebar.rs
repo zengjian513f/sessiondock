@@ -23,6 +23,9 @@ pub(crate) fn project(document: &mut Value, expanded: &[ExpandedParent], node_id
     let mut local_counts = BTreeMap::new();
     let mut remote_counts = BTreeMap::new();
     for row in rows.iter() {
+        if crate::metadata::nest_uid(row) != text(row, "uid") {
+            continue;
+        }
         let parent = &row["nest_parent"];
         let (source, sid, node) = (
             text(parent, "source"),

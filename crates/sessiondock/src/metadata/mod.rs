@@ -4,6 +4,7 @@ mod disk;
 mod model;
 pub mod relations;
 pub(crate) use model::launches::{Reporter, SshLaunch, ThreadDecision};
+pub(crate) use model::nest_uid;
 pub use relations::Predecessor;
 
 use std::{

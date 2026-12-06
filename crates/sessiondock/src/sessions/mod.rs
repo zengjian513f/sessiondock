@@ -697,7 +697,11 @@ impl SessionStore {
             index_cursors(row, &index);
         }
         if let Some(metadata) = &metadata {
-            metadata.enrich(&mut rows);
+            metadata.enrich_catalog(&mut rows, |uid| {
+                index
+                    .candidate(uid)
+                    .map(|entry| entry.summary.created.as_str())
+            });
             for row in &mut rows {
                 timeline_pin_row(row, &index, metadata);
             }

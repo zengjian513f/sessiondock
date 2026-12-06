@@ -771,9 +771,40 @@ impl MetadataSnapshot {
     }
 
     pub fn enrich(&self, rows: &mut [Value]) {
+        self.enrich_catalog(rows, |_| None);
+    }
+
+    pub fn enrich_catalog<'a>(
+        &self,
+        rows: &mut [Value],
+        native_created: impl Fn(&str) -> Option<&'a str>,
+    ) {
         let parents = fork_parent_uids(rows);
+        // A validated Codex continuation names the current physical rollout.
+        // Use the newest saved decision, including a deliberate empty parent.
+        let mut previous_decisions = BTreeMap::new();
+        for row in rows.iter() {
+            let uid = row["uid"].as_str().unwrap_or_default();
+            let current = nest_uid(row);
+            if current != uid
+                && let Some(saved) = self.nest_decision(uid)
+                && let Some(created) = native_created(uid)
+            {
+                let decision = previous_decisions
+                    .entry(current.to_owned())
+                    .or_insert((created, saved));
+                if created > decision.0 {
+                    *decision = (created, saved);
+                }
+            }
+        }
         for row in rows.iter_mut() {
-            self.decorate(row, &parents)
+            let current = nest_uid(row);
+            let parent = self
+                .nest_decision(current)
+                .or_else(|| previous_decisions.get(current).map(|(_, saved)| *saved))
+                .and_then(|saved| saved.nest_parent.as_ref());
+            self.decorate(row, &parents, parent);
         }
         // A saved attachment may predate the native continued-in marker.
         // Resolving its parent to this very continuation would nest the view
@@ -790,7 +821,20 @@ impl MetadataSnapshot {
         super::relations::decorate(rows);
     }
 
-    fn decorate(&self, row: &mut Value, parents: &BTreeSet<String>) {
+    fn nest_decision(&self, uid: &str) -> Option<&Row> {
+        self.document
+            .sessions
+            .get(uid)
+            .map(Arc::as_ref)
+            .filter(|row| row.nest_initialized == Some(true) || row.nest_parent.is_some())
+    }
+
+    fn decorate(
+        &self,
+        row: &mut Value,
+        parents: &BTreeSet<String>,
+        nest_parent: Option<&NestParent>,
+    ) {
         let uid = row["uid"].as_str().unwrap_or("").to_owned();
         let Some(object) = row.as_object_mut() else {
             return;
@@ -818,7 +862,7 @@ impl MetadataSnapshot {
         {
             object.insert("group".into(), json!(group));
         }
-        if let Some(parent) = saved.and_then(|row| row.nest_parent.as_ref()) {
+        if let Some(parent) = nest_parent {
             object.insert("nest_parent".into(), json!(parent));
         }
         object.insert(
@@ -838,6 +882,16 @@ impl MetadataSnapshot {
             );
         }
     }
+}
+
+/// The latest verified rollout owns attachment decisions for a Codex thread.
+pub(crate) fn nest_uid(row: &Value) -> &str {
+    if row["source"] == "codex"
+        && let Some(current) = row["continued_in"].as_str()
+    {
+        return current;
+    }
+    row["uid"].as_str().unwrap_or_default()
 }
 
 fn continued_self_parents(rows: &[Value]) -> BTreeSet<String> {

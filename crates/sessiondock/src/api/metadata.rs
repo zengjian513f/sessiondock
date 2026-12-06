@@ -13,7 +13,7 @@ use crate::{
     error::ApiError,
     metadata::{
         GroupCatalogUpdate, MetadataError, MetadataSnapshot, MetadataStore, NestParent,
-        ParentBinding, fork_parent_uids,
+        ParentBinding, fork_parent_uids, nest_uid,
     },
     sessions::SessionStore,
     state::{AppState, JsonBytes},
@@ -291,42 +291,35 @@ fn row_node(row: &Value) -> &str {
 fn lookup_nest_parent(rows: &[Value], child_uid: &str, source: &str, sid: &str) -> Option<String> {
     let child_node = listed_row(rows, child_uid).map(row_node).unwrap_or("");
     rows.iter().find_map(|row| {
-        let uid = row["uid"].as_str()?;
-        if uid == child_uid {
-            return None;
-        }
-        (row["source"] == source && row["sid"] == sid && row_node(row) == child_node)
-            .then(|| uid.to_owned())
+        (row["uid"] != child_uid
+            && row["source"] == source
+            && row["sid"] == sid
+            && row_node(row) == child_node)
+            .then(|| nest_uid(row).to_owned())
     })
 }
 
-fn display_parent_uid(uid: &str, rows: &[Value], snapshot: &MetadataSnapshot) -> Option<String> {
-    if let Some(parent) = snapshot.nest_parent(uid) {
-        if parent.node_id.is_some() {
-            return None;
-        }
-        return lookup_nest_parent(rows, uid, &parent.source, &parent.sid);
+fn display_parent_uid(uid: &str, rows: &[Value]) -> Option<String> {
+    let parent = &listed_row(rows, uid)?["nest_parent"];
+    if !parent["node_id"].is_null() {
+        return None;
     }
-
-    None
+    lookup_nest_parent(
+        rows,
+        uid,
+        parent["source"].as_str()?,
+        parent["sid"].as_str()?,
+    )
 }
 
-fn nest_would_cycle(
-    uid: &str,
-    parent_uid: &str,
-    rows: &[Value],
-    snapshot: &MetadataSnapshot,
-) -> bool {
-    if uid == parent_uid {
-        return true;
-    }
+fn nest_would_cycle(uid: &str, parent_uid: &str, rows: &[Value]) -> bool {
     let mut seen = BTreeSet::from([uid.to_owned()]);
     let mut current = Some(parent_uid.to_owned());
     while let Some(next) = current {
         if !seen.insert(next.clone()) {
             return true;
         }
-        current = display_parent_uid(&next, rows, snapshot);
+        current = display_parent_uid(&next, rows);
     }
     false
 }
@@ -374,13 +367,9 @@ pub async fn nest(
                 rows.push(row);
             }
         }
-        if listed_row(rows, &body.uid).is_none() {
-            return Err(ApiError::new(
-                StatusCode::NOT_FOUND,
-                "session_missing",
-                "会话不存在",
-            ));
-        }
+        let child_row = listed_row(rows, &body.uid)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "session_missing", "会话不存在"))?;
+        let uid = nest_uid(child_row);
         let parent = if let Some(mut remote) = body.remote_parent {
             if parent_uid.is_some()
                 || !remote
@@ -397,13 +386,6 @@ pub async fn nest(
             remote.binding = binding;
             Some(remote)
         } else if let Some(parent_uid) = parent_uid {
-            if parent_uid == body.uid {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "nest_parent_self",
-                    "不能附属到自己下面",
-                ));
-            }
             let parent_row = listed_row(rows, &parent_uid).ok_or_else(|| {
                 ApiError::new(
                     StatusCode::NOT_FOUND,
@@ -411,7 +393,15 @@ pub async fn nest(
                     "目标会话不存在",
                 )
             })?;
-            let child_node = listed_row(rows, &body.uid).map(row_node).unwrap_or("");
+            let parent_uid = nest_uid(parent_row);
+            if parent_uid == uid {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "nest_parent_self",
+                    "不能附属到自己下面",
+                ));
+            }
+            let child_node = row_node(child_row);
             let parent_node = row_node(parent_row);
             if !child_node.is_empty() && !parent_node.is_empty() && child_node != parent_node {
                 return Err(ApiError::new(
@@ -429,8 +419,7 @@ pub async fn nest(
                     "目标会话缺少来源或会话 id",
                 ));
             }
-            let snapshot = metadata.snapshot();
-            if nest_would_cycle(&body.uid, &parent_uid, rows, &snapshot) {
+            if nest_would_cycle(uid, parent_uid, rows) {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
                     "nest_parent_cycle",
@@ -447,9 +436,9 @@ pub async fn nest(
             None
         };
         let snapshot = update(&metadata, events, |metadata| {
-            Ok(metadata.set_nest_display(&body.uid, parent)?)
+            Ok(metadata.set_nest_display(uid, parent)?)
         })?;
-        let nest_parent = snapshot.nest_parent(&body.uid).map(|parent| json!(parent));
+        let nest_parent = snapshot.nest_parent(uid).map(|parent| json!(parent));
         Ok(json!({
             "ok": true,
             "uid": body.uid,
