@@ -627,6 +627,24 @@ def check_detail_parent_sync(browser, binary, root, width, theme, screenshots=No
         if screenshots:
             screenshots.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=str(screenshots / f'nest-sync-{width}-{theme}.png'))
+        # Flat mode shows the worker at depth zero. Its detail still needs a
+        # way to identify and open the confirmed parent without changing modes.
+        choose_toolbar_option(page, 'nest', 'flat')
+        expect(item(worker)).to_have_attribute('data-depth', '0')
+        item(worker).click()
+        expect(page.locator('#msgs')).to_contain_text('reply ' + worker_sid)
+        parent_action = page.locator('#a-nest-parent')
+        expect(parent_action).to_have_attribute('aria-label', '上级会话 · 审查研究方法并复核六个已关闭实验')
+        page.locator('#a-more').click()
+        if screenshots:
+            page.screenshot(path=str(screenshots / f'nest-parent-{width}-{theme}.png'))
+        parent_action.click()
+        expect(page.locator('#msgs')).to_contain_text('reply ' + parent_sid)
+        expect(page.locator('#a-nest-parent')).to_have_count(0)
+        assert page.evaluate('!S.nest && S.childMode === "shown"')
+        return_to_list()
+        choose_toolbar_option(page, 'nest', 'nested')
+        expect(item(worker)).to_have_attribute('data-depth', '1')
         # User folds and an explicit detach remain authoritative.
         item(parent).locator('.nest-caret').click()
         expect(item(worker)).to_have_count(0)
@@ -637,6 +655,7 @@ def check_detail_parent_sync(browser, binary, root, width, theme, screenshots=No
         return_to_list()
         open_worker()
         expect(item(worker)).to_have_attribute('data-depth', '0')
+        expect(page.locator('#a-nest-parent')).to_have_count(0)
         saved = json.loads((state / 'session-metadata.json').read_text())['sessions'][worker]
         assert saved == {'nest_initialized': True}, saved
         assert not errors, errors
