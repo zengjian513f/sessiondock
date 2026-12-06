@@ -182,6 +182,7 @@ impl Args {
             "parent" | "group" => "clear",
             "resources" => "scope",
             "move" => "to members confirm operation-id status cancel plan",
+            "delete" if self.flag("tree") => "tree confirm members request-id status",
             "delete" => "confirm",
             "trash" => "confirm members",
             _ => return Err(format!("未知的会话命令 {}", self.cmd).into()),

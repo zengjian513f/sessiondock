@@ -108,6 +108,7 @@ pub(super) async fn run(cmd: &str, args: &Args, client: &Client) -> Result<Value
         }
         "rename" | "fork" | "rewind" | "compact" => history_action(cmd, args, client, &uid).await,
         "move" => move_session(args, client, &uid).await,
+        "delete" if args.flag("tree") => delete_tree(args, client, &uid).await,
         "delete" => delete_session(args, client, &uid).await,
         _ => Err(format!("unknown session command: {cmd}").into()),
     }
@@ -711,6 +712,67 @@ async fn move_session(args: &Args, client: &Client, uid: &str) -> Result<Value> 
         return Err("source did not return a bound, ID-preserving move preview".into());
     }
     Ok(plan)
+}
+
+async fn delete_tree(args: &Args, client: &Client, uid: &str) -> Result<Value> {
+    let confirm = args.flag("confirm");
+    let status = args.flag("status");
+    if confirm && status {
+        return Err("整树删除的 --confirm 和 --status 需分开调用".into());
+    }
+    if args.flag("members") && !confirm {
+        return Err("--members 只用于确认预览中的整树成员".into());
+    }
+    let request_id = if confirm || status {
+        args.option("request-id")?.to_owned()
+    } else {
+        args.request_id()?
+    };
+    if !crate::trash::entry_id_is_valid(&request_id) {
+        return Err("删除请求标识无效".into());
+    }
+    if !confirm && !status {
+        let mut plan = client
+            .post_global("/api/session/tree/plan", json!({"uid":uid}))
+            .await?;
+        let members = plan["sessions"]
+            .as_array()
+            .ok_or("删除清单缺少 sessions")?
+            .iter()
+            .map(|row| {
+                row["uid"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("删除清单成员缺少 UID")
+            })
+            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        if members.is_empty() {
+            return Err("删除清单没有会话成员".into());
+        }
+        plan["members"] = json!(members);
+        plan["request_id"] = json!(request_id);
+        plan["preview"] = json!(true);
+        plan["confirm_required"] = json!(true);
+        return Ok(plan);
+    }
+    let mut body = json!({"uid":uid, "request_id":request_id});
+    let path = if confirm {
+        // Replay the operator's exact set, even if the sessions have since been
+        // restored or deleted. The owner verifies the set under its member locks.
+        let members: BTreeSet<_> = args.option("members")?.split(',').collect();
+        if members.contains("") {
+            return Err("--members 包含空的会话 UID".into());
+        }
+        body["uids"] = json!(members);
+        "/api/session/tree/delete"
+    } else {
+        "/api/session/tree/progress"
+    };
+    let mut receipt = client.post_global(path, body).await?;
+    if receipt["phase"] == "failed" {
+        receipt["ok"] = json!(false);
+    }
+    Ok(receipt)
 }
 
 async fn delete_session(args: &Args, client: &Client, uid: &str) -> Result<Value> {
