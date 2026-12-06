@@ -477,7 +477,7 @@ DELTA（BUG-20261105-075749-d52ddc）：时间统一显示在每条消息上方�
 
 消息里的路径、`file://`、带行号的引用变成链接（`referenceLink`）。右键 `#file-menu`：复制完整路径、复制所在目录、下载、复制链接、在新标签页打开。解析在点击时 `POST api/session/resolve-files`，不在每次 SSE 上做。网页链接另走「复制链接 / 在新标签页打开」。`files` 能力关闭时菜单会说明当前不能解析。
 
-DELTA（BUG-20261129-155419-ed3999）：启用 Labdesk 集成时，普通对话和 SDK 消息（含展开的思考记录）中的独立实验号及步骤引用，例如 `M2-E014` 和 `M2-E014/S002`，在新标签页打开对应 Labdesk 详情。`M1`、`M2`、`N15` 前缀分别对应 `m1.05pq`、`m2`、`n15.05pq`。识别适用于正文和行内代码，保留显式网址、文件路径和代码块的既有处理。渲染时直接构造链接，详情由 Labdesk 查询。
+DELTA（BUG-20261129-155419-ed3999、BUG-20261206-095632-2af8bd）：启用 Labdesk 集成时，普通对话和 SDK 消息（含展开的思考记录）中的独立实验号及步骤引用在新标签页打开对应 Labdesk 详情。`M1`、`M2`、`N15`、`N16` 前缀分别对应 `m1.05pq`、`m2`、`n15.05pq`、`n16`。步骤引用支持 `N16-E006/S001` 和 `N16-E006 / S001` 两种写法。识别适用于正文和行内代码，保留显式网址、文件路径和代码块的既有处理。渲染时直接构造链接，详情由 Labdesk 查询。
 
 左键打开 `file.html?...&open=1`，再跳到 FileDock。见第 7 节。[`tests/files_browser.py`](../tests/files_browser.py)。
 
@@ -634,7 +634,7 @@ DELTA（BUG-20261015-153714-49d7c5）：最近目录的会话来源排除附属�
 
 节点记忆：`bugReportNode`、`bugReportDraftNode`、`reportDraftId.<node>`。
 
-[`tests/bug_report_upload_browser.py`](../tests/bug_report_upload_browser.py) 覆盖丢失回复后的补传，不重复上传或启动。报告对话框的模型选择和描述键入尚需逐项核对。合同 [`docs/bug-report.md`](bug-report.md)。
+报告窗口使用半透明遮罩，避免在长会话上键入时反复合成全屏模糊背景。[`tests/message_input_performance_browser.py`](../tests/message_input_performance_browser.py) 覆盖长 Agy 历史上的报告输入和草稿保存。[`tests/bug_report_upload_browser.py`](../tests/bug_report_upload_browser.py) 覆盖丢失回复后的补传，不重复上传或启动。合同 [`docs/bug-report.md`](bug-report.md)。
 
 ---
 

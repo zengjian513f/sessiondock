@@ -11,7 +11,7 @@ from pathlib import Path
 import tempfile
 import time
 from types import SimpleNamespace
-from urllib.parse import urlencode, urljoin, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 from frontend_framework_browser import launch_chromium
@@ -19,6 +19,40 @@ from history_fixtures import BINARY
 from hub_fixtures import Hub
 from node_auth_fixtures import TOKEN
 from sdk_start_stop_fixtures import provider
+
+
+def exercise_agy_research_links(page, screenshots, label):
+    history = page.locator('.sdk-history')
+    process = history.locator('.msg[data-role="user"]:has-text("History 3996:") + .turn-process')
+    thinking = history.locator('.msg[data-role="thinking"]', has_text='History 3997:')
+    toggle = process.locator('.turn-toolbar .fold-toggle')
+    folded = toggle.get_attribute('aria-expanded') == 'false'
+    if folded:
+        toggle.click()
+    disclosure = thinking.locator('.thinking-disclosure')
+    closed = disclosure.get_attribute('aria-expanded') == 'false'
+    if closed:
+        disclosure.click()
+    for message, text, step in [
+        (thinking, 'N16-E006 / S001', 'S001'),
+        (history.locator('.msg[data-role="assistant"]').filter(has_text='History 3998:'), 'N16-E006', None),
+    ]:
+        link = message.get_by_role('link', name=text, exact=True)
+        with page.expect_popup() as opened:
+            link.click()
+        popup = opened.value
+        expect(popup.get_by_role('heading', name='Labdesk 详情')).to_be_visible()
+        params = {'eid': ['N16-E006'], 'project': ['n16']}
+        if step:
+            params['step'] = [step]
+        assert parse_qs(urlsplit(popup.url).query) == params, popup.url
+        popup.close()
+        if screenshots:
+            page.screenshot(path=str(screenshots / f'{label}-research-{step or "experiment"}.png'))
+    if closed:
+        disclosure.click()
+    if folded:
+        toggle.click()
 
 
 def exercise_report(page, screenshots, label):
@@ -31,6 +65,9 @@ def exercise_report(page, screenshots, label):
     expect(editor).to_be_enabled()
     editor.click()
     expect(editor).to_be_focused()
+    # A filtered backdrop held keyboard paints across frames over this history.
+    assert dialog.evaluate("el => getComputedStyle(el, '::backdrop').backdropFilter") == 'none'
+    initial_height = editor.bounding_box()['height']
     writes = []
 
     def observe(request):
@@ -41,12 +78,17 @@ def exercise_report(page, screenshots, label):
 
     page.on('request', observe)
     try:
-        text = '输入时保持流畅，停下来保存完整草稿。'
-        for character in text:
+        description = '输入时保持流畅，停下来保存完整草稿。'
+        for character in description:
             page.keyboard.insert_text(character)
-            page.wait_for_timeout(220)
+            page.wait_for_timeout(120)
+        editor.press('Shift+Enter')
+        detail = 'N16-E006: multiline report'
+        editor.press_sequentially(detail, delay=30)
+        text = description + '\n' + detail
         expect(editor).to_have_value(text)
         expect(editor).to_be_focused()
+        assert editor.bounding_box()['height'] > initial_height
         if screenshots:
             page.screenshot(path=str(screenshots / f'{label}-report.png'))
             dialog.screenshot(path=str(screenshots / f'{label}-report-dialog.png'))
@@ -74,6 +116,11 @@ def exercise(browser, base, source, width, theme, screenshots, label, report_onl
     messages = [{'role': ('user', 'thinking', 'assistant')[i % 3],
                  'text': f'History {i}: ' + 'Long conversation paragraph. ' * 15,
                  'ts': '2026-09-11T10:00:00.000Z'} for i in range(4000)]
+    if source == 'agy':
+        messages[-3]['text'] += '\n\n检查 `N16-E006 / S001` 的步骤。'
+        messages[-2]['text'] += '\n\n可查看实验 N16-E006。'
+        context.route('**/research-ledger/experiments?*', lambda route: route.fulfill(
+            content_type='text/html; charset=utf-8', body='<h1>Labdesk 详情</h1>'))
 
     def history(route):
         response = route.fetch()
@@ -114,6 +161,7 @@ def exercise(browser, base, source, width, theme, screenshots, label, report_onl
           quiet();
         })''')
         if source == 'agy':
+            exercise_agy_research_links(page, screenshots, label)
             exercise_report(page, screenshots, label)
             assert not errors, errors
         if report_only:
@@ -192,12 +240,15 @@ def main():
             for source in (['agy'] if args.report_only else args.sources.split(',')):
                 work = root / source
                 work.mkdir()
-                with provider(source, work, args.binary, report=source == 'agy') as (base, peer, extra):
+                research_env = {'SESSIONDOCK_LABDESK_URL': '/research-ledger/'} if source == 'agy' else {}
+                with provider(source, work, args.binary, report=source == 'agy',
+                              extra_env=research_env) as (base, peer, extra):
                     hub_root = work / 'hub'
                     hub_root.mkdir()
                     port = int(extra['SESSIONDOCK_NODE_BIND'].rsplit(':', 1)[1])
                     hub = Hub(hub_binary.resolve(), hub_root,
                               [SimpleNamespace(name='InputNode', token=TOKEN, port=port)])
+                    hub.env.update(research_env)
                     hub.start()
                     try:
                         for mode, url, width, theme in [('node', base, 1600, 'light'),
