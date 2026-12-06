@@ -5,6 +5,7 @@ mod context;
 mod control;
 mod control_log;
 mod echo;
+mod swarm;
 mod transcript;
 mod transport;
 
@@ -18,6 +19,7 @@ use std::{
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use transport::{Native, ProcessConfig};
+pub(crate) use swarm::read_board;
 
 pub struct Bridge {
     process: Arc<ProcessConfig>,

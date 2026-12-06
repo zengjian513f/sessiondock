@@ -1,0 +1,45 @@
+.agy-swarm-board {
+  box-sizing: border-box;
+  width: min(760px, calc(100% - 28px));
+  max-height: min(74dvh, 720px);
+  overflow: hidden;
+  padding: 0;
+}
+.agy-swarm-board[open] { display: flex; flex-direction: column; }
+.agy-swarm-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+}
+.agy-swarm-header h2 { margin: 0; font-size: 17px; }
+.agy-swarm-header p { margin: 4px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+.agy-swarm-notice { margin: 0; padding: 14px 18px; color: var(--muted); }
+.agy-swarm-columns {
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 210px) minmax(0, 1fr);
+}
+.agy-swarm-columns[hidden] { display: none; }
+.agy-swarm-columns h3 { margin: 0; padding: 10px 16px; font-size: 13px; color: var(--muted); }
+.agy-swarm-roster, .agy-swarm-feed { display: flex; flex-direction: column; min-height: 0; }
+.agy-swarm-roster { border-right: 1px solid var(--border); }
+.agy-swarm-roster ul, .agy-swarm-posts { margin: 0; overflow: auto; }
+.agy-swarm-roster ul { list-style: none; padding: 0 16px 12px; }
+.agy-swarm-member { padding: 8px 0; overflow-wrap: anywhere; }
+.agy-swarm-member + .agy-swarm-member { border-top: 1px solid var(--border); }
+.agy-swarm-member-detail { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
+.agy-swarm-posts { padding: 0 16px 14px; overscroll-behavior: contain; }
+.agy-swarm-post { padding: 10px 0; overflow-wrap: anywhere; }
+.agy-swarm-post + .agy-swarm-post { border-top: 1px solid var(--border); }
+.agy-swarm-post-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.agy-swarm-post time, .agy-swarm-empty { color: var(--muted); font-size: 12px; }
+.agy-swarm-post .md { margin-top: 5px; }
+.agy-swarm-post .md > :first-child { margin-top: 0; }
+.agy-swarm-post .md > :last-child { margin-bottom: 0; }
+@media (max-width: 560px) {
+  .agy-swarm-columns { display: flex; flex-direction: column; }
+  .agy-swarm-roster { flex: 0 0 auto; max-height: 30dvh; border-right: 0; border-bottom: 1px solid var(--border); }
+}

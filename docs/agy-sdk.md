@@ -357,6 +357,13 @@ DELTA（BUG-20261126-155708-c3adac）：已有 Agy SDK 运行实例的会话可�
 原生完成回执与新增压缩检查点均确认后刷新用量和历史。同一请求 ID 不重复提交。
 操作保留已有草稿。缺少运行实例时没有压缩按钮，运行中禁用压缩。
 
+DELTA：Agy SDK 的「Swarm 看板」可从会话底栏或「⋯」打开，`/swarm board`
+也打开网页看板。节点按当前会话的原生 SID 只读本地 Swarm 的成员与帖子，
+运行及停止后的协调会话均可查看。看板打开期间刷新，关闭后停止读取。
+`/swarm <任务>` 经现有消息队列发送给 Agy，由原生运行时启动 Swarm。
+看板读取不发送消息或启动会话，当前只覆盖原生本地文件看板。
+验收见 [Agy SDK 浏览器](../tests/agy_sdk_browser.py) 的 `--swarm-only`。
+
 [Agy 用量浏览器](../tests/agy_usage_browser.py)覆盖刷新、压缩估计、缺失、错误与身份不匹配；
 [真实上下文浏览器](../tests/agy_context_real_browser.py)使用隔离 HOME 与 loopback 合成模型，
 核对原生测量、压缩检查点、同 PID/SID 与显式模型、刷新及继续对话。
