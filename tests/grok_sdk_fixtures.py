@@ -260,8 +260,11 @@ class FakeGrok:
             else:
                 assert params["configId"] == "reasoning_effort"
                 self.effort = value
-                if value == "high":
-                    time.sleep(0.25)  # Exercises interrupt before prompt dispatch.
+                hold = self.log.with_name("hold-effort-reply")
+                if value == "high" and hold.exists():
+                    # ACP can serve other RPCs while a configuration change is pending.
+                    threading.Thread(target=self.held_config_reply, args=(message, hold), daemon=True).start()
+                    return
             self.reply(message, self.settings())
             self.update("config_option_update", configOptions=self.settings()["configOptions"])
         elif method == "session/prompt":
@@ -289,6 +292,17 @@ class FakeGrok:
             with self.log.open('a') as log:
                 log.write(json.dumps({'fixture_error':repr(error)})+'\n')
             raise
+
+    def held_config_reply(self, message, hold):
+        self.log.with_name("effort-reply-pending").touch()
+        deadline = time.monotonic() + 20
+        while hold.exists():
+            if time.monotonic() >= deadline:
+                self.error(message, -32000, "test did not release the pending effort reply")
+                return
+            time.sleep(0.02)
+        self.reply(message, self.settings())
+        self.update("config_option_update", configOptions=self.settings()["configOptions"])
 
     def prompt(self, message):
         text = message["params"]["prompt"][0]["text"]
