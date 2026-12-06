@@ -3729,6 +3729,10 @@ function pickedStopTargets() {
       : sessionStoppable(s.uid)));
 }
 
+function pickedSessionIdentities() {
+  return sidebarSessions().filter(row => pickedSessions.has(row.uid) && sessionPickable(row) && row.sid);
+}
+
 /** 列表会被 SSE/轮询整份重画，选择集合里只保留仍然存在且可删的会话。 */
 function syncPickedSessions() {
   if (!S.picking) {
@@ -3964,6 +3968,8 @@ function renderPickBar() {
   $('#side').classList.toggle('picking', S.picking);
   $('#side').classList.toggle('attaching', attaching);
   $('#side-pick-all').hidden = attaching;
+  const copyButton = $('#side-pick-copy-identity');
+  copyButton.hidden = attaching;
   globalThis.SessionDockGroups?.paintPickBar(attaching);
   $('#side-pick-delete').hidden = attaching;
   $('#side-pick-stop').hidden = attaching;
@@ -3978,6 +3984,7 @@ function renderPickBar() {
   }
   const picked = S.picking ? pickedSessions.size : 0;
   $('#side-picked').textContent = picked ? `已选 ${picked} 项` : '点会话行勾选';
+  copyButton.disabled = !picked || !pickedSessionIdentities().length;
   const pending = pendingTmuxSessions().filter(s => pickedSessions.has(s.uid)).length;
   const action = pending ? (pending === picked ? '丢弃' : '删除 / 丢弃') : '删除';
   $('#side-pick-delete').textContent = picked ? `${action} (${picked})` : action;
@@ -4293,6 +4300,7 @@ async function stopSessionTree(uid) {
 
 $('#side-pick-cancel').onclick = () => S.nestAttach ? setNestAttach('') : setPicking(false);
 $('#side-pick-all').onclick = pickAllVisible;
+$('#side-pick-copy-identity').onclick = () => copySessionIdentities(pickedSessionIdentities());
 $('#side-pick-delete').onclick = deletePickedSessions;
 $('#side-pick-stop').onclick = stopPickedSessions;
 $('#side-pick-attach').onclick = () => setNestAttach(pickedNestable());
@@ -4554,6 +4562,20 @@ function closeItemMenu() {
   menuUid = '';
 }
 
+async function copySessionIdentities(rows) {
+  if (!rows.length) return;
+  const text = rows.map(row => {
+    const machine = row.node_name || Nodes.list.find(node => node.id === row.node_id)?.name
+      || (!HUB_MODE ? serverHostname : '') || '(未知)';
+    return `机器：${machine}\n目录：${row.cwd || '(未知)'}\nagent：${row.source}\nUUID：${row.sid}`;
+  }).join('\n\n');
+  try {
+    await copyFileText(text);
+  } catch (error) {
+    await appAlert(`复制会话标识失败：${error.message || error}`);
+  }
+}
+
 function cancelLongPress() {
   clearTimeout(longPress.timer);
   longPress.timer = 0;
@@ -4684,15 +4706,7 @@ $('#item-menu').onclick = async e => {
   if (!uid) return;
   if (button.dataset.act === 'copy-identity') {
     const row = sidebarSessions().find(session => session.uid === uid);
-    if (!row?.sid) return;
-    const machine = row.node_name || Nodes.list.find(node => node.id === row.node_id)?.name
-      || (!HUB_MODE ? serverHostname : '') || '(未知)';
-    const text = `机器：${machine}\n目录：${row.cwd || '(未知)'}\nagent：${row.source}\nUUID：${row.sid}`;
-    try {
-      await copyFileText(text);
-    } catch (error) {
-      await appAlert(`复制会话标识失败：${error.message || error}`);
-    }
+    if (row?.sid) await copySessionIdentities([row]);
     return;
   }
   if (button.dataset.act === 'stop-tree') { await stopSessionTree(uid); return; }

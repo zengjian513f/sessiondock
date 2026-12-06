@@ -25,10 +25,10 @@ def menu(page, uid, touch=False):
         row.dispatch_event("click")
     else:
         row.click(button="right")
-    expect(page.locator('#item-menu [role="menuitem"]')).to_have_count(11)
+    expect(page.locator('#item-menu')).to_be_visible()
     assert page.locator('#item-menu').evaluate("el => Array.from(el.children, child => child.dataset.act || child.getAttribute('role'))") == [
-        'stop', 'info', 'copy-identity', 'pick', 'separator', 'group', 'attach', 'detach',
-        'hide', 'separator', 'clone', 'delete-tree', 'delete',
+        'start-sdk', 'start-cli', 'copy-identity', 'pick', 'separator', 'group', 'attach', 'detach',
+        'hide', 'separator', 'stop-tree', 'clone', 'delete-tree', 'delete',
     ], "session actions must stay grouped in the same order, including unavailable actions"
     box = page.locator('#item-menu').bounding_box()
     viewport = page.viewport_size
@@ -49,9 +49,23 @@ def copy(page, uid, expected, touch=False, notice=""):
     assert page.evaluate("S.sel") == selected, "copy must not open another session"
 
 
-def context_for(browser, base, width=1280):
+def pick(page, uid, touch=False):
+    menu(page, uid, touch)
+    page.get_by_role("menuitem", name="多选…", exact=True).click()
+    return page.locator("#side-pick-copy-identity")
+
+
+def toggle_pick(page, uid):
+    page.locator(f'#side .item[data-uid="{uid}"]').click()
+
+
+def assert_clipboard(page, expected):
+    page.wait_for_function("text => navigator.clipboard.readText().then(value => value === text)", arg=expected)
+
+
+def context_for(browser, base, width=1280, theme="light"):
     context = browser.new_context(viewport={"width": width, "height": 900},
-                                  permissions=["clipboard-read", "clipboard-write"])
+                                  permissions=["clipboard-read", "clipboard-write"], color_scheme=theme)
     context.route("**/*", lambda route: route.continue_()
                   if route.request.url.startswith(base + "/") else route.abort())
     page = context.new_page()
@@ -65,7 +79,10 @@ def context_for(browser, base, width=1280):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
+    parser.add_argument("--screenshots", type=Path)
     args = parser.parse_args()
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="session-identity-") as temporary, sync_playwright() as pw:
         root = Path(temporary)
         corpus = build_corpus(root / "corpus")
@@ -75,13 +92,32 @@ def main():
         browser = pw.chromium.launch(**launch)
         with isolated_server(corpus, args.binary, extra_env={"SESSIONDOCK_HOSTNAME": "FixtureLocal"}) as (base, _):
             for width in (1280, 390):
-                context, page, errors = context_for(browser, base, width)
+                touch = width == 390
+                context, page, errors = context_for(browser, base, width, "dark" if touch else "light")
+                identities = {}
                 for sid in ("claude-compact", "codex-parent"):
                     print(f"Copy {sid}, width={width}", flush=True)
                     uid = corpus.uid(sid)
                     row = page.evaluate("uid => S.sessions.find(s => s.uid === uid)", uid)
                     expected = f"机器：FixtureLocal\n目录：{row['cwd']}\nagent：{row['source']}\nUUID：{sid}"
-                    copy(page, uid, expected, width == 390)
+                    identities[uid] = expected
+                    copy(page, uid, expected, touch)
+                first, second = identities
+                selected = page.evaluate("S.sel")
+                bulk = pick(page, first, touch)
+                expect(bulk).to_be_enabled()
+                toggle_pick(page, second)
+                expect(page.locator("#side-picked")).to_have_text("已选 2 项")
+                ordered = page.evaluate("uids => sidebarSessions().filter(row => uids.includes(row.uid)).map(row => row.uid)", list(identities))
+                bulk.click()
+                assert_clipboard(page, "\n\n".join(identities[uid] for uid in ordered))
+                expect(page.locator("#side-picked")).to_have_text("已选 2 项")
+                assert page.evaluate("S.sel") == selected
+                expect(page.locator("#session-link-notice")).to_be_hidden()
+                if args.screenshots:
+                    page.screenshot(path=args.screenshots / f"node-{width}.png")
+                    page.locator("#side-tools").screenshot(path=args.screenshots / f"node-toolbar-{width}.png")
+                page.locator("#side-pick-cancel").click()
                 # Denied Clipboard API falls back to the browser's actual copy command.
                 page.evaluate("() => { navigator.clipboard.writeText = async () => { throw new Error('denied'); }; }")
                 copy(page, uid, expected, width == 390)
@@ -98,9 +134,23 @@ def main():
                 # Rows without a native ID must not copy a UID or launch name as a UUID.
                 page.evaluate("uid => { S.sessions.find(s => s.uid === uid).sid = ''; }", uid)
                 expect(menu(page, uid, width == 390)).to_have_attribute("aria-disabled", "true")
+                page.get_by_role("menuitem", name="多选…", exact=True).click()
+                expect(bulk).to_be_disabled()
+                toggle_pick(page, first)
+                expect(bulk).to_be_enabled()
+                bulk.click()
+                expect(page.locator("dialog.app-popup")).to_contain_text("复制会话标识失败")
+                page.get_by_role("button", name="知道了", exact=True).click()
+                page.evaluate("delete document.execCommand")
+                bulk.click()
+                assert_clipboard(page, identities[first])
+                expect(page.locator("#side-picked")).to_have_text("已选 2 项")
+                page.locator("#side-pick-all").click()
+                page.locator("#side-pick-all").click()
+                expect(bulk).to_be_disabled()
                 assert not errors, errors
                 context.close()
-                print(f"PASS local identity: grouped menu, silent clipboard, fallback, preserved notice, failure, missing SID; width={width}", flush=True)
+                print(f"PASS local identity: single and multi-select, clipboard fallback/failure, mixed and empty selection; width={width}", flush=True)
 
         nodes = [FakeNode("a" * 32, "FixtureA"), FakeNode("b" * 32, "FixtureB")]
         hub = None
@@ -114,14 +164,30 @@ def main():
             hub = Hub(args.binary.resolve().with_name("sessiondock-hub"), hub_root, nodes)
             hub.start()
             base = f"http://127.0.0.1:{hub.port}"
-            context, page, errors = context_for(browser, base)
-            page.wait_for_function("S.sessions.length === 2")
-            for node, source in zip(nodes, ("grok", "opencode")):
-                uid = scoped(node.nid, f"{source}:same-file-hash")
-                copy(page, uid, f"机器：{node.name}\n目录：/synthetic/中文 project\nagent：{source}\nUUID：same-native-id")
-            assert not errors, errors
-            context.close()
-            print("PASS Hub identity: owning machine, full Unicode path, agent, native SID instead of qualified UID", flush=True)
+            for width, theme in ((1280, "light"), (390, "dark")):
+                touch = width == 390
+                context, page, errors = context_for(browser, base, width, theme)
+                page.wait_for_function("S.sessions.length === 2")
+                identities = {}
+                for node, source in zip(nodes, ("grok", "opencode")):
+                    uid = scoped(node.nid, f"{source}:same-file-hash")
+                    identities[uid] = f"机器：{node.name}\n目录：/synthetic/中文 project\nagent：{source}\nUUID：same-native-id"
+                    copy(page, uid, identities[uid], touch)
+                bulk = pick(page, next(iter(identities)), touch)
+                page.locator("#side-pick-all").click()
+                expect(page.locator("#side-picked")).to_have_text("已选 2 项")
+                bulk.click()
+                ordered = page.evaluate("sidebarSessions().map(row => row.uid)")
+                assert_clipboard(page, "\n\n".join(identities[uid] for uid in ordered))
+                if args.screenshots:
+                    page.screenshot(path=args.screenshots / f"hub-{width}.png")
+                    page.locator("#side-tools").screenshot(path=args.screenshots / f"hub-toolbar-{width}.png")
+                page.locator("#side-pick-attach").click()
+                expect(page.locator("#side-picked")).to_contain_text("点击要附属的会话")
+                expect(bulk).to_be_hidden()
+                assert not errors, errors
+                context.close()
+                print(f"PASS Hub identity: two machines with the same native SID; width={width}", flush=True)
         finally:
             if hub:
                 hub.stop()
