@@ -96,7 +96,11 @@ async fn capture_from_rows(
         let mut lineage = Vec::new();
         let mut ssh = false;
         while pid > 1 && seen.insert(pid) {
-            let entry = snapshot.entries.get(&pid)?;
+            // The current-UID snapshot ends at the privileged sshd monitor.
+            // Keep the observable lineage for the coordinator to verify.
+            let Some(entry) = snapshot.entries.get(&pid) else {
+                break;
+            };
             if entry.shared_parent {
                 break;
             }

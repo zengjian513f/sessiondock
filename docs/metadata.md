@@ -167,7 +167,8 @@ remain independent; a successful create records that initial decision so another
 caller retrying its request ID cannot attach it later. No directory or prompt-text
 matching is used.
 SSH-launched loopback SDK callers also use the coordinator's verified process
-binding, preserving the remote parent node ID. When the caller's ancestry exposes
+binding, preserving the remote parent node ID. The observed user process chain
+is kept when it ends at the privileged SSH monitor. When the caller's ancestry exposes
 an SSH connection but no local parent, creation waits up to five seconds for that
 binding while the client is alive. The socket owner, ancestor process incarnations
 and boot ID must still match; an SSH tuple alone is never a parent. An unavailable
