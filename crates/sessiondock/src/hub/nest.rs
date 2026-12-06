@@ -3,6 +3,7 @@ use super::{
     Client, Registry, Target, aggregate, client::TRANSFER_TREE_IDLE_TIMEOUT, namespace,
     proxy::ProxyError, registry::Node,
 };
+use crate::metadata::nest_uid;
 use crate::session_links::Record;
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
@@ -396,10 +397,10 @@ pub async fn prepare(
     let find = |uid: &str| rows.iter().find(|row| row["uid"] == uid);
     let child = find(uid).ok_or_else(|| ProxyError::Invalid("会话不存在".into()))?;
     let parent = find(&parent_uid).ok_or_else(|| ProxyError::Invalid("目标会话不存在".into()))?;
-    let mut seen = BTreeSet::from([uid.to_owned()]);
+    let mut seen = BTreeSet::from([nest_uid(child)]);
     let mut current = Some(parent);
     while let Some(row) = current {
-        if !seen.insert(row["uid"].as_str().unwrap_or("").to_owned()) {
+        if !seen.insert(nest_uid(row)) {
             return Err(ProxyError::Invalid(
                 "不能附属到自己或自己的子会话下面".into(),
             ));

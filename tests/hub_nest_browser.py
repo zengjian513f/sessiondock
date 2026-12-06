@@ -10,7 +10,7 @@ import tempfile
 from types import SimpleNamespace
 
 from playwright.sync_api import expect, sync_playwright
-from history_fixtures import BINARY, Corpus, codex_row, isolated_server
+from history_fixtures import BINARY, Corpus, codex_row, encoded, isolated_server
 from hub_fixtures import Hub, free_port, scoped
 from nest_tree_browser import open_item_menu
 from node_auth_fixtures import node_env, TOKEN
@@ -25,13 +25,19 @@ def main():
         args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sessiondock-hub-nest-') as temporary, sync_playwright() as pw:
         root = Path(temporary)
+        child_sid = 'c1000000-0000-4000-8000-000000000002'
         corpora, nodes = [], []
         for name in ('a', 'b'):
             corpus = Corpus(root / name)
             for sid in ('same', 'child'):
+                native_sid = child_sid if name == 'b' and sid == 'child' else sid
                 corpus.put(sid, 'codex', [
-                    codex_row('session_meta', {'id': sid, 'cwd': '/synthetic/nest', 'timestamp': '2026-09-11T10:00:00Z'}),
+                    dict(codex_row('session_meta', {'id': native_sid, 'cwd': '/synthetic/nest',
+                                                   'timestamp': '2026-09-11T10:00:00Z'}), ordinal=0),
                     codex_row('response_item', {'type': 'message', 'role': 'user', 'content': f'{name} {sid}'})], [])
+                if native_sid == child_sid:
+                    path = corpus.paths[sid]
+                    corpus.paths[sid] = path.rename(path.with_name(f'rollout-2026-09-11T10-00-00-{child_sid}.jsonl'))
             (corpus.root / 'state').mkdir()
             if name == 'b':
                 (corpus.root / 'state/session-metadata.json').write_text(json.dumps({
@@ -170,6 +176,34 @@ def main():
                     page.wait_for_function('S.sessions.length === 4')
                     depth(child, 1)
                     print('PASS cross-node nest: ' + ('node/hub restart, detach, restore, local reattach' if restart else 'click attach, same-SID isolation, cycle, trusted descriptor'), flush=True)
+                    if restart:
+                        action(child, 'attach')
+                        page.locator(f'#side .item[data-uid="{parent}"]').click()
+                        page.wait_for_function('([uid, node]) => S.sessions.find(s => s.uid === uid).nest_parent?.node_id === node',
+                                               arg=[child, nodes[0].nid])
+                        data = corpora[1]
+                        path = data.paths['child'].with_name(
+                            f'rollout-2026-09-11T11-00-00-{child_sid}_c2000000-0000-4000-8000-000000000002.jsonl')
+                        path.write_bytes(encoded(dict(codex_row('session_meta', {'id': child_sid,
+                            'cwd': '/synthetic/nest', 'timestamp': '2026-09-11T11:00:00Z'}), ordinal=0)))
+                        data.paths['rotated'] = path
+                        rotated = scoped(nodes[1].nid, data.uid('rotated'))
+                        page.reload(wait_until='networkidle')
+                        depth(rotated, 1)
+                        expect(page.locator(f'#side .item[data-uid="{child}"]')).to_have_count(0)
+                        if args.screenshots:
+                            page.screenshot(path=str(args.screenshots / 'rotated-cross-node.png'))
+                        status, _, raw = hub.request('GET', '/api/sessions?children=hidden')
+                        assert status == 200, (status, raw)
+                        rows = {row['uid']: row for row in json.loads(raw)['sessions']}
+                        assert rows[parent]['child_count'] == 1 and rotated not in rows, rows
+                        status, _, raw = hub.request('POST', '/api/session/nest', {'uid': rotated, 'parent_uid': child})
+                        assert status == 400 and '子会话' in json.loads(raw)['error'], (status, raw)
+                        status, _, raw = hub.request('POST', '/api/session/nest', {'uid': child})
+                        assert status == 200, (status, raw)
+                        page.reload(wait_until='networkidle')
+                        depth(rotated, 0)
+                        print('PASS cross-node nest: rotated child, compact count, cycle and detach through old UID', flush=True)
         finally:
             browser.close()
             if hub:
