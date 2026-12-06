@@ -8284,6 +8284,11 @@ function head(m, total) {
     || (SdkView.available(m.uid, m.agent_id) && !SdkView.historyOnlyReason(m.uid, m.agent_id));
   const displayTitle = m.title || (m.source === 'kiro' ? '新建 Kiro 会话' : '');
   setSessionPageTitle(displayTitle);
+  const parent = !m.agent_id && nestSpecParent(m)?.parent;
+  const parentNode = parent?.node_id || m.node_id || '';
+  const parentSpec = parent ? `${parent.source}:${parent.sid}` : '';
+  const parentRow = parent && indexedSessions().byUid.get(uidOfDeepLink(parentSpec, S.sessions, parentNode));
+  const parentLabel = parent ? `上级会话 · ${parentRow?.title || parentSpec}` : '';
   const viewSwitch = hasAgents ? `
     <button class="session-view-switch" id="a-view-switch" type="button"
       title="切换主会话/子代理" aria-label="切换主会话/子代理"
@@ -8301,6 +8306,8 @@ function head(m, total) {
         ${consoleButtonMarkup()}
         ${forkChainButtonMarkup(m)}
         ${sessionActionsMarkup(`
+        ${parent ? `<button class="session-menu-action" id="a-nest-parent" type="button" data-menu-only
+          title="${esc(parentLabel)}" aria-label="${esc(parentLabel)}">${uiIcon('tree')}</button>` : ''}
         ${starButtonMarkup(m.uid, !!m.starred, 'session-menu-action', 'a-star')}
         <button class="session-menu-action turn-mode${S.compactTurns ? '' : ' on'}" id="a-turns"
           title="${S.compactTurns ? '展开所有过程' : '折叠已完成过程'}"
@@ -8345,6 +8352,11 @@ function head(m, total) {
     }
   }
   PROJECT_VIEW.bindListButton(h.querySelector('.mobile-back'), showMobileList);
+  h.querySelector('#a-nest-parent')?.addEventListener('click', async () => {
+    if (!await openExternalSession(parentSpec, 'push', parentNode)) {
+      await appAlert('暂时无法找到上级会话。');
+    }
+  });
   h.querySelector('#a-star').onclick = () => toggleSessionStar(m.uid);
   h.querySelector('#a-clone-group')?.addEventListener('click', () => cloneSessionGroup(m.uid));
   paintTransferAvailability(h.querySelector('#a-clone-group'), m.uid);
@@ -14156,12 +14168,12 @@ renderView();
 ensureConsolePlaceholder();
 void refreshCleanupCount();
 pollLive();   // 终端面板由 term.js 自己初始化 (它在本文件之后加载)
-function uidOfDeepLink(spec, sessions = S.sessions) {
+function uidOfDeepLink(spec, sessions = S.sessions, node = deepNode()) {
   if (!spec) return null;
   const cut = spec.indexOf(':');
   const source = cut > 0 ? spec.slice(0, cut) : null;
   const sid = cut > 0 ? spec.slice(cut + 1) : spec;
-  const matches = sessions.filter(s => s.sid === sid && (!source || s.source === source) && (!deepNode() || s.node_id === deepNode()));
+  const matches = sessions.filter(s => s.sid === sid && (!source || s.source === source) && (!node || s.node_id === node));
   const byUid = new Map(matches.map(row => [row.uid, row]));
   // Verified rollout generations share one native ID. Collapse only explicit
   // continuations within this identity and machine; independent copies remain ambiguous.
@@ -14179,36 +14191,36 @@ function uidOfDeepLink(spec, sessions = S.sessions) {
   const specifiedNode = typeof nodeOf === 'function' ? nodeOf(spec) : '';
   const localAlias = specifiedNode ? spec.replace(`kiro:${specifiedNode}~`, 'kiro:') : spec;
   const aliases = source === 'kiro' ? sessions.filter(row => row.source === 'kiro'
-    && (!deepNode() || row.node_id === deepNode())
+    && (!node || row.node_id === node)
     && (!specifiedNode || row.node_id === specifiedNode)
     && (row.aliases || []).some(alias => alias === spec || alias === localAlias
       || (row.node_id && alias === `kiro:${row.node_id}~${sid}`))) : [];
   const aliasUids = new Map(aliases.map(row => [row.uid, row]));
   const hit = (matches.length === 1 ? matches[0]
     : current.size === 1 ? byUid.get(current.values().next().value) : null)
-    || sessions.find(s => s.uid === spec && (!deepNode() || s.node_id === deepNode()))
+    || sessions.find(s => s.uid === spec && (!node || s.node_id === node))
     || (aliasUids.size === 1 ? aliasUids.values().next().value : null);
   return hit ? hit.uid : null;
 }
-function agentOfDeepLink(spec, sessions = S.sessions) {
+function agentOfDeepLink(spec, sessions = S.sessions, node = deepNode()) {
   if (!spec) return null;
   const cut=spec.indexOf(':');
   const source=cut>0 ? spec.slice(0,cut) : null;
   const id=cut>0 ? spec.slice(cut+1) : spec;
-  const matches=sessions.filter(s=>(!source || s.source===source) && (!deepNode() || s.node_id===deepNode()))
+  const matches=sessions.filter(s=>(!source || s.source===source) && (!node || s.node_id===node))
     .flatMap(s=>(s.agent_items || []).filter(a=>a.id===id).map(a=>({uid:s.uid,agent:a.id})));
   return matches.length===1 ? matches[0] : null;
 }
-function routeSession(spec, sessions = S.sessions) {
+function routeSession(spec, sessions = S.sessions, node = deepNode()) {
   const marker = spec.indexOf('/agent:');
   if (marker >= 0) {
-    const uid = uidOfDeepLink(spec.slice(0, marker), sessions);
+    const uid = uidOfDeepLink(spec.slice(0, marker), sessions, node);
     const id = spec.slice(marker + 7);
     const item = sessions.find(s => s.uid === uid)?.agent_items?.find(a => a.id === id || a.id === 'agent-' + id);
     return uid && item ? {uid, agent: item.id} : null;
   }
-  const uid = uidOfDeepLink(spec, sessions);
-  return uid ? {uid, agent: null} : agentOfDeepLink(spec, sessions);
+  const uid = uidOfDeepLink(spec, sessions, node);
+  return uid ? {uid, agent: null} : agentOfDeepLink(spec, sessions, node);
 }
 function hasSdkReceiptSource(spec) {
   const colon = spec?.indexOf(':') ?? -1;
@@ -14224,7 +14236,7 @@ async function waitForTermList() {
     request = T.listRequest;
   } while (request);
 }
-async function openExternalSession(spec, historyMode = 'replace') {
+async function openExternalSession(spec, historyMode = 'replace', node = deepNode()) {
   if (!spec) return false;
   if (PROJECT_VIEW.cwd) showSessionLinkNotice('');
   const sequence = ++deepLinkSequence, href = location.href, selected = S.sel;
@@ -14233,7 +14245,7 @@ async function openExternalSession(spec, historyMode = 'replace') {
     // A link must win over the saved selection, including on a fresh browser.
     await waitForTermList();
     if (sequence !== deepLinkSequence || href !== location.href || selected !== S.sel) return true;
-    const matches = T.pending.filter(row => (!deepNode() || row.node_id === deepNode())
+    const matches = T.pending.filter(row => (!node || row.node_id === node)
       && (pendingUid(row.name) === spec
         || (row.node_id && pendingUid(row.name) === spec.replace('tmux:', `tmux:${row.node_id}~`))));
     if (matches.length === 1) await openPendingSession(matches[0], {historyMode});
@@ -14243,11 +14255,11 @@ async function openExternalSession(spec, historyMode = 'replace') {
     }
     return true;
   }
-  let route = routeSession(spec), sidebarCatalog = null;
+  let route = routeSession(spec, S.sessions, node), sidebarCatalog = null;
   if (!route && hasSdkReceiptSource(spec)) {
     await waitForTermList();
     if (sequence !== deepLinkSequence || href !== location.href || selected !== S.sel) return true;
-    const pendingRoute = routeSession(spec, T.sdkSessions || []);
+    const pendingRoute = routeSession(spec, T.sdkSessions || [], node);
     const pending = SdkView.pending(pendingRoute?.uid || spec);
     if (pending) { await openSession(pending.uid, null, {historyMode}); return true; }
   }
@@ -14263,7 +14275,7 @@ async function openExternalSession(spec, historyMode = 'replace') {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       if (!Array.isArray(data.sessions)) throw new Error('会话列表格式错误');
       sidebarCatalog = PROJECT_VIEW.rows(data.sessions);
-      route = routeSession(spec, sidebarCatalog);
+      route = routeSession(spec, sidebarCatalog, node);
     } catch (error) { console.warn('链接会话列表读取失败', error); }
     // Let an earlier compact load finish before installing this link's branches.
     while (sessionLoadActive) await sessionLoadDone;
@@ -14282,7 +14294,7 @@ async function openExternalSession(spec, historyMode = 'replace') {
   try {
     const response = await fetch(appUrl('api/sessions/resolve'), {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({links:[{sid:spec, node:deepNode()}]}),
+      body:JSON.stringify({links:[{sid:spec, node}]}),
     });
     if (!response.ok) throw new Error('链接解析暂时不可用');
     result = (await response.json()).results[0];

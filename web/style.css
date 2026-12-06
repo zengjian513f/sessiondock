@@ -1216,6 +1216,7 @@ mark.cur { background: #ff9f43; box-shadow: 0 0 0 2px rgba(255, 159, 67, .45); }
   color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer;
 }
 .session-menu-action .ui-icon { flex: none; }
+#a-nest-parent > span { min-width: 0; overflow-wrap: anywhere; }
 .session-menu-action[data-report-bug][hidden] { display: none; }
 #a-clone-group[hidden] { display: none; }
 .session-menu-action:hover, .session-menu-action:focus-visible { background: var(--hover); }

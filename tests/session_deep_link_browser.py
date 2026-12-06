@@ -5,21 +5,30 @@ Subagent rows hang under their owner in both sidebar modes, so the deep link
 must reveal and select them without flipping the user's hierarchy preference.
 """
 
-import argparse,json,os,tempfile
+import argparse,json,os,re,tempfile
 from pathlib import Path
 from urllib.parse import urlencode, urlparse, parse_qs
 from playwright.sync_api import sync_playwright,expect
 from history_fixtures import BINARY,build_corpus,isolated_server,batch35_meta,codex_message,encoded
 NODE='a'*32
+SESSIONS_API = re.compile(r"/api/sessions(?:\?|$)")
+
+
+def session_snapshot(route):
+    # These fixtures change inventory rows. Request a full list before rewriting
+    # them so the backend does not return a delta against the unmodified rows.
+    headers = {**route.request.headers, 'x-sessiondock-list': 'new'}
+    return route.fetch(headers=headers)
 
 def add_sidebar_overflow(corpus):
     # Put newer independent rows ahead of the linked owner in the same project.
-    # Codex roots sort by native mtime, rather than the record timestamp.
     stamp = max(path.stat().st_mtime for path in corpus.paths.values()) + 60
     for index in range(32):
         sid = f'deep-link-scroll-{index:02d}'
         text = f'Synthetic sidebar filler {index:02d}'
-        path = corpus.put(sid, 'codex', [batch35_meta(sid), codex_message('user', text)], [text])
+        timestamp = f'2026-09-12T10:00:{index:02d}Z'
+        message = {**codex_message('user', text), 'timestamp': timestamp}
+        path = corpus.put(sid, 'codex', [batch35_meta(sid, timestamp), message], [text])
         os.utime(path, (stamp + index, stamp + index))
 
 
@@ -66,17 +75,22 @@ def check_fresh_inventory(browser, base, corpus):
     with browser.new_context() as context:
         context.add_init_script('window.EventSource=undefined;')
         target = corpus.uid('codex-parent')
+        refreshed = False
         def sessions(route):
-            response = route.fetch()
+            nonlocal refreshed
+            response = session_snapshot(route)
             data = response.json()
-            if parse_qs(urlparse(route.request.url).query).get('force') != ['1']:
+            if parse_qs(urlparse(route.request.url).query).get('force') == ['1']:
+                refreshed = True
+            if not refreshed:
                 data['sessions'] = [row for row in data['sessions'] if row['uid'] != target]
             route.fulfill(response=response, json=data)
-        context.route('**/api/sessions*', sessions)
+        context.route(SESSIONS_API, sessions)
         page = context.new_page()
         page.goto(base + '/?sid=codex:codex-parent')
         expect(page.locator('#msgs')).to_contain_text(corpus.expected['codex-parent'][-1])
         expect(page.locator('#side .item.sel')).to_have_attribute('data-uid', target)
+        assert refreshed
     print('PASS explicit link refreshes stale native inventory', flush=True)
 
 
@@ -98,7 +112,7 @@ def check_rotated_links(browser, base, corpus):
             ctx.add_init_script('window.EventSource=undefined;')
             errors = []
             def sessions(route):
-                response = route.fetch(); data = response.json()
+                response = session_snapshot(route); data = response.json()
                 for row in data['sessions']:
                     row['node_id'] = NODE
                 by_uid = {row['uid']:row for row in data['sessions']}
@@ -113,7 +127,7 @@ def check_rotated_links(browser, base, corpus):
                     # node=, a native ID must not pick whichever was listed first.
                     data['sessions'].append({**by_uid[current], 'uid':current+'-other', 'node_id':'b'*32})
                 route.fulfill(response=response, json=data)
-            ctx.route('**/api/sessions*', sessions)
+            ctx.route(SESSIONS_API, sessions)
             def messages(route):
                 response = route.fetch(); data = response.json()
                 if isinstance(data.get('meta'), dict): data['meta']['node_id'] = NODE
@@ -157,10 +171,10 @@ def main():
      for sid,agent in [('codex-parent',None),('codex-agent','codex-agent'),('codex-nested-agent','codex-nested-agent'),('codex-parent/agent:codex-agent','codex-agent')]:
       ctx=browser.new_context(viewport={'width':width,'height':900});errors=[]
       def sessions(route):
-       response=route.fetch();data=response.json()
+       response=session_snapshot(route);data=response.json()
        for row in data['sessions']:row['node_id']=NODE
        route.fulfill(response=response,json=data)
-      ctx.route('**/api/sessions*',sessions)
+      ctx.route(SESSIONS_API,sessions)
       def messages(route):
        response=route.fetch();data=response.json()
        if isinstance(data.get('meta'),dict):data['meta']['node_id']=NODE

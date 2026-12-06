@@ -21,6 +21,8 @@ def main():
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--screenshots', type=Path)
     args = parser.parse_args()
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sessiondock-hub-nest-') as temporary, sync_playwright() as pw:
         root = Path(temporary)
         corpora, nodes = [], []
@@ -110,8 +112,24 @@ def main():
                     assert next(row for row in ordinary['results'] if row['uid'] == child)['nest_parent'] == expected
                     field.fill('')
                     page.locator('#side .item[data-uid="'+parent+'"]').wait_for()
+                    # The remote parent and a local row share a SID. Open the
+                    # parent on the recorded node from both header widths.
+                    if restart:
+                        page.set_viewport_size({'width': 390, 'height': 760})
+                        page.emulate_media(color_scheme='dark')
+                    page.locator(f'#side .item[data-uid="{child}"] .t').click()
+                    page.wait_for_function('uid => S.sel === uid', arg=child)
+                    page.locator('#a-more').click()
+                    parent_action = page.locator('#a-nest-parent')
+                    expect(parent_action).to_have_text('上级会话 · a same')
                     if args.screenshots:
-                        args.screenshots.mkdir(parents=True, exist_ok=True)
+                        page.screenshot(path=str(args.screenshots/f'parent-menu-{restart}.png'))
+                    parent_action.click()
+                    page.wait_for_function('uid => S.sel === uid', arg=parent)
+                    page.wait_for_function('node => new URL(location.href).searchParams.get("node") === node', arg=nodes[0].nid)
+                    if restart:
+                        page.set_viewport_size({'width': 1280, 'height': 900})
+                    if args.screenshots:
                         page.screenshot(path=str(args.screenshots/f'explicit-after-legacy-{restart}.png'))
                     status, _, raw = hub.request('POST', '/api/session/nest', {'uid': parent, 'parent_uid': child})
                     assert status == 400 and '子会话' in json.loads(raw)['error'], (status, raw)

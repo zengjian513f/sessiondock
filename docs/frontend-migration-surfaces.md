@@ -225,6 +225,8 @@ DELTA（2026-10-08）：服务启动后及每隔 3 小时重新统计，关闭�
 
 `S.nest` 默认关。层叠时，由会话发起的会话缩进在发起者下（`nestParentOf` / `nestTree`）。手动收起的发起者在 `nestClosed`（持久）。搜索态用 `searchNestClosed`，不写回。
 
+附属会话详情的「更多会话操作」提供「上级会话」。能从目录识别时显示上级标题，否则显示来源和原生会话号。操作按 `nest_parent` 的节点、来源和原生会话号打开上级，会话显示方式仍按当前偏好。原生子代理继续通过主会话／子代理菜单切换。
+
 上下文菜单和多选条有「附属到…」「解除附属」。点选父会话期间 `S.nestAttach` 不持久，Esc 取消。`POST api/session/nest`。成功且当前未开分层时会打开分层。跨节点手动嵌套：[`tests/hub_nest_browser.py`](../tests/hub_nest_browser.py)。Codex exec 扇出初始化 `nest_parent` 且选择在扫描/重启后仍在：[`tests/codex_exec_nest_browser.py`](../tests/codex_exec_nest_browser.py)。OpenCode 由工具 shell 发起的会话挂到发起者下：[`tests/opencode_spawn_browser.py`](../tests/opencode_spawn_browser.py)。
 
 ### 分组
