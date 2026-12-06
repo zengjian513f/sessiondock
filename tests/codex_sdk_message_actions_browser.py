@@ -21,6 +21,7 @@ LATER_QUESTION = '第三轮：这是分支点之后的对话，不能进入新�
 LATER_ANSWER = '第三轮回答 Later conversation must remain only in the source'
 STEER = '执行中追加：继续检查，但保留前面的对话'
 BEFORE_STEER = '追加前的进度'
+BOOTSTRAP = 'Synthetic startup context before the first input'
 
 TEXT = ('[报告链接](https://example.test/report?x=1&y=2#section) · [源码](/synthetic/project/main.rs:42)\n'
         '第二轮 remove this question · 请检查真实长度的项目路径 /workspace/projects/sessiondock/long-project-name\n保留中文、换行及 `quoted code`，重新编辑后发送。'
@@ -123,6 +124,10 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
         steer = page.locator('.sdk-history .msg[data-role="user"]').filter(has_text=STEER)
         aligned(initial)
         expect(initial.locator('.sdk-bubble-menu')).to_be_visible()
+        expect(page.locator('.sdk-history')).not_to_contain_text(BOOTSTRAP)
+        initial.get_by_role('button', name='回退', exact=True).click()
+        page.locator('dialog[open]').get_by_role('button', name='取消', exact=True).click()
+        assert not fake.methods('thread/revert')
         steer.get_by_role('button', name='复制消息原文').hover()
         expect(steer.locator('.sdk-bubble-menu')).to_have_count(0)
         steer.get_by_role('button', name='复制消息原文').click()
@@ -332,9 +337,22 @@ def main():
                              'content': [{'type': 'input_text', 'text': LATER_QUESTION}]}),
                          codex_row('response_item', {'type': 'message', 'role': 'assistant', 'turn_id': TURN3,
                              'content': [{'type': 'output_text', 'text': LATER_ANSWER}]})]
+                rows[2:2] = [
+                    codex_row('event_msg', {'type': 'task_started', 'turn_id': TURN1}),
+                    codex_row('response_item', {'type': 'message', 'role': 'user',
+                        'internal_chat_message_metadata_passthrough': {'turn_id': TURN1,
+                            'content_item_kinds': ['agents_md.instructions', 'environments.environment_context']},
+                        'content': [
+                            {'type': 'input_text', 'text': f'# AGENTS.md instructions for /synthetic/sdk-actions\n{BOOTSTRAP}'},
+                            {'type': 'input_text', 'text': f'<environment_context>{BOOTSTRAP}</environment_context>'},
+                        ]}),
+                ]
+                stop = next(i for i, row in enumerate(rows)
+                            if row['type'] == 'turn_context' and row['payload']['turn_id'] == TURN2)
+                rows.insert(stop, codex_row('event_msg', {'type': 'task_complete', 'turn_id': TURN1}))
+                stop += 1
                 for ordinal, row in enumerate(rows): row['ordinal'] = ordinal
                 path.write_bytes(b''.join(encoded(row) for row in rows))
-                stop = next(i for i, row in enumerate(rows) if row.get('type') == 'turn_context' and row['payload']['turn_id'] == TURN2)
                 retained = b''.join(encoded(row) for row in rows[:stop])
                 port = free_port(); env = {**environment(root, args.binary), **node_env(root, port, '127.0.0.0/8')}
                 env['SESSIONDOCK_CODEX_INDEX'] = str(root/'session_index.jsonl')

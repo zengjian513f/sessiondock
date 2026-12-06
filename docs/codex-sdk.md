@@ -364,7 +364,8 @@ mode is declared by `capabilities.codex_sdk` (node: endpoint configured; Hub:
 always, per-node failures degrade per request with `501 codex_sdk_disabled`).
 
 Codex's native revert and fork boundaries are whole turns. The SDK offers
-message-bubble revert and fork before the first user input of a turn. An input
+message-bubble revert and fork before the first user input of a turn, skipping
+native records that contain only hidden startup context. An input
 steered into an existing turn is still shown and can be copied. It does not
 offer a separate boundary, even when the first input is outside the loaded
 history window. The explicit `/revert` command continues to select a native turn.
