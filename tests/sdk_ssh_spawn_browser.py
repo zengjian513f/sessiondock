@@ -95,7 +95,10 @@ def exercise(browser, binary, hub_binary, root, source, with_agent, agent_binary
             # Cold connection: no process-link report can know this caller yet.
             proc_pid(pa,200,'ssh',['ssh','remote','python'],100,fds={4:'socket:[900]'})
             (pa/'net/tcp').write_text('header\n 0: 0100000A:C350 0200000A:C366 01 0 0 0 0 0 900\n')
-            proc_pid(pb,300,'python',['python','dispatch.py'],1,
+            # OpenSSH's user sshd has a privileged parent outside the UID
+            # snapshot. The coordinator can still verify the observed caller.
+            proc_pid(pb,400,'sshd',['sshd: user@notty'],500)
+            proc_pid(pb,300,'curl',['curl',f'{base}/api/{endpoint}/create'],400,
                 env=[('SSH_CONNECTION','10.0.0.1 50000 10.0.0.2 50022')],fds={4:'socket:[901]'})
             if requests:
                 # Same PID, new incarnation; old verified links must not apply.
@@ -123,7 +126,7 @@ def exercise(browser, binary, hub_binary, root, source, with_agent, agent_binary
         page.wait_for_function('async uid=>{await loadSessions(true);return sidebarSessions().some(r=>r.uid===uid)}',arg=uid)
         assert page.evaluate('uid=>sidebarSessions().find(r=>r.uid===uid).nest_parent',uid)==parent
         # The dispatcher exits; attachment must survive both exit and retry.
-        shutil.rmtree(pa/'200'); shutil.rmtree(pb/'300')
+        shutil.rmtree(pa/'200'); shutil.rmtree(pb/'300'); shutil.rmtree(pb/'400')
         (pa/'net/tcp').write_text('header\n')
         assert forward(requests[-1])[0] == 200
         page.goto(f'http://127.0.0.1:{hub.port}',wait_until='domcontentloaded')
