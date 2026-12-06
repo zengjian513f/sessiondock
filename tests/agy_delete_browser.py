@@ -194,6 +194,7 @@ def main():
             page.locator(f'#side .item[data-uid="{uid2}"] .t').click()
             empty_uid=page.evaluate('sid => S.sessions.find(r=>r.sid===sid).uid',EMPTY_IDS[2])
             page.locator(f'#side .item[data-uid="{empty_uid}"] .t').click()
+            page.locator(f'#side .item[data-uid="{uid2}"]').click(button='right')
             page.locator('#side-pick-delete').click();popup=page.locator('dialog.app-popup[open]')
             expect(popup).to_contain_text('Agy 会话会永久删除')
             with page.expect_response(lambda r:'/api/sessions/delete' in r.url,timeout=40000) as response:popup.locator('[data-popup-action="ok"]').click()

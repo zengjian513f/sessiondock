@@ -124,8 +124,8 @@ def main():
                     open_item_menu(page, children[0])
                     page.locator('#item-menu [data-act="pick"]').click()
                     attach = page.locator("#side-pick-attach")
-                    expect(attach).to_have_text("附属到… (1)")
                     item(children[1]).click()
+                    item(children[0]).click(button="right")
                     expect(attach).to_have_text("附属到… (2)")
                     attach.click()
                     expect(page.locator("#side-picked")).to_have_text("点击要附属的会话（当前：2 个会话）")
@@ -139,7 +139,9 @@ def main():
                     saved = json.loads((root / "state/session-metadata.json").read_text())["sessions"]
                     assert {corpus_uid: row.get("nest_parent") for corpus_uid, row in saved.items()
                             if row.get("nest_parent")} == {
-                        uid.split(":", 1)[0] + ":" + uid.split("~", 1)[1]: {"source": "codex", "sid": "bulk-parent"}
+                        uid.split(":", 1)[0] + ":" + uid.split("~", 1)[1]: {
+                            "source": "codex", "sid": "bulk-parent", "binding": {"kind": "hub", "through": 0}
+                        }
                         for uid in children}, saved
                 # Bulk delete that outlasts the old 5 s hub wait: every picked OpenCode row goes.
                 victims = [rows[sid] for sid in OPENCODE if sid in rows]
@@ -151,6 +153,7 @@ def main():
                 expect(page.locator("#side-picked")).to_have_text(f"已选 {len(victims)} 项")
                 tools = page.locator("#side-tools").bounding_box()
                 assert tools["x"] + tools["width"] <= width + 0.5, (tools, width)
+                item(victims[0]).click(button="right")
                 page.locator("#side-pick-delete").click()
                 try:
                     page.wait_for_function("uids => uids.every(uid => !S.sessions.some(s => s.uid === uid))",

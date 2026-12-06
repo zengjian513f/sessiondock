@@ -14,7 +14,7 @@ globalThis.SessionDockGroups = (() => {
     const next = [...new Set(data.groups || [])].sort((a, b) => a.localeCompare(b));
     const changed = !available || JSON.stringify(next) !== JSON.stringify(catalog);
     catalog = next; available = true;
-    paintPickBar(!!S.nestAttach);
+    if (!$('#pick-menu').hidden) paintPickMenu();
     if (changed) renderSide();
     if (!menu.hidden) paintMenu();
   }
@@ -41,13 +41,12 @@ globalThis.SessionDockGroups = (() => {
     if (!badge) { badge = document.createElement('div'); badge.className = 'session-row-group'; body.append(badge); }
     badge.textContent = session.group && (!available || catalog.includes(session.group)) ? `分组：${session.group}` : '';
   }
-  function paintPickBar(attaching) {
-    const button = $('#side-pick-group');
-    button.hidden = attaching || !available;
-    button.disabled = busy || ![...pickedSessions].some(uid => row(uid) && !row(uid).pending);
+  function canAssign(uids) {
+    return available && !busy && [...uids].some(uid => row(uid) && !row(uid).pending);
   }
   function setBusy(value) {
-    busy = value; paintPickBar(!!S.nestAttach);
+    busy = value;
+    if (!$('#pick-menu').hidden) paintPickMenu();
     for (const button of document.querySelectorAll('.session-group-delete, #session-group-create-row button, #session-group-menu button')) button.disabled = value;
     const input = $('#session-group-name'); if (input) input.disabled = value;
     const menuInput = $('#session-group-menu-name'); if (menuInput) menuInput.disabled = value;
@@ -190,11 +189,12 @@ globalThis.SessionDockGroups = (() => {
       buttons[event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length]?.focus();
     }
   };
-  const trigger = $('#item-menu [data-act="group"]');
-  bindSubmenuHover($('#item-menu'), trigger, menu, () => showMenu([menuUid], trigger, false), closeMenu);
-  trigger.onkeydown = event => { if (event.key === 'ArrowRight') { event.preventDefault(); showMenu([menuUid], trigger); } };
-  $('#side-pick-group').onclick = event => showMenu([...pickedSessions], event.currentTarget);
-  document.addEventListener('pointerdown', event => { if (!event.target.closest('#session-group-menu, #item-menu, #side-pick-group')) closeMenu(); }, true);
+  for (const [parent, uids] of [[$('#item-menu'), () => [menuUid]], [$('#pick-menu'), () => pickedSessions]]) {
+    const trigger = parent.querySelector('[data-act="group"]');
+    bindSubmenuHover(parent, trigger, menu, () => showMenu(uids(), trigger, false),
+      () => { if (menuAnchor === trigger) closeMenu(); });
+    trigger.onkeydown = event => { if (event.key === 'ArrowRight') { event.preventDefault(); showMenu(uids(), trigger); } };
+  }
   addEventListener('resize', closeMenu);
   // Catalog writes publish a list invalidation on the UI event channel, which
   // refreshes immediately. A Hub can still merge a catalog edited directly on
@@ -211,6 +211,6 @@ globalThis.SessionDockGroups = (() => {
   addEventListener('sessiondock-ui-sessions', () => { if (due()) reread(); else refreshedAt = 0; });
   addEventListener('sessiondock-network-resumed', () => { if (due()) reread(); });
   document.addEventListener('visibilitychange', () => { if (due()) reread(); });
-  return {matches, paintRow, paintPickBar, paintHeading, paintSidebar, showMenu, closeMenu, escapeMenu,
+  return {matches, paintRow, canAssign, paintHeading, paintSidebar, showMenu, closeMenu, escapeMenu,
     contains: name => catalog.includes(name), get names() { return catalog; }, get available() { return available; }};
 })();

@@ -594,6 +594,7 @@ def native_stop(browser, hub, node, other):
     row = page.locator(f'#side .item[data-uid="{uid}"]')
     row.click(button="right")
     page.locator('#item-menu [data-act="pick"]').click()
+    row.click(button="right")
     expect(page.locator("#side-pick-stop")).to_be_enabled()
     page.locator("#side-pick-stop").click()
     page.wait_for_function("() => !sessionStopBusy")

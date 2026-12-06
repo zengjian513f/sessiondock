@@ -7,6 +7,7 @@ from history_fixtures import BINARY,REPO,Corpus,codex_row,codex_message,isolated
 from composer_editor_browser import fixture
 from private_hosts import private_hosts
 from new_session_model_browser import open_dialog,pick_source
+from session_start_fixtures import choose_mode
 from remaining_ui_sidebar_browser import header
 from terminal_final_screen_browser import SHELL,shows_final_screen
 from session_stop_browser import FAKE_CODEX,session_action,wait_xterm
@@ -34,8 +35,28 @@ def main():
   with isolated_server(c,a.binary,host_dir=root/'host',state_dir=root/'state',lifecycle_dir=root/'ledger',launcher_config=launcher) as (base,_):
    browser=pw.chromium.launch(headless=True)
    try:
-    page=browser.new_page(viewport={'width':1280,'height':900});page.goto(base,wait_until='networkidle');row=page.locator(f'#side .item[data-uid="{c.uid(sid)}"]');row.click();expect(page.locator('#msgs')).to_contain_text('Old private cleanup fixture');expect(session_action(page)).to_have_attribute('aria-label','启动会话');session_action(page).click();page.wait_for_timeout(600);page.screenshot(path=str(a.output/'cleanup-starting.png'));(a.output/'cleanup-starting.txt').write_text(page.locator('body').inner_text());wait_xterm(page,'RS_SHELL_READY');record=next(json.loads(p.read_text()) for p in (root/'host').glob('*.json') if json.loads(p.read_text()).get('meta',{}).get('source')=='codex');pid=record['host_pid'];row.hover();page.wait_for_timeout(150);row.click(button='right');page.locator('#item-menu [data-act=pick]').click();expect(page.locator('#side-pick-stop')).to_be_enabled()
+    page=browser.new_page(viewport={'width':1280,'height':900})
+    page.goto(base,wait_until='networkidle')
+    choose_mode(page,'codex','cli')
+    page.locator('#settings-dialog .modal-close').click()
+    row=page.locator(f'#side .item[data-uid="{c.uid(sid)}"]')
+    row.click()
+    expect(page.locator('#msgs')).to_contain_text('Old private cleanup fixture')
+    expect(session_action(page)).to_have_attribute('aria-label','启动会话')
+    session_action(page).click()
+    page.wait_for_function('takenOver(S.sel) && !ConsoleUI.busy.has(S.sel)')
+    page.locator('#a-term').click()
+    wait_xterm(page,'RS_SHELL_READY')
+    page.screenshot(path=str(a.output/'cleanup-starting.png'))
+    (a.output/'cleanup-starting.txt').write_text(page.locator('body').inner_text())
+    record=next(json.loads(p.read_text()) for p in (root/'host').glob('*.json') if json.loads(p.read_text()).get('meta',{}).get('source')=='codex')
+    pid=record['host_pid']
+    row.click(button='right')
+    page.locator('#item-menu [data-act=pick]').click()
+    row.click(button='right')
+    expect(page.locator('#side-pick-stop')).to_be_enabled()
     page.route('**/api/session/stop',lambda r:r.fulfill(status=409,json={'error':'private stop transport failure'}));page.locator('#side-pick-stop').click();page.locator('.app-popup').get_by_role('button',name='确定',exact=True).click();expect(page.locator('#side-stop-summary')).to_contain_text('失败 1');page.locator('#side-stop-summary').click();expect(page.locator('#side-stop-errors')).to_contain_text('private stop transport failure');assert Path(f'/proc/{pid}').exists()
+    page.screenshot(path=str(a.output/'stop-details.png'))
     done('sd.lifecycle.stop-details','Real bulk-stop selection and confirm, injected per-item failure, summary click expands exact error; original private process remains alive (frontend failure branch)')
     page.unroute('**/api/session/stop');page.locator('#side-pick-cancel').click();header(page,'#session-cleanup');expect(page.locator('#session-cleanup-status')).to_contain_text('找到 1 个');page.locator('#session-cleanup-start').click();expect(page.locator('#session-cleanup-status')).to_contain_text('已停止 1/1，失败 0，未确认 0',timeout=20000);page.locator('#session-cleanup-close').click()
     for _ in range(100):

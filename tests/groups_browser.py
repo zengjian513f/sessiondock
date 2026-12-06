@@ -292,6 +292,7 @@ def main():
             page.locator(f'#side .item[data-uid="{a}"]').click(button='right')
             page.locator('#item-menu [data-act="pick"]').click()
             page.locator(f'#side .item[data-uid="{b}"]').click()
+            page.locator(f'#side .item[data-uid="{a}"]').click(button='right')
             page.locator('#side-pick-group').click(); create_from_menu(page, '搁置')
             for i, uid in enumerate((uid_a, uid_b)): assert stored(i)['sessions'][uid]['group'] == '搁置'
             page.locator('#side-pick-cancel').click()

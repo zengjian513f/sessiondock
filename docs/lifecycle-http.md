@@ -478,12 +478,12 @@ DELTA (2026-10-07, requested feedback redesign): single-stop failures and
 uncertain outcomes use the existing acknowledgement dialog (`appAlert`,
 “知道了”); no text-only floating notice remains.
 
-The sidebar multi-select toolbar also offers “停止”, with the count of selected
+The sidebar multi-select context menu offers “停止”, with the count of selected
 stoppable sessions. One confirmation starts concurrent stop requests using the
 browser's Settings → Features → stop concurrency preference (default six);
-ended selections are skipped. The button updates after each result as
+ended selections are skipped. A status line below the selection controls updates after each result as
 “已停止 3/44”; failures and uncertain outcomes do not increment the stopped count
-and appear in expandable details beside the button, without a bulk-stop toast.
+and appear in expandable details, without a bulk-stop toast.
 An HTTP 200 with `stopped:false` waits for a fresh live snapshot rather than
 incrementing the stopped count. A session still live after a successful reply
 is reported as unconfirmed; a no-op is complete only when fresh state confirms

@@ -3968,13 +3968,24 @@ function renderPickBar() {
   $('#side').classList.toggle('picking', S.picking);
   $('#side').classList.toggle('attaching', attaching);
   $('#side-pick-all').hidden = attaching;
-  const copyButton = $('#side-pick-copy-identity');
-  copyButton.hidden = attaching;
-  globalThis.SessionDockGroups?.paintPickBar(attaching);
-  $('#side-pick-delete').hidden = attaching;
-  $('#side-pick-stop').hidden = attaching;
-  $('#side-pick-attach').hidden = attaching || !SessionDockCapabilities.allows('metadata');
-  $('#side-stop-details').hidden = attaching || !S.picking || !sessionStopProgress?.details.length;
+  const progress = S.picking && !attaching ? sessionStopProgress : null;
+  const stopStatus = $('#side-stop-status');
+  stopStatus.hidden = !progress;
+  stopStatus.setAttribute('aria-busy', String(sessionStopBusy));
+  $('#side-stop-details').hidden = !progress?.details.length;
+  if (progress) {
+    const count = $('#side-stop-count');
+    count.textContent = `已停止 ${progress.stopped}/${progress.total}`;
+    count.title = `已返回 ${progress.settled}/${progress.total}，失败 ${progress.failed}，未确认 ${progress.uncertain}`;
+    $('#side-stop-summary').textContent = [progress.failed ? `失败 ${progress.failed}` : '',
+      progress.uncertain ? `未确认 ${progress.uncertain}` : '', progress.refreshError ? '状态刷新失败' : '']
+      .filter(Boolean).join('，');
+    $('#side-stop-errors').textContent = progress.details.join('\n');
+  }
+  if (!$('#pick-menu').hidden) {
+    if (S.picking && !attaching) paintPickMenu();
+    else closeItemMenu();
+  }
   if (attaching) {
     const row = sidebarSessions().find(session => session.uid === S.nestAttach);
     $('#side-picked').textContent = S.nestAttachUids.length > 1
@@ -3984,28 +3995,6 @@ function renderPickBar() {
   }
   const picked = S.picking ? pickedSessions.size : 0;
   $('#side-picked').textContent = picked ? `已选 ${picked} 项` : '点会话行勾选';
-  copyButton.disabled = !picked || !pickedSessionIdentities().length;
-  const pending = pendingTmuxSessions().filter(s => pickedSessions.has(s.uid)).length;
-  const action = pending ? (pending === picked ? '丢弃' : '删除 / 丢弃') : '删除';
-  $('#side-pick-delete').textContent = picked ? `${action} (${picked})` : action;
-  $('#side-pick-delete').disabled = !picked || sessionDeleteBusy || sessionStopBusy;
-  const attachable = S.picking ? pickedNestable().length : 0;
-  $('#side-pick-attach').textContent = attachable ? `附属到… (${attachable})` : '附属到…';
-  $('#side-pick-attach').disabled = !attachable || sessionDeleteBusy || sessionStopBusy;
-  const stoppable = S.picking ? pickedStopTargets().length : 0;
-  const progress = sessionStopProgress;
-  const stopButton = $('#side-pick-stop');
-  stopButton.textContent = progress ? `已停止 ${progress.stopped}/${progress.total}`
-    : stoppable ? `停止 (${stoppable})` : '停止';
-  stopButton.disabled = !stoppable || sessionDeleteBusy || sessionStopBusy;
-  stopButton.setAttribute('aria-busy', String(sessionStopBusy));
-  stopButton.title = progress ? `已返回 ${progress.settled}/${progress.total}，失败 ${progress.failed}，未确认 ${progress.uncertain}` : '停止选中的运行中会话';
-  if (progress) {
-    $('#side-stop-summary').textContent = [progress.failed ? `失败 ${progress.failed}` : '',
-      progress.uncertain ? `未确认 ${progress.uncertain}` : '', progress.refreshError ? '状态刷新失败' : '']
-      .filter(Boolean).join('，');
-    $('#side-stop-errors').textContent = progress.details.join('\n');
-  }
   const rows = S.picking ? visible().filter(sessionPickable) : [];
   $('#side-pick-all').disabled = !rows.length || sessionStopBusy;
   $('#side-pick-cancel').disabled = sessionStopBusy;
@@ -4013,7 +4002,7 @@ function renderPickBar() {
     rows.length && rows.every(s => pickedSessions.has(s.uid)) ? '全不选' : '全选';
 }
 
-async function deleteSessions(uids, button = null) {
+async function deleteSessions(uids) {
   if (!uids.length || sessionDeleteBusy || sessionStopBusy) return null;
   // `.find` keeps the first row when a uid is listed twice; a Map built from
   // the array would keep the last one instead.
@@ -4048,7 +4037,6 @@ async function deleteSessions(uids, button = null) {
     + (running ? `\n其中 ${running} 个还在运行，会被跳过，需要先停止。` : '')))
     return null;
   sessionDeleteBusy = true;
-  if (button) button.disabled = true;
   const watched = recorded.includes(S.sel) ? S.sel : null;
   if (watched) closeWatch();   // 文件即将移走，先停掉这条 SSE
   const d = { deleted: [], errors: [] };
@@ -4082,7 +4070,6 @@ async function deleteSessions(uids, button = null) {
     if (pending.length) await loadTermList();
   } finally {
     sessionDeleteBusy = false;
-    if (button) button.disabled = false;
   }
   const gone = new Set((d.deleted || []).map(x => x.uid));
   const failed = d.errors || [];
@@ -4117,7 +4104,7 @@ async function deleteSessions(uids, button = null) {
 }
 
 async function deletePickedSessions() {
-  const result = await deleteSessions([...pickedSessions], $('#side-pick-delete'));
+  const result = await deleteSessions([...pickedSessions]);
   if (!result) return;
   // 删不掉的（多半还在运行）留在选择里，用户停掉会话后可以直接再点删除。
   pickedSessions.clear();
@@ -4300,10 +4287,6 @@ async function stopSessionTree(uid) {
 
 $('#side-pick-cancel').onclick = () => S.nestAttach ? setNestAttach('') : setPicking(false);
 $('#side-pick-all').onclick = pickAllVisible;
-$('#side-pick-copy-identity').onclick = () => copySessionIdentities(pickedSessionIdentities());
-$('#side-pick-delete').onclick = deletePickedSessions;
-$('#side-pick-stop').onclick = stopPickedSessions;
-$('#side-pick-attach').onclick = () => setNestAttach(pickedNestable());
 
 // Read the complete catalog independently of lazy children, search and filters.
 // Pending launches lack a last-update timestamp and remain outside this action.
@@ -4523,7 +4506,7 @@ let suppressItemClick = false;
 
 function openItemMenu(uid, x, y) {
   const menu = $('#item-menu');
-  globalThis.SessionDockGroups?.closeMenu();
+  closeItemMenu();
   menuUid = uid;
   const list = sidebarSessions();
   const row = list.find(session => session.uid === uid);
@@ -4559,7 +4542,45 @@ function openItemMenu(uid, x, y) {
 function closeItemMenu() {
   globalThis.SessionDockGroups?.closeMenu();
   $('#item-menu').hidden = true;
+  $('#pick-menu').hidden = true;
   menuUid = '';
+}
+
+function paintPickMenu() {
+  const picked = pickedSessions.size;
+  const pending = pendingTmuxSessions().filter(row => pickedSessions.has(row.uid)).length;
+  const action = pending ? (pending === picked ? '丢弃' : '删除 / 丢弃') : '删除';
+  const busy = sessionStopBusy || sessionDeleteBusy ? '正在停止或删除会话。' : '';
+  const group = globalThis.SessionDockGroups;
+  const canAttach = SessionDockCapabilities.allows('metadata');
+  const attachable = pickedNestable().length;
+  const stoppable = pickedStopTargets().length;
+  const setAction = (id, label, count, reason) => {
+    const button = $(id);
+    button.textContent = count ? `${label} (${count})` : label;
+    setControlUnavailable(button, busy || (count ? '' : reason));
+  };
+  setControlUnavailable($('#side-pick-copy-identity'), pickedSessionIdentities().length ? '' : '所选会话中没有可复制的原生标识。');
+  $('#side-pick-group').hidden = !group?.available;
+  $('#pick-menu [role="separator"]').hidden = !group?.available && !canAttach;
+  setControlUnavailable($('#side-pick-group'), group?.canAssign(pickedSessions) ? '' : '所选会话当前不能保存分组。');
+  $('#side-pick-attach').hidden = !canAttach;
+  setAction('#side-pick-attach', '附属到…', attachable, '所选会话当前不能设置附属关系。');
+  setAction('#side-pick-stop', '停止', stoppable, '所选会话中没有可停止的会话。');
+  setAction('#side-pick-delete', action, picked, '请先勾选会话。');
+}
+
+function openSidebarMenu(row, x, y) {
+  if (!S.picking) {
+    openItemMenu(row.dataset.uid, x, y);
+    return;
+  }
+  closeItemMenu();
+  const menu = $('#pick-menu');
+  paintPickMenu();
+  menu.hidden = false;
+  placeFixedMenu(menu, x, y);
+  (menu.querySelector('button:not([hidden]):not([aria-disabled="true"])') || menu.querySelector('button')).focus({preventScroll: true});
 }
 
 async function copySessionIdentities(rows) {
@@ -4660,22 +4681,23 @@ $('#side').addEventListener('click', event => {
 
 $('#side').addEventListener('contextmenu', e => {
   const row = menuTarget(e);
-  if (!row || S.picking || S.nestAttach) return;      // 选择/附属点选里点选就够了，不再叠一层菜单
+  if (!row?.dataset.uid || S.nestAttach) return;
   e.preventDefault();
-  openItemMenu(row.dataset.uid, e.clientX, e.clientY);
+  openSidebarMenu(row, e.clientX, e.clientY);
 });
 
 $('#side').addEventListener('pointerdown', e => {
+  suppressItemClick = false;
   if (e.pointerType === 'mouse') return;             // 鼠标走 contextmenu
   const row = menuTarget(e);
-  if (!row || S.picking || S.nestAttach) return;
+  if (!row?.dataset.uid || S.nestAttach) return;
   cancelLongPress(); // A second finger must not leave the first hold timer alive.
   longPress = { timer: 0, x: e.clientX, y: e.clientY };
   longPress.timer = setTimeout(() => {
     longPress.timer = 0;
     suppressItemClick = true;                        // 长按不该顺手打开会话
     navigator.vibrate?.(12);
-    openItemMenu(row.dataset.uid, longPress.x, longPress.y);
+    openSidebarMenu(row, longPress.x, longPress.y);
   }, LONG_PRESS_MS);
 });
 
@@ -4687,7 +4709,13 @@ $('#side').addEventListener('pointermove', e => {
 for (const type of ['pointerup', 'pointercancel', 'pointerleave']) {
   $('#side').addEventListener(type, cancelLongPress);
 }
-$('#side').addEventListener('scroll', () => { cancelLongPress(); closeItemMenu(); });
+$('#side').addEventListener('scroll', () => {
+  cancelLongPress();
+  if (!$('#item-menu').hidden) closeItemMenu();
+});
+$('#side').addEventListener('wheel', () => {
+  if (!$('#pick-menu').hidden) closeItemMenu();
+}, {passive: true});
 
 // 长按结束时浏览器仍会补一次 click，必须在捕获阶段吃掉。
 $('#side').addEventListener('click', e => {
@@ -4744,8 +4772,30 @@ $('#item-menu').onclick = async e => {
   await deleteSessions([uid]);
 };
 
+$('#pick-menu').onclick = e => {
+  const button = e.target.closest('button[data-act]');
+  if (!S.picking || !button || button.getAttribute('aria-disabled') === 'true') return;
+  const action = button.dataset.act;
+  if (action === 'group') { globalThis.SessionDockGroups?.showMenu(pickedSessions, button); return; }
+  if (action !== 'copy-identity' && (sessionStopBusy || sessionDeleteBusy)) return;
+  closeItemMenu();
+  if (action === 'copy-identity') void copySessionIdentities(pickedSessionIdentities());
+  else if (action === 'attach') setNestAttach(pickedNestable());
+  else if (action === 'stop') void stopPickedSessions();
+  else if (action === 'delete') void deletePickedSessions();
+};
+$('#pick-menu').onkeydown = e => {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+  e.preventDefault();
+  const buttons = [...$('#pick-menu').querySelectorAll('button:not([hidden])')];
+  const index = buttons.indexOf(document.activeElement);
+  buttons[e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length - 1
+    : (index + (e.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length]?.focus();
+};
+
 document.addEventListener('pointerdown', e => {
-  if (!$('#item-menu').hidden && !e.target.closest('#item-menu, #session-group-menu')) closeItemMenu();
+  if ((!$('#item-menu').hidden || !$('#pick-menu').hidden)
+      && !e.target.closest('#item-menu, #pick-menu, #session-group-menu')) closeItemMenu();
 }, true);
 addEventListener('resize', closeItemMenu);
 
@@ -14018,7 +14068,7 @@ $('#setting-console-paste-files').onchange = e => store.set('consolePasteFiles',
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
   if (globalThis.SessionDockGroups?.escapeMenu()) return;
-  if (!$('#item-menu').hidden) return closeItemMenu();
+  if (!$('#item-menu').hidden || !$('#pick-menu').hidden) return closeItemMenu();
   if (S.nestAttach) return setNestAttach('');
   if (S.picking) return setPicking(false);
   $('#q').blur();

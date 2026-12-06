@@ -306,12 +306,10 @@
         <div class="side-tools" id="side-tools" hidden>
           <span id="side-picked"></span>
           <button type="button" class="btn" id="side-pick-all">全选</button>
-          <button type="button" class="btn" id="side-pick-copy-identity" disabled>复制会话标识</button>
-          <button type="button" class="btn" id="side-pick-stop" disabled>停止</button>
-          <button type="button" class="btn" id="side-pick-group" aria-controls="session-group-menu" aria-haspopup="menu" aria-expanded="false" disabled>分组</button>
-          <button type="button" class="btn" id="side-pick-attach" disabled>附属到…</button>
-          <button type="button" class="btn danger" id="side-pick-delete" disabled>删除</button>
           <button type="button" class="btn" id="side-pick-cancel">取消</button>
+        </div>
+        <div id="side-stop-status" hidden>
+          <span id="side-stop-count" role="status"></span>
           <details id="side-stop-details" hidden>
             <summary id="side-stop-summary"></summary>
             <div id="side-stop-errors"></div>
@@ -407,6 +405,15 @@
   <button type="button" role="menuitem" data-act="clone" hidden>迁移会话树…</button>
   <button type="button" role="menuitem" data-act="delete-tree">删除会话树…</button>
   <button type="button" role="menuitem" data-act="delete">删除会话</button>
+</div>
+<div id="pick-menu" class="ctx-menu" hidden role="menu" aria-label="所选会话操作">
+  <button type="button" role="menuitem" id="side-pick-copy-identity" data-act="copy-identity">复制会话标识</button>
+  <hr role="separator">
+  <button type="button" role="menuitem" id="side-pick-group" data-act="group" aria-controls="session-group-menu" aria-haspopup="menu" aria-expanded="false">分组 <span aria-hidden="true">›</span></button>
+  <button type="button" role="menuitem" id="side-pick-attach" data-act="attach">附属到…</button>
+  <hr role="separator">
+  <button type="button" role="menuitem" id="side-pick-stop" data-act="stop">停止</button>
+  <button type="button" role="menuitem" id="side-pick-delete" data-act="delete">删除</button>
 </div>
 <div id="toolbar-view-menu" class="ctx-menu toolbar-options" hidden role="menu" aria-label="列表视图"><div class="toolbar-options-hint">勾选显示在工具栏</div></div>
 <div id="toolbar-sources-menu" class="ctx-menu toolbar-options" hidden role="menu" aria-label="Agent 类型"><div class="toolbar-options-hint">勾选显示在工具栏</div></div>
