@@ -99,7 +99,7 @@ const CodexSdkActions = {
           layoutSessionHead();
         }
       } else if (action === 'revert') {
-        const turn = argument || await this.chooseRevert(view, uid);
+        const turn = argument || await this.chooseRevert(view);
         if (!turn || !current()) return true;
         if (argument && !await appConfirm(`回退对话到此轮之前？\n\n将移除 ${turn} 及之后的对话，仅修改会话历史，不回滚工作区文件。`, {ok:'回退'})) return true;
         if (!current()) return true;
@@ -319,7 +319,7 @@ const CodexSdkActions = {
       answer, finish: value => { finish(value); dialog.close(); }};
   },
 
-  async chooseRevert(view, uid) {
+  async chooseRevert(view) {
     const modal = this.form('回退对话', '选择要移除的首轮，该轮及之后的对话会被移除。仅回退会话历史，不回滚工作区文件。', '回退');
     const label = document.createElement('label');
     label.className = 'new-effort';
@@ -327,33 +327,64 @@ const CodexSdkActions = {
     select.id = 'sdk-revert-turn'; select.setAttribute('aria-label', '回退轮次');
     label.append(select); modal.fields.append(label);
     const more = document.createElement('button');
-    more.type = 'button'; more.className = 'btn'; more.textContent = '加载更早轮次'; more.hidden = true;
+    more.type = 'button'; more.className = 'btn'; more.textContent = '加载更多历史';
     modal.fields.append(more);
     const submit = modal.form.querySelector('[type="submit"]');
-    submit.disabled = true;
-    let cursor = null;
-    const load = async () => {
-      more.disabled = true;
-      modal.error.textContent = '读取轮次…';
-      try {
-        const data = await view.request('api/codex-sdk/turns', {uid, cursor});
-        if (!modal.dialog.isConnected) return;
-        for (const turn of data.raw?.data || []) {
-          // The summary's user item is supplied by the daemon, not guessed from disk.
-          const message = (turn.items || []).find(item => item.type === 'userMessage');
-          const preview = (message?.content || []).filter(item => item.type === 'text').map(item => item.text).join(' ');
-          select.add(new Option(`${preview ? preview.slice(0, 64) + ' · ' : ''}${turn.id}`, turn.id));
+    const gapButton = () => view.history?.querySelector('.history-gap-backward')
+      || view.history?.querySelector('.history-gap-load');
+    const update = () => {
+      if (!modal.dialog.open) return;
+      const turns = new Map();
+      // Use the exact same inputs as the bubble buttons, including live input
+      // and the history loaded so far.
+      for (const root of [view.live, view.history]) {
+        const buttons = root.querySelectorAll('.sdk-bubble-menu button[aria-label="回退"]');
+        for (const button of [...buttons].reverse()) {
+          const {turn_id: id, text} = button.closest('.msg')._sdkMessage;
+          if (!turns.has(id)) turns.set(id, text ? `${text.slice(0, 64)} · ${id}` : id);
         }
-        cursor = data.raw?.nextCursor || null;
-        more.hidden = !cursor;
-        submit.disabled = !select.options.length;
-        modal.error.textContent = select.options.length ? '' : '当前没有可回退的轮次。';
-      } catch (error) { modal.error.textContent = `读取失败：${error.message}`; more.hidden = false; }
-      finally { more.disabled = false; }
+      }
+      const selected = select.value;
+      const options = [...turns];
+      if (options.length !== select.length || options.some(([id, text], i) =>
+        select.options[i].value !== id || select.options[i].text !== text)) {
+        const fragment = document.createDocumentFragment();
+        for (const [id, text] of options) fragment.append(new Option(text, id));
+        select.replaceChildren(fragment);
+        if (turns.has(selected)) select.value = selected;
+      }
+      more.hidden = !gapButton();
+      submit.disabled = !select.length;
+      if (!more.disabled) modal.error.textContent = select.length ? '' : '当前没有可回退的轮次。';
     };
-    more.onclick = load;
-    modal.form.onsubmit = event => { event.preventDefault(); if (select.value) modal.finish(select.value); };
-    void load();
+    const observer = new MutationObserver(update);
+    observer.observe(view.history, {childList:true});
+    observer.observe(view.live, {childList:true});
+    modal.dialog.addEventListener('close', () => observer.disconnect(), {once:true});
+    more.onclick = async () => {
+      const button = gapButton();
+      if (!button || button.disabled) return;
+      more.disabled = true;
+      modal.error.textContent = '读取历史…';
+      let failure;
+      try {
+        await button.onclick();
+        failure = view.history?.querySelector('.history-page-error')?.textContent;
+      } catch (error) {
+        failure = `读取失败：${error.message}`;
+      } finally {
+        more.disabled = false;
+      }
+      update();
+      if (failure && modal.dialog.open) modal.error.textContent = failure;
+    };
+    modal.form.onsubmit = event => {
+      event.preventDefault();
+      const selected = select.value;
+      update();
+      if (selected && select.value === selected) modal.finish(selected);
+    };
+    update();
     return modal.answer;
   },
 

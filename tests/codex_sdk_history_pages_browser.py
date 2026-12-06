@@ -204,6 +204,24 @@ def exercise(browser, binary, mode, width, theme, screenshots):
             if screenshots:
                 screenshots.mkdir(parents=True, exist_ok=True)
                 page.screenshot(path=str(screenshots/f'{mode}-{width}-{theme}-window.png'))
+            page.locator('#sdk-input').fill('/revert')
+            page.locator('#sdk-send').click()
+            picker = page.locator('#sdk-action-dialog')
+            choices = picker.locator('#sdk-revert-turn option')
+            def revert_ids():
+                return history.locator('.sdk-bubble-menu button[aria-label="回退"]').evaluate_all(
+                    '''buttons => buttons.map(button => button.closest('.msg')._sdkMessage.turn_id).reverse()''')
+            def choice_ids():
+                return choices.evaluate_all('(options) => options.map(option => option.value)')
+            assert choice_ids() == revert_ids()
+            previous_count = choices.count()
+            with page.expect_response('**/api/messages/*/page?*'):
+                picker.get_by_role('button', name='加载更多历史').click()
+            page.wait_for_function('n => document.querySelector("#sdk-revert-turn").length > n', arg=previous_count)
+            assert choice_ids() == revert_ids()
+            if screenshots:
+                page.screenshot(path=str(screenshots/f'{mode}-{width}-{theme}-revert-list.png'))
+            picker.get_by_role('button', name='取消', exact=True).click()
             # One explicit click can chain finite pages; no unwindowed read.
             page.evaluate('HISTORY_PAGE_CHAIN = true')
             history.locator('.history-gap-load').click()
