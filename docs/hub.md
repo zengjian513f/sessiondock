@@ -271,6 +271,9 @@ Host、URI/正文上限、响应头），只是不做 loopback Host 检查——
 - `search(registry, client, query)`：`progress` ≠ `1` 的 JSON 版，形状同上但无 sig。
   两种搜索在请求开始时各取一次已完成迁移记录的快照，并用它解析整次搜索的附属关系。
 - `live`：`uids/tmux_uids` 只拼接答复成功的机器；`started_at` 合并。
+  节点暂未返回运行状态时，已打开的页面保留该节点上次确认运行的会话角标，
+  降低亮度、停止呼吸，对话底栏显示“状态待确认”。角标仅供显示。收到该节点的下一次
+  成功答复后，按新结果恢复或撤下角标。
 - `GET /api/events`：由 `ui_events` 能力声明的轻量 SSE。连接和重连先发
   `change` 基线通知；随后只发语义变化的 `live/term/sessions` 标志与
   `cursors:[{uid,agent,cursor,updated,size}]`，不携带消息正文或历史。活动时间、大小

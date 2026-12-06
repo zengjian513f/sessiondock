@@ -214,6 +214,7 @@ const S = {
   liveSdkChildren: new Set(), // loaded Codex descendants and their owners
   liveSdk: new Set(), // threads loaded on the node’s live SDK bridge
   liveTmux: new Set(),// 其中运行在 tmux 里的会话 uid
+  lastKnownLive: new Map(), // display-only markers during a failed Hub observation
   liveWorking: new Set(),// 有明确归属的后台命令进程仍在运行
   liveStarted: new Map(), // uid → 当前 CLI 主进程启动时间（Unix 秒）
   activeOnly: SessionDockCapabilities.allows('live') && store.get('activeOnly', false), // 未探测时不按空集合筛选
@@ -2396,9 +2397,12 @@ function sessionFrozen(uid) {
     && row.frozen === true && (row.uid === uid || row.current_uid === uid || `tmux:${row.name}` === uid));
 }
 
-function paintStatusMarker(badge, frozen, count = 0, attention = '') {
+const unconfirmedLiveLabel = '运行状态暂不可用 · 上次确认运行中';
+
+function paintStatusMarker(badge, frozen, count = 0, attention = '', unconfirmed = false) {
   const question = !frozen && attention === 'question';
   badge.classList.toggle('frozen', frozen);
+  badge.classList.toggle('live-unconfirmed', !!unconfirmed);
   badge.classList.toggle('input-attention', !frozen && !!attention);
   badge.classList.toggle('input-question', question);
   const marker = `${frozen}:${count}:${attention}`;
@@ -2455,22 +2459,24 @@ function paintItemStatus(node) {
   const pending = isPending && node.classList.contains('live');
   const status = sessionLiveStatus(uid);
   const active = isPending ? pending : status.live || status.children;
+  const unconfirmed = !isPending && !active && S.lastKnownLive.get(uid);
   const retained = !active && status.retained;
-  const tmux = isPending ? pending : status.tmux;
+  const tmux = isPending ? pending : status.tmux || unconfirmed === 'tmux';
   const frozen = sessionFrozen(uid);
   const attention = !frozen && active ? sessionInputAttention(uid) : '';
-  paintStatusMarker(badge, frozen, count, attention);
-  badge.classList.toggle('visible', frozen || active || retained || count > 0);
+  paintStatusMarker(badge, frozen, count, attention, unconfirmed);
+  badge.classList.toggle('visible', frozen || active || retained || !!unconfirmed || count > 0);
   badge.classList.toggle('counted', count > 0);
   badge.classList.toggle('tmux', tmux);
-  badge.classList.toggle('sdk', status.sdk || status.children);
-  badge.classList.toggle('idle', !active);
+  badge.classList.toggle('sdk', status.sdk || status.children || unconfirmed === 'sdk');
+  badge.classList.toggle('idle', !active && !unconfirmed);
   const turn = !active || frozen || pending ? '' : sessionTurn(uid);
   badge.classList.toggle('turn-working', turn === 'working' && !attention);
   badge.classList.toggle('turn-waiting', turn === 'waiting');
   const running = (status.children && !status.sdk ? '原生子代理仍在运行' : S.liveExternalSdk.has(uid) ? '外部 ACP 会话运行中' : status.sdk ? '受管 SDK 会话运行中' : tmux ? '受管会话运行中' : '会话运行中')
     + turnLabel(turn, uid) + (attention && turn !== 'waiting' ? inputAttentionLabel(attention) : '');
-  const label = frozen ? '会话已暂停' : retained ? '已停止，等待原生卸载' : active ? running : '会话已退出';
+  const label = frozen ? '会话已暂停' : retained ? '已停止，等待原生卸载' : active ? running
+    : unconfirmed ? unconfirmedLiveLabel : '会话已退出';
   badge.title = badge.ariaLabel = count ? `${count} 条新内容，${label}` : label;
 }
 
@@ -2586,12 +2592,13 @@ function paintHeaderBadge(h, uid) {
   const frozen = sessionFrozen(uid);
   const pending = !!row?.dataset.tmuxName && row.classList.contains('live');
   const active = status.live || status.children || pending;
+  const unconfirmed = !active && S.lastKnownLive.get(uid);
   const retained = !active && status.retained;
   const attention = !frozen && active ? sessionInputAttention(uid) : '';
-  paintStatusMarker(h, frozen, 0, attention);
-  h.classList.toggle('visible', frozen || active || retained);
-  h.classList.toggle('tmux', tmux);
-  h.classList.toggle('sdk', status.sdk || status.children);
+  paintStatusMarker(h, frozen, 0, attention, unconfirmed);
+  h.classList.toggle('visible', frozen || active || retained || !!unconfirmed);
+  h.classList.toggle('tmux', tmux || unconfirmed === 'tmux');
+  h.classList.toggle('sdk', status.sdk || status.children || unconfirmed === 'sdk');
   h.classList.toggle('idle', retained);
   const turn = !active || frozen || pending ? '' : sessionTurn(uid);
   h.classList.toggle('turn-working', turn === 'working' && !attention);
@@ -2601,7 +2608,7 @@ function paintHeaderBadge(h, uid) {
   h.title = h.ariaLabel = frozen ? '会话已暂停' : retained ? '已停止，等待原生卸载'
     : !SessionDockCapabilities.allows('live') ? '运行状态未知，尚未实现进程探测'
     : active ? running + turnLabel(turn, uid) + (attention && turn !== 'waiting' ? inputAttentionLabel(attention) : '')
-    : '会话已退出';
+    : unconfirmed ? unconfirmedLiveLabel : '会话已退出';
 }
 
 function addUnread(uid, agent, count) {
@@ -2677,6 +2684,24 @@ async function refreshLive(force = false, onlineOnly = false, observation) {
     if (next.has(s.uid) && remote.has(remoteKey(s.node_id, s.source, s.sid))) nextWorking.add(s.uid);
   }
   const nextStarted = new Map(Object.entries(d.started_at || {}).map(([u, t]) => [u, +t]));
+  const lastKnownLive = new Map();
+  if (HUB_MODE) {
+    // Errors may coexist with fresh answers for other nodes. Keep the failed
+    // nodes' last markers separately from the live sets used by run controls.
+    const missing = new Set((d.errors || []).map(error => error.node_id));
+    // Expansion requests can omit offline nodes without an error entry.
+    if (onlineOnly) for (const node of d.nodes || []) {
+      if (node.online === false) missing.add(node.id);
+    }
+    if (missing.size) {
+      for (const uid of new Set([...S.lastKnownLive.keys(), ...S.live, ...S.liveSdkChildren])) {
+        if (!missing.has(nodeOf(uid)) || next.has(uid) || nextChildren.has(uid)) continue;
+        const marker = S.liveSdk.has(uid) || S.liveSdkChildren.has(uid) ? 'sdk'
+          : S.liveTmux.has(uid) ? 'tmux' : S.lastKnownLive.get(uid) || 'direct';
+        lastKnownLive.set(uid, marker);
+      }
+    }
+  }
   const setChanged = (a, b) => a.size !== b.size || [...a].some(u => !b.has(u));
   const mapChanged = (a, b) => a.size !== b.size
     || [...a].some(([u, t]) => b.get(u) !== t);
@@ -2684,7 +2709,9 @@ async function refreshLive(force = false, onlineOnly = false, observation) {
     || setChanged(nextSdk, S.liveSdk)
     || setChanged(nextExternalSdk, S.liveExternalSdk)
     || setChanged(nextWorking, S.liveWorking)
+    || mapChanged(lastKnownLive, S.lastKnownLive)
     || mapChanged(nextStarted, S.liveStarted);
+  S.lastKnownLive = lastKnownLive;
   S.liveSdkChildren = nextChildren;
   S.retainedSdk = nextRetained;
   S.live = next;
@@ -8637,7 +8664,9 @@ function composerRunState(uid, agent, mode, view = null) {
   const idle = mode === 'sdk' ? view?.readOnly || view?.openFailed
     : !agent && !sessionModeActive(row, 'cli');
   const discovering = mode === 'sdk' && SdkView.discovering;
-  const status = !discovering && !observingAgent && !externalAcp
+  const status = !discovering && idle && !agent && S.lastKnownLive.has(uid)
+    ? {text: '状态待确认', kind: 'warning'}
+    : !discovering && !observingAgent && !externalAcp
     && (external || idle && !busy && !view?.openFailed)
     ? external ? {text: '正在外部CLI运行', kind: 'neutral'} : {text: '未运行', kind: 'idle'}
     : null;
