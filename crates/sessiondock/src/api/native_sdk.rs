@@ -31,7 +31,7 @@ fn failure(message: String) -> ApiError {
     ApiError::new(status, code, message)
 }
 
-async fn target(state: &AppState, uid: &str, agent: &str) -> Result<Value, ApiError> {
+pub(super) async fn target(state: &AppState, uid: &str, agent: &str) -> Result<Value, ApiError> {
     if agent.is_empty()
         && let Some(row) = state.native_sdks.receipt(uid)
     {
@@ -71,11 +71,19 @@ pub async fn call(
         } else {
             None
         };
+        let parent = if method == "create" {
+            serde_json::from_value::<super::launch_parent::Selection>(body.clone())
+                .map_err(|e| failure(e.to_string()))?
+                .resolve(&state, hub.is_some())
+                .await?
+        } else {
+            None
+        };
         let caller = hub
             .is_none()
             .then(|| peer.map(|Extension(ConnectInfo(p))| p))
             .flatten();
-        let mut result = execute(state.clone(), method, body, caller, continuation).await?;
+        let mut result = execute(state.clone(), method, body, caller, continuation, parent).await?;
         if let (Some(metadata), Some(row)) = (&state.metadata, result.0.get_mut("session")) {
             metadata.snapshot().enrich(std::slice::from_mut(row));
         }
@@ -130,6 +138,7 @@ async fn execute(
     mut body: Value,
     caller: Option<std::net::SocketAddr>,
     continuation: Option<crate::metadata::Predecessor>,
+    parent: Option<crate::metadata::LaunchParent>,
 ) -> Result<Json<Value>, ApiError> {
     if !body.is_object() {
         return Err(ApiError::new(
@@ -373,7 +382,7 @@ async fn execute(
             .await
             .map_err(failure)?;
         if let Some(draft) = draft {
-            return Box::pin(execute(state, "turn".into(), draft, None, None)).await;
+            return Box::pin(execute(state, "turn".into(), draft, None, None, None)).await;
         }
         return Ok(Json(response(result)));
     }
@@ -513,7 +522,9 @@ async fn execute(
             existing = state.native_sdks.has_create_receipt(key);
         }
         if origin.is_none() && !existing {
-            let initiator = if continuation.is_none() {
+            let initiator = if let Some(choice) = parent {
+                choice.initiator()
+            } else if continuation.is_none() {
                 crate::runtime::sdk_spawn::capture(&state, caller).await?
             } else {
                 None
@@ -616,6 +627,7 @@ fn response(result: Value) -> Value {
 pub struct Selected {
     resume: Option<String>,
     cursor: Option<String>,
+    observe: Option<String>,
     uid: String,
     #[serde(default)]
     agent: String,
@@ -662,6 +674,10 @@ pub async fn events(
                 Err(error) => Err(error),
             },
         }
+    } else if query.observe.as_deref() == Some("1") {
+        // A remote observer can inspect pending input even after the process exits.
+        // Subscribing to an existing bridge cannot race a stop and relaunch it.
+        state.native_sdks.subscribe(source, &key)
     } else {
         state
             .native_sdks

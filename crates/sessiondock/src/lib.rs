@@ -23,6 +23,7 @@ pub(crate) mod conversation;
 pub(crate) mod delivery;
 pub(crate) mod droid_sdk;
 mod error;
+mod exec_jobs;
 pub(crate) mod files;
 pub(crate) mod fingerprint;
 pub(crate) mod grok_sdk;
@@ -40,9 +41,9 @@ pub(crate) mod metadata;
 pub(crate) mod model_cache;
 mod native_replay;
 pub(crate) mod native_sdk;
-mod sdk_frames;
 mod observe;
 pub(crate) mod opencode_sdk;
+pub mod operator_cli;
 pub(crate) mod polls;
 pub(crate) mod presentation;
 mod project_scope;
@@ -50,6 +51,7 @@ pub mod quota_statusline;
 pub(crate) mod quotas;
 pub(crate) mod runtime;
 mod sdk_common;
+mod sdk_frames;
 mod sdk_message_time;
 pub(crate) mod search;
 mod security;
@@ -113,7 +115,7 @@ pub fn app_pair_with_shutdown(
         shutdown.clone(),
         None,
         terminal,
-        Vec::new(),
+        None,
         quotas,
         endpoint,
     )?;
@@ -138,7 +140,7 @@ pub async fn prepare_app(
     config: Config,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> io::Result<PreparedApp> {
-    let (config, launcher, terminal, adapters) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+    let (config, launcher, terminal) = tokio::task::spawn_blocking(move || -> io::Result<_> {
         config.validate()?;
         let launcher = match (&config.lifecycle_dir, &config.launcher_config) {
             (Some(_), Some(path)) => {
@@ -158,11 +160,8 @@ pub async fn prepare_app(
             _ => return Err(io::Error::new(io::ErrorKind::InvalidInput,
                 "lifecycle startup requires both an initialized lifecycle directory and an explicit launcher configuration")),
         };
-        let adapters = launcher.as_ref().map(|launcher| lifecycle::launcher::entries(launcher).into_iter()
-            .map(|entry| state::LaunchAdapter { source:entry.source })
-            .collect()).unwrap_or_default();
         let terminal = prepare_terminal(&config)?;
-        Ok((config, launcher, terminal, adapters))
+        Ok((config, launcher, terminal))
     }).await.map_err(io::Error::other)??;
     let quotas = Arc::new(quotas::Quotas::new(
         config.state_dir.as_deref(),
@@ -175,7 +174,7 @@ pub async fn prepare_app(
         config.state_dir.as_deref(),
     )
     .map(|endpoint| endpoint.with_launcher(launcher.as_ref()));
-    let lifecycle = match (config.lifecycle_dir.clone(), launcher) {
+    let lifecycle = match (config.lifecycle_dir.clone(), launcher.clone()) {
         (Some(directory), Some(launcher)) => {
             let result = lifecycle::service::LifecycleService::open(
                 directory,
@@ -206,7 +205,7 @@ pub async fn prepare_app(
             shutdown,
             worker_lifecycle,
             terminal,
-            adapters,
+            launcher,
             quotas,
             codex_endpoint,
         )
@@ -282,10 +281,20 @@ fn build_app(
     shutdown: tokio_util::sync::CancellationToken,
     lifecycle: Option<Arc<lifecycle::service::LifecycleService>>,
     terminal: Option<Arc<terminal::TerminalService>>,
-    launch_adapters: Vec<state::LaunchAdapter>,
+    launcher: Option<lifecycle::launcher::Config>,
     quotas: Arc<quotas::Quotas>,
     codex_endpoint: Option<codex_sdk::Endpoint>,
 ) -> io::Result<BuiltApp> {
+    let launch_adapters = launcher
+        .as_ref()
+        .map(lifecycle::launcher::entries)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| state::LaunchAdapter {
+            source: entry.source,
+        })
+        .collect();
+    let exec_jobs = exec_jobs::Jobs::open(config.state_dir.as_deref(), launcher, shutdown.clone())?;
     let agent_usage = agent_usage::AgentUsage::new(&config, quotas.clone(), shutdown.clone());
     let kiro_catalog = sessions::kiro::Catalog::new(&config, shutdown.clone())?;
     if let Some(catalog) = &kiro_catalog {
@@ -433,6 +442,12 @@ fn build_app(
             && lifecycle.is_some()
             && metadata.is_some()
             && files_write.is_some()
+    );
+    capabilities["exec_sources"] = serde_json::json!(
+        exec_jobs
+            .as_ref()
+            .map(|jobs| jobs.sources())
+            .unwrap_or_default()
     );
     capabilities["bug_report_worker"] =
         serde_json::json!(config.bug_report_worker && capabilities["bug_report"] == true);
@@ -676,6 +691,7 @@ fn build_app(
         service.clone().housekeeping(shutdown.clone());
     }
     let state = AppState {
+        exec_jobs,
         sdk_streams: Arc::default(),
         agent_usage,
         quotas,
@@ -729,6 +745,7 @@ fn build_app(
         codex_sdk,
         native_sdks,
     };
+    exec_jobs::track_parents(&state);
     api::cleanup::spawn(state.clone());
     runtime::process_links::spawn(state.clone());
     runtime::spawn::spawn(state.clone());

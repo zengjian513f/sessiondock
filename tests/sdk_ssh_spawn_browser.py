@@ -144,6 +144,15 @@ def exercise(browser, binary, hub_binary, root, source, with_agent, agent_binary
         page.evaluate('loadSessions(true)')
         page.wait_for_function('uid=>sidebarSessions().some(r=>r.uid===uid)',arg=uid)
         assert page.evaluate('uid=>sidebarSessions().find(r=>r.uid===uid).nest_parent',uid)==(None if delayed else parent)
+        if not delayed:
+            # Use the same verified caller that attached the first child.
+            status, raw = forward({**requests[-1], 'request_id':'explicit-no-parent', 'no_parent':True})
+            assert status == 200, raw
+            independent = json.loads(raw)
+            assert independent['uid'] != uid and not independent['session'].get('nest_parent'), independent
+            page.evaluate('loadSessions(true)')
+            page.wait_for_function("uid => sidebarSessions().some(r => r.uid === uid && !r.nest_parent)",
+                                   arg=independent['uid'])
         if delayed and source == 'kiro':
             # Explicitly releasing a pending child must cancel its original proof.
             status,raw = forward({**requests[-1], 'request_id':'released-before-evidence'})

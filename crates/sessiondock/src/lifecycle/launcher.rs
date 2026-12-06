@@ -35,7 +35,8 @@ pub const SID_PLACEHOLDER: &str = "{sid}";
 /// (`CODEX_THREAD_ID`, `CODEX_SESSION_ID`, `CLAUDE_PID`)
 /// are refused too: a web-created session must not be
 /// recorded as the child of whatever session started this service.
-pub const DENIED_ENV: [&str; 13] = [
+pub const DENIED_ENV: [&str; 14] = [
+    "SESSIONDOCK_SESSION_UID",
     "CLAUDE_CODE_SESSION_ID",
     "CODEX_COMPANION_SESSION_ID",
     "GROK_SESSION_ID",

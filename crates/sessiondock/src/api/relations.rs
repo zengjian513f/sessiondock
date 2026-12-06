@@ -171,10 +171,9 @@ pub(super) async fn record_continuations(
     state: &AppState,
     records: std::sync::Arc<Vec<crate::lifecycle::model::Record>>,
 ) -> Result<(), ApiError> {
-    if !records
-        .iter()
-        .any(|record| record.spec().continuation().is_some())
-    {
+    if !records.iter().any(|record| {
+        record.spec().continuation().is_some() || record.spec().launch_parent().is_some()
+    }) {
         return Ok(());
     }
     let Some(metadata) = state.metadata.clone() else {
@@ -187,7 +186,8 @@ pub(super) async fn record_continuations(
             let inventory = sessions.list_recent()?;
             let rows = inventory["sessions"].as_array().expect("session rows");
             for record in records.iter() {
-                let Some(edge) = record.spec().continuation() else {
+                if record.spec().continuation().is_none() && record.spec().launch_parent().is_none()
+                {
                     continue;
                 };
                 let owner = if let Some(binding) = record
@@ -208,12 +208,22 @@ pub(super) async fn record_continuations(
                 } else {
                     None
                 };
-                let Some(owner) = owner.filter(|row| relations::top_level(row)) else {
+                let Some(owner) = owner else {
                     continue;
                 };
                 let uid = owner["uid"].as_str().expect("session uid");
                 metadata::update(&metadata, &events, |store| {
-                    Ok(store.initialize_continuation(uid, edge.clone())?)
+                    if let Some(edge) = record
+                        .spec()
+                        .continuation()
+                        .filter(|_| relations::top_level(owner))
+                    {
+                        store.initialize_continuation(uid, edge.clone())?;
+                    }
+                    if let Some(choice) = record.spec().launch_parent() {
+                        return Ok(choice.apply(store, uid)?);
+                    }
+                    Ok(store.snapshot())
                 })
                 .map_err(|error| crate::sessions::SessionError {
                     status: error.status.as_u16(),

@@ -114,6 +114,7 @@
 | [route-ledger.md](route-ledger.md) | HTTP route ledger |
 | [sdkhost.md](sdkhost.md) | 独立 SDK 进程宿主 |
 | [security-model.md](security-model.md) | SessionDock trust boundaries |
+| [session-cli.md](session-cli.md) | 跨机器操作会话的 SessionDock CLI |
 | [session-transfer-tool.md](session-transfer-tool.md) | 整组操作：离线计划与暂存工具 |
 | [session-transport.md](session-transport.md) | 会话迁移传输层 |
 | [shell-env.md](shell-env.md) | Login-shell environment |

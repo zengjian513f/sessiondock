@@ -14,6 +14,9 @@ mod codex_sdk_actions;
 mod codex_sdk_controls;
 mod conversation;
 mod events;
+mod exec;
+pub(crate) mod launch_parent;
+mod submission;
 mod files;
 mod final_screen;
 mod health;
@@ -77,6 +80,13 @@ pub(crate) fn request_body_limit(path: &str) -> usize {
 
 pub fn router() -> Router<AppState> {
     let router = Router::new()
+        .route("/launch/identity", get(launch_parent::identity))
+        .route("/session/caller", get(launch_parent::caller))
+        .route("/exec/create", post(exec::create))
+        .route("/exec/status", get(exec::status))
+        .route("/exec/output", get(exec::output))
+        .route("/exec/ack", post(exec::ack))
+        .route("/session/submission", get(submission::get))
         .route("/health", get(health::get_health))
         .route(
             "/syntax/highlight",

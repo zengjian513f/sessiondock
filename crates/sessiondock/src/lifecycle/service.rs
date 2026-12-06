@@ -989,7 +989,9 @@ impl Core {
                     normalized.with_resume_model(spec.resume_model().map(str::to_owned))
                 })
                 .map(|normalized| {
-                    let normalized = normalized.with_continuation(spec.continuation().cloned());
+                    let normalized = normalized
+                        .with_continuation(spec.continuation().cloned())
+                        .with_launch_parent(spec.launch_parent().cloned());
                     match spec.codex_socket() {
                         Some(socket) => normalized.with_codex_socket(socket.to_owned()),
                         None => normalized,

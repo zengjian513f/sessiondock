@@ -53,6 +53,7 @@ fn storage(error: io::Error) -> RpcError {
 impl Queue {
     pub fn open(directory: Option<PathBuf>) -> io::Result<Self> {
         let ledger = super::ledger::Ledger::open(directory.as_deref(), "codex-sdk-queue")?;
+        ledger.index_turn_receipts()?;
         if let Some(path) = directory
             .as_ref()
             .map(|d| d.join("codex-sdk-queue.json"))
@@ -174,11 +175,13 @@ impl Queue {
             .filter(|row| {
                 matches!(row.state.as_str(), "sending" | "sent")
                     && row.turn_id.as_deref() == Some(id)
-                    && row.native_item_id.is_none()
                     && row.turn_status.as_deref() != Some(status)
             })
             .cloned()
             .collect();
+        self.ledger
+            .settle_cold(thread, id, status)
+            .map_err(storage)?;
         for mut input in inputs {
             input.turn_status = Some(status.into());
             self.update(thread, input)?;
@@ -353,6 +356,13 @@ impl Queue {
 }
 
 impl CodexSdk {
+    pub(crate) fn submission(&self, thread: &str, id: &str) -> Result<Option<Value>, RpcError> {
+        Ok(self.inner.queue.get(thread, id)?.map(|row| json!({
+            "request_id":row.id, "state":row.state, "turn_id":row.turn_id, "turn_status":row.turn_status,
+            "consumption":if row.native_item_id.is_some() {"observed"} else {"unverified"}, "error":row.error
+        })))
+    }
+
     pub async fn send(
         &self,
         thread: &str,

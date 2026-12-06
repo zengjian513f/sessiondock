@@ -84,3 +84,57 @@ pub async fn prepare_continuation(
     );
     Ok(())
 }
+
+/// New sessions have no UID yet. Resolve the caller on its own registered
+/// node before forwarding the immutable creation intent to the destination.
+pub(crate) async fn prepare_launch_parent(
+    registry: &Registry,
+    client: &Client,
+    body: &mut Map<String, Value>,
+    explicit: Option<&str>,
+) -> Result<(), ProxyError> {
+    body.remove("remote_launch_parent");
+    let Some(value) = body.remove("launch_parent_uid") else {
+        return Ok(());
+    };
+    let uid = value
+        .as_str()
+        .ok_or_else(|| ProxyError::Invalid("无效父会话 UID".into()))?;
+    if body.get("no_parent") == Some(&Value::Bool(true)) {
+        return Err(ProxyError::Invalid("不能同时指定父会话与 no_parent".into()));
+    }
+    let (node, local) = namespace::split(uid, true)?;
+    let source = registry
+        .get(&node)
+        .ok_or_else(|| ProxyError::Invalid("父会话所在节点不可用".into()))?;
+    let path = format!(
+        "/api/launch/identity?uid={}",
+        super::proxy::quote(&local, "")
+    );
+    let (status, mut identity) = registry
+        .request(
+            client,
+            &source,
+            &path,
+            "GET",
+            None,
+            std::time::Duration::from_secs(12),
+        )
+        .await?;
+    if status != 200 || identity["sid"].as_str().is_none() {
+        return Err(ProxyError::Invalid("父会话不存在或机器离线".into()));
+    }
+    if explicit.or_else(|| body.get("_node").and_then(Value::as_str)) != Some(&node) {
+        identity["node_id"] = json!(node);
+    }
+    let through = registry
+        .nesting_snapshot()
+        .1
+        .as_deref()
+        .and_then(|r| r.last())
+        .and_then(|r| r.move_seq)
+        .unwrap_or_default();
+    identity["binding"] = json!({"kind":"hub","through":through});
+    body.insert("remote_launch_parent".into(), identity);
+    Ok(())
+}

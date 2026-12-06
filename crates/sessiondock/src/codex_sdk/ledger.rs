@@ -87,6 +87,17 @@ impl Ledger {
         row.map(|r| serde_json::from_str(&r).map_err(io::Error::other))
             .transpose()
     }
+    /// Consumed inputs leave the hot queue before their turn finishes.
+    pub fn index_turn_receipts(&self) -> io::Result<()> {
+        self.0.lock().unwrap().execute_batch("CREATE INDEX IF NOT EXISTS input_turns ON records(scope,json_extract(row,'$.turn_id')) WHERE active=0").map_err(io::Error::other)
+    }
+
+    pub fn settle_cold(&self, scope: &str, turn: &str, status: &str) -> io::Result<()> {
+        self.0.lock().unwrap().execute("UPDATE records SET row=json_set(row,'$.turn_status',?3)
+            WHERE active=0 AND scope=?1 AND json_extract(row,'$.turn_id')=?2 AND json_extract(row,'$.state')='sent'
+            AND json_extract(row,'$.turn_status') IS NOT ?3", params![scope,turn,status]).map(drop).map_err(io::Error::other)
+    }
+
     pub fn consumed(&self, scope: &str, id: &str) -> io::Result<bool> {
         self.0.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM records WHERE scope=?1 AND json_extract(row,'$.native_item_id')=?2)", [scope,id], |r|r.get(0)).map_err(io::Error::other)
     }

@@ -568,3 +568,22 @@ impl super::NativeSdks {
         Ok(())
     }
 }
+
+impl super::NativeSdks {
+    pub(crate) fn submission_receipt(
+        &self,
+        target: &Value,
+        request: &str,
+    ) -> Result<Option<Value>, String> {
+        let key = scope(target);
+        for method in ["turn", "steer"] {
+            if let Some(row) = self.input_queue.stored(&key, &input_id(method, request))? {
+                return Ok(Some(json!({
+                    "request_id":row.request_id, "state":row.state, "consumption":row.consumption,
+                    "error":row.error, "runtime_state":row.runtime_state, "runtime_error":row.runtime_error
+                })));
+            }
+        }
+        Ok(None)
+    }
+}

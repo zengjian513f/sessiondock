@@ -110,7 +110,9 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
             page.mouse.up()
         assert connected, f'{action}: streaming output replaced the button between pointer down/up'
     starts, steers = len(fake.methods('turn/start')), len(fake.methods('turn/steer'))
-    submit('working ' + label)
+    with page.expect_request(lambda req: req.url.endswith('/api/codex-sdk/turn')) as first_send:
+        submit('working ' + label)
+    submitted = first_send.value.post_data_json
     expect(send).to_have_text('排队')
     source = '  <div class="notice">Saving A & B</div>'
     diff = '\n'.join([
@@ -183,10 +185,19 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     expect(row(second)).to_be_visible()
     if screenshots:
         page.screenshot(path=str(screenshots / f'{label}-queue.png'))
+    working_turn = fake.turn
     fake.complete()
     expect(page.locator('.sdk-live')).to_contain_text(first)
     expect(page.locator('.sdk-queued')).to_have_count(1)
     assert fake.methods('turn/start')[-1]['params']['input'][0]['text'] == first
+    # The first input was consumed and evicted from the live queue. A later
+    # client must still identify that exact completed turn by its request ID.
+    receipt = page.request.get(base + '/api/session/submission', params={
+        'uid': submitted['uid'], 'request_id': submitted['request_id']})
+    assert receipt.ok, receipt.text()
+    row_receipt = receipt.json()
+    assert (row_receipt['turn_id'], row_receipt['turn_status'], row_receipt['consumption']) == (
+        working_turn, 'completed', 'observed'), row_receipt
     fake.complete()
     expect(page.locator('.sdk-live')).to_contain_text(second)
     expect(page.locator('.sdk-queued')).to_have_count(0)

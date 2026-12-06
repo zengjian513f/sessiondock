@@ -14,7 +14,7 @@ use std::{error::Error, path::PathBuf};
 
 use sessiondock::config::Config;
 
-const USAGE: &str = "usage: sessiondock [--check-config | --initialize-lifecycle DIRECTORY | --write-bridge-settings ABSOLUTE_FILE | claude-hook [--state-dir ABSOLUTE_DIRECTORY]]";
+use sessiondock::operator_cli;
 
 /// The reactor's thread count comes from `SESSIONDOCK_ASYNC_WORKERS`,
 /// so the runtime is built after the environment is read.
@@ -53,6 +53,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         println!(
             "sessiondock [--check-config | --initialize-lifecycle DIRECTORY | --write-bridge-settings ABSOLUTE_FILE | claude-hook [--state-dir ABSOLUTE_DIRECTORY]]\nNo option starts the loopback development Web service.\n--check-config validates SESSIONDOCK_* like startup, prints the effective paths and exits.\nInitialization creates the requested state directory as needed and exits without starting Web or any CLI.\n--write-bridge-settings writes the Claude `--settings` hooks file (0600) that runs this binary as `claude-hook --state-dir $SESSIONDOCK_STATE_DIR`.\nclaude-hook reads one Claude Code hook payload from stdin and records an AskUserQuestion card under <state dir>/claude-prompts; it never prints and always exits 0."
         );
+        println!("{}", operator_cli::HELP);
         return Ok(());
     }
     if arguments
@@ -67,7 +68,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let check_config = arguments.len() == 1 && arguments[0] == "--check-config";
     let initialize_lifecycle = arguments.len() == 2 && arguments[0] == "--initialize-lifecycle";
     if !arguments.is_empty() && !check_config && !initialize_lifecycle {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, USAGE).into());
+        return operator_cli::run(&arguments).await;
     }
     let mut config = Config::from_env()?;
     if check_config {
