@@ -459,7 +459,7 @@ fn write_help(args: &Args, mut out: impl Write) -> Result<()> {
         if sub.is_none() || sub == Some("sdk") {
             writeln!(
                 out,
-                "订阅实测（2026-12-06）  Codex、Agy、Kiro、Droid、CodeBuddy 已通过原版 SDK 创建与收发。Claude、OpenCode 缺少可用订阅登录；Grok 原版 ACP 在现有登录下返回 authentication required。OpenCode SDK 还需要目标机的原生共享服务已启动。"
+                "订阅实测（2026-12-06）  Codex、Agy、Kiro、Droid、CodeBuddy 已通过原版 SDK 创建与收发。Claude、OpenCode 缺少可用订阅登录。OpenCode SDK 还需要目标机已启动原生共享服务。\nGrok SDK 兼容性  Grok Unified 2.0.13 已通过原版 ACP 订阅收发。该版本将新会话存入 agent-host/sessions/<id>/session.sqlite，SessionDock 当前只识别旧版会话目录。使用该版本时，create sdk --source grok 无法返回可供 send、watch 或 resume 使用的 UID。"
             )?;
         }
         if sub.is_none() || sub == Some("exec") {
