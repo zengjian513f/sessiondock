@@ -279,6 +279,13 @@ all omitted events remain available through history pages. This intentionally
 uses a smaller opening window than the frozen Python 100/500-event window.
 SSE resets also use a bounded window; ordinary append semantics remain unchanged.
 
+The operator CLI can start at the earliest event with `history UID --limit N`.
+It requests `GET /api/messages/{uid}/page?cursor=first&limit=N`. The node takes
+a checkpoint of the selected session and agent, returns up to N events in
+chronological order, and issues the same opaque continuation grants used by
+window paging. An empty view returns an empty page with a null continuation.
+Appending history after the initial request preserves the original page range.
+
 `GET /api/messages/{uid}/page?cursor=...&agent=...` returns:
 
 ```json

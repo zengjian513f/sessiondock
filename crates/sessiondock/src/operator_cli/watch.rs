@@ -1,7 +1,7 @@
 use super::{
     Args, Client, Result,
     client::{HttpError, sdk},
-    emit,
+    emit, source_support,
     wait::timed,
 };
 use serde_json::json;
@@ -20,12 +20,19 @@ fn transient(error: &(dyn std::error::Error + 'static)) -> bool {
 pub(super) async fn run(args: &Args, client: &Client) -> Result<()> {
     args.max_pos(1)?;
     let uid = client.resolve(args.required(0, "UID")?).await?;
+    if args.flag("agent") {
+        source_support::agent_selector(&uid)?;
+    }
     let is_sdk = match args.value("mode") {
         Some("sdk") => true,
         Some("cli") => false,
+        None if args.flag("agent") && source_support::history_only_agent(&uid) => false,
         None => client.get("/api/session/runtime", &[("uid", &uid)]).await?["sdk"] == true,
         _ => return Err("watch --mode 需要 sdk 或 cli".into()),
     };
+    if is_sdk && args.flag("agent") {
+        source_support::sdk_agent_selector(&uid)?;
+    }
     let path = if is_sdk {
         format!("/api/{}/events", sdk(&uid))
     } else {

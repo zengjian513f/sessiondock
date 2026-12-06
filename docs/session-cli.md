@@ -36,7 +36,7 @@ sessiondock status --node build-node --job-id "$job_id"
 sessiondock wait --node build-node --job-id "$job_id"
 ```
 
-`--prompt` 可简写为 `-p`。`--prompt-file FILE` 读取**调用端**的 UTF-8 文件，`--prompt-file -` 读取标准输入并保留换行。`send` 也接受单个位置参数作正文。一次调用只用一种输入方式。重试同一项派活时沿用同一节点、`--request-id` 和原参数，以免重复创建或重复投递。任务变化时换一个请求 ID。
+`--prompt` 可简写为 `-p`。`--prompt-file FILE` 读取**调用端**的 UTF-8 文件，`--prompt-file -` 读取标准输入并保留换行。`send` 也接受单个位置参数作正文。一次调用只用一种输入方式。重试同一项派活时沿用同一节点、`--request-id` 和原参数，以免重复创建或重复投递。任务变化时换一个请求 ID。对 exec，已有 ID 只能用于同一来源及同一种持久化模式。更换来源或切换无痕模式时重用 ID，节点会返回 `409 exec_request_conflict`。
 
 ## 父子关系
 

@@ -188,8 +188,10 @@ def fake_cli():
         return args[args.index(flag) + 1] if flag in args else None
 
     resume, assigned = value("--resume"), value("--session-id")
-    sid = resume or assigned
-    assert sid and not (resume and assigned), "exactly one explicit native session identity required"
+    fork = "--fork-session" in args
+    assert bool(resume and assigned) == fork, args
+    sid = assigned if fork else resume or assigned
+    assert sid and (not fork or resume != assigned), args
     assert not any(arg.startswith("--resume=") for arg in args), args
     cwd = str(Path.cwd())
     config = Path(os.environ["CODEBUDDY_CONFIG_DIR"])
@@ -204,6 +206,14 @@ def fake_cli():
     inputs = queue.Queue()
     interrupted = threading.Event()
     previous = None
+    if fork:
+        source = path.with_name(resume + ".jsonl")
+        assert source.is_file() and not path.exists()
+        with path.open("x") as target:
+            for line in source.read_text().splitlines():
+                row = json.loads(line)
+                assert row["sessionId"] == resume
+                target.write(json.dumps({**row, "sessionId": sid}) + "\n")
     if path.is_file():
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         previous = next((row["id"] for row in reversed(rows) if row.get("id")), None)
@@ -435,6 +445,17 @@ def fake_cli():
                 assert request["session_id"] == sid, request
                 state["effort"] = request["config"]["reasoningEffort"]
                 response = {"session_id": sid, "updated": request["config"]}
+            elif subtype == "rewind":
+                assert request["session_id"] == sid and request["scope"] == "Conversation", request
+                lines = path.read_text().splitlines(keepends=True)
+                rows = [json.loads(line) for line in lines]
+                index = next((i for i, row in enumerate(rows) if row.get("role") == "user"
+                              and row["id"] == request["user_message_id"]), None)
+                response = {"canRewind": index is not None}
+                if index is not None and not request.get("dry_run"):
+                    path.write_text("".join(lines[:index]))
+                    previous = rows[index - 1]["id"] if index else None
+                    response["historyRewound"] = True
             elif subtype == "interrupt":
                 interrupted.set()
                 response = {"session_id": sid, "interrupted": True, "reason": "SDK request"}

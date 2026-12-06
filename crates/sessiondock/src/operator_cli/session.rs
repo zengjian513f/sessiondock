@@ -1,4 +1,4 @@
-use super::{Args, Client, Result, client::sdk, wait};
+use super::{Args, Client, Result, client::sdk, source_support, wait};
 use crate::hub::namespace;
 use serde_json::{Value, json};
 
@@ -15,6 +15,7 @@ pub(super) async fn mode(args: &Args, client: &Client, uid: &str) -> Result<&'st
         Some("sdk") => Ok("sdk"),
         Some("cli") => Ok("cli"),
         Some(_) => Err("现有会话的 --mode 须为 sdk 或 cli".into()),
+        None if args.flag("agent") || args.flag("turn-id") => Ok("sdk"),
         None if uid.starts_with("tmux:") => Ok("cli"),
         None => {
             let runtime = client.get("/api/session/runtime", &[("uid", uid)]).await?;
@@ -43,12 +44,11 @@ async fn send_text(
 ) -> Result<Value> {
     let mut body = json!({"uid":uid,"text":text,"request_id":id});
     let path = if mode == "cli" {
-        if steer || args.value("agent").is_some() || args.value("turn-id").is_some() {
-            return Err("CLI 发送不支持 steer、--agent 或 --turn-id".into());
-        }
         "/api/session/conversation/send".to_owned()
     } else {
-        options(args, &mut body, &["agent", "model", "effort"]);
+        if matches!(args.cmd.as_str(), "send" | "steer") {
+            options(args, &mut body, &["agent", "model", "effort"]);
+        }
         let provider = sdk(uid);
         let method = if steer && provider == "codex-sdk" {
             let current = match args.value("turn-id") {
@@ -62,9 +62,6 @@ async fn send_text(
             body["expected_turn_id"] = json!(current);
             "turn"
         } else if steer {
-            if args.value("turn-id").is_some() {
-                return Err("--turn-id 引导仅支持 Codex SDK".into());
-            }
             "steer"
         } else {
             "turn"
@@ -95,9 +92,7 @@ pub(super) async fn send(args: &Args, client: &Client) -> Result<Value> {
     }
     let uid = client.resolve(args.required(0, "UID")?).await?;
     let mode = mode(args, client, &uid).await?;
-    if mode == "cli" && (args.flag("model") || args.flag("effort")) {
-        return Err("CLI 请在创建时指定 --model 和 --effort".into());
-    }
+    source_support::sending(args, &uid, mode, steer)?;
     send_text(args, client, &uid, mode, &text, &args.request_id()?, steer).await
 }
 
@@ -157,6 +152,7 @@ pub(super) async fn create(args: &Args, client: &Client) -> Result<Value> {
     if cwd.trim().is_empty() || source.trim().is_empty() {
         return Err("source 和 cwd 不能为空".into());
     }
+    source_support::creation(source, mode, args)?;
     let parent = match args.value("parent") {
         Some(reference) => Some(relation_uid(client, reference).await?),
         None if args.flag("no-parent") => None,
@@ -165,6 +161,9 @@ pub(super) async fn create(args: &Args, client: &Client) -> Result<Value> {
     let id = args.request_id()?;
     let mut body = json!({"source":source,"cwd":cwd,"request_id":id});
     options(args, &mut body, &["model", "effort"]);
+    if mode == "cli" && (args.flag("model") || args.flag("effort")) {
+        body["require_model_options"] = json!(true);
+    }
     if args.flag("no-parent") {
         body["no_parent"] = json!(true);
     } else if let Some(uid) = parent {
@@ -234,8 +233,14 @@ pub(super) async fn resume(args: &Args, client: &Client) -> Result<Value> {
     let uid = client.resolve(args.required(0, "UID")?).await?;
     let mode = args.value("mode").unwrap_or("sdk");
     let path = match mode {
+        "cli" if matches!(source_support::provider(&uid), "shell" | "tmux") => {
+            return Err("resume 需要已识别的原生会话 UID；可用 terminal 连接正在运行的 PTY".into());
+        }
         "cli" => "/api/term/takeover".to_owned(),
-        "sdk" => format!("/api/{}/open", sdk(&uid)),
+        "sdk" => {
+            source_support::sdk_source(source_support::provider(&uid))?;
+            format!("/api/{}/open", sdk(&uid))
+        }
         _ => return Err("resume --mode 须为 sdk 或 cli".into()),
     };
     let prompt = args.prompt(None)?;

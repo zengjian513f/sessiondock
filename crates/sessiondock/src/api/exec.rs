@@ -31,7 +31,7 @@ pub(super) async fn create(
     let jobs = jobs(&state)?;
     // Finish admission even if the Hub disconnects before receiving the receipt.
     tokio::spawn(async move {
-        if let Some(receipt) = jobs.previous(&launch.request_id).await? {
+        if let Some(receipt) = jobs.previous(&launch).await? {
             return Ok(Json(receipt));
         }
         match super::lifecycle::prepare_cwd(launch.cwd, false).await? {

@@ -557,8 +557,42 @@ impl ViewSnapshot {
         })
     }
 
-    /// `history_page` as bytes: the messages spliced from the view's
-    /// retained serialization (docs/read-model.md "视图字节缓存").
+    /// Start a chronological read spanning every event in this checkpoint.
+    pub(crate) fn first_history_page_body(
+        &self,
+        media: &MediaStore,
+        files: Option<&FileService>,
+        pages: &PageStore,
+        options: &HistoryPageOptions,
+    ) -> Result<Vec<u8>, SessionError> {
+        let checkpoint = self.checkpoint();
+        let total = self.checkpoint_message_count(&checkpoint);
+        if total == 0 {
+            let page = json!({"cursor":null,"next":null,"start":0,"end":0,"stop":0,"remaining":0});
+            let body = json!({
+                "messages": [],
+                "page": page,
+                "presentation": super::views::presentation_plan(&[], None),
+            });
+            return Ok(serde_json::to_vec(&body).expect("JSON values serialize"));
+        }
+        let grant = PageGrant {
+            uid: self.view.meta["uid"].as_str().unwrap_or_default().into(),
+            agent: self.view.meta["agent_id"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            checkpoint,
+            next: 0,
+            stop: total,
+            total,
+            issued: Instant::now(),
+        };
+        let cursor = pages.issue_page(grant.clone())?;
+        self.history_page_body(grant, &cursor, media, files, pages, options)
+    }
+
+    /// Splice the selected page from the view's retained serialization.
     pub(crate) fn history_page_body(
         &self,
         grant: PageGrant,

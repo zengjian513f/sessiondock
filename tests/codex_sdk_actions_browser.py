@@ -56,7 +56,7 @@ def environment(root, binary):
     for name in ("state", "host", "ledger", "proc"):
         (root / name).mkdir(mode=0o700)
     config = root / "launcher.json"
-    config.write_text(json.dumps({"schema": 2, "host_binary": str(REPO / "target/debug/ptyhost"),
+    config.write_text(json.dumps({"schema": 2, "host_binary": str(binary.resolve().with_name("ptyhost")),
         "host_dir": str(root / "host"), "profiles": [{"id": "codex-cli", "source": "codex",
         "executable": sys.executable, "args": [str(REPO / "tests/fake_model_cli.py")]}]}))
     config.chmod(0o600)

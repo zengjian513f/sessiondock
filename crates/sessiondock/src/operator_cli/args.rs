@@ -80,12 +80,12 @@ pub(super) fn command_options(cmd: &str, tree: bool) -> Result<&'static str> {
         "watch" => "agent once timeout mode",
         "wait" => "job-id mode agent request-id turn-id timeout",
         "send" => "mode prompt prompt-file model effort request-id wait timeout agent",
-        "steer" => "mode prompt prompt-file model effort request-id turn-id wait timeout agent",
+        "steer" => "mode prompt prompt-file request-id turn-id wait timeout agent",
         "queue" => "confirm request-id",
         "requests" => "",
-        "respond" => "result request-id",
-        "interrupt" => "request-id",
-        "stop" => "tree mode request-id confirm",
+        "respond" => "result",
+        "interrupt" => "",
+        "stop" => "tree mode confirm",
         "freeze" | "thaw" => "instance-id",
         "terminal" => "link force",
         "tree" | "star" | "unstar" | "usage" => "",
@@ -139,9 +139,18 @@ impl Args {
                     Some(
                         match value {
                             Some(v) => v,
-                            None => words
-                                .next()
-                                .ok_or_else(|| format!("--{key} 需要一个值"))??,
+                            None => {
+                                let next = words
+                                    .next()
+                                    .ok_or_else(|| format!("--{key} 需要一个值"))??;
+                                if next.starts_with("--") || matches!(next, "-h" | "-p") {
+                                    return Err(format!(
+                                        "--{key} 缺少值；要传入 {next} 原文，请写成 --{key}={next}"
+                                    )
+                                    .into());
+                                }
+                                next
+                            }
                         }
                         .to_owned(),
                     )
@@ -204,9 +213,101 @@ impl Args {
             return Err("--parent 和 --no-parent 不能同时使用".into());
         }
         if let Some(t) = self.value("timeout") {
-            t.parse::<u64>()?;
+            t.parse::<u64>().map_err(|_| "--timeout 需要非负整数秒数")?;
+        }
+        for key in ["limit", "start"] {
+            if let Some(value) = self.value(key) {
+                let n = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("--{key} 需要非负整数"))?;
+                if self.cmd == "history" && key == "limit" && n == 0 {
+                    return Err("history --limit 需要正整数".into());
+                }
+            }
+        }
+        for (key, value) in &self.opts {
+            if value.as_ref().is_some_and(|v| v.trim().is_empty()) {
+                return Err(format!("--{key} 需要非空值").into());
+            }
+        }
+        self.check_form()
+    }
+
+    fn reject(&self, keys: &[&str], reason: &str) -> Result<()> {
+        if let Some(key) = keys.iter().find(|key| self.flag(key)) {
+            return Err(format!("{} 不接受 --{key}：{reason}", self.cmd).into());
         }
         Ok(())
+    }
+
+    // Options which are meaningful for one form of a command can be harmful to ignore
+    // on another (for example, a receipt selector next to an ephemeral output read).
+    fn check_form(&self) -> Result<()> {
+        match self.cmd.as_str() {
+            "models"
+                if self.value("mode") == Some("cli")
+                    || matches!(
+                        self.value("source"),
+                        Some("codex" | "kiro" | "agy" | "shell")
+                    ) =>
+            {
+                self.reject(
+                    &["cwd"],
+                    "只有 claude/grok/opencode/codebuddy/droid SDK 的模型查询接收工作目录",
+                )
+            }
+            "create" | "continue" | "resume" | "send" | "steer" => {
+                if self.cmd == "resume" && !self.flag("prompt") && !self.flag("prompt-file") {
+                    self.reject(
+                        &["request-id"],
+                        "恢复原会话以 UID 定位；请求标识只用于随后投递的提示词",
+                    )?;
+                }
+                let exec = self.cmd == "create"
+                    && self
+                        .value("mode")
+                        .or_else(|| self.pos.first().map(String::as_str))
+                        == Some("exec");
+                if !self.flag("wait") && (!exec || self.flag("detach")) {
+                    self.reject(&["timeout"], "--timeout 只对 --wait 或前台 exec 生效")?;
+                }
+                Ok(())
+            }
+            "wait" | "status"
+                if self.flag("job-id")
+                    || matches!(self.pos.as_slice(), [kind, _] if kind == "exec") =>
+            {
+                self.reject(
+                    &["request-id", "turn-id", "agent", "mode"],
+                    "exec 作业只用 job_ref 或 job_id 定位",
+                )
+            }
+            "status" if !self.flag("request-id") => self.reject(
+                &["agent", "mode"],
+                "UID 的运行状态没有投递通道；查询投递需要 --request-id",
+            ),
+            "terminal" if self.flag("json") || self.flag("link") => {
+                self.reject(&["force"], "链接输出不申请终端控制权")
+            }
+            "queue" if self.pos.len() == 1 => {
+                self.reject(&["confirm", "request-id"], "查看队列不修改条目")
+            }
+            "queue"
+                if self
+                    .pos
+                    .get(1)
+                    .is_some_and(|v| !matches!(v.as_str(), "retry" | "cancel")) =>
+            {
+                self.reject(
+                    &["confirm", "request-id"],
+                    "仅 cancel 或 retry 状态不明的队列项可能需要确认",
+                )
+            }
+            "trash" if self.pos.first().is_none_or(|action| action != "purge") => {
+                self.reject(&["confirm", "members"], "只有 purge 确认永久清除和级联成员")
+            }
+            _ => Ok(()),
+        }
     }
     pub fn request_id(&self) -> Result<String> {
         if self.flag("request-id") {

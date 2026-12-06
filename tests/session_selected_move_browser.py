@@ -84,7 +84,18 @@ def main():
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--peer', default='lyra', help='Private SSH peer with the shared checkout')
     parser.add_argument('--screenshots', type=Path, default=Path('target/selected-move-review'))
+    parser.add_argument('--cli-catalog-matrix', action='store_true',
+                        help='Run the private cross-machine CLI move matrix for all four file-based sources')
     args = parser.parse_args()
+    if args.cli_catalog_matrix:
+        from session_cli_move_matrix_fixtures import check_move_matrix
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                check_move_matrix(browser, args.binary, args.peer)
+            finally:
+                browser.close()
+        return
     args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sessiondock-selected-move-') as temporary, sync_playwright() as pw, ExitStack() as stack:
         root = Path(temporary)

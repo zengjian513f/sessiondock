@@ -190,6 +190,7 @@ rewound_index=None
 class ControlHandler(BaseHTTPRequestHandler):
     def log_message(self,*_): pass
     def do_POST(self):
+        global index,rewound_index
         body=self.rfile.read(int(self.headers['Content-Length']))
         if self.path.endswith('/StreamAgentStateUpdates'):
             assert self.headers.get('x-codeium-csrf-token')==option('--csrf_token')
@@ -227,8 +228,27 @@ class ControlHandler(BaseHTTPRequestHandler):
             models=(root/'models.tsv').read_text().splitlines()
             rows=[{'modelId':row.split('\t')[0],'modelOrAlias':{'model':'MODEL_TEST_'+str(i)}} for i,row in enumerate(models)]
             self.send_response(200);self.end_headers();self.wfile.write(json.dumps({'clientModelConfigs':rows}).encode());return
+        if self.path.endswith('/ForkConversation'):
+            assert self.headers.get('x-codeium-csrf-token')==option('--csrf_token')
+            assert payload['sourceCascadeId']==sid and payload['targetForkWorkspace']=='FORK_TARGET_CURRENT_WORKSPACE'
+            boundary=payload['forkAtStepIndex']
+            child=str(uuid.uuid4())
+            with sqlite3.connect(native/'conversations'/f'{child}.db') as fork:
+                connection.backup(fork)
+                if boundary>=0:
+                    fork.execute('DELETE FROM steps WHERE idx>?',(boundary,))
+                    fork.execute('UPDATE fixture_steps SET next_index=?',(boundary+1,))
+            child_logs=native/'brain'/child/'.system_generated/logs'
+            child_logs.mkdir(parents=True)
+            lines=transcript.read_text().splitlines(keepends=True) if transcript.exists() else []
+            child_logs.joinpath('transcript_full.jsonl').write_text(''.join(
+                line for line in lines if boundary<0 or json.loads(line)['step_index']<=boundary))
+            with sqlite3.connect(native/'conversation_summaries.db') as catalog:
+                catalog.execute('INSERT INTO conversation_summaries SELECT ?,title,last_modified_time,workspace_uris,?,status,?,agent_name FROM conversation_summaries WHERE conversation_id=?',
+                                (child,sid,boundary+1 if boundary>=0 else index,sid))
+            record({'kind':'fork','sid':sid,'new_sid':child,'fork_at':boundary})
+            self.send_response(200);self.end_headers();self.wfile.write(json.dumps({'newCascadeId':child}).encode());return
         if self.path.endswith('/RevertToCascadeStep'):
-            global index,rewound_index
             assert self.headers.get('x-codeium-csrf-token')==option('--csrf_token')
             assert payload['cascadeId']==sid and payload['conversationOnly'] is True
             if (root/'reject-rewind').exists():

@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 import json
+from itertools import product
 import os
 import pty
 import select
@@ -22,6 +23,7 @@ from hub_fixtures import Hub, free_port, scoped
 from node_auth_fixtures import TOKEN, node_env
 from private_hosts import private_hosts
 from session_cli_manage_fixtures import check_management
+from session_cli_options_fixtures import COMMANDS, SOURCES, invalid_options, record_case
 from send_browser import FAKE_CLI, claude_uid, initialize, wait_history
 
 
@@ -34,6 +36,9 @@ if args == ["--version"]:
     print("codex-cli synthetic")
     sys.exit(0)
 assert args[0] == "exec" and args[-1] == "-", args
+if "--model" in args:
+    assert args[args.index("--model")+1] == "matrix-model"
+    assert args[args.index("-c")+1] == 'model_reasoning_effort="low"'
 mode = "ephemeral" if "--ephemeral" in args else "normal"
 with Path("exec-invocations").open("a") as log:
     print(mode, file=log)
@@ -94,6 +99,10 @@ def check_help(binary, hub_binary):
         assert page.startswith(f"用法  sessiondock {command}"), (command, page)
         assert all(field in page for field in ("适用模式", "公共选项", "--node", "示例")), command
         assert page == read("help", command), command
+        assert page == read("operator", command, "--help", entry=hub_binary), command
+        help_options = page.partition("命令参数")[2].partition("公共选项")[0]
+        for flag in COMMANDS[command].split():
+            assert "--" + flag in help_options, (command, flag)
 
     exec_help = read("create", "exec", "-h")
     assert exec_help == read("help", "create", "exec") == read("create", "--mode=exec", "--help")
@@ -102,9 +111,9 @@ def check_help(binary, hub_binary):
                                               "--no-parent", "job_ref", "恢复会话", "文档改写"))
 
     def options(page):
-        return page.partition("命令参数")[2].partition("公共选项")[0]
+        return "\n".join(line.split("  ", 1)[0] for line in (row.strip() for row in page.partition("命令参数")[2].partition("公共选项")[0].splitlines()))
 
-    assert "--create-cwd" not in options(exec_help) and "--wait " not in options(exec_help)
+    assert "--create-cwd" not in options(exec_help) and "--wait" not in options(exec_help)
     for mode in ("cli", "sdk"):
         flags = options(read("create", mode, "--help"))
         assert "--ephemeral" not in flags and "--detach" not in flags
@@ -138,15 +147,25 @@ def start_nodes(stack, root, binary, host):
     fake_claude = terminal / "fake-claude.py"
     fake_claude.write_text(f"""import os, sys
 if "--print" in sys.argv:
-    assert sys.argv[1:] == ["--print", "--output-format", "text", "--no-session-persistence"]
-    print("Claude " + sys.stdin.read()[::-1])
+    import json, uuid
+    args = sys.argv[1:]
+    form = args[args.index("--output-format")+1]
+    expected = ["--print", "--output-format", form]
+    if "--no-session-persistence" in args:
+        expected.append("--no-session-persistence")
+    if "--model" in args:
+        expected.extend(["--model","matrix-model","--effort","low"])
+    assert args == expected, args
+    output = "Claude " + sys.stdin.read()[::-1]
+    print(json.dumps(dict(session_id=str(uuid.uuid4()),result=output)) if form == "json" else output)
 else:
     os.execv(sys.executable, [sys.executable, {str(FAKE_CLI)!r}, "--reply", *sys.argv[1:]])
 """)
     config = terminal / "launcher.json"
     config.touch(mode=0o600)
     config.write_text(json.dumps({
-        "schema": 2, "host_binary": str(host), "host_dir": str(terminal / "host"), "adapters": [],
+        "schema": 2, "host_binary": str(host), "host_dir": str(terminal / "host"),
+        "adapters": [{"id": "fixed-grok", "source": "grok", "executable": "/bin/true", "args": []}],
         "profiles": [
             {"id": "synthetic-claude", "source": "claude", "executable": sys.executable,
              "args": [str(fake_claude)], "new_args": ["--session-id", "{session_id}"],
@@ -171,6 +190,15 @@ else:
 
 
 def exercise_sessions(page, cmd, root, sdk, terminal, sdk_node, cli_node):
+    for source in ("shell", "unknown-source"):
+        for mode in ("cli", "sdk"):
+            reason = cmd("models", "--node", cli_node.nid, "--source", source, "--mode", mode, succeeds=False)
+            assert source in reason, reason
+    for flag in ("--model", "--effort"):
+        missing = terminal / ("fixed-profile-" + flag[2:])
+        error = cmd("create", "cli", "--node", cli_node.name, "--source", "grok",
+                    flag, "low", "--create-cwd", "--cwd", missing, succeeds=False)
+        assert "launch_model" in error and not missing.exists(), (missing, error)
     nodes = cmd("nodes")["nodes"]
     assert {node["id"] for node in nodes} == {sdk_node.nid, cli_node.nid}, nodes
 
@@ -377,15 +405,68 @@ def exercise_exec(cmd, root, terminal, node):
             assert private.encode() not in data and private[::-1].encode() not in data, path.relative_to(root)
 
 
+def exercise_exec_matrix(cmd, root, terminal, node, parent):
+    workspace = terminal / "workspace" / "exec-matrix"
+    workspace.mkdir()
+    prompt_file = root / "matrix-prompt"
+    text = "--exact multi-line\nvalue"
+    prompt_file.write_text(text)
+    forms = {
+        "inline": (["--prompt=" + text], None),
+        "file": (["--prompt-file", prompt_file], None),
+        "stdin": (["--prompt-file", "-"], text),
+    }
+    for source, ephemeral, detach, form in product(SOURCES, (False, True), (False, True), forms):
+        request = f"exec-{source}-{ephemeral}-{detach}-{form}"
+        prompt, stdin = forms[form]
+        argv = ["create", "exec", "--node", node.name, "--source", source, "--cwd", workspace,
+                "--model", "matrix-model", "--effort", "low", "--request-id", request, *prompt]
+        if ephemeral:
+            argv.append("--ephemeral")
+        argv += ["--detach"] if detach else ["--timeout", "12"]
+        argv += ["--parent", parent] if form == "file" else ["--no-parent"]
+        if source not in ("codex", "claude"):
+            reason = cmd(*argv, stdin=stdin, succeeds=False)
+            assert "exec_unsupported" in reason, (source, reason)
+            continue
+
+        result = cmd(*argv, stdin=stdin)
+        if detach:
+            job = result["job_ref"]
+            selector = ["--job-id", job] if form == "file" else ["exec", job]
+            status = cmd("status", *selector)
+            assert status["job_id"] == result["job_id"] and status["ephemeral"] == ephemeral, status
+            result = cmd("wait", *selector, "--timeout", "12")
+        assert result["ephemeral"] == ephemeral and result["exit_code"] == 0
+        prefix = "reply " if source == "codex" else "Claude "
+        assert result["output"].strip() == prefix + text[::-1]
+        assert bool(result.get("nest_parent")) == (form == "file")
+        if ephemeral:
+            error = cmd("wait", "--job-id", result["job_ref"], succeeds=False)
+            assert "exec_output_expired" in error, error
+
+        # The original ID remains bound to its source and persistence mode after consumption.
+        other_source = "claude" if source == "codex" else "codex"
+        original = ["create", "exec", "--node", node.name, "--cwd", workspace, "-p", "other",
+                    "--request-id", request, "--no-parent", "--detach"]
+        for attempted_source, attempted_ephemeral in ((other_source, ephemeral), (source, not ephemeral)):
+            flags = ["--ephemeral"] if attempted_ephemeral else []
+            error = cmd(*original, "--source", attempted_source, *flags, succeeds=False)
+            assert "exec_request_conflict" in error, error
+    print("PASS exec source × persistence × foreground/background × prompt transport (96 combinations)", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
     parser.add_argument("--host-binary", type=Path, default=REPO / "target/debug/ptyhost")
     parser.add_argument("--hub-binary", type=Path)
+    parser.add_argument("--options-report", type=Path, help="save the per-invocation invalid-option matrix as CSV")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     hub_binary = (args.hub_binary or binary.with_name("sessiondock-hub")).resolve(strict=True)
     check_help(binary, hub_binary)
+    invalid_options(binary, args.options_report)
     with tempfile.TemporaryDirectory(prefix="sd-session-cli-") as temporary, ExitStack() as stack:
         root = Path(temporary)
         sdk, terminal, sdk_node, cli_node = start_nodes(stack, root, binary, args.host_binary.resolve(strict=True))
@@ -395,8 +476,19 @@ def main():
         stack.callback(hub.stop)
         hub.start()
         base = f"http://127.0.0.1:{hub.port}"
+        job_sources = {}
         def cmd(*args, **kwargs):
-            return cli(binary, base, root, sdk_node.local, *args, **kwargs)
+            value = cli(binary, base, root, sdk_node.local, *args, **kwargs)
+            words = list(map(str, args))
+            if "--source" in words:
+                source = words[words.index("--source") + 1]
+            else:
+                source = next((word.partition(":")[0] for word in words if word.partition(":")[0] in SOURCES), "node")
+                source = next((job_sources[word] for word in words if word in job_sources), source)
+            if args[0] == "create" and isinstance(value, dict) and value.get("job_id"):
+                job_sources[value["job_id"]] = job_sources[value["job_ref"]] = source
+            record_case(source, args, rejected=not kwargs.get("succeeds", True))
+            return value
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True, executable_path=os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE"))
             try:
@@ -409,7 +501,10 @@ def main():
                 exercise_exec(cmd, root, terminal, cli_node)
                 exercise_parent(page, cmd, sdk_uid, terminal, cli_node)
                 exercise_exec_parent(cmd, sdk_uid, terminal, cli_node)
+                exercise_exec_matrix(cmd, root, terminal, cli_node, sdk_uid)
                 check_management(page, cmd, sdk_uid, pty_uid, sdk_node, cli_node)
+                from session_cli_catalog_matrix_fixtures import check_catalog_matrix
+                check_catalog_matrix(browser, binary)
             finally:
                 browser.close()
     print("PASS offline command help and cross-machine session CLI: SDK, PTY, ordinary and ephemeral exec, prompts and idempotency")

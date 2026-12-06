@@ -122,20 +122,38 @@ impl Jobs {
         )
     }
 
+    fn stored_request(db: &Connection, id: &str) -> rusqlite::Result<Option<(String, Value)>> {
+        db.query_row(
+            "SELECT job_id,request_id,ephemeral,status,exit_code,native_sid,json_extract(parent,'$.parent'),source FROM jobs WHERE request_id=?1",
+            [id], |row| Ok((row.get(7)?, Self::receipt(row)?)),
+        ).optional()
+    }
+
+    fn same_job(
+        stored: (String, Value),
+        source: Source,
+        ephemeral: bool,
+    ) -> Result<Value, ApiError> {
+        let (previous_source, receipt) = stored;
+        if previous_source != source.as_str() || receipt["ephemeral"] != ephemeral {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "exec_request_conflict",
+                "此 request_id 已用于其他来源或记录模式；新任务请使用新的 request_id",
+            ));
+        }
+        Ok(receipt)
+    }
+
     pub(crate) async fn previous(
         self: &Arc<Self>,
-        request_id: &str,
+        launch: &Launch,
     ) -> Result<Option<Value>, ApiError> {
-        let id = request_id.to_owned();
-        self.database(move |db| {
-            db.query_row(
-                "SELECT job_id,request_id,ephemeral,status,exit_code,native_sid,json_extract(parent,'$.parent') FROM jobs WHERE request_id=?1",
-                [id],
-                Self::receipt,
-            )
-            .optional()
-        })
-        .await
+        let id = launch.request_id.clone();
+        self.database(move |db| Self::stored_request(db, &id))
+            .await?
+            .map(|stored| Self::same_job(stored, launch.source, launch.ephemeral))
+            .transpose()
     }
 
     pub(crate) async fn start(
@@ -175,9 +193,10 @@ impl Jobs {
         let ephemeral = launch.ephemeral;
         let (added, receipt) = self.database(move |db| {
             let added = db.execute("INSERT INTO jobs(job_id,request_id,ephemeral,status,source,parent) VALUES (?1,?2,?3,'running',?4,?5) ON CONFLICT(request_id) DO NOTHING", params![job_id,req,ephemeral,source.as_str(),choice])? == 1;
-            let receipt = db.query_row("SELECT job_id,request_id,ephemeral,status,exit_code,native_sid,json_extract(parent,'$.parent') FROM jobs WHERE request_id=?1", [req], Self::receipt)?;
-            Ok((added,receipt))
+            let stored = Self::stored_request(db, &req)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            Ok((added, stored))
         }).await?;
+        let receipt = Self::same_job(receipt, source, ephemeral)?;
         if added {
             let jobs = self.clone();
             tokio::spawn(async move {

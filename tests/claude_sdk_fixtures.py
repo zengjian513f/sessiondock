@@ -574,6 +574,17 @@ def fake_cli():
                     response = {"session": {"total_cost_usd": state["completed"] * .01, "model_usage": model_usage()},
                         "subscription_type": "pro", "rate_limits_available": True,
                         "rate_limits": {"five_hour": {"utilization": 80, "resets_at": "2030-03-17T17:46:40Z"}}, "behaviors": None}
+            elif subtype == "rewind_conversation":
+                lines = path.read_text().splitlines(keepends=True)
+                rows = [json.loads(line) for line in lines]
+                users = [row["uuid"] for row in rows if row["type"] == "user"]
+                target = request["target_message_uuid"]
+                response = {"rewound": target in users and
+                            request.get("last_seen_user_message_uuid", users[-1]) == users[-1]}
+                if response["rewound"]:
+                    cut = next(i for i, row in enumerate(rows) if row.get("uuid") == target)
+                    path.write_text("".join(lines[:cut]))
+                    previous = next((row["uuid"] for row in reversed(rows[:cut]) if row.get("uuid")), None)
             elif subtype == "interrupt":
                 interrupted.set()
             else:
