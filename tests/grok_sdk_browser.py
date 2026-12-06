@@ -354,10 +354,19 @@ def exercise(browser, base, fixture, screenshots):
     assert "id" not in fixture.received("session/cancel")[-1]
 
     count = len(fixture.received("session/prompt"))
-    api(page, "turn", {"uid": uid, "request_id": "cancel-before-prompt", "text": "never-native-prompt", "effort": "high"})
-    api(page, "interrupt", {"uid": uid})
-    page.wait_for_function("window.__grokSnapshot && !window.__grokSnapshot.running")
-    assert len(fixture.received("session/prompt")) == count, "stop overtook setup and later allowed the prompt"
+    hold = fixture.log.with_name("hold-effort-reply")
+    pending_reply = fixture.log.with_name("effort-reply-pending")
+    page.expose_function("grokEffortReplyPending", lambda: pending_reply.exists())
+    hold.touch()
+    try:
+        api(page, "turn", {"uid": uid, "request_id": "cancel-before-prompt", "text": "never-native-prompt", "effort": "high"})
+        wait_for_async(page, "() => window.grokEffortReplyPending()")
+        interrupted = page.request.post(base + "/api/native-sdk/interrupt", data={"uid": uid})
+        assert interrupted.ok, interrupted.text()
+    finally:
+        hold.unlink()
+    page.wait_for_function("window.__grokSnapshot?.last_turn?.status === 'interrupted' && !window.__grokSnapshot.running")
+    assert len(fixture.received("session/prompt")) == count, "interrupted setup still sent a native prompt"
 
     api(page, "turn", {"uid": uid, "request_id": "native-error", "text": "native-error"})
     page.wait_for_function("window.__grokSnapshot?.error?.includes('grok_sdk_native_error')")
