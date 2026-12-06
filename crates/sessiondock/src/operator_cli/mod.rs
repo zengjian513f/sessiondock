@@ -1,6 +1,7 @@
 //! Session operations through the same Hub and node contracts as the web client.
 mod args;
 mod client;
+mod help;
 mod manage;
 mod origin;
 mod session;
@@ -16,44 +17,30 @@ pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub const HELP: &str = r#"sessiondock [--hub URL] [--node NAME|ID] [--json] COMMAND [OPTIONS]
 
-  nodes                            列出已注册节点
-  models --agent SOURCE [--mode sdk|cli]
-  list [--active] [--since 7d] [--agent SOURCE] [--project PATH]
-  search QUERY [--agent SOURCE] [--regex] [--word] [--case] [--limit N]
-  resolve SID|UID | resolve --sid SID [--agent SOURCE]
-  create [sdk|cli|exec] --agent SOURCE --cwd REMOTE_DIR [-p TEXT]
-         [--model MODEL] [--effort LEVEL] [--request-id ID]
-         [--parent UID | --no-parent] [--create-cwd] [--wait]
-  create exec --cwd REMOTE_DIR -p TEXT [--ephemeral] [--detach]
-  resume UID [--mode sdk|cli] [-p TEXT]
-  continue PREDECESSOR [--agent SOURCE] [--cwd REMOTE_DIR] [-p TEXT]
-  status UID [--request ID] | status --job-id JOB
-  history UID [--agent AGENT_ID] [--start OFFSET | --cursor CURSOR --limit N]
-  watch UID [--mode sdk|cli] [--once] [--timeout SECONDS]
-  send UID [TEXT | -p TEXT | --prompt-file PATH] [--mode sdk|cli] [--wait]
-  steer UID [TEXT | -p TEXT | --prompt-file PATH] [--turn TURN_ID]
-  wait UID --request ID | wait UID --turn TURN_ID | wait --job-id JOB
-  queue UID [cancel|retry|steer ITEM] [--confirm]
-  requests UID | respond UID KEY --result JSON | interrupt UID
-  stop UID [--tree] [--mode sdk|cli] | freeze UID | thaw UID
-  terminal UID [--link | --force]
-  rename UID TITLE | fork UID [--before ID] | compact UID
-  rewind UID --before ID [--last-seen ID] [--confirm]
-  tree UID | parent UID [PARENT|--clear] | group UID [NAME|--clear] | star UID | unstar UID
-  usage UID | resources UID [--scope direct|inclusive]
-  move UID --to NODE [--members UID,UID] [--plan | --apply --operation-id ID]
-  delete UID [--confirm] | delete UID --tree [--request-id ID]
-  delete UID --tree --confirm --members UID,UID --request-id ID
-  delete UID --tree --status --request-id ID
-  trash [list|restore ID|purge ID --confirm [--members UID,UID]]
+常用操作
+  list [--active] [--since 7d]             查找会话
+  create --cwd DIR [-p TEXT]               新建 SDK 会话（默认）
+  create exec --ephemeral --cwd DIR -p TEXT  无痕短任务，只需最终结果时使用
+  send UID -p TEXT                         给 SDK 或交互式 CLI 投递
+  status UID / history UID / wait UID --request ID   查看状态、原文或等待投递结果
 
---hub 默认使用 SESSIONDOCK_URL，未设置时连接 http://127.0.0.1:8742/。
-通过认证代理访问时可设置 SESSIONDOCK_AUTHORIZATION 或 SESSIONDOCK_COOKIE。
-创建默认使用 SDK。选择来源时 --agent 与 --source 等效，读取子代理历史时 --agent 表示子代理 ID。
--p 等同于 --prompt。--prompt-file - 从标准输入读取原文，保留换行。
-在会话中调用 create 或 continue 会自动记录发起会话为父级。--parent 显式指定父级，--no-parent 关闭。
-重试创建或发送时沿用 --request-id。--timeout 的单位为秒，到期可用原回执继续查询。
-exec 的 job_ref 包含所属节点。wait 输出无痕任务的结果后会通知节点释放输出。
+按用途查命令
+  查找          nodes  models  list  search  resolve
+  新建与接续    create [sdk|cli|exec]  resume  continue
+  通讯与进度    send  steer  status  history  watch  wait
+  队列与审批    queue [cancel|retry|steer]  requests  respond
+  运行与终端    interrupt  stop [--tree]  freeze  thaw  terminal
+  历史与关系    fork  compact  rewind  tree  parent
+  整理与资源    rename  group  star  unstar  usage  resources
+  迁移与回收    move  delete [--tree]  trash [list|restore|purge]
+
+逐条帮助    sessiondock COMMAND --help 或 sessiondock help COMMAND
+创建模式    sessiondock create sdk --help / create cli --help / create exec --help
+运行能力    steer、队列、审批、中断和历史编辑走 SDK，具体能力取决于来源。
+            terminal、freeze、thaw 需要受控终端。exec 作业用 status / wait --job-id JOB_REF。
+公共选项    --hub URL  --node NAME|ID  --json  -h, --help
+连接        --hub 默认取 SESSIONDOCK_URL，未设置时使用 http://127.0.0.1:8742/。
+            认证代理可用 SESSIONDOCK_AUTHORIZATION 或 SESSIONDOCK_COOKIE。
 "#;
 
 fn emit(value: &Value, json: bool) -> Result<()> {
@@ -294,8 +281,7 @@ async fn query(args: &Args, client: &Client) -> Result<Value> {
 pub async fn run(arguments: &[OsString]) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse(arguments)?;
     if args.flag("help") || args.cmd == "help" {
-        print!("{HELP}");
-        return Ok(());
+        return help::show(&args);
     }
     args.check()?;
     let client = Client::new(&args).await?;

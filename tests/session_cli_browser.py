@@ -76,6 +76,52 @@ def cli(binary, base, home, local, *args, stdin=None, succeeds=True, parent=None
     return (result.stderr + result.stdout).strip()
 
 
+def check_help(binary, hub_binary):
+    # An invalid endpoint makes accidental service discovery fail immediately.
+    env = {"PATH": os.defpath, "SESSIONDOCK_URL": "invalid-url"}
+
+    def read(*args, entry=binary):
+        return subprocess.run([str(entry), *args], env=env, capture_output=True,
+                              text=True, timeout=10, check=True).stdout
+
+    commands = """nodes models list search resolve create resume continue send steer status history watch
+                  wait queue requests respond interrupt stop freeze thaw terminal fork compact rewind
+                  tree parent rename group star unstar usage resources move delete trash""".split()
+    overview = read("help")
+    for command in commands:
+        assert command in overview.split(), command
+        page = read(command, "--help")
+        assert page.startswith(f"用法  sessiondock {command}"), (command, page)
+        assert all(field in page for field in ("适用模式", "公共选项", "--node", "示例")), command
+        assert page == read("help", command), command
+
+    exec_help = read("create", "exec", "-h")
+    assert exec_help == read("help", "create", "exec") == read("create", "--mode=exec", "--help")
+    assert exec_help == read("operator", "create", "exec", "--help", entry=hub_binary)
+    assert all(term in exec_help for term in ("--ephemeral", "--detach", "--prompt-file",
+                                              "--no-parent", "job_ref", "恢复会话", "文档改写"))
+
+    def options(page):
+        return page.partition("命令参数")[2].partition("公共选项")[0]
+
+    assert "--create-cwd" not in options(exec_help) and "--wait " not in options(exec_help)
+    for mode in ("cli", "sdk"):
+        flags = options(read("create", mode, "--help"))
+        assert "--ephemeral" not in flags and "--detach" not in flags
+        assert "--create-cwd" in flags and "--wait" in flags
+    assert "仅 SDK" in read("steer", "-h") and "交互式 CLI" in read("send", "-h")
+    assert "--members" in options(read("trash", "purge", "-h"))
+    assert "--confirm" not in options(read("trash", "restore", "-h"))
+    assert read("help", "queue", "retry") == read("queue", "UID", "retry", "ITEM", "-h")
+    pipe_in, pipe_out = os.pipe()
+    os.close(pipe_in)
+    with os.fdopen(pipe_out, "wb") as closed_pipe:
+        subprocess.run([str(binary), "create", "--help"], stdout=closed_pipe,
+                       stderr=subprocess.PIPE, env=env, timeout=10, check=True)
+    assert subprocess.run([str(binary), "help", "create", "typo"], env=env,
+                          capture_output=True, timeout=10).returncode != 0
+
+
 def start_nodes(stack, root, binary, host):
     sdk = ClaudeFixture(root / "sdk-node")
     sdk_node = SimpleNamespace(name="SdkNode", token=TOKEN, port=free_port())
@@ -128,7 +174,7 @@ def exercise_sessions(page, cmd, root, sdk, terminal, sdk_node, cli_node):
     nodes = cmd("nodes")["nodes"]
     assert {node["id"] for node in nodes} == {sdk_node.nid, cli_node.nid}, nodes
 
-    empty = cmd("create", "--mode", "sdk", "--node", sdk_node.nid, "--source", "claude",
+    empty = cmd("create", "--node", sdk_node.nid, "--source", "claude",
                 "--cwd", sdk.cwd, "--request-id", "sdk-empty")
     assert empty["uid"].startswith("claude:" + sdk_node.nid + "~") and not sdk.frames("user")
     cmd("create", "--node", sdk_node.nid, "--source", "claude", "--cwd", sdk.cwd,
@@ -338,13 +384,14 @@ def main():
     parser.add_argument("--hub-binary", type=Path)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    hub_binary = (args.hub_binary or binary.with_name("sessiondock-hub")).resolve(strict=True)
+    check_help(binary, hub_binary)
     with tempfile.TemporaryDirectory(prefix="sd-session-cli-") as temporary, ExitStack() as stack:
         root = Path(temporary)
         sdk, terminal, sdk_node, cli_node = start_nodes(stack, root, binary, args.host_binary.resolve(strict=True))
         hub_root = root / "hub"
         hub_root.mkdir()
-        hub = Hub((args.hub_binary or binary.with_name("sessiondock-hub")).resolve(strict=True),
-                  hub_root, [sdk_node, cli_node])
+        hub = Hub(hub_binary, hub_root, [sdk_node, cli_node])
         stack.callback(hub.stop)
         hub.start()
         base = f"http://127.0.0.1:{hub.port}"
@@ -365,7 +412,7 @@ def main():
                 check_management(page, cmd, sdk_uid, pty_uid, sdk_node, cli_node)
             finally:
                 browser.close()
-    print("PASS cross-machine session CLI: SDK, PTY, ordinary and ephemeral exec, prompts and idempotency")
+    print("PASS offline command help and cross-machine session CLI: SDK, PTY, ordinary and ephemeral exec, prompts and idempotency")
 
 
 if __name__ == "__main__":

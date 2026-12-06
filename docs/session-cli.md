@@ -14,6 +14,8 @@ sessiondock --json create --node build-node --source codex --cwd /work/demo \
 
 ## 新建及首次派活
 
+新建默认使用 SDK。步骤少、输入和交付物明确，只需要最终结果时，选无痕 `create exec --ephemeral`。例如按给定要求一次改写文档，或并行处理一批互相独立的字段提取任务。预计会追问、分轮审稿、回查操作过程或恢复会话时，选 SDK。批量任务也按每项工作的性质选择模式。各模式的参数可用 `sessiondock create --help` 或 `sessiondock create exec --help` 查看。
+
 | 写法 | 行为 | 返回后可做什么 |
 | --- | --- | --- |
 | `create --mode sdk` | 创建 SDK 会话。省略模式时默认选 SDK。提供 prompt 时提交首轮 | 用返回的 UID 查看历史、追加任务或处理交互请求 |
