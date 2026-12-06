@@ -1160,6 +1160,8 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
                 .unwrap_or_else(|| command_sids(&cmd))
         } else if agy {
             agy_command_sids(&cmd)
+        } else if main && cli_family(argv0) == Some("droid") {
+            droid::command_sids(&cmd)
         } else {
             command_sids(&cmd)
         };

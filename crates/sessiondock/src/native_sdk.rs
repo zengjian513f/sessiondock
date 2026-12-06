@@ -270,18 +270,33 @@ impl NativeSdks {
     pub(crate) fn mode_lock(&self, source: &str, uid: &str) -> Arc<tokio::sync::Mutex<Submission>> {
         self.submission(
             &self.canonical_target(&json!({"source":source,"uid":uid})),
-            "kiro-mode",
+            "native-mode",
         )
+    }
+
+    pub(crate) async fn droid_cli_available(&self, uid: &str, sid: &str) -> Result<(), String> {
+        if let Some(Provider::Droid(bridge)) = self.providers.get("droid") {
+            bridge.cli_available(uid, sid).await?;
+        }
+        Ok(())
     }
 
     async fn guard_managed_cli(&self, source: &str, target: &Value) -> Result<(), String> {
         use crate::lifecycle::model::{BindingState, Source, State};
         let cli_source = match source {
             "kiro" => Source::Kiro,
+            "droid" => Source::Droid,
             "claude" => Source::Claude,
             _ => return Ok(()),
         };
-        let Some(uid) = target["uid"].as_str().filter(|uid| !uid.is_empty()) else {
+        let uid = if cli_source == Source::Droid {
+            target["native_uid"]
+                .as_str()
+                .or_else(|| target["uid"].as_str())
+        } else {
+            target["uid"].as_str()
+        };
+        let Some(uid) = uid.filter(|uid| !uid.is_empty()) else {
             return Ok(());
         };
         let Some(service) = &self.lifecycle else {
@@ -300,10 +315,7 @@ impl NativeSdks {
                 "native_sdk_session_busy: 会话正在 CLI 终端中运行，请先停止 CLI 终端再启动 SDK 模式。",
             )
         };
-        let records = service
-            .list(0, usize::MAX)
-            .await
-            .map_err(|_| unavailable)?;
+        let records = service.list(0, usize::MAX).await.map_err(|_| unavailable)?;
         for record in records.iter().filter(|record| {
             record.spec().source() == cli_source
                 && (cli_source != Source::Claude || record.spec().launch().initializes_claude())
@@ -317,7 +329,8 @@ impl NativeSdks {
                     uncertain
                 } else {
                     running
-                }.into());
+                }
+                .into());
             }
         }
         Ok(())
@@ -335,8 +348,12 @@ impl NativeSdks {
         let target = &target;
         let source = target["source"].as_str().unwrap_or_default();
         let uid = target["uid"].as_str().ok_or("SDK 缺少 UID")?;
-        let _mode = if matches!(source, "kiro" | "claude") {
-            Some(self.mode_lock(source, uid).lock_owned().await)
+        let _mode = if matches!(source, "kiro" | "droid" | "claude") {
+            Some(
+                self.mode_lock(source, target["native_uid"].as_str().unwrap_or(uid))
+                    .lock_owned()
+                    .await,
+            )
         } else {
             None
         };
@@ -355,7 +372,10 @@ impl NativeSdks {
             .expect("SDK stopped scopes")
             .insert(scope.clone());
         self.input_queue.stop(&scope)?;
-        let result = dispatch!(provider, bridge, bridge.stop(&key).await)?;
+        let result = match provider {
+            Provider::Droid(bridge) => bridge.stop_target(target).await?,
+            _ => dispatch!(provider, bridge, bridge.stop(&key).await)?,
+        };
         self.remember_binding(target, false)?;
         Ok(result)
     }
@@ -619,6 +639,27 @@ impl NativeSdks {
                 .ok_or_else(|| format!("此机器未配置 {source} SDK 模式"))?;
             return dispatch!(provider, bridge, bridge.call(method, target, input).await);
         }
+        if source == "droid" {
+            // HTTP timeout must not release the mode gate while startup continues.
+            let bridge = self.clone();
+            let source = source.to_owned();
+            let method = method.to_owned();
+            return tokio::spawn(async move {
+                bridge.call_inner(&source, &method, target, input).await
+            })
+            .await
+            .map_err(|_| "Droid SDK operation interrupted".to_owned())?;
+        }
+        self.call_inner(source, method, target, input).await
+    }
+
+    async fn call_inner(
+        self: &Arc<Self>,
+        source: &str,
+        method: &str,
+        target: Value,
+        input: Value,
+    ) -> Result<Value, String> {
         if source == "kiro" && target["agent"].as_str().is_some_and(|id| !id.is_empty()) {
             return Err("Kiro 子代理只提供历史视图，不是可独立控制的原生会话".into());
         }
@@ -626,22 +667,32 @@ impl NativeSdks {
         if source == "kiro" && method == "discard" {
             return self.discard_native(source, target).await;
         }
-        let mut _mode = if !target["uid"].as_str().unwrap_or_default().is_empty()
-            && ((source == "kiro" && matches!(
+        let mut _mode = if matches!(source, "kiro" | "droid" | "claude")
+            && !target["uid"].as_str().unwrap_or_default().is_empty()
+            && (matches!(
                 method,
                 "open" | "turn" | "settings" | "compact" | "fork" | "stop" | "close" | "reattach"
-            )) || (source == "claude" && !matches!(method, "interrupt" | "respond")))
+            ) || (matches!(source, "claude" | "droid")
+                && !matches!(method, "interrupt" | "respond")))
         {
             Some(
-                self.mode_lock(source, target["uid"].as_str().unwrap())
-                    .lock_owned()
-                    .await,
+                self.mode_lock(
+                    source,
+                    target["native_uid"]
+                        .as_str()
+                        .unwrap_or_else(|| target["uid"].as_str().unwrap()),
+                )
+                .lock_owned()
+                .await,
             )
         } else {
             None
         };
         if (source == "claude" && matches!(method, "usage" | "rename"))
-            || !matches!(method, "stop" | "close" | "models" | "usage" | "billing" | "rename")
+            || !matches!(
+                method,
+                "stop" | "close" | "models" | "usage" | "billing" | "rename"
+            )
         {
             self.guard_managed_cli(source, &target).await?;
         }
@@ -1404,11 +1455,17 @@ impl NativeSdks {
         input: Value,
     ) -> Result<Value, String> {
         let target = self.canonical_target(&target);
-        let _mode = if matches!(source, "kiro" | "claude") {
+        let _mode = if matches!(source, "kiro" | "droid" | "claude") {
             Some(
-                self.mode_lock(source, target["uid"].as_str().unwrap_or_default())
-                    .lock_owned()
-                    .await,
+                self.mode_lock(
+                    source,
+                    target["native_uid"]
+                        .as_str()
+                        .or_else(|| target["uid"].as_str())
+                        .unwrap_or_default(),
+                )
+                .lock_owned()
+                .await,
             )
         } else {
             None

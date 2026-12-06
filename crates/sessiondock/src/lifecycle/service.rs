@@ -941,7 +941,9 @@ impl Core {
             if record.request_id() == id
                 || record.spec().source() != spec.source()
                 || record.spec().launch().resume_identity() != Some(identity)
-                || (record.cancel_requested() && !record.spec().launch().initializes_claude())
+                || (record.cancel_requested()
+                    && spec.source() != Source::Droid
+                    && !record.spec().launch().initializes_claude())
                 || !matches!(
                     record.state(),
                     State::Running | State::Uncertain | State::Starting | State::CancelRequested

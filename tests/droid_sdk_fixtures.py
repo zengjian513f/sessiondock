@@ -85,6 +85,7 @@ def fake_cli():
             request=pending.pop(v['id']);finish(request['id'],request['params']['text']);continue
         if method=='droid.list_models':reply(v,{'models':models})
         elif method in ('droid.initialize_session','droid.load_session'):
+            while (log.parent/'startup-hold').exists():time.sleep(.02)
             sid=p['sessionId'];path=Path(os.environ['FACTORY_HOME_OVERRIDE'])/'.factory/sessions'/project_key(Path.cwd())/(sid+'.jsonl')
             if method=='droid.initialize_session':
                 path.parent.mkdir(parents=True,exist_ok=True)
@@ -164,7 +165,10 @@ def fake_cli():
                 note({'type':'assistant_text_delta','messageId':'held','blockIndex':0,'textDelta':' continuing after steer'})
                 continue
             msg(p['messageId'],'user',p['text'],v['id']);reply(v,{})
-            if p['text']=='hold':
+            if p['text']=='broken-transport':
+                print('synthetic invalid JSON',flush=True)
+                time.sleep(300)
+            elif p['text']=='hold':
                 held=True;note({'type':'assistant_text_delta','messageId':'held','blockIndex':0,'textDelta':'Droid working'})
             elif p['text']=='delta burst':
                 for i in range(300):

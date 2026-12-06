@@ -125,6 +125,12 @@ boot-ID mismatch, a legacy record older than the current boot, or a gone/zombie
 recorded host PID proves Exited and retires its stale record/socket. An Uncertain
 non-cancelled record may recover to Running with fresh exact evidence.
 
+DELTA (Droid ownership): a cancelled but still Running/Uncertain resume receipt
+continues to reserve that native identity until exact exit is observed. A
+cancellation request alone cannot authorize another writer. CLI resume/takeover
+and SDK admission share the native UID gate; detached HTTP operations retain
+that gate until admitted startup finishes. See [Droid handoff](droid-sdk.md#外部-cli-与接管).
+
 ## Durable cancellation and schema compatibility
 
 Schema 2 introduced a required `cancel_requested` flag and CancelRequested state. Opening
