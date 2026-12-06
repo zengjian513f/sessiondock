@@ -213,6 +213,26 @@
 - [ ] 在 macOS 实机验证 sessiondock、ptyhost、文件原子替换、进程身份和终端生命周期；
   Linux 测试或 MSVC 交叉编译不能代替该验证。
 
+## Agy SDK 斜杠命令接入计划
+
+已上线的 `/swarm <任务>` 和本地只读 `/swarm board` 作为回归基线。以下批次覆盖
+命令清单中未接入的能力及已接入命令的剩余用法。原生证据和限制见 [Agy SDK](docs/agy-sdk.md)。
+
+| 批次 | 交付范围 | 可并行的子代理交付 |
+| --- | --- | --- |
+| 1 常用入口 | `/agy-customizations`、`/antigravity-guide` 走已验证的消息队列。补 `/quota`、`/clear`、裸 `/model`／`/effort`、Agy 的 `/help` 列表，补齐 `/context` 和 `/usage` 的网页入口指引。 | 一份命令输入夹具，一份浏览器交互场景脚本。 |
+| 2 只读面板 | `/agents`、`/changelog`、`/credits`、`/hooks`、`/skills`、`/config`（`/settings`）、`/permissions`、`/plugin`（`/plugins`）、`/mcp`。优先用独立的原生报告或子命令。 | 一份原生报告夹具，一份展示脚本。可与第 1 批并行。 |
+| 3 会话和工作区 | `/resume`（`/switch`、`/conversation`）、`/rewind`（`/undo`）、`/branch` 与跨项目 `/fork`、`/compact <消息>`、单轮 `/model <模型> <提示词>`、`/add-dir`。补 `/copy [n]`、`/theme`、`/thinking`、`/codesearch`（`/cs`、`/search`）、`/diff` 的网页能力。 | 网页展示和场景夹具分开委派。跨项目、回退、单轮模型及目录加入由主代理先核对原生语义。 |
+| 4 多轮任务 | `/goal`、`/run-workflow`、`/plan <任务>`、`/learn`、`/grill-me`、`/browser`、`/schedule`。逐项验证对应工具、任务产物、取消或恢复；定时任务验证真实唤醒。 | 给规划与访谈、后台与定时、浏览器与工作流分别准备一份独立场景夹具。 |
+| 5 状态与配置 | 在第 2 批之上补代理切换、技能重载，以及设置、权限、插件和 MCP 的写操作。沿用现有 Agy 后台日志补 `/tasks`，核对 `/artifact`、`/projects`、`/btw` 与 `/copy btw`、远程 Swarm 看板的原生接口。 | 报告／日志样本和网页面板脚本可分别委派。每条原生写操作由主代理确定目标作用域和回执。 |
+| 6 平台或账号能力 | `/voice`、`/record` 先复用网页听写，原生实时语音单独核对音频通道。`/exit`（`/quit`）、`/open`、`/keybindings`、`/statusline`、`/title` 按网页可复用的行为提供入口。`/remote-control`、`/logout`、`/feedback` 保留显式原生入口，直到有对应接口。`/boost`、`/teamwork` 用具备资格的账号验证后再接入。 | 可委派网页交互脚本或兼容性文档。账号操作和原生通道由主代理核对。 |
+
+第 1 批先开工，第 2 批的只读夹具可同时准备。每个子代理只负责一个独立文件，
+主代理负责共享命令分发、原生协议与权限、合并、验收和发布。见 [委派约定](docs/delegation.md)。
+每批覆盖节点和 Hub 的 Chromium 真实操作、受影响的宽窄屏与明暗主题，并检查
+失败时原会话和草稿。模型回复不充当原生命令成功的回执。尚缺原生接口的项
+单独暂停，其他批次按功能验收和发布。
+
 ## Native interaction semantics
 
 - [ ] BUG-20261119-000133-abcaed 的 SDK 事件流静默触发点待核对。Lyra 账本确认
