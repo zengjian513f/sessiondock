@@ -1248,7 +1248,10 @@ pub async fn models(
         .refresh
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true"));
-    let catalog = service.models(query.source, refresh).await.map_err(failure)?;
+    let catalog = service
+        .models(query.source, refresh)
+        .await
+        .map_err(failure)?;
     response(json!(catalog), permit).await
 }
 
