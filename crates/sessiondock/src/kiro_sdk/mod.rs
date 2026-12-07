@@ -618,7 +618,14 @@ impl Bridge {
         let wanted_effort = payload["effort"].as_str().filter(|value| !value.is_empty());
         let effort_matches = session.state.lock().unwrap().effort.as_deref() == wanted_effort;
         if let Some(wanted) = wanted_effort.filter(|_| !effort_matches) {
-            let params = Self::setting_params(&session, "effort", wanted)?;
+            let params = match Self::setting_params(&session, "effort", wanted) {
+                // The initial Kiro configuration can omit the effort control.
+                // Use the V3 configuration ID and require a native confirmation.
+                Err(error) if error.starts_with("kiro_sdk_setting_unavailable:") => {
+                    json!({"sessionId":sid,"configId":"effortLevel","value":wanted})
+                }
+                result => result?,
+            };
             let confirmed = session
                 .request_once("create:effort", "session/set_config_option", params.clone())
                 .await?;

@@ -181,6 +181,8 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None,
     new_before = len(fixture.received("session/new"))
     fallback = fixture.sessions / "create-model-fallback"
     fallback.write_text("claude-haiku-5.5")
+    hidden_effort = fixture.sessions / "hide-startup-effort"
+    hidden_effort.touch()
     page.locator("#new-session").click()
     page.locator('label:has(input[name="new-source"][value="kiro"])').click()
     page.locator("#new-model").click()
@@ -215,6 +217,7 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None,
                 if call["params"]["sessionId"] == new_sid and call["params"]["configId"] != "autopilot"]
     assert settings == [("effortLevel", "high")], settings
     fallback.unlink()
+    hidden_effort.unlink()
     page.wait_for_function("sid => Array.from({length:T.term.buffer.active.length}, (_,i)=>T.term.buffer.active.getLine(i)?.translateToString()||'').join('\\n').includes(sid)", arg=new_sid)
     expect(page.locator("#a-chat")).to_be_visible()
     page.wait_for_function("async sid => {await loadSessions(true); return S.sessions.some(row => row.sid === sid)}", arg=new_sid, polling=500, timeout=30000)

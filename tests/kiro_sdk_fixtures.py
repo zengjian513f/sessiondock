@@ -100,6 +100,9 @@ class KiroFixture:
         self.write_v3_session(self.empty_dir, self.empty_sid, str(self.work), "")
         (self.empty_dir / "messages.jsonl").write_text("")
 
+        if host_binary is not None and not host_binary.is_file():
+            # Bin-only deployment stages reuse the checkout's test ptyhost.
+            host_binary = Path(__file__).resolve().parents[1] / "target" / "release" / "ptyhost"
         host_bin = str(host_binary) if host_binary else sys.executable
         self.launcher.write_text(json.dumps({
             "schema": 2,
@@ -170,6 +173,7 @@ class FakeKiroAcp:
         self.sessions_root = Path(os.environ["KIRO_SDK_FAKE_ROOT"])
         self.log = Path(os.environ["KIRO_SDK_FAKE_LOG"])
         self.lock = threading.Lock()
+        self.hide_startup_effort = False
         self.sid = None
         self.session_dir = None
         self.cwd = None
@@ -214,7 +218,7 @@ class FakeKiroAcp:
         self.update("agent_message_chunk", content={"type": "text", "text": " continuing after steer"})
 
     def config_options(self):
-        return [
+        options = [
             {
                 "id": "model",
                 "name": "Model",
@@ -263,6 +267,8 @@ class FakeKiroAcp:
                 ],
             },
         ]
+        return [option for option in options
+                if option["id"] != "effortLevel" or not self.hide_startup_effort]
 
     def open_payload(self):
         return {
@@ -351,6 +357,7 @@ class FakeKiroAcp:
             if fallback.exists():
                 self.model = fallback.read_text()
                 self.effort = "medium"
+            self.hide_startup_effort = (self.sessions_root / "hide-startup-effort").exists()
             self.mode = initial.get("modeId", self.mode)
             self.session_dir = self.sessions_root / "bucket_v3" / self.sid
             self.session_dir.mkdir(parents=True, exist_ok=True)
@@ -415,6 +422,7 @@ class FakeKiroAcp:
                     self.effort = "medium"
             elif cid in ("effortLevel", "effort"):
                 self.effort = val
+                self.hide_startup_effort = False
             elif cid == "mode":
                 self.mode = val
             elif cid == "autopilot":
