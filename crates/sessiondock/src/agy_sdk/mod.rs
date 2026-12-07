@@ -816,7 +816,7 @@ impl Bridge {
         let sid = native.sid.clone();
         let native_cwd = native.cwd.clone();
         let observed_model = native.model.clone();
-        let diagnostics = native.close(self.shutdown.clone()).await?;
+        let diagnostics = native.close_created(self.shutdown.clone()).await?;
         if !self.process.native_path(&sid).is_file() {
             return Err("agy_sdk_native_missing_after_create".into());
         }

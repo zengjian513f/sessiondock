@@ -772,7 +772,7 @@ impl Native {
             .is_ok_and(|value| super::control::foreground_idle(&value["update"], &self.sid))
     }
 
-    pub async fn terminate(&mut self) {
+    async fn kill(&mut self) -> std::io::Result<()> {
         crate::log::transition(
             "warn",
             "agy.sdk.kill_requested",
@@ -780,20 +780,20 @@ impl Native {
             "session_id":self.sid,"host_key":self.key,"native_pid":self.pid,
             "stdout_offset":self.stdout_offset,"hosted":true}),
         );
-        {
-            let host = &self.host;
-            {
-                let signal = host.signal(9).await;
-                crate::log::transition(
-                    "warn",
-                    "agy.sdk.kill_signal",
-                    json!({
-                    "session_id":self.sid,"host_key":self.key,"native_pid":self.pid,
-                    "signal":"SIGKILL","sent":signal.is_ok()}),
-                );
-            }
-            let _ = host.wait().await;
-        }
+        let signal = self.host.signal(9).await;
+        crate::log::transition(
+            "warn",
+            "agy.sdk.kill_signal",
+            json!({
+            "session_id":self.sid,"host_key":self.key,"native_pid":self.pid,
+            "signal":"SIGKILL","sent":signal.is_ok()}),
+        );
+        signal
+    }
+
+    pub async fn terminate(&mut self) {
+        let _ = self.kill().await;
+        let _ = self.host.wait().await;
     }
 
     pub async fn finish(&mut self, shutdown: CancellationToken) -> Result<ExitStatus, String> {
@@ -834,10 +834,22 @@ impl Native {
         }
     }
 
-    pub async fn close(mut self, shutdown: CancellationToken) -> Result<String, String> {
+    pub async fn close(self, shutdown: CancellationToken) -> Result<String, String> {
+        self.close_after_eof(shutdown, false).await
+    }
+
+    pub async fn close_created(self, shutdown: CancellationToken) -> Result<String, String> {
+        self.close_after_eof(shutdown, true).await
+    }
+
+    async fn close_after_eof(
+        mut self,
+        shutdown: CancellationToken,
+        creating: bool,
+    ) -> Result<String, String> {
         self.close_input().await?;
-        // Startup-only process has received no user message; EOF asks the native CLI to exit.
-        let result = tokio::time::timeout(Duration::from_secs(5), self.finish(shutdown)).await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), self.finish(shutdown.clone())).await;
         match result {
             Ok(Ok(status)) if status.success() => Ok(self.diagnostics().await),
             Ok(Ok(status)) => Err(format!(
@@ -845,8 +857,38 @@ impl Native {
                 self.diagnostics().await
             )),
             Ok(Err(error)) => Err(error),
-            Err(_) => {
+            Err(_) if !creating => {
                 self.terminate().await;
+                Err("agy_sdk_create_close_timeout".into())
+            }
+            Err(_) => {
+                // Creation starts this process only to allocate the SID. If EOF
+                // stalls after persistence, retire the process before returning
+                // the SID so the first prompt can open it without a competing writer.
+                let persisted = self.process.native_path(&self.sid).is_file();
+                let killed = self.kill().await.is_ok();
+                let exit =
+                    tokio::time::timeout(Duration::from_secs(5), self.finish(shutdown)).await;
+                let stopped = exit.is_ok_and(|status| {
+                    status.is_ok_and(|status| {
+                        #[cfg(unix)]
+                        let forced = {
+                            use std::os::unix::process::ExitStatusExt;
+                            status.signal() == Some(9)
+                        };
+                        #[cfg(windows)]
+                        let forced = status.code() == Some(1);
+                        status.success() || (killed && forced)
+                    })
+                });
+                if persisted && stopped {
+                    crate::log::transition(
+                        "info",
+                        "agy.sdk.create_close_recovered",
+                        json!({"session_id":self.sid,"host_key":self.key,"native_pid":self.pid}),
+                    );
+                    return Ok(self.diagnostics().await);
+                }
                 Err("agy_sdk_create_close_timeout".into())
             }
         }

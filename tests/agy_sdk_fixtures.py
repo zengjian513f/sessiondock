@@ -667,6 +667,9 @@ for line in sys.stdin:
         catalog.execute('UPDATE conversation_summaries SET step_count=?,last_modified_time=? WHERE conversation_id=?',(index,'2026-10-18T00:00:01Z',sid))
     result('SUCCESS',answer)
 connection.close()
+if not option('--conversation') and (root/'linger-after-create').exists():
+    record({'kind':'create-eof','sid':sid,'pid':os.getpid()})
+    threading.Event().wait(60)
 """
 
 

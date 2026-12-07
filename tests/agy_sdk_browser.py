@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -94,6 +95,81 @@ def send(page, text):
         (NativeSdkView.raw?.items || []).some(item => item.request_id === id)''',
         arg=receipt['request_id'])
     return receipt
+
+
+def create_and_send(page, fixture, *, stall_after_eof=False):
+    linger = fixture.root / 'linger-after-create'
+    if stall_after_eof:
+        linger.touch()
+    try:
+        open_dialog(page)
+        page.locator('input[name="new-source"][value="agy"]').check()
+        page.locator('#new-cwd').fill(str(fixture.work))
+        with page.expect_response(lambda response: '/api/native-sdk/create' in response.url) as event:
+            page.locator('#new-session-go').click()
+    finally:
+        linger.unlink(missing_ok=True)
+    assert event.value.ok, event.value.text()
+    receipt = event.value.json()
+    sid = receipt['session_id']
+    assert sid != SID
+    assert (fixture.native / 'conversations' / (sid + '.db')).is_file()
+    assert receipt['session']['source'] == 'agy'
+    assert receipt['uid'].startswith('agy:')
+    assert not [row for row in fixture.inputs() if row['sid'] == sid]
+    if stall_after_eof:
+        retry = page.request.post(event.value.url, data=event.value.request.post_data_json)
+        assert retry.ok and retry.json()['session_id'] == sid, retry.text()
+    expect(page.locator('#sdk-input')).to_be_visible()
+    watch(page, receipt['uid'])
+    send(page, 'created native conversation')
+    expect(page.locator('.sdk-live')).to_contain_text('Synthetic Agy reply: created native conversation')
+    expect(page.locator('#sdk-input')).to_have_value('')
+    idle(page)
+    inputs = [row for row in fixture.inputs('created native conversation') if row['sid'] == sid]
+    assert len(inputs) == 1, inputs
+    if stall_after_eof:
+        ended = [row for row in fixture.events() if row['kind'] == 'create-eof']
+        assert len(ended) == 1 and ended[0]['sid'] == sid, ended
+        assert inputs[0]['pid'] != ended[0]['pid'], inputs
+    return receipt
+
+
+def exercise_create_close(browser, base, fixture, binary):
+    with browser.new_context(viewport={'width': 1280, 'height': 900}) as context:
+        page = context.new_page()
+        page.goto(base, wait_until='domcontentloaded')
+        page.wait_for_function('T.listLoaded')
+        created = create_and_send(page, fixture, stall_after_eof=True)
+        assert create_and_send(page, fixture)['session_id'] != created['session_id']
+        env = {key: os.environ[key] for key in ('PATH', 'LANG', 'HOME') if key in os.environ}
+        env['SESSIONDOCK_LOCAL_URL'] = base
+
+        def operator(*args):
+            result = subprocess.run(
+                [str(binary.resolve()), '--hub', base, '--json', *args],
+                capture_output=True, text=True, timeout=40, env=env,
+            )
+            assert result.returncode == 0, result.stderr
+            return json.loads(result.stdout)
+
+        prompt = 'operator first prompt after delayed EOF'
+        request = ('create', 'sdk', '--source', 'agy', '--cwd', str(fixture.work),
+                   '--prompt', prompt, '--request-id', 'agy-create-close', '--wait', '--timeout', '25')
+        linger = fixture.root / 'linger-after-create'
+        linger.touch()
+        try:
+            created_by_cli = operator(*request)
+            assert operator(*request)['sid'] == created_by_cli['sid']
+        finally:
+            linger.unlink()
+        native_inputs = fixture.inputs(prompt)
+        assert len(native_inputs) == 1 and created_by_cli['sid'] == f"agy:{native_inputs[0]['sid']}"
+        snapshot = operator('watch', created_by_cli['sid'], '--mode', 'sdk', '--once')
+        assert snapshot['raw']['session_id'] == native_inputs[0]['sid'], snapshot
+        assert any('Synthetic Agy reply: ' + prompt in item.get('content', '')
+                   for item in snapshot['raw'].get('items', [])), snapshot
+        return {created['session_id'], native_inputs[0]['sid']}
 
 
 def resize_sdk(page, uid, width):
@@ -645,26 +721,7 @@ def exercise(browser, base, fixture, screenshots=None):
                 assert fixture.inputs(marker)[-1]['pid'] == fixture.inputs('next round after historical error')[-1]['pid']
         blocked_input, warm_input = check_writer_admission(page, fixture, screenshots)
 
-        print('Agy: create through the real picker, native SID receipt and first SEND', flush=True)
-        open_dialog(page)
-        page.locator('input[name="new-source"][value="agy"]').check()
-        page.locator('#new-cwd').fill(str(fixture.work))
-        with page.expect_response(lambda response: '/api/native-sdk/create' in response.url) as created_event:
-            page.locator('#new-session-go').click()
-        assert created_event.value.ok, created_event.value.text()
-        created = created_event.value.json()
-        assert created['session_id'] != SID
-        assert (fixture.native / 'conversations' / (created['session_id'] + '.db')).is_file()
-        assert created['session']['source'] == 'agy'
-        assert created['uid'].startswith('agy:')
-        assert not [row for row in fixture.inputs() if row['sid'] == created['session_id']]
-        expect(page.locator('#sdk-input')).to_be_visible()
-        watch(page, created['uid'])
-        send(page, 'created native conversation')
-        expect(page.locator('.sdk-live')).to_contain_text('Synthetic Agy reply: created native conversation')
-        expect(page.locator('#sdk-input')).to_have_value('')
-        idle(page)
-        assert fixture.inputs('created native conversation')[0]['sid'] == created['session_id']
+        created = create_and_send(page, fixture)
         page.reload(wait_until='domcontentloaded')
         page.wait_for_function('T.listLoaded')
         select_sdk(page, created['uid'])
@@ -1237,6 +1294,8 @@ def main():
                        help='Exercise warm sends and external writer refusal')
     scope.add_argument('--swarm-only', action='store_true',
                        help='Exercise the read-only Swarm board on a node and through the Hub')
+    scope.add_argument('--create-close-only', action='store_true',
+                       help='Create an Agy session despite delayed EOF and send its first input')
     scope.add_argument('--draft-recovery-only', action='store_true',
                        help='Exercise Hub draft save recovery during an Agy send')
     args = parser.parse_args()
@@ -1252,7 +1311,7 @@ def main():
             claude_row('navigation-history', 'user', 'navigation-user', None,
                        '另一个会话的历史，用于验证 SDK 切换。'),
         ], [])
-        port = None if args.writer_check_only else free_port()
+        port = None if args.writer_check_only or args.create_close_only else free_port()
         extra_env = dict(fixture.extra_env)
         if port is not None:
             extra_env.update(node_env(root, port, '127.0.0.0/8'))
@@ -1269,13 +1328,15 @@ def main():
                 try:
                     if args.screenshots:
                         args.screenshots.mkdir(parents=True, exist_ok=True)
-                    if args.swarm_only:
+                    if args.create_close_only:
+                        recovered_sids = exercise_create_close(browser, base, fixture, args.binary)
+                    elif args.swarm_only:
                         exercise_swarm_board(browser, base, fixture, args.screenshots, 'node')
                     elif args.writer_check_only:
                         blocked_input, warm_input = exercise_writer_admission(browser, base, fixture, args.screenshots)
                     elif not (args.rewind_echo_only or args.draft_recovery_only):
                         blocked_input, warm_input = exercise(browser, base, fixture, args.screenshots)
-                    if not (args.writer_check_only or args.swarm_only or args.draft_recovery_only):
+                    if not (args.writer_check_only or args.swarm_only or args.draft_recovery_only or args.create_close_only):
                         exercise_rewind_echo(browser, base, fixture, args.screenshots)
                     if port is not None:
                         hub_root = root / 'hub'
@@ -1295,7 +1356,11 @@ def main():
                             hub.stop()
                 finally:
                     browser.close()
-        if not (args.rewind_echo_only or args.swarm_only or args.draft_recovery_only):
+        if args.create_close_only:
+            recovered = [row for row in diagnostic_events(fixture)
+                         if row['event'] == 'agy.sdk.create_close_recovered']
+            assert len(recovered) == 2 and {row['session_id'] for row in recovered} == recovered_sids, recovered
+        elif not (args.rewind_echo_only or args.swarm_only or args.draft_recovery_only):
             events = diagnostic_events(fixture)
             check_writer_logs(events, blocked_input, warm_input)
             if not args.writer_check_only:
