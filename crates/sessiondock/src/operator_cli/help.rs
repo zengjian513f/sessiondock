@@ -473,6 +473,12 @@ fn write_help(args: &Args, mut out: impl Write) -> Result<()> {
             )?;
         }
     }
+    if matches!(cmd, "send" | "resume") || (cmd == "create" && matches!(sub, None | Some("sdk"))) {
+        writeln!(
+            out,
+            "Droid SDK 独占原生会话。同一 SID 已有独立 Droid 进程，或同目录中有身份尚未确认的 Droid 终端时，命令返回 droid_sdk_session_busy。新建独立任务可使用不同目录；继续原任务须先核对冲突终端的归属，经授权关闭该终端后可用 queue SID retry ITEM 重试失败的排队消息。"
+        )?;
+    }
     if matches!(cmd, "create" | "continue") {
         writeln!(out, "{PARENT}")?;
     }
