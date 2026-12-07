@@ -616,7 +616,7 @@ impl Bridge {
         // Kiro can default the effort in session/new or reset it when the model
         // changes. Verify the final setting before binding or handing off the SID.
         let wanted_effort = payload["effort"].as_str().filter(|value| !value.is_empty());
-        let effort_matches = session.state.lock().unwrap().effort.as_deref() == wanted_effort;
+        let effort_matches = session.state.lock().unwrap().reported_effort() == wanted_effort;
         if let Some(wanted) = wanted_effort.filter(|_| !effort_matches) {
             let params = match Self::setting_params(&session, "effort", wanted) {
                 // The initial Kiro configuration can omit the effort control.
@@ -640,7 +640,10 @@ impl Bridge {
                 .and_then(|option| option["currentValue"].as_str())
                 .or_else(|| confirmed["_meta"]["kiro"]["effortLevel"].as_str())
                 .or_else(|| confirmed["effortLevel"].as_str());
-            if actual != Some(wanted) {
+            if actual.is_none() {
+                self.confirm_creation_effort(&session, sid, cwd, wanted)
+                    .await?;
+            } else if actual != Some(wanted) {
                 return Err("Kiro 未确认所选推理强度，原会话身份已保留，请勿改请求 ID 重建".into());
             }
         }
@@ -664,6 +667,52 @@ impl Bridge {
         save(&path, &intent)?;
         self.creating.lock().unwrap().remove(request_id);
         Ok(snap)
+    }
+
+    // When the provider's model catalog is unavailable, config replies can
+    // omit effort even though the session's own metadata has stored the value.
+    async fn confirm_creation_effort(
+        &self,
+        session: &Arc<Session>,
+        sid: &str,
+        cwd: &str,
+        wanted: &str,
+    ) -> Result<(), String> {
+        let unconfirmed = "Kiro 未确认所选推理强度，原会话身份已保留，请勿改请求 ID 重建";
+        if !session.state.lock().unwrap().agent_capabilities["sessionCapabilities"]["list"]
+            .is_object()
+        {
+            return Err(unconfirmed.into());
+        }
+        let mut params = json!({"cwd":cwd});
+        let mut cursors = HashSet::new();
+        loop {
+            let listed = session.request("session/list", params.clone()).await?;
+            if let Some(row) = listed["sessions"].as_array().and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["sessionId"] == sid && row["cwd"] == cwd)
+            }) {
+                let native = &row["_meta"]["kiro"];
+                let mut state = session.state.lock().unwrap();
+                if let Some(model) = native["modelId"].as_str()
+                    && state.model.as_deref() == Some(model)
+                    && native["effortLevel"] == wanted
+                {
+                    state.catalog_effort = Some((model.into(), wanted.into()));
+                    state.publish();
+                    return Ok(());
+                }
+                return Err(unconfirmed.into());
+            }
+            let cursor = listed["nextCursor"]
+                .as_str()
+                .filter(|cursor| !cursor.is_empty())
+                .ok_or(unconfirmed)?;
+            if !cursors.insert(cursor.to_owned()) {
+                return Err(unconfirmed.into());
+            }
+            params["cursor"] = json!(cursor);
+        }
     }
 
     pub async fn release_created(&self, request_id: &str, uid: &str) -> Result<Value, String> {

@@ -422,7 +422,6 @@ class FakeKiroAcp:
                     self.effort = "medium"
             elif cid in ("effortLevel", "effort"):
                 self.effort = val
-                self.hide_startup_effort = False
             elif cid == "mode":
                 self.mode = val
             elif cid == "autopilot":

@@ -97,6 +97,8 @@ pub(super) struct LiveState {
     pub(super) model: Option<String>,
     pub(super) model_observed: bool,
     pub(super) effort: Option<String>,
+    #[serde(default)]
+    pub(super) catalog_effort: Option<(String, String)>,
     pub(super) permission_mode: Option<String>,
     pub(super) autopilot: Option<bool>,
     pub(super) commands: Vec<Value>,
@@ -181,6 +183,7 @@ impl LiveState {
             model: None,
             model_observed: false,
             effort: None,
+            catalog_effort: None,
             permission_mode: None,
             autopilot: None,
             commands: Vec::new(),
@@ -552,8 +555,28 @@ impl LiveState {
                 self.permission_mode = Some(if enabled { "autopilot" } else { "default" }.into());
             }
         }
-        if !self.effort_supported() {
+        if self.effort_supported() {
+            self.catalog_effort = None;
+        } else {
             self.effort = None;
+        }
+        if self
+            .catalog_effort
+            .as_ref()
+            .is_some_and(|(model, _)| Some(model) != self.model.as_ref())
+        {
+            self.catalog_effort = None;
+        }
+    }
+
+    pub(super) fn reported_effort(&self) -> Option<&str> {
+        if self.effort_supported() {
+            self.effort.as_deref()
+        } else {
+            self.catalog_effort
+                .as_ref()
+                .filter(|(model, _)| Some(model) == self.model.as_ref())
+                .map(|(_, effort)| effort.as_str())
         }
     }
 
@@ -1894,12 +1917,12 @@ impl LiveState {
             "mode": self.mode,
             "model": self.model,
             "model_observed": self.model_observed,
-            "effort": self.effort.as_ref().filter(|_| self.effort_supported()),
+            "effort": self.reported_effort(),
             "permission_mode": self.permission_mode,
             "autopilot": self.autopilot,
             "settings": {
                 "model": self.model,
-                "effort": self.effort.as_ref().filter(|_| self.effort_supported()),
+                "effort": self.reported_effort(),
                 "mode": self.mode,
                 "permission_mode": self.permission_mode,
                 "autopilot": self.autopilot,
