@@ -170,6 +170,18 @@ def exercise(page, binary, root, base, native, evidence):
                 expect(page.locator('#msgs .msg[data-role="assistant"]').filter(has_text=text)).to_be_visible(timeout=30000)
             current['chromium'] = True
             print(f'PASS turn {index}, {MODEL} {EFFORT}, SDK receipt, native SQLite and Chromium history', flush=True)
+        for point in (1, 0):
+            result = cmd('rewind', uid, '--before', point, '--confirm', '--request-id', f'grok-rewind-{point}')
+            assert result['native']['success'] and result['native']['target_prompt_index'] == point
+            messages = cmd('history', uid)['messages']
+            users = [message_text(m) for m in messages if m.get('role') == 'user']
+            assert users == [p for p, _ in turns[:point]], (point, users)
+            for prompt, answer in turns[:point]:
+                assert has_turn(messages, prompt, answer)
+            for prompt, answer in turns[point:]:
+                assert all(message_text(m).strip() != answer for m in messages if m.get('role') == 'assistant')
+                expect(page.locator('#msgs .msg[data-role="user"]').filter(has_text=prompt)).to_have_count(0)
+        evidence['rewind_history_immediate'] = True
     finally:
         cmd('stop', uid, '--mode', 'sdk', '--confirm')
 

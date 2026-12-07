@@ -437,7 +437,17 @@ impl Bridge {
             "shell" => self.turn(session, &input, true).await,
             "steer" => self.steer(&session, &input).await,
             "usage" | "billing" | "rewind_points" => self.read_extension(&session, method).await,
-            "settings" | "compact" | "fork" | "rewind" => {
+            "rewind" => {
+                let receipt = self.mutate(session.clone(), method, &input).await?;
+                if self.unified.as_ref().is_some_and(|root| session.path.starts_with(root)) {
+                    // Unified records a pending rewind before rewriting the SQLite turns.
+                    // Publish the shortened history before acknowledging the operation.
+                    // A retry uses the saved native receipt and can retry this publication.
+                    self.native_path(&session.sid).await?;
+                }
+                Ok(receipt)
+            }
+            "settings" | "compact" | "fork" => {
                 self.mutate(session, method, &input).await
             }
             "interrupt" => {
