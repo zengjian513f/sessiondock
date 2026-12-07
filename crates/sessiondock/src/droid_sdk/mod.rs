@@ -483,49 +483,13 @@ impl Bridge {
         let Some(session) = session else {
             return Ok(false);
         };
-        // Keep the session and its durable host key until the host proves exit.
+        // Keep the session and its durable host key until exit is confirmed.
         // A transport task finishing (or a signal ACK) is not that proof.
         session.stop.cancel();
         let _operation = session.operations.lock().await;
         let key = lock(&session.live).host_key.clone();
         if let Some(key) = key {
-            let directory = self
-                .state_dir
-                .as_ref()
-                .ok_or("Droid SDK 宿主目录未知")?
-                .join("sdkhost");
-            let client = sdkhost_client::Client::attach(&directory, &key)
-                .await
-                .map_err(|_| "Droid SDK 宿主失联，停止尚未确认")?;
-            let status = client
-                .status()
-                .await
-                .map_err(|_| "Droid SDK 停止状态未知")?;
-            if (status.exit.is_none() || !status.stdout_eof || !status.stderr_eof)
-                && client.signal(9).await.is_err()
-            {
-                let status = client
-                    .status()
-                    .await
-                    .map_err(|_| "Droid SDK 停止尚未确认")?;
-                if status.exit.is_none() || !status.stdout_eof || !status.stderr_eof {
-                    return Err("Droid SDK 停止尚未确认".into());
-                }
-            }
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let status = client
-                        .status()
-                        .await
-                        .map_err(|_| "Droid SDK 停止状态未知")?;
-                    if status.exit.is_some() && status.stdout_eof && status.stderr_eof {
-                        return Ok::<_, String>(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            })
-            .await
-            .map_err(|_| "Droid SDK 停止尚未确认")??;
+            self.stop_host(&key).await?;
         }
         let mut done = lock(&session.live).runtime_done.clone();
         if let Some(done) = done.as_mut() {
@@ -545,6 +509,50 @@ impl Bridge {
         }
         lock(&self.state).sessions.remove(&session.uid);
         Ok(true)
+    }
+
+    async fn stop_host(&self, key: &str) -> Result<(), String> {
+        let directory = self
+            .state_dir
+            .as_ref()
+            .ok_or("Droid SDK 宿主目录未知")?
+            .join("sdkhost");
+        let Some(client) = crate::sdk_common::host::attach_after_boot(&directory, key)
+            .await
+            .map_err(|_| "Droid SDK 宿主失联，停止尚未确认")?
+        else {
+            // A host from before the current boot cannot own a live writer.
+            return Ok(());
+        };
+        let status = client
+            .status()
+            .await
+            .map_err(|_| "Droid SDK 停止状态未知")?;
+        if (status.exit.is_none() || !status.stdout_eof || !status.stderr_eof)
+            && client.signal(9).await.is_err()
+        {
+            let status = client
+                .status()
+                .await
+                .map_err(|_| "Droid SDK 停止尚未确认")?;
+            if status.exit.is_none() || !status.stdout_eof || !status.stderr_eof {
+                return Err("Droid SDK 停止尚未确认".into());
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let status = client
+                    .status()
+                    .await
+                    .map_err(|_| "Droid SDK 停止状态未知")?;
+                if status.exit.is_some() && status.stdout_eof && status.stderr_eof {
+                    return Ok::<_, String>(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| "Droid SDK 停止尚未确认")?
     }
 
     pub fn loaded_uids(&self) -> Vec<String> {

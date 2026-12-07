@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -143,7 +144,52 @@ def check(root, hub_mode, shots):
         result=request(page,'term/create',{'source':'droid','cwd':str(f.cwd),'resume_uid':uid})
         assert result['status']>=400,result
         assert len(f.frames('cli_start'))==2
-        result=request(page,'native-sdk/stop',{'uid':uid});assert result['status']==200,result
+
+        # Reproduce a machine reboot: the host and child are gone, but the
+        # checkpoint still points to a refused socket and an unfinished status.
+        hostkey = json.loads(checkpoint.read_text())['host_key']
+        hostdir = f.root / 'state/sdkhost' / hostkey
+        status = hostdir / 'status.json'
+        unfinished = status.read_text()
+        assert json.loads(unfinished)['exit'] is None
+        page.close()
+        server.close()
+        stop_private_sdkhosts(f.root)
+        status.write_text(unfinished)
+        boot_time = next(int(line.split()[1]) for line in Path('/proc/stat').read_text().splitlines()
+                         if line.startswith('btime '))
+        os.utime(status, (boot_time - 1, boot_time - 1))
+        sock = hostdir / 'control.sock'
+        sock.unlink(missing_ok=True)
+        with socket.socket(socket.AF_UNIX) as stale:
+            stale.bind(str(sock))
+
+        node_base = server.enter_context(f.server(BINARY, extra, preserve_sdkhosts=True))
+        if not hub_mode:
+            base = node_base
+        page = browser.new_page(viewport={'width': 390 if hub_mode else 1280, 'height': 900},
+                                color_scheme='dark' if hub_mode else 'light')
+        page.set_default_timeout(20000)
+        page.goto(base, wait_until='networkidle')
+        page.wait_for_function('uid => S.liveSdk.has(uid)', arg=uid)
+        cleanup = page.locator('#session-cleanup')
+        if not cleanup.is_visible():
+            page.locator('#header-more-btn').click()
+        cleanup.click()
+        expect(page.locator('#session-cleanup-list')).to_contain_text('Droid isolated browser session')
+        with page.expect_response(lambda r: r.url.endswith('/api/native-sdk/stop') and r.request.method == 'POST') as response:
+            page.locator('#session-cleanup-start').click()
+        stopped = response.value
+        assert stopped.ok and stopped.json()['stopped'] is True, (stopped.status, stopped.json())
+        expect(page.locator('#session-cleanup-close')).to_have_text('完成')
+        expect(page.locator('#session-cleanup-status')).to_have_text('已停止 1/1，失败 0，未确认 0')
+        page.screenshot(path=str(shots / f'cleanup-after-boot-{hub_mode}.png'), full_page=True)
+        page.locator('#session-cleanup-close').click()
+        assert json.loads(checkpoint.read_text())['host_key'] is None
+        bindings = json.loads((f.root / 'state/native-sdk-bindings.json').read_text())
+        assert all(row['uid'] != f.uid for row in bindings.values())
+        assert json.loads(status.read_text())['exit'] is None and sock.is_socket()
+        assert len(f.frames('spawn')) == 2 and 'earlier Droid answer' in f.path.read_text()
         print('PASS ownership', 'Hub' if hub_mode else 'node',flush=True)
 
 
