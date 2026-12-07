@@ -197,13 +197,8 @@ def exercise(browser, peer, base, label, source, args):
         # reproduces the real mirror/index race without timing-dependent sleeps.
         delayed = source == 'codebuddy' and label == 'node'
         unavailable_reads = []
-        known = set(page.evaluate('S.sessions.map(row=>row.uid)'))
         def pending_catalog(route):
-            response = route.fetch(); data = response.json()
-            if isinstance(data.get('sessions'),list):
-                data['sessions'] = [row for row in data['sessions'] if row['uid'] in known]
-                data['sig'] = 'synthetic-pending-publication'
-            route.fulfill(response=response,json=data)
+            route.fulfill(json=frozen_catalog)
         def pending_body(route):
             uid = unquote(urlsplit(route.request.url).path.rsplit('/',1)[-1])
             if uid in known:route.continue_()
@@ -211,6 +206,13 @@ def exercise(browser, peer, base, label, source, args):
                 unavailable_reads.append(uid)
                 route.fulfill(status=404,json={'error':'会话不存在'})
         if delayed:
+            # Pin a full, pre-fork catalog. A negotiated list_delta can publish
+            # the new UID without a top-level sessions array.
+            snapshot = page.request.get(page.evaluate("new URL(sessionListUrl(), location.href).href"))
+            assert snapshot.ok, snapshot.text()
+            frozen_catalog = snapshot.json()
+            known = {row['uid'] for row in frozen_catalog['sessions']}
+            assert fork_uid in known
             page.route('**/api/sessions?*',pending_catalog)
             page.route('**/api/messages/**',pending_body)
         page.locator('#sdk-input').fill('/fork');page.locator('#sdk-send').click()
@@ -220,6 +222,9 @@ def exercise(browser, peer, base, label, source, args):
         page.wait_for_function('uid=>SdkView.uid===uid && SdkView.connected',arg=full.value.json()['uid'])
         if delayed:
             expect(page.locator('#sdk-input')).to_have_value('')
+            assert full.value.json()['uid'] not in known
+            page.evaluate('SdkView.refreshHistory(SdkView.generation, true)')
+            assert page.evaluate('SdkView.pendingAtOpen && !S.sessions.some(row => row.uid === SdkView.uid)')
             assert not unavailable_reads,unavailable_reads
             assert not page.evaluate('SdkView.historyFailed')
             page.unroute('**/api/sessions?*',pending_catalog)
