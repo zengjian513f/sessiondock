@@ -4079,15 +4079,17 @@ async function deleteSessions(uids) {
     S.sessions = S.sessions.filter(x => !gone.has(x.uid));
     if (S.results) S.results = S.results.filter(x => !gone.has(x.uid));
     if (gone.has(S.sel)) {
+      const discarded = pending.some(row => row.uid === S.sel && row.sdk_pending);
       S.sel = null;
       store.set('sel', null);
-      const trashed = !opencode.includes(watched || '') && !agy.includes(watched || '') && !kiro.includes(watched || '');
-      $('#detail').innerHTML = trashed ? '<div class="empty">已移入回收站'
+      const trashed = !discarded && !opencode.includes(watched || '') && !agy.includes(watched || '') && !kiro.includes(watched || '');
+      $('#detail').innerHTML = discarded ? '<div class="empty">已丢弃会话</div>'
+        : trashed ? '<div class="empty">已移入回收站'
         + '<br><button type="button" class="btn" id="detail-open-trash">打开回收站</button></div>'
         : `<div class="empty">会话已从 ${kiro.includes(watched || '') ? 'Kiro' : agy.includes(watched || '') ? 'Agy' : 'OpenCode'} 删除</div>`;
       if (trashed) $('#detail-open-trash').onclick = openTrash;
       ensureConsolePlaceholder();
-      auditDetailRendered('trashed');
+      auditDetailRendered(discarded ? 'discarded' : 'trashed');
       showMobileList();
     }
   }

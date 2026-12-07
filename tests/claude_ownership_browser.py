@@ -10,7 +10,7 @@ import tempfile
 from types import SimpleNamespace
 
 from playwright.sync_api import expect, sync_playwright
-from claude_sdk_fixtures import native_uid, project_key
+from claude_sdk_fixtures import ClaudeFixture, native_uid, project_key
 from history_fixtures import BINARY, REPO
 from hub_fixtures import Hub, scoped
 from new_session_model_browser import open_dialog
@@ -85,7 +85,7 @@ def external(page, base, peer, node_id, screenshots, label):
     print(f"PASS {label}: bare Claude exact identity, native switch, inherited SID, reused/dead PID", flush=True)
 
 
-def stopped(page, base, peer, node_id, screenshots, label):
+def stop_empty_sdk(page, base, peer, node_id):
     dialogs = []
     def answer(dialog):
         dialogs.append(dialog.message)
@@ -118,11 +118,47 @@ def stopped(page, base, peer, node_id, screenshots, label):
     assert saved.value.ok and saved.value.json()["draft"]["value"]["text"] == "停止后保留的草稿", saved.value.text()
     if not page.locator("#a-session-toggle").is_visible():
         page.locator("#a-more").click()
-    with page.expect_response("**/api/native-sdk/stop"):
+    with page.expect_response("**/api/native-sdk/stop") as stopped:
         page.locator("#a-session-toggle").click()
+    assert stopped.value.ok and stopped.value.json()["stopped"], stopped.value.text()
     page.wait_for_function("!ConsoleUI.busy.has(S.sel) && !S.liveSdk.has(S.sel) && SdkView.readOnly")
     page.wait_for_function("uid => T.sdkSessions.some(row => row.uid === uid)", arg=uid)
     expect(page.locator("#sdk-input")).to_have_value("停止后保留的草稿")
+    return uid, sid, native_path, dialogs
+
+
+def discard_stopped(page, base, peer, uid, native_path, screenshots, label, *, header=False):
+    row = page.locator(f'#side .item[data-uid="{uid}"]')
+    if header:
+        action = page.locator("#a-session-action")
+        if not action.is_visible():
+            page.locator("#a-more").click()
+        expect(action).to_have_attribute("aria-label", "丢弃当前会话")
+    else:
+        if page.locator("#detail .mobile-back").is_visible():
+            page.locator("#detail .mobile-back").click()
+        row.click(button="right")
+        action = page.locator('#item-menu [data-act="delete"]')
+        expect(action).to_have_text("丢弃会话")
+    page.screenshot(path=str(screenshots / f"{label}-discard-menu.png"), full_page=True)
+    frames = len(peer.frames())
+    with page.expect_response("**/api/native-sdk/discard") as discarded:
+        action.click()
+    result = discarded.value.json()
+    assert discarded.value.ok and result["discarded"] and result["native_history_preserved"], result
+    expect(row).to_have_count(0)
+    expect(page.locator("#detail .empty")).to_have_text("已丢弃会话")
+    page.screenshot(path=str(screenshots / f"{label}-discarded.png"), full_page=True)
+    page.reload(wait_until="networkidle")
+    pending = page.request.get(base + "/api/term/list").json()
+    assert not any(row["uid"] == uid for row in pending["sdk_sessions"]), pending
+    expect(row).to_have_count(0)
+    assert not native_path.exists() and len(peer.frames()) == frames
+    print(f"PASS {label}: stopped empty SDK is discarded without starting Claude", flush=True)
+
+
+def stopped(page, base, peer, node_id, screenshots, label):
+    uid, sid, native_path, dialogs = stop_empty_sdk(page, base, peer, node_id)
     if page.locator("#detail .mobile-back").is_visible():
         page.locator("#detail .mobile-back").click()
     row = page.locator(f'#side .item[data-uid="{uid}"]')
@@ -166,11 +202,26 @@ def stopped(page, base, peer, node_id, screenshots, label):
     print(f"PASS {label}: stopped empty SDK opens CLI with original SID, draft and first input", flush=True)
 
 
+def discard_after_restart(browser, binary, root, screenshots):
+    peer = ClaudeFixture(root)
+    context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+    try:
+        page = context.new_page()
+        with peer.server(binary) as base:
+            uid, _, native_path, _ = stop_empty_sdk(page, base, peer, None)
+        with peer.server(binary) as base:
+            page.goto(base, wait_until="networkidle")
+            page.locator(f'#side .item[data-uid="{uid}"]').click()
+            discard_stopped(page, base, peer, uid, native_path, screenshots, "node-after-restart")
+    finally:
+        context.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
     parser.add_argument("--screenshots", type=Path, default=Path(tempfile.gettempdir()) / "sessiondock-claude-ownership")
-    parser.add_argument("--case", choices=("external", "stopped", "all"), default="all")
+    parser.add_argument("--case", choices=("external", "stopped", "discard", "all"), default="all")
     args = parser.parse_args()
     args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sd-claude-ownership-") as temporary, sync_playwright() as playwright:
@@ -196,15 +247,25 @@ def main():
                             label = f'{"hub" if through_hub else "node"}-{width}-{theme}'
                             context = browser.new_context(viewport={"width": width, "height": 900},
                                                           color_scheme=theme, service_workers="block")
-                            page = context.new_page()
-                            page.set_default_timeout(15000)
+                            context.set_default_timeout(15000)
                             errors = []
-                            page.on("pageerror", lambda error: errors.append(error.stack or str(error)))
+                            context.on("weberror", lambda event: errors.append(event.error.stack or str(event.error)))
+                            page = context.new_page()
                             url = f"http://127.0.0.1:{hub.port}" if through_hub else base
+                            scope = node_id if through_hub else None
                             try:
-                                for name, test in (("external", external), ("stopped", stopped)):
-                                    if args.case in (name, "all"):
-                                        test(page, url, peer, node_id if through_hub else None, args.screenshots, label)
+                                test_args = (page, url, peer, scope, args.screenshots, label)
+                                if args.case in ("external", "all"):
+                                    external(*test_args)
+                                if args.case in ("stopped", "all"):
+                                    stopped(*test_args)
+                                if args.case in ("discard", "all"):
+                                    if args.case == "all":
+                                        page.close()
+                                        page = context.new_page()
+                                    uid, _, native_path, _ = stop_empty_sdk(page, url, peer, scope)
+                                    discard_stopped(page, url, peer, uid, native_path, args.screenshots, label,
+                                                    header=theme == "dark")
                                 assert not errors, errors
                             except BaseException:
                                 page.screenshot(path=str(args.screenshots / f"{label}-failed.png"), full_page=True)
@@ -214,6 +275,8 @@ def main():
                                 context.close()
                 finally:
                     hub.stop()
+            if args.case in ("discard", "all"):
+                discard_after_restart(browser, args.binary, root / "restart", args.screenshots)
         finally:
             browser.close()
 

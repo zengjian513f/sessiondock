@@ -175,7 +175,7 @@ def exercise(browser, base, fake, root, width, theme, screenshots, label):
     context.close()
 
 
-def discard_empty(browser, base, fake, root, label, entry):
+def discard_empty(browser, base, fake, root, label, entry, screenshots):
     print(f"{label}: missing directory confirmation and discard before first SEND", flush=True)
     context = browser.new_context(service_workers="block")
     page = context.new_page()
@@ -210,6 +210,9 @@ def discard_empty(browser, base, fake, root, label, entry):
     assert discarded.value.status == 200, discarded.value.text()
     expect(page.locator('dialog.app-popup[open]')).to_have_count(0)
     expect(page.locator(f'#side .item[data-uid="{uid}"]')).to_have_count(0)
+    expect(page.locator('#detail .empty')).to_have_text('已丢弃会话')
+    if screenshots:
+        page.screenshot(path=str(screenshots / f'{label}-success.png'), full_page=True)
     assert not path.exists()
     page.reload(wait_until='domcontentloaded')
     page.wait_for_function('T.listLoaded')
@@ -255,7 +258,7 @@ def main():
                                     label = f"{mode}-{width}-{theme}"
                                     exercise(browser, url, fake, root, width, theme, args.screenshots, label)
                                 for entry in ('header', 'sidebar'):
-                                    discard_empty(browser, url, fake, root, mode + '-discard-' + entry, entry)
+                                    discard_empty(browser, url, fake, root, mode + '-discard-' + entry, entry, args.screenshots)
                         finally:
                             browser.close()
                 finally:

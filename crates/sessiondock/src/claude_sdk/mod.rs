@@ -445,6 +445,17 @@ impl Bridge {
         Ok(true)
     }
 
+    pub(crate) fn discard_released_creation(&self, uid: &str) -> Result<Value, String> {
+        let mut state = lock(&self.state);
+        if state.sessions.contains_key(uid) {
+            return Err("claude_sdk_session_busy: SDK 运行时尚未释放，请先停止会话".into());
+        }
+        state
+            .creates
+            .retain(|_, (_, receipt)| receipt["uid"] != uid);
+        Ok(json!({"discarded":true,"native_history_preserved":true}))
+    }
+
     pub fn loaded_uids(&self) -> Vec<String> {
         lock(&self.state)
             .sessions

@@ -697,16 +697,30 @@ impl NativeSdks {
             self.guard_managed_cli(source, &target).await?;
         }
         let scope = input_queue::scope(&target);
+        // Stop releases Claude's binding and bridge session but retains the
+        // creation receipt. Discard can retire that receipt without opening it,
+        // including after a restart clears the in-memory stopped set.
+        let released_claude_creation = source == "claude"
+            && method == "discard"
+            && target["agent"].as_str().is_none_or(str::is_empty)
+            && target["uid"].as_str().is_some_and(|uid| {
+                self.receipt(uid).is_some_and(|row| {
+                    row["source"] == source
+                        && row["sid"] == target["session_id"]
+                        && row["cwd"] == target["cwd"]
+                }) && !self.claude_sdk_bound(uid)
+            });
         if method == "open" {
             self.stopped
                 .lock()
                 .expect("SDK stopped scopes")
                 .remove(&scope);
-        } else if self
-            .stopped
-            .lock()
-            .expect("SDK stopped scopes")
-            .contains(&scope)
+        } else if !released_claude_creation
+            && self
+                .stopped
+                .lock()
+                .expect("SDK stopped scopes")
+                .contains(&scope)
         {
             return Err("SDK 会话已停止，请先启动会话".into());
         }
@@ -770,11 +784,19 @@ impl NativeSdks {
             // gate before a possibly long native request so stop can kill it.
             _mode = None;
         }
-        let result = match dispatch!(
-            bridge,
-            bridge,
-            bridge.call(method, target.clone(), input.clone()).await
-        ) {
+        let dispatched = if released_claude_creation {
+            let Provider::Claude(bridge) = bridge else {
+                unreachable!()
+            };
+            bridge.discard_released_creation(target["uid"].as_str().unwrap())
+        } else {
+            dispatch!(
+                bridge,
+                bridge,
+                bridge.call(method, target.clone(), input.clone()).await
+            )
+        };
+        let result = match dispatched {
             Ok(result) => result,
             Err(error)
                 if method == "open"
