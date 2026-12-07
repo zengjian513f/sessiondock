@@ -576,7 +576,7 @@ impl Bridge {
         }
         settings["policyPreset"] = startup_policy(payload);
         let new_params = json!({"cwd":cwd,"mcpServers":[],"_meta":{"kiro":settings}});
-        let mut result = match session.creation_result() {
+        let result = match session.creation_result() {
             Some(result) => result?,
             None => {
                 session
@@ -606,7 +606,6 @@ impl Bridge {
                 if actual != Some(wanted) {
                     return Err("Kiro 未确认所选模型，原会话身份已保留，请勿改请求 ID 重建".into());
                 }
-                result["configOptions"] = confirmed["configOptions"].clone();
             }
         }
         self.apply_startup_autopilot(&session, payload).await?;
@@ -614,6 +613,30 @@ impl Bridge {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or("Kiro session/new did not return sessionId")?;
+        // Kiro can default the effort in session/new or reset it when the model
+        // changes. Verify the final setting before binding or handing off the SID.
+        let wanted_effort = payload["effort"].as_str().filter(|value| !value.is_empty());
+        let effort_matches = session.state.lock().unwrap().effort.as_deref() == wanted_effort;
+        if let Some(wanted) = wanted_effort.filter(|_| !effort_matches) {
+            let params = Self::setting_params(&session, "effort", wanted)?;
+            let confirmed = session
+                .request_once("create:effort", "session/set_config_option", params.clone())
+                .await?;
+            let actual = confirmed["configOptions"]
+                .as_array()
+                .and_then(|options| {
+                    options.iter().find(|option| {
+                        option.get("id").or_else(|| option.get("configId"))
+                            == params.get("configId")
+                    })
+                })
+                .and_then(|option| option["currentValue"].as_str())
+                .or_else(|| confirmed["_meta"]["kiro"]["effortLevel"].as_str())
+                .or_else(|| confirmed["effortLevel"].as_str());
+            if actual != Some(wanted) {
+                return Err("Kiro 未确认所选推理强度，原会话身份已保留，请勿改请求 ID 重建".into());
+            }
+        }
         let metadata = json!({"sessionId":sid,"cwd":cwd,"title":result["_meta"]["title"].as_str().unwrap_or("新建 Kiro 会话"),"_meta":{"kiro":{"modelId":settings["modelId"],"createdAt":result["_meta"]["createdAt"]}}});
         let entry = self.catalog.remember_native(sid, metadata.clone()).await?;
         self.catalog.bind_host(&entry.uid, Some(host_key)).await?;

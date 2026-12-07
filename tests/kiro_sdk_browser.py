@@ -197,6 +197,8 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None)
     assert not list((fixture.root / "trash").glob("**/session.json")), "Native files were put in app trash"
 
     # 3. Create new Kiro SDK session from #new-session modal
+    fallback = fixture.sessions / "create-model-fallback"
+    fallback.write_text("claude-haiku-5.5")
     page.locator("#new-session").click()
     page.locator("label:has(input[name=new-source][value=kiro])").click()
     expect(page.locator("#new-model")).to_be_enabled()
@@ -215,6 +217,14 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None)
     created_open = api(page, "open", {"uid": receipt["uid"]})
     assert created_open["raw"]["model"] == "qwen3-coder-next", created_open["raw"]
     assert created_open["raw"]["effort"] == "low", created_open["raw"]
+    sid = receipt["session_id"]
+    settings = [(call["params"]["configId"], call["params"]["value"])
+                for call in fixture.received("session/set_config_option")
+                if call["params"]["sessionId"] == sid and call["params"]["configId"] != "autopilot"]
+    assert settings == [("model", "qwen3-coder-next"), ("effortLevel", "low")], settings
+    native = json.loads((fixture.sessions / "bucket_v3" / sid / "session.json").read_text())
+    assert native["effortLevel"] == "low", native
+    fallback.unlink()
 
     if screenshots:
         page.screenshot(path=str(screenshots / "kiro-sdk-new-session.png"), full_page=True)

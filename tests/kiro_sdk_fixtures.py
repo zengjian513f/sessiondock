@@ -347,6 +347,10 @@ class FakeKiroAcp:
             initial = params.get("_meta", {}).get("kiro", {})
             self.model = initial.get("modelId", self.model)
             self.effort = initial.get("effortLevel", self.effort)
+            fallback = self.sessions_root / "create-model-fallback"
+            if fallback.exists():
+                self.model = fallback.read_text()
+                self.effort = "medium"
             self.mode = initial.get("modeId", self.mode)
             self.session_dir = self.sessions_root / "bucket_v3" / self.sid
             self.session_dir.mkdir(parents=True, exist_ok=True)
@@ -407,6 +411,8 @@ class FakeKiroAcp:
             val = str(params.get("value", ""))
             if cid == "model":
                 self.model = val
+                if (self.sessions_root / "create-model-fallback").exists():
+                    self.effort = "medium"
             elif cid in ("effortLevel", "effort"):
                 self.effort = val
             elif cid == "mode":

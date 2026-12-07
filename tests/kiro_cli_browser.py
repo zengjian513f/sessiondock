@@ -179,8 +179,13 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None,
     page.locator('[data-agent-start-mode="kiro"]').select_option("cli")
     page.locator("#settings-dialog .modal-close").click()
     new_before = len(fixture.received("session/new"))
+    fallback = fixture.sessions / "create-model-fallback"
+    fallback.write_text("claude-haiku-5.5")
     page.locator("#new-session").click()
     page.locator('label:has(input[name="new-source"][value="kiro"])').click()
+    page.locator("#new-model").click()
+    page.locator('#new-model-options [title="claude-haiku-5.5"]').click()
+    page.locator("#new-effort").select_option("high")
     page.locator("#new-cwd").fill(str(fixture.work))
     with page.expect_response(lambda r: r.url.endswith("/api/term/create")) as created:
         page.locator("#new-session-go").click()
@@ -205,6 +210,11 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None,
     assert new_start, fixture.received()
     new_sid = new_start["sessionId"]
     assert new_start["argv"][new_start["argv"].index("--resume-id") + 1] == new_sid
+    settings = [(call["params"]["configId"], call["params"]["value"])
+                for call in fixture.received("session/set_config_option")
+                if call["params"]["sessionId"] == new_sid and call["params"]["configId"] != "autopilot"]
+    assert settings == [("effortLevel", "high")], settings
+    fallback.unlink()
     page.wait_for_function("sid => Array.from({length:T.term.buffer.active.length}, (_,i)=>T.term.buffer.active.getLine(i)?.translateToString()||'').join('\\n').includes(sid)", arg=new_sid)
     expect(page.locator("#a-chat")).to_be_visible()
     page.wait_for_function("async sid => {await loadSessions(true); return S.sessions.some(row => row.sid === sid)}", arg=new_sid, polling=500, timeout=30000)
@@ -215,6 +225,7 @@ def exercise(browser, base: str, fixture: KiroFixture, screenshots: Path | None,
     assert stopped.get("ok"), stopped
     opened = page.evaluate("async uid => (await fetch('/api/native-sdk/open', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid})})).json()", new_uid)
     assert opened.get("session_id") == new_sid, opened
+    assert opened["raw"]["model"] == "claude-haiku-5.5" and opened["raw"]["effort"] == "high", opened
     loads_before_retry = len(fixture.received("session/load"))
     retried = page.evaluate("async body => (await fetch('/api/term/create', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json()", create_request)
     assert retried.get("record_id") == create_receipt.get("record_id") and retried.get("name") == create_receipt.get("name"), (retried, create_receipt)
