@@ -8,6 +8,7 @@ pub(crate) mod resources;
 mod rewinds;
 pub(crate) use input_queue::{Input as QueuedInput, REQUEST_CONFLICT};
 
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -607,20 +608,10 @@ impl NativeSdks {
         Ok(())
     }
 
-    async fn reattach_bindings(&self) {
-        let targets: Vec<Value> = self
-            .bindings
-            .lock()
-            .expect("SDK bindings")
-            .values()
-            .cloned()
-            .collect();
+    async fn reattach_bindings(&self, targets: Vec<Value>) {
         for target in targets {
             if !self.current_scope(&target) {
                 continue;
-            }
-            if self.shutdown.is_cancelled() {
-                return;
             }
             let source = target["source"].as_str().unwrap_or_default().to_owned();
             // Never call open here: an absent/exited runtime must not cause a new CLI launch.
@@ -1539,12 +1530,36 @@ impl NativeSdks {
     }
 
     async fn run_input_queue(self: Arc<Self>) {
-        self.reattach_bindings().await;
+        // Restore each UID and its subagents before delivering its queued work.
+        // A slow or missing old host must not hold up unrelated new sessions.
+        let mut bindings = BTreeMap::<String, Vec<Value>>::new();
+        for target in self.bindings.lock().expect("SDK bindings").values() {
+            if let Some(uid) = target["uid"].as_str() {
+                bindings
+                    .entry(uid.to_owned())
+                    .or_default()
+                    .push(target.clone());
+            }
+        }
+        let mut restoring: BTreeSet<_> = bindings.keys().cloned().collect();
+        let recovery = stream::iter(bindings).then(|(uid, targets)| async {
+            self.reattach_bindings(targets).await;
+            uid
+        });
+        tokio::pin!(recovery);
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
         loop {
-            tokio::select! {_=self.shutdown.cancelled()=>return,_=tick.tick()=>{},_=self.queue_wake.notified()=>{}}
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                Some(uid) = recovery.next(), if !restoring.is_empty() => { restoring.remove(&uid); }
+                _ = tick.tick() => {}
+                _ = self.queue_wake.notified() => {}
+            }
             if let Some(Provider::Kiro(bridge)) = self.providers.get("kiro") {
                 for uid in bridge.retry_candidates() {
+                    if restoring.contains(&uid) {
+                        continue;
+                    }
                     let Ok(guard) = self.kiro_mode_lock(&uid).try_lock_owned() else {
                         continue;
                     };
@@ -1580,7 +1595,11 @@ impl NativeSdks {
                 }
             }
             for (key, target) in self.input_queue.runnable() {
-                if !self.current_scope(&target) {
+                if target["uid"]
+                    .as_str()
+                    .is_some_and(|uid| restoring.contains(uid))
+                    || !self.current_scope(&target)
+                {
                     continue;
                 }
                 if !self

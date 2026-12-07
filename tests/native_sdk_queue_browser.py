@@ -686,6 +686,41 @@ def stop_inherited_pipes(browser, fixture, own_group=False):
             context.close()
 
 
+def restart_slow_host(browser, fixture, other):
+    """A stopped private host must not stall new queue work on another provider."""
+    launcher = json.loads(fixture.peer.launcher.read_text())
+    launcher['profiles'].extend(json.loads(other.peer.launcher.read_text())['profiles'])
+    fixture.peer.launcher.write_text(json.dumps(launcher))
+    for key in ('SESSIONDOCK_GROK_ROOT', 'SESSIONDOCK_GROK_ACTIVE'):
+        fixture.extra[key] = other.extra[key]
+    with fixture.server() as base:
+        context, page, _ = open_page(browser, base, fixture)
+        try:
+            submitted = send(page, 'before a slow startup reattach')
+            settled(page, fixture, submitted['request_id'])
+            native_pid = fixture.native_pid()
+            control = next(p for p in fixture.host_sockets()
+                           if fixture.host_rpc(p, 'Status')['pid'] == native_pid)
+            host_pid = int((control.parent / 'host.pid').read_text())
+        finally:
+            context.close()
+    os.kill(host_pid, signal.SIGSTOP)
+    try:
+        with fixture.server() as base:
+            context, page, _ = open_page(browser, base, other)
+            try:
+                text = 'new Grok input while old Agy host is paused'
+                submitted = send(page, text)
+                expect(page.locator('.native-sdk-pane')).to_contain_text('Grok final answer', timeout=10000)
+                settled(page, fixture, submitted['request_id'])
+                assert other.inputs(text) == [text]
+            finally:
+                context.close()
+    finally:
+        os.kill(host_pid, signal.SIGCONT)
+    print('PASS new SDK input completed once while another host was stalled during startup recovery', flush=True)
+
+
 def restart_idle_registry(browser, fixture):
     """An idle live host must be rediscovered before any SDK view is opened."""
     text = 'idle host survives without queued work'
@@ -852,6 +887,10 @@ def main():
                 restart_idle_registry(browser, fixture)
                 check_recovery_logs(fixtures, ('claude',))
                 return
+            if sys.platform == 'linux':
+                fixtures['slow-agy'] = NativeQueueFixture(root / 'slow-agy', 'agy', args.binary, args.host_binary)
+                fixtures['fresh-grok'] = NativeQueueFixture(root / 'fresh-grok', 'grok', args.binary, args.host_binary)
+                restart_slow_host(browser, fixtures['slow-agy'], fixtures['fresh-grok'])
             for source in ('grok', 'agy', 'claude'):
                 fixtures[source] = NativeQueueFixture(root / source, source, args.binary, args.host_binary)
             fixtures['legacy-agy'] = NativeQueueFixture(root / 'legacy-agy', 'agy', args.binary, args.host_binary)
