@@ -107,7 +107,11 @@ impl TransferService {
                     if age.is_none_or(|age| age < Duration::from_secs(60)) {
                         continue;
                     }
-                    self.interrupts.cancel(&id);
+                    // An idle preview has no worker to interrupt. A Hub
+                    // confirmation racing this check may already own the fence.
+                    if !op.moving || op.summary.phase != "planned" {
+                        self.interrupts.cancel(&id);
+                    }
                     let Ok(guard) = self.operation_guard(&id).await else {
                         continue;
                     };
@@ -116,12 +120,23 @@ impl TransferService {
                         let _guard = guard;
                         // Re-read after taking the worker's gate: export/commit may have won.
                         let op = service.load(&id)?;
+                        let refreshed = service
+                            .foreground
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&id)
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                        if service.owns_freeze(&id) || refreshed {
+                            return Ok(());
+                        }
                         if op.moving {
                             if op.phase != "planned" {
                                 return Ok(());
                             }
-                            service.abort_source(&id, false)?;
-                            service.abort_source(&id, true)?;
+                            let reason =
+                                "迁移预览连续 60 秒没有活动，已被回收。请重新生成并核对迁移清单";
+                            service.abort_source(&id, false, Some(reason))?;
+                            service.abort_source(&id, true, None)?;
                         } else if op.phase != "exporting" && op.phase != "exported" {
                             service.abort_local(&id)?;
                         }

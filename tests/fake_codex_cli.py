@@ -115,6 +115,7 @@ class Fake:
         self.turns = 0
         self.frame = 0
         self.model_menu = False
+        self.status_tab = None
         self.path = find_rollout(os.environ.get("SESSIONDOCK_TEST_CODEX_ROOT", ""), self.sid)
         self.out = sys.stdout
         self.ready_at = time.monotonic() + float(os.environ.get("SESSIONDOCK_TEST_STARTUP_DELAY", "0"))
@@ -133,6 +134,15 @@ class Fake:
         return '\x1b[48;2;30;30;30m' + GREY + '⠁' * count + ' ' * (20 - count) + RESET
 
     def render(self, working=False):
+        if self.status_tab is not None:
+            fields = (['Server:  test', 'Model:  gpt-6-luna'],
+                      ['Model provider:  test', 'Directory:  /work'],
+                      ['ChatGPT workspace:  11111111-2222-4333-8444-555555555555',
+                       'Session:  ' + self.sid])[self.status_tab]
+            self.write('\x1b[2J\x1b[H' + '\r\n'.join([
+                '>_ Session status                 v0.174.0', 'Overview  Configuration  Session',
+                *fields, '←/→ tabs · ↑/↓/j/k select · c copy all · u usage settings · esc close']))
+            return
         if self.model_menu:
             self.write('\x1b[2J\x1b[H' + '\r\n'.join([
                 '  Select Model and Effort', '',
@@ -347,6 +357,11 @@ class Fake:
             if not self.sid:
                 self.sid = str(uuid.uuid4())
                 self.new_thread_identified = True
+            if marker := os.environ.get('SESSIONDOCK_TEST_STATUS_MODAL_FILE'):
+                if Path(marker).exists():
+                    self.status_tab = 0
+                    self.render()
+                    return
             self.transcript.append('Session: ' + self.sid)
             self.render()
             return
@@ -424,6 +439,24 @@ class Fake:
                     return 0
                 pending += chunk
                 while pending:
+                    if self.status_tab is not None:
+                        right = pending.startswith((b"\x1b[C", b"\x1bOC"))
+                        key = "Right" if right else "Escape" if pending[:1] == b"\x1b" else "other"
+                        marker = Path(os.environ['SESSIONDOCK_TEST_STATUS_MODAL_FILE'])
+                        with marker.with_suffix('.keys').open('a') as trace:
+                            print(key, file=trace)
+                        pending = pending[3 if right else 1:]
+                        if right and marker.read_text() == 'foreign':
+                            self.status_tab, self.model_menu = None, True
+                        elif right:
+                            self.status_tab = (self.status_tab + 1) % 3
+                        elif key == "Escape":
+                            self.status_tab = None
+                        self.render()
+                        continue
+                    if self.model_menu and (marker := os.environ.get('SESSIONDOCK_TEST_STATUS_MODAL_FILE')):
+                        with Path(marker).with_suffix('.keys').open('a') as trace:
+                            print("unexpected foreign-menu input", file=trace)
                     if paste is not None:
                         end = pending.find(b"\x1b[201~")
                         if end < 0:

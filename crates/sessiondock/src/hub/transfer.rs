@@ -1220,7 +1220,9 @@ impl Transfers {
             self.abort(&registry, &client, &mut journal).await?;
             return Err(TransferError::new(
                 "move_cancelled",
-                "本次移动已撤回，请重新查看清单",
+                source_state["error"]
+                    .as_str()
+                    .unwrap_or("本次移动已撤回，请重新查看清单"),
             ));
         }
         if source_state["uid"] != local_uid {

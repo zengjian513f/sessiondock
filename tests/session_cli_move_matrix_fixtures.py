@@ -113,6 +113,21 @@ def check_move_matrix(browser, binary, peer_host):
             expect(page.get_by_text(text, exact=True)).to_be_visible()
             plan = cmd("move", uid, "--to", target.name, "--plan", "--members", uid)
             assert [r["uid"] for r in plan["sessions"]] == [uid], plan
+            if kind == "codex":
+                # Wait on the private source journal. Polling CLI status would
+                # explicitly renew the unsubmitted preview's idle lease.
+                expired = plan["operation_id"]
+                journal = corpus.root / "state/transfers" / expired / "operation.json"
+                _until(lambda: json.loads(journal.read_text()),
+                       lambda op: op["phase"] == "aborted", "preview expiry", seconds=90)
+                for action in ("--apply", "--status"):
+                    reason = _cmd(binary, hub_url, local, home, "move", uid, "--to", target.name,
+                                  action, "--operation-id", expired, error=True)
+                    assert "60 秒" in reason and "重新生成" in reason, reason
+                assert not (hub_root / "transfers" / (expired + ".json")).exists()
+                expect(page.get_by_text(text, exact=True)).to_be_visible()
+                plan = cmd("move", uid, "--to", target.name, "--plan", "--members", uid)
+                assert plan["operation_id"] != expired
             operation = plan["operation_id"]
 
             def move(action):

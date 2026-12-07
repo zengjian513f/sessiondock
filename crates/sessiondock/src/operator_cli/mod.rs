@@ -242,7 +242,12 @@ async fn query(args: &Args, client: &Client) -> Result<Value> {
         return Ok(row);
     }
     args.max_pos(1)?;
-    let uid = client.resolve(args.required(0, "SID")?).await?;
+    let reference = args.required(0, "SID")?;
+    let uid = if args.cmd == "wait" {
+        wait::stable_read(|| client.resolve(reference)).await?
+    } else {
+        client.resolve(reference).await?
+    };
     if args.flag("agent") {
         if args.cmd == "history" {
             source_support::agent_selector(&uid)?;
@@ -308,7 +313,8 @@ pub async fn run(arguments: &[OsString]) -> std::result::Result<(), Box<dyn std:
     let client = Client::new(&args).await?;
     let result = match args.cmd.as_str() {
         "nodes" | "models" | "list" | "resolve" | "search" => catalog(&args, &client).await?,
-        "status" | "history" | "wait" => query(&args, &client).await?,
+        "wait" => wait::timed(&args, query(&args, &client)).await?,
+        "status" | "history" => query(&args, &client).await?,
         "watch" => return watch::run(&args, &client).await,
         "create" | "continue" => session::create(&args, &client).await?,
         "resume" => session::resume(&args, &client).await?,
@@ -357,6 +363,9 @@ pub async fn run(arguments: &[OsString]) -> std::result::Result<(), Box<dyn std:
                 Some("failed" | "interrupted" | "cancelled")
             )
     }) || (args.cmd == "resolve" && result["status"] != "found")
+        || (args.cmd == "move"
+            && result["phase"] == "aborted"
+            && (args.flag("confirm") || result["error"].is_string()))
     {
         return Err("操作未完成，详情见上面的回执".into());
     }

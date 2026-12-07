@@ -87,8 +87,37 @@ fn classify_with(source: &str, capture: &ScreenCapture, draft_allowed: bool) -> 
     if capture.lag.is_some_and(|lag| lag > 0) {
         return InputStatus::new(Starting, "cli_catching_up", "终端画面正在同步，输入已保留");
     }
-    if driver::strip_ansi(&capture.text).trim().is_empty() {
+    let plain = driver::strip_ansi(&capture.text);
+    if plain.trim().is_empty() {
         return InputStatus::new(Starting, "cli_starting", "CLI 正在启动，输入已保留");
+    }
+    if matches!(source, "kiro" | "grok") {
+        let rows = plain
+            .lines()
+            .map(|line| line.trim().trim_start_matches('❯').trim_start());
+        let trust = if source == "kiro" {
+            [
+                "Trust this workspace?",
+                "Trust, continue",
+                "Don't trust, exit",
+            ]
+            .iter()
+            .all(|label| rows.clone().any(|row| row == *label))
+        } else {
+            rows.clone()
+                .any(|row| row == "Do you trust the contents of this directory?")
+                && ["Yes, proceed y", "No, quit n"].iter().all(|label| {
+                    rows.clone()
+                        .any(|row| row.split_whitespace().eq(label.split_whitespace()))
+                })
+        };
+        if trust {
+            return InputStatus::new(
+                Blocked,
+                "cli_workspace_trust",
+                "原版 CLI 正在等待工作目录信任授权。请打开本次启动回执的终端，由用户选择后重试；提示尚未发送",
+            );
+        }
     }
     if crate::bridge::menus::screen_prompt(source, &capture.text).is_some()
         || super::screen_question(capture)

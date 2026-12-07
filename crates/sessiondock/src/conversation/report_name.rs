@@ -2,6 +2,7 @@
 //! Native index confirmation belongs to the same managed instance. No title
 //! override and no writes to CLI-owned files are involved.
 use super::*;
+use crate::delivery::driver;
 
 fn status_sid(history: &str) -> Option<String> {
     static SESSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -14,6 +15,57 @@ fn status_sid(history: &str) -> Option<String> {
         .captures_iter(history)
         .last()
         .map(|c| c[1].to_owned())
+}
+
+#[derive(PartialEq, Eq)]
+enum StatusTab {
+    Overview,
+    Configuration,
+    Session(String),
+}
+
+// Codex 0.174 displays /status as a tabbed modal. Match the live panel's
+// header, tabs, page fields and final key legend before authorizing a key.
+fn status_tab(screen: &ScreenCapture) -> Option<StatusTab> {
+    if screen.lag.is_some_and(|lag| lag > 0) {
+        return None;
+    }
+    let plain = driver::strip_ansi(&screen.text);
+    let mut lines = plain.lines().map(str::trim).filter(|line| !line.is_empty());
+    lines.find(|line| {
+        line.starts_with(">_ Session status")
+            && line
+                .strip_prefix(">_ Session status")
+                .is_some_and(|v| v.trim().starts_with('v'))
+    })?;
+    if !lines
+        .next()?
+        .split_whitespace()
+        .eq(["Overview", "Configuration", "Session"])
+    {
+        return None;
+    }
+    let footer = lines.next_back()?;
+    if !footer.starts_with("←/→ tabs") || !footer.ends_with("esc close") {
+        return None;
+    }
+    let fields: Vec<_> = lines.collect();
+    if let Some(line) = fields.iter().find(|l| l.starts_with("Session:")) {
+        return status_sid(line).map(StatusTab::Session);
+    }
+    if fields.iter().any(|l| l.starts_with("Model provider:"))
+        && fields.iter().any(|l| l.starts_with("Directory:"))
+    {
+        return Some(StatusTab::Configuration);
+    }
+    if fields
+        .iter()
+        .any(|l| l.starts_with("Server:") || l.starts_with("Limits:") || l.starts_with("Credits:"))
+        && fields.iter().any(|l| l.starts_with("Model:"))
+    {
+        return Some(StatusTab::Overview);
+    }
+    None
 }
 
 impl Conversations {
@@ -137,39 +189,31 @@ impl Conversations {
                         .await?;
                 }
             }
-            self.report_local_command(identity, lease, "/status")
-                .await?;
+            let sid = self
+                .report_local_command(identity, lease, "/status")
+                .await?
+                .ok_or_else(|| {
+                    Failure::new(409, "cli_session_unconfirmed", "未确认 Codex 原生会话身份")
+                })?;
+            let Some(title) = title else {
+                return Ok(Some(sid));
+            };
             let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             loop {
-                // /status identifies the guarded TUI even when no rollout or
-                // process-to-native binding exists yet. Never match by title.
-                let history = self
-                    .driver
-                    .capture_history(lease)
+                let native_sid = sid.clone();
+                let name = self
+                    .reader
+                    .run(move |store| store.codex_name(&native_sid))
                     .await
-                    .map_err(driver_error)?;
-                if let Some(sid) = status_sid(&history) {
-                    let Some(title) = title else {
-                        self.ensure_sendable(identity, lease).await?;
-                        return Ok(Some(sid));
-                    };
-                    let native_sid = sid.clone();
-                    let name = self
-                        .reader
-                        .run(move |store| store.codex_name(&sid))
-                        .await
-                        .map_err(|e| Failure::new(e.status.as_u16(), e.code, e.message))?;
-                    if name.as_deref() == Some(title) {
-                        self.ensure_sendable(identity, lease).await?;
-                        return Ok(Some(native_sid));
-                    }
+                    .map_err(|e| Failure::new(e.status.as_u16(), e.code, e.message))?;
+                if name.as_deref() == Some(title) {
+                    self.ensure_sendable(identity, lease).await?;
+                    return Ok(Some(sid));
                 }
                 if tokio::time::Instant::now() >= deadline {
                     return Err(Failure::new(
                         409,
-                        if title.is_none() {
-                            "cli_session_unconfirmed"
-                        } else if continuation.is_some() {
+                        if continuation.is_some() {
                             "continue_rename_unconfirmed"
                         } else {
                             "report_rename_unconfirmed"
@@ -209,7 +253,7 @@ impl Conversations {
         identity: &Identity,
         lease: &LeaseHandle,
         command: &str,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<String>, Failure> {
         self.ensure_sendable(identity, lease).await?;
         let before = self.driver.capture(lease).await.map_err(driver_error)?;
         input::classify("codex", &before).result()?;
@@ -226,16 +270,54 @@ impl Conversations {
             .await
             .map_err(driver_error)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut previous_tab = None;
+        let mut modal_sid = None;
         loop {
             let screen = self.driver.capture(lease).await.map_err(driver_error)?;
             let status = input::classify("codex", &screen);
-            if status.ready() {
-                return Ok(());
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Failure::new(
+                    409,
+                    "codex_command_unconfirmed",
+                    "未确认 Codex 本地命令已结束，任务尚未发送，请检查终端",
+                ));
             }
-            if (status.code != input::INPUT_PENDING && status.state != input::InputState::Starting)
-                || tokio::time::Instant::now() >= deadline
+            if command == "/status"
+                && let Some(tab) = status_tab(&screen)
             {
-                return status.result();
+                if previous_tab.as_ref() != Some(&tab) && modal_sid.is_none() {
+                    let key = match &tab {
+                        StatusTab::Overview | StatusTab::Configuration => "Right",
+                        StatusTab::Session(sid) => {
+                            modal_sid = Some(sid.clone());
+                            "Escape"
+                        }
+                    };
+                    self.driver
+                        .keys(lease, &[key])
+                        .await
+                        .map_err(driver_error)?;
+                    previous_tab = Some(tab);
+                }
+            } else if status.ready() {
+                // Older versions print the card above the composer. A frame
+                // immediately after Enter may precede either kind of card.
+                if command != "/status" || modal_sid.is_some() {
+                    return Ok(modal_sid);
+                }
+                if let Some(sid) = status_sid(
+                    &self
+                        .driver
+                        .capture_history(lease)
+                        .await
+                        .map_err(driver_error)?,
+                ) {
+                    return Ok(Some(sid));
+                }
+            } else if status.code != input::INPUT_PENDING
+                && status.state != input::InputState::Starting
+            {
+                status.result()?;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

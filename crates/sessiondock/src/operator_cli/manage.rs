@@ -735,13 +735,6 @@ async fn move_session(args: &Args, client: &Client, reference: &str) -> Result<V
             return Err("--operation-id requires --confirm, --status or --cancel and uses the preview's original members".into());
         }
         body["operation_id"] = json!(id);
-        if args.flag("confirm") {
-            body["mode"] = json!("move");
-            body["new_ids"] = json!(false);
-            return client
-                .post_global("/api/session/transfer/start", body)
-                .await;
-        }
         // A prepared preview lives on the source. After submission, the Hub owns its durable journal.
         let endpoint = match (submitted, args.flag("cancel")) {
             (true, true) => "/api/session/transfer/cancel",
@@ -750,18 +743,34 @@ async fn move_session(args: &Args, client: &Client, reference: &str) -> Result<V
             (false, false) => "/api/session/clone/progress",
         };
         if !submitted {
-            let preview = client
+            let mut preview = client
                 .post_global("/api/session/clone/progress", body.clone())
                 .await?;
             if preview["target_node"] != dest {
                 return Err("operation belongs to a different destination".into());
             }
-            if !args.flag("cancel") {
+            if args.flag("confirm")
+                && matches!(preview["phase"].as_str(), Some("aborting" | "aborted"))
+            {
+                preview["ok"] = json!(false);
+                if preview["error"].is_null() {
+                    preview["error"] = json!("迁移预览已结束，请重新生成并核对清单");
+                }
                 return Ok(preview);
             }
-            if preview["phase"] != "planned" {
+            if args.flag("status") {
+                return Ok(preview);
+            }
+            if args.flag("cancel") && preview["phase"] != "planned" {
                 return Err("only an unsubmitted preview can be canceled at the source".into());
             }
+        }
+        if args.flag("confirm") {
+            body["mode"] = json!("move");
+            body["new_ids"] = json!(false);
+            return client
+                .post_global("/api/session/transfer/start", body)
+                .await;
         }
         return client.post_global(endpoint, body).await;
     }

@@ -10,6 +10,14 @@ pub(super) struct HttpError {
     code: String,
     message: String,
 }
+impl HttpError {
+    pub(super) fn session_changed(&self) -> bool {
+        self.status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && self.code == "session_error"
+            && self.message == crate::sessions::SessionError::CHANGED_DURING_READ
+    }
+}
+
 impl std::fmt::Display for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "HTTP {} {} {}", self.status, self.code, self.message)

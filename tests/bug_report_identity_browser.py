@@ -46,6 +46,7 @@ def run(browser, root, binary, screenshots):
         'env': {'PATH': os.environ['PATH'], 'HOME': str(root / 'home'), 'TERM': 'xterm-256color',
             'SESSIONDOCK_TEST_CODEX_ROOT': str(root / 'staged'),
             'SESSIONDOCK_TEST_STATUS_EPHEMERAL': '1',
+            'SESSIONDOCK_TEST_STATUS_MODAL_FILE': str(root / 'status-modal'),
             'SESSIONDOCK_TEST_STATUS_LOG': str(root / 'status.log'),
             'SESSIONDOCK_TEST_SUBMISSIONS': str(root / 'submissions.jsonl')}}]}))
     config.chmod(0o600)
@@ -154,6 +155,8 @@ def run(browser, root, binary, screenshots):
             # An ordinary launch using the same shared daemon has no report
             # title/rename handshake and no descendant holding its rollout.
             from session_cli_browser import cli
+            modal = root / 'status-modal'
+            modal.write_text('status')
             user_text = 'ordinary first input through the shared daemon'
             args = ('create', 'cli', '--source', 'codex', '--cwd', str(root / 'work'),
                     '--no-parent', '--request-id', 'ordinary-first', '-p', user_text)
@@ -175,6 +178,17 @@ def run(browser, root, binary, screenshots):
             page.locator('#a-chat').click()
             expect(page.locator('#msgs')).to_contain_text(user_text)
             assert (root / 'status.log').read_text().splitlines().count('/status') == 3
+            keys = modal.with_suffix('.keys')
+            assert keys.read_text().splitlines() == ['Right', 'Right', 'Escape']
+            # A different provider menu replacing the panel mid-handshake
+            # belongs to the user. Leave it open and withhold the first task.
+            modal.write_text('foreign')
+            failed = cli(binary, base, root / 'home', base, 'create', 'cli', '--source', 'codex',
+                         '--cwd', str(root / 'work'), '--no-parent', '-p', 'never submit on a foreign menu',
+                         succeeds=False, legacy=False)
+            assert 'cli_question' in failed or 'cli_not_ready' in failed, failed
+            assert keys.read_text().splitlines() == ['Right', 'Right', 'Escape', 'Right']
+            assert len((root / 'submissions.jsonl').read_text().splitlines()) == 3
             page.close()
     print('PASS report status binding: same-title isolation, shared daemon writer, delayed native '
           'history, current/old receipts, restart, terminal; ordinary create waits for native input without duplicate SEND/status', flush=True)

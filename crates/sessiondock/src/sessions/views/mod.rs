@@ -877,7 +877,7 @@ pub(crate) fn parse_candidate_retaining(
             .map_err(|reason| SessionError::new(503, reason))?;
     }
     if restamp(&candidate)? != candidate {
-        return Err(SessionError::new(503, "会话在读取期间变化，请重试"));
+        return Err(SessionError::new(503, SessionError::CHANGED_DURING_READ));
     }
     let committed = raw_index.committed() as usize;
     let records = &record_batch.records;
@@ -1913,7 +1913,7 @@ impl PendingView<'_> {
             .cached
             .snapshot
             .recheck(request, deps)?
-            .ok_or_else(|| SessionError::new(503, "会话在读取期间变化，请重试"))?;
+            .ok_or_else(|| SessionError::new(503, SessionError::CHANGED_DURING_READ))?;
         Ok(())
     }
 

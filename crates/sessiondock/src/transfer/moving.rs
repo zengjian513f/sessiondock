@@ -135,7 +135,12 @@ impl TransferService {
     }
     /// Persist the decision before compensating the receiver. A concurrent or
     /// delayed switch can never succeed after this point, even after restart.
-    pub fn abort_source(&self, id: &str, finished: bool) -> Result<Operation, TransferError> {
+    pub fn abort_source(
+        &self,
+        id: &str,
+        finished: bool,
+        reason: Option<&str>,
+    ) -> Result<Operation, TransferError> {
         let _work = self.progress.enter(id);
         let mut op = self.load(id)?;
         if op.incoming_digest.is_some()
@@ -160,6 +165,9 @@ impl TransferService {
             ));
         }
         op.phase = if finished { "aborted" } else { "aborting" }.into();
+        if let Some(reason) = reason {
+            op.error = Some(reason.to_owned());
+        }
         op.export_lease_until = 0;
         self.save(&op)?;
         if finished {

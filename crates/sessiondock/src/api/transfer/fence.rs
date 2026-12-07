@@ -29,8 +29,24 @@ pub async fn freeze(State(state): State<AppState>, Json(body): Json<Freeze>) -> 
     if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return failure(TransferError::new("move_plan_stale", "迁移标识无效"));
     }
-    let preview = if body.uids.is_none() && !body.release {
+    let source = body.uids.is_none() && !body.release;
+    let operation = if source {
+        // Serialize source admission with preview cleanup using their shared
+        // operation key. The cached preview supplies the exact member set.
+        service.locks.acquire(vec![format!("operation:{id}")]).await
+    } else {
+        Vec::new()
+    };
+    let preview = if source {
         match service.progress_status(id) {
+            Ok(value) if matches!(value["phase"].as_str(), Some("aborted" | "aborting")) => {
+                return failure(TransferError::new(
+                    "move_plan_stale",
+                    value["error"]
+                        .as_str()
+                        .unwrap_or("迁移预览已结束，请重新生成并核对清单"),
+                ));
+            }
             Ok(value) => Some(value),
             Err(e) => return failure(e),
         }
@@ -59,7 +75,7 @@ pub async fn freeze(State(state): State<AppState>, Json(body): Json<Freeze>) -> 
     });
     let guard = service.mutation_guard(&uids).await;
     let result = tokio::task::spawn_blocking(move || {
-        let _guard = guard;
+        let _guards = (operation, guard);
         service.freeze(&body.operation_id, uids, body.release)
     })
     .await;

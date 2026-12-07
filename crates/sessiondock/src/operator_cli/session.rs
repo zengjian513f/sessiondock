@@ -89,7 +89,11 @@ async fn send_text(
         .map_err(|e| format!("请求 {id} 投递失败：{e}"))?;
     result["request_id"] = json!(id);
     if args.flag("wait") {
-        result["completion"] = match wait::submission(args, client, uid, Some(id), None, mode).await
+        result["completion"] = match wait::timed(
+            args,
+            wait::submission(args, client, uid, Some(id), None, mode),
+        )
+        .await
         {
             Ok(receipt) => receipt,
             Err(error) if mode == "cli" && result["await_native_echo"] == true => {

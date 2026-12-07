@@ -246,6 +246,8 @@ pub struct SessionError {
 }
 
 impl SessionError {
+    pub(crate) const CHANGED_DURING_READ: &str = "会话在读取期间变化，请重试";
+
     fn new(status: u16, message: impl Into<String>) -> Self {
         Self {
             status,

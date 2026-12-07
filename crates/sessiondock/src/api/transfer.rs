@@ -348,7 +348,12 @@ pub async fn clone_progress(
     }
     match service.progress_status(&body.operation_id) {
         Ok(op) if op["uid"] == body.uid && op["incoming"] == false => {
-            service.touch(&body.operation_id);
+            if !matches!(
+                op["phase"].as_str(),
+                Some("complete" | "aborted" | "exported" | "retired")
+            ) {
+                service.touch(&body.operation_id);
+            }
             Json(op).into_response()
         }
         Ok(_) => failure(TransferError::new(
@@ -386,8 +391,8 @@ pub async fn cancel_clone(
     let result = tokio::task::spawn_blocking(move || {
         let _guard = guard;
         if op.moving {
-            service.abort_source(&op.id, false)?;
-            service.abort_source(&op.id, true)
+            service.abort_source(&op.id, false, None)?;
+            service.abort_source(&op.id, true, None)
         } else {
             service.abort_local(&op.id)
         }
@@ -424,10 +429,10 @@ pub async fn abort_move(State(state): State<AppState>, Json(body): Json<AbortReq
     let result = tokio::task::spawn_blocking(move || {
         let _guard = guard;
         match body.step.as_str() {
-            "source" => service.abort_source(&body.operation_id, false),
+            "source" => service.abort_source(&body.operation_id, false, None),
             "target" => service.abort_target(&body.operation_id),
             "local" => service.abort_local(&body.operation_id),
-            "finish" => service.abort_source(&body.operation_id, true),
+            "finish" => service.abort_source(&body.operation_id, true, None),
             _ => Err(TransferError::new("move_format", "未知的撤回步骤")),
         }
     })

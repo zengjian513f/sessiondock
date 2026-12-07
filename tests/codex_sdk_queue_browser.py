@@ -6,6 +6,10 @@ Private fake app-server only. All turns are held until the test completes them.
 from __future__ import annotations
 import argparse
 import asyncio
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+import threading
+from urllib.parse import urlsplit
 import json
 from pathlib import Path
 import tempfile
@@ -17,6 +21,8 @@ from codex_sdk_actions_browser import environment
 from history_fixtures import BINARY
 from codex_ledger_fixtures import queue_rows, legacy_queue
 from hub_fixtures import Hub, free_port
+from hub_fake_node import NodeHandler
+from session_cli_browser import cli
 from node_auth_fixtures import TOKEN, node_env
 from sdk_ui_fixtures import start_sdk
 
@@ -84,7 +90,65 @@ def open_page(browser, base, width, theme):
     return context, page
 
 
-def exercise(browser, base, fake, width, theme, screenshots, label):
+def wait_during_growth(binary, base, submitted, home):
+    # The browser has just sent this exact input through the real node.
+    # Inject alternating 503s on its read routes and forward successful polls.
+    target = urlsplit(base)
+    assert target.hostname == '127.0.0.1'
+    resolve, receipt = '/api/sessions/resolve', '/api/session/submission'
+    changed = {'code': 'session_error', 'error': '会话在读取期间变化，请重试'}
+    faults = {resolve: [changed], receipt: [changed]}
+    calls = []
+    class Handler(NodeHandler):
+        def forward(self):
+            path = urlsplit(self.path).path
+            calls.append(path)
+            if path not in ('/api/meta', resolve, receipt):
+                return self._json({'error': 'unexpected request'}, 400)
+            body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+            if faults.get(path):
+                return self._json(faults[path].pop(0), 503)
+            conn = HTTPConnection(target.hostname, target.port, timeout=5)
+            try:
+                conn.request(self.command, self.path, body, {'Content-Type':'application/json'})
+                response = conn.getresponse()
+                self._json(json.loads(response.read()), response.status)
+            finally:
+                conn.close()
+        do_GET = do_POST = forward
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        proxy = f'http://127.0.0.1:{server.server_port}'
+        def read(command, timeout=None, **opts):
+            args = [] if timeout is None else ['--timeout', str(timeout)]
+            return cli(binary, proxy, home, base, command, submitted['uid'], '--mode', 'sdk',
+                       '--request-id', submitted['request_id'], *args, **opts)
+        try:
+            assert read('wait', 5)['turn_status'] == 'completed'
+            assert calls.count(resolve) == 2 and calls.count(receipt) == 2, calls
+            faults[receipt] = [changed]
+            assert read('wait')['turn_status'] == 'completed'
+            faults[receipt] = [changed, changed]
+            assert changed['error'] in read('status', succeeds=False)
+            assert len(faults[receipt]) == 1
+            for error in ({**changed, 'error':'another session failure'}, {**changed, 'code':'different_error'}):
+                faults[receipt] = [error, error]
+                assert error['error'] in read('wait', 3, succeeds=False)
+                assert len(faults[receipt]) == 1
+            # Each phase would individually fit a fresh timeout, but resolution
+            # and polling share the one deadline supplied by the caller.
+            faults[resolve] = [changed] * 3
+            faults[receipt] = [changed] * 4
+            assert '等待超时' in read('wait', 1, succeeds=False)
+            assert read('wait', 5)['turn_status'] == 'completed'
+        finally:
+            server.shutdown()
+            worker.join()
+    print('PASS wait retries only the live-read conflict during SID resolution and receipt polling', flush=True)
+
+
+def exercise(browser, base, fake, width, theme, screenshots, label, binary):
     context, page = open_page(browser, base, width, theme)
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -198,6 +262,10 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     row_receipt = receipt.json()
     assert (row_receipt['turn_id'], row_receipt['turn_status'], row_receipt['consumption']) == (
         working_turn, 'completed', 'observed'), row_receipt
+    if label == 'node-1280-light':
+        before = len(fake.methods('turn/start'))
+        wait_during_growth(binary, base, submitted, fake.rollout.parent)
+        assert len(fake.methods('turn/start')) == before
     replay = page.request.post(base + '/api/codex-sdk/turn', data=submitted)
     assert replay.ok and replay.json()['raw']['state'] == 'sent', replay.text()
     for changed in ({'text': 'changed after completion'}, {'effort': 'high'}, {'expected_turn_id': fake.turn}):
@@ -289,7 +357,7 @@ def main():
                     try:
                         for mode, url, width, theme in [('node', base, 1280, 'light'), ('node', base, 390, 'dark'),
                                 ('hub', f'http://127.0.0.1:{hub.port}', 1280, 'dark'), ('hub', f'http://127.0.0.1:{hub.port}', 390, 'light')]:
-                            exercise(browser, url, fake, width, theme, args.screenshots, f'{mode}-{width}-{theme}')
+                            exercise(browser, url, fake, width, theme, args.screenshots, f'{mode}-{width}-{theme}', args.binary)
                     finally: hub.stop()
                     context, page = open_page(browser, base, 390, 'dark')
                     page.locator('#sdk-input').fill('working across service restart')

@@ -59,6 +59,16 @@ def _observe(source, work, argv):
         output.write(json.dumps({"args": argv, "cwd": os.getcwd(), "tty": os.isatty(0)}) + "\n")
     draft = ""
     status = ""
+    if (work / "trust-screen").exists():
+        question = (
+            "Trust this workspace?\r\n❯ Trust, continue\r\n  Don't trust, exit" if source == "kiro"
+            else "Do you trust the contents of this directory?\r\n  Yes, proceed       y\r\n  No, quit       n"
+        )
+        os.write(1, question.encode())
+        with (work / "trust-input.bin").open("wb", buffering=0) as trace:
+            while data := os.read(0, 8192):
+                trace.write(data)
+        return
     _draw(source, draft)
     with (work / "created-input.bin").open("ab", buffering=0) as received:
         while data := os.read(0, 8192):
@@ -198,6 +208,13 @@ def check_create_cli(cmd, page, source, work, peer, owner, cwd, existing_uid):
         assert stopped["stopped"] is True and stopped["instance_id"] == instance, stopped
         assert cmd("status", address)["running"] is False
 
+    if source in ("grok", "kiro"):
+        (work / "trust-screen").touch()
+        guarded = list(start)
+        guarded[guarded.index("catalog-first-prompt")] = "catalog-workspace-trust"
+        failed = cmd(*guarded, error=True, legacy=False)
+        assert "cli_workspace_trust" in failed and "terminal" in failed, failed
+        assert (work / "trust-input.bin").read_bytes() == b""
     print(
         f"PASS {source} create cli sent its model settings and first prompt to the new PTY once", flush=True
     )

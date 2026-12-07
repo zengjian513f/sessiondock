@@ -79,6 +79,25 @@ pub(super) async fn timed<T>(args: &Args, task: impl Future<Output = Result<T>>)
     }
 }
 
+/// Only live history growth is safe to retry here. The enclosing wait owns
+/// the deadline, including reference resolution and all subsequent polls.
+pub(super) async fn stable_read<T, F: Future<Output = Result<T>>>(
+    mut read: impl FnMut() -> F,
+) -> Result<T> {
+    loop {
+        match read().await {
+            Err(error)
+                if error
+                    .downcast_ref::<super::client::HttpError>()
+                    .is_some_and(super::client::HttpError::session_changed) =>
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) async fn receipt(
     client: &Client,
     uid: &str,
@@ -181,47 +200,44 @@ pub(super) async fn submission(
     if turn.is_some() && mode == "cli" {
         return Err("--turn-id 仅适用于 SDK".into());
     }
-    timed(args, async {
-        loop {
-            if let Some(id) = id {
-                let mut row = receipt(client, uid, id, mode, args).await?;
-                let state = row["state"].as_str().ok_or("回执缺少投递状态")?;
-                if matches!(state, "failed" | "unknown" | "cancelled" | "error") {
-                    return Ok(row);
-                }
-                if matches!(state, "completed" | "sent") {
-                    if row["mode"] == "sdk" && sdk(uid) == "codex-sdk" {
-                        if turn_terminal(&row["turn_status"]) {
-                            return Ok(row);
-                        }
-                        if row["turn_id"].as_str().is_none() {
-                            row["task_status"] = json!("unknown");
-                            return Ok(row);
-                        }
-                    } else if row["mode"] == "cli"
-                        && row["await_native_echo"] == true
-                        && row["consumption"] != "observed"
-                    {
-                        super::terminal::observe_first_input(client, uid).await?;
-                    } else if row["runtime_state"].as_str().is_none_or(str::is_empty) {
-                        if row["task_status"].is_null() {
-                            row["task_status"] = json!("unknown");
-                        }
+    loop {
+        if let Some(id) = id {
+            let mut row = stable_read(|| receipt(client, uid, id, mode, args)).await?;
+            let state = row["state"].as_str().ok_or("回执缺少投递状态")?;
+            if matches!(state, "failed" | "unknown" | "cancelled" | "error") {
+                return Ok(row);
+            }
+            if matches!(state, "completed" | "sent") {
+                if row["mode"] == "sdk" && sdk(uid) == "codex-sdk" {
+                    if turn_terminal(&row["turn_status"]) {
                         return Ok(row);
                     }
-                }
-            } else if let Some(turn) = turn {
-                let row = find_turn(client, uid, turn, args.value("agent"))
-                    .await?
-                    .ok_or("找不到指定的轮次")?;
-                if turn_terminal(&row["status"]) {
+                    if row["turn_id"].as_str().is_none() {
+                        row["task_status"] = json!("unknown");
+                        return Ok(row);
+                    }
+                } else if row["mode"] == "cli"
+                    && row["await_native_echo"] == true
+                    && row["consumption"] != "observed"
+                {
+                    stable_read(|| super::terminal::observe_first_input(client, uid)).await?;
+                } else if row["runtime_state"].as_str().is_none_or(str::is_empty) {
+                    if row["task_status"].is_null() {
+                        row["task_status"] = json!("unknown");
+                    }
                     return Ok(row);
                 }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        } else if let Some(turn) = turn {
+            let row = stable_read(|| find_turn(client, uid, turn, args.value("agent")))
+                .await?
+                .ok_or("找不到指定的轮次")?;
+            if turn_terminal(&row["status"]) {
+                return Ok(row);
+            }
         }
-    })
-    .await
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 pub(super) fn job_parts<'a>(

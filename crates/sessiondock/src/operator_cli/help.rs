@@ -251,7 +251,7 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("move", _) => (
             "move SID --to NODE [--plan [--members SID,SID] | (--apply | --status | --cancel) --operation-id ID]",
             "跨机 Hub 操作，支持已停止的 Claude、Codex、旧版目录格式的 Grok 和 Droid 会话。Grok Unified 的 SQLite 会话暂不支持迁移。",
-            "默认准备迁移计划并登记操作。--members 选择源节点成员。Kiro、Agy、OpenCode 和 CodeBuddy 无可选迁移成员时，预览会拒绝。查询或重试时沿用预览的源会话 SID 或记录链接、--to 和 --operation-id，迁移完成后也可查询。目标节点保留原生 SID。准备或执行迁移须用户授权。",
+            "默认准备迁移计划并登记操作。--members 选择源节点成员。Kiro、Agy、OpenCode 和 CodeBuddy 无可选迁移成员时，预览会拒绝。未提交的预览连续 60 秒无活动会被回收，--status 可刷新有效期。过期后重新 --plan 并核对清单。查询或重试时沿用预览的源会话 SID 或记录链接、--to 和 --operation-id，迁移完成后也可查询。目标节点保留原生 SID。准备或执行迁移须用户授权。",
             "move SID --to NODE --status --operation-id OP_ID",
         ),
         ("delete", _) => (
@@ -332,7 +332,9 @@ fn option(cmd: &str, key: &str) -> Result<&'static str> {
         "detach" => {
             "--detach               仅 exec。先返回 job_ref，稍后用 wait --job-id JOB_REF 取结果。与 --timeout 互斥。"
         }
-        "wait" => "--wait                 提交后按请求等待。交互式 CLI 新建时，对普通首条提示核对原生输入；这项确认不含模型答复。",
+        "wait" => {
+            "--wait                 提交后按请求等待。交互式 CLI 新建时，对普通首条提示核对原生输入；这项确认不含模型答复。"
+        }
         "timeout" => {
             "--timeout SECONDS      本次等待上限，单位为秒。新建、恢复和发送时须配合 --wait 或前台 exec。"
         }
