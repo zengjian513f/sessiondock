@@ -73,12 +73,22 @@ pub(super) fn input_returned() -> InputStatus {
 /// hook questions are display data and cannot veto a currently writable PTY.
 /// Menus precede editor recognition: an overlay may leave an editor visible.
 pub(super) fn classify(source: &str, capture: &ScreenCapture) -> InputStatus {
-    classify_with(source, capture, false)
+    classify_with(source, capture, Check::Send)
 }
 
-/// `draft_allowed` is only for the checks after SEND's own paste, when the
-/// editor text is this message.
-fn classify_with(source: &str, capture: &ScreenCapture, draft_allowed: bool) -> InputStatus {
+pub(super) fn observe(source: &str, capture: &ScreenCapture) -> InputStatus {
+    classify_with(source, capture, Check::Observe)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Observe,
+    Send,
+    // The editor contains the message that SEND just pasted.
+    AfterPaste,
+}
+
+fn classify_with(source: &str, capture: &ScreenCapture, check: Check) -> InputStatus {
     use InputState::*;
     let ready = InputStatus::new(Ready, "", "");
     if source == "shell" {
@@ -91,33 +101,17 @@ fn classify_with(source: &str, capture: &ScreenCapture, draft_allowed: bool) -> 
     if plain.trim().is_empty() {
         return InputStatus::new(Starting, "cli_starting", "CLI 正在启动，输入已保留");
     }
-    if matches!(source, "kiro" | "grok") {
-        let rows = plain
-            .lines()
-            .map(|line| line.trim().trim_start_matches('❯').trim_start());
-        let trust = if source == "kiro" {
-            [
-                "Trust this workspace?",
-                "Trust, continue",
-                "Don't trust, exit",
-            ]
-            .iter()
-            .all(|label| rows.clone().any(|row| row == *label))
-        } else {
-            rows.clone()
-                .any(|row| row == "Do you trust the contents of this directory?")
-                && ["Yes, proceed y", "No, quit n"].iter().all(|label| {
-                    rows.clone()
-                        .any(|row| row.split_whitespace().eq(label.split_whitespace()))
-                })
-        };
-        if trust {
-            return InputStatus::new(
-                Blocked,
-                "cli_workspace_trust",
-                "原版 CLI 正在等待工作目录信任授权。请打开本次启动回执的终端，由用户选择后重试；提示尚未发送",
-            );
-        }
+    // Agy's read-side screen_menu drives the user's interactive trust card.
+    // Preserve the existing CHECK/watch projection while giving every SEND
+    // checkpoint a precise reason for refusing to type into a trust dialog.
+    if (check != Check::Observe || matches!(source, "kiro" | "grok"))
+        && workspace_trust(source, &plain)
+    {
+        return InputStatus::new(
+            Blocked,
+            "cli_workspace_trust",
+            "原版 CLI 正在等待工作目录信任授权。请打开本次启动回执的终端，由用户选择后重试；提示尚未发送",
+        );
     }
     if crate::bridge::menus::screen_prompt(source, &capture.text).is_some()
         || super::screen_question(capture)
@@ -165,11 +159,71 @@ fn classify_with(source: &str, capture: &ScreenCapture, draft_allowed: bool) -> 
         )
     } else if pasting && pasting_indicator(capture) {
         InputStatus::new(Starting, "cli_pasting", "CLI 正在处理粘贴，输入已保留")
-    } else if draft && !draft_allowed {
+    } else if draft && check != Check::AfterPaste {
         input_pending()
     } else {
         ready
     }
+}
+
+fn workspace_trust(source: &str, plain: &str) -> bool {
+    let rows = plain.lines().map(|line| {
+        line.trim()
+            .trim_matches('│')
+            .trim()
+            .trim_start_matches(['❯', '>'])
+            .trim_start()
+    });
+    let label = |text: &str| {
+        rows.clone()
+            .any(|row| row.split_whitespace().eq(text.split_whitespace()))
+    };
+    let required: &[&str] = match source {
+        "kiro" => &[
+            "Trust this workspace?",
+            "Trust, continue",
+            "Don't trust, exit",
+        ],
+        "grok" => &[
+            "Do you trust the contents of this directory?",
+            "Yes, proceed y",
+            "No, quit n",
+        ],
+        "agy" => &[
+            "Accessing workspace:",
+            "Do you trust the contents of this project?",
+            "Yes, I trust this folder",
+            "No, exit",
+            "↑/↓ Navigate · enter Confirm",
+        ],
+        "droid" => &[
+            "Trust this folder?",
+            "1. Trust this folder",
+            "2. Exit without trusting",
+            "Enter to confirm · Esc to exit",
+        ],
+        "codebuddy" => {
+            // Native option labels include the selected directory in parentheses.
+            let options = [
+                "1. Trust folder only (",
+                "2. Trust parent folder (",
+                "3. Trust folder and all subdirectories (",
+            ];
+            if !options
+                .iter()
+                .all(|prefix| rows.clone().any(|row| row.starts_with(prefix)))
+            {
+                return false;
+            }
+            &[
+                "Do you trust the files in this folder?",
+                "4. No, exit (escape)",
+                "Enter to confirm · Esc to exit",
+            ]
+        }
+        _ => return false,
+    };
+    required.iter().all(|text| label(text))
 }
 
 // Codex paints an editable composer before initialization finishes. In this
@@ -287,7 +341,7 @@ where
     let mut stable: Option<(String, tokio::time::Instant)> = None;
     loop {
         let screen = capture().await?;
-        let status = classify_with(source, &screen, true);
+        let status = classify_with(source, &screen, Check::AfterPaste);
         if status.state == InputState::Blocked {
             return status.result();
         }

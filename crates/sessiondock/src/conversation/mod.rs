@@ -208,7 +208,7 @@ impl Conversations {
                     }
                     transcript = cli_state::transcript(&identity.source, &capture);
                     Ok((
-                        input::classify(&identity.source, &capture),
+                        input::observe(&identity.source, &capture),
                         cli_state::editor_text(&identity.source, &capture),
                         cli_state::screen_busy(&identity.source, &capture),
                         cli_state::screen_phase(&identity.source, &capture),

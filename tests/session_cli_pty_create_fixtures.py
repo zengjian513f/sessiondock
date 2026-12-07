@@ -51,6 +51,24 @@ def _draw(source, draft, status=""):
     os.write(1, ("\x1b[2J\x1b[H" + frame.replace("\n", "\r\n")).encode())
 
 
+TRUST_SCREENS = {
+    "kiro": "Trust this workspace?\n❯ Trust, continue\n  Don't trust, exit",
+    "grok": "Do you trust the contents of this directory?\n  Yes, proceed       y\n  No, quit       n",
+    "agy": "Accessing workspace:\n\n/work/example\n\nDo you trust the contents of this project?\n\n"
+           "Antigravity CLI requires permission to read, edit, and execute files here.\n\n"
+           "> Yes, I trust this folder\n  No, exit\n\n↑/↓ Navigate · enter Confirm\n"
+           "Fixture model · low\nGemini [5h: -- | 7d: --]  Claude [5h: -- | 7d: --]  Ctx: --",
+    "droid": "│ Trust this folder?              │\n"
+             "> 1. Trust this folder\n  2. Exit without trusting\nEnter to confirm · Esc to exit",
+    "codebuddy": "│ Do you trust the files in this folder?            │\n"
+                 "│   > 1. Trust folder only (example)                │\n"
+                 "│     2. Trust parent folder (work/**)              │\n"
+                 "│     3. Trust folder and all subdirectories (example/**) │\n"
+                 "│     4. No, exit (escape)                          │\n"
+                 "│ Enter to confirm · Esc to exit                    │",
+}
+
+
 def _observe(source, work, argv):
     import tty
 
@@ -60,11 +78,7 @@ def _observe(source, work, argv):
     draft = ""
     status = ""
     if (work / "trust-screen").exists():
-        question = (
-            "Trust this workspace?\r\n❯ Trust, continue\r\n  Don't trust, exit" if source == "kiro"
-            else "Do you trust the contents of this directory?\r\n  Yes, proceed       y\r\n  No, quit       n"
-        )
-        os.write(1, question.encode())
+        os.write(1, TRUST_SCREENS[source].replace("\n", "\r\n").encode())
         with (work / "trust-input.bin").open("wb", buffering=0) as trace:
             while data := os.read(0, 8192):
                 trace.write(data)
@@ -208,13 +222,28 @@ def check_create_cli(cmd, page, source, work, peer, owner, cwd, existing_uid):
         assert stopped["stopped"] is True and stopped["instance_id"] == instance, stopped
         assert cmd("status", address)["running"] is False
 
-    if source in ("grok", "kiro"):
+    if source in TRUST_SCREENS:
         (work / "trust-screen").touch()
         guarded = list(start)
         guarded[guarded.index("catalog-first-prompt")] = "catalog-workspace-trust"
         failed = cmd(*guarded, error=True, legacy=False)
         assert "cli_workspace_trust" in failed and "terminal" in failed, failed
+        repeated = cmd(*guarded, error=True, legacy=False)
+        assert "cli_workspace_trust" in repeated, repeated
+        if source == "agy":
+            from playwright.sync_api import expect
+
+            receipt = json.loads(next(line for line in failed.splitlines() if line.startswith("{")))
+            link = cmd("terminal", receipt["launch_ref"], "--link", legacy=False)["url"]
+            assert page.goto(link, wait_until="domcontentloaded").ok
+            card = page.locator("#conversation-question")
+            expect(card).to_contain_text("Do you trust the contents of this project?", timeout=15000)
+            for label in ("Yes, I trust this folder", "No, exit"):
+                expect(card.locator("[data-question-option]").filter(has_text=label)).to_be_visible()
+            expect(page.locator("#csend")).to_be_disabled()
+        assert len(argv_log.read_text().splitlines()) == 2
         assert (work / "trust-input.bin").read_bytes() == b""
+        print(f"PASS {source} workspace trust returned cli_workspace_trust twice with zero PTY input", flush=True)
     print(
         f"PASS {source} create cli sent its model settings and first prompt to the new PTY once", flush=True
     )

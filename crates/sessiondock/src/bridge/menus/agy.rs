@@ -17,13 +17,19 @@ pub fn screen_prompt(screen: &str) -> Option<Value> {
         let line = line.trim();
         line.starts_with("Keyboard:") || line == "↑/↓ Navigate · enter Confirm"
     })?;
-    // Only the footer/model line can follow the active menu's key hints.
-    if lines[footer + 1..]
+    // Some versions draw a separate subscription status row below the
+    // model line of the trust dialog. Later ordinary output closes the menu.
+    let tail: Vec<_> = lines[footer + 1..]
         .iter()
-        .filter(|line| !line.trim().is_empty())
-        .count()
-        > 1
-    {
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let trust_quota = matches!(tail.as_slice(), [_, quota]
+        if lines[footer].trim() == "↑/↓ Navigate · enter Confirm"
+            && quota.starts_with("Gemini [5h: ")
+            && quota.contains("]  Claude [5h: ")
+            && quota.contains("]  Ctx: "));
+    if tail.len() > 1 && !trust_quota {
         return None;
     }
     let (start, kind, labels): (usize, &str, Vec<String>) =
