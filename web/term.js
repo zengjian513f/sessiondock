@@ -607,7 +607,7 @@ async function takeover(uid, btn, keepConversation = false, confirmed = false) {
   }
 }
 
-async function post(url, body, {timeoutMs = 0} = {}) {
+async function post(url, body, {timeoutMs = 0, includeStatus = false} = {}) {
   const traceId = String(body?.request_id || requestId());
   const payload = { ...body, _build: BUILD_ID, _trace_id: traceId,
     _page_id: TERM_PAGE_ID };
@@ -652,7 +652,7 @@ async function post(url, body, {timeoutMs = 0} = {}) {
     }, {uid: body?.uid || '', traceId, requestId: body?.request_id || '',
       severity: r.ok ? 'info' : 'warning'});
     if (data?.reload) markStaleBuild(data.build);
-    return data;
+    return includeStatus ? {data, status} : data;
   } catch (error) {
     if (controller?.signal.aborted) {
       error = new Error('请求超时，服务端可能已执行；请重新核对状态。');
@@ -668,6 +668,7 @@ async function post(url, body, {timeoutMs = 0} = {}) {
       auditBrowserTransportFailure('draft_save', phase, error, timing, deadline,
         {uid: body?.uid || '', traceId, requestId: body?.request_id || ''});
     }
+    if (includeStatus) return {data:{error:error.message}, status};
     throw error;
   } finally {
     deadline?.clear();
@@ -4609,6 +4610,7 @@ function persistComposerDraft(uid = composerUid, {waitForPause = false} = {}) {
       await hydrateComposerDraft(uid, true);
       if (draft.loadFailed) return false; // Keep the read error; never wrap it again.
       if (!conversationSendEnabled()) throw new Error('草稿保存未启用');
+      let retriedGateway = false;
       while (composerPendingSaves.has(draft)) {
         const pending = composerPendingSaves.get(draft);
         if (pending.pause) {
@@ -4616,19 +4618,30 @@ function persistComposerDraft(uid = composerUid, {waitForPause = false} = {}) {
           if (composerPendingSaves.get(draft) !== pending) continue;
         }
         composerPendingSaves.delete(draft);
-        let data=await post('api/session/conversation',{uid:pending.uid,revision:draft.revision,value:pending.value}, {timeoutMs:12000});
-        for (let attempt=0;data.code==='draft_revision' && attempt<2;attempt++) {
-          // Another page saved first. This page is the one still editing, so
-          // its input wins: rebase onto the server revision and save again.
-          // A verified rollout rebind can carry this editor to a different
-          // draft, whose revision may be lower (including zero).
-          const row=await readServerComposerDraft(pending.uid);
-          draft.revision=row.revision;
-          data=await post('api/session/conversation',{uid:pending.uid,revision:draft.revision,value:pending.value}, {timeoutMs:12000});
+        for (let conflicts = 0; ; ) {
+          const {data, status} = await post('api/session/conversation',
+            {uid:pending.uid, revision:draft.revision, value:pending.value},
+            {timeoutMs:12000, includeStatus:true});
+          if (data.reload) throw new Error(data.error || '页面已更新，请重新加载后再提交');
+          if (!retriedGateway && (status === 502 || status === 504)) {
+            // Retry the draft CAS, which is a no-op if the lost reply was for
+            // this same saved value. A waiting Send can then proceed once.
+            retriedGateway = true;
+            if (!composerPendingSaves.has(draft)) continue;
+            break;
+          }
+          if (data.code === 'draft_revision' && conflicts < 2) {
+            // Use the current target's revision, even if a rollout rebind
+            // moved the editor to a draft with a lower revision.
+            const row = await readServerComposerDraft(pending.uid);
+            draft.revision = row.revision;
+            conflicts++;
+            continue;
+          }
+          if (data.error) throw new Error(data.error);
+          draft.revision=data.draft.revision;draft.savedVersion=pending.version;draft.storageError='';
+          break;
         }
-        if (data.reload) throw new Error(data.error || '页面已更新，请重新加载后再提交');
-        if (data.error) throw new Error(data.error);
-        draft.revision=data.draft.revision;draft.savedVersion=pending.version;draft.storageError='';
       }
       for (const attachment of draft.attachments) {
         if (attachment.uploaded?.upload_id && attachment.status === 'failed') {

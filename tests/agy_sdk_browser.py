@@ -20,7 +20,7 @@ import sqlite3
 import sys
 import tempfile
 from types import SimpleNamespace
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
@@ -219,6 +219,62 @@ def exercise_writer_admission(browser, base, fixture, screenshots):
         expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: warm Agy session')
         idle(page)
         return check_writer_admission(page, fixture, screenshots)
+
+
+def exercise_draft_gateway_recovery(browser, base, fixture, screenshots):
+    draft_route = '**/api/session/conversation'
+    turn_route = '**/api/native-sdk/turn'
+    for width, theme, lost_ack in ((1280, 'dark', False), (390, 'light', True)):
+        with browser.new_context(viewport={'width': width, 'height': 900},
+                                 color_scheme=theme, service_workers='block') as context:
+            context.route('**/*', lambda route: route.continue_() if route.request.url.startswith(base + '/') else route.abort())
+            page = context.new_page()
+            page.goto(base, wait_until='domcontentloaded')
+            select_sdk(page)
+            editor = page.locator('#sdk-input')
+            button = page.locator('#sdk-send')
+            text = 'draft saved before lost reply' if lost_ack else 'draft saved after gateway error'
+            saves, turns = [], []
+            committed_revision = None
+
+            # Fail the save of the stable SDK submission ID, so the interruption
+            # occurs during the real Send action and before the native turn.
+            def gateway_error(route):
+                nonlocal committed_revision
+                body = route.request.post_data_json
+                value = body['value']
+                if value.get('text') != text or not value.get('sdkSubmission'):
+                    return route.continue_()
+                saves.append(body)
+                if len(saves) > 1:
+                    if lost_ack:
+                        response = route.fetch()
+                        assert response.ok and response.json()['draft']['revision'] == committed_revision
+                        return route.fulfill(response=response)
+                    return route.continue_()
+                if lost_ack:
+                    response = route.fetch()
+                    assert response.ok, response.text()
+                    committed_revision = response.json()['draft']['revision']
+                    return route.fulfill(status=504, content_type='text/html', body='<h1>Gateway Timeout</h1>')
+                route.fulfill(status=502, json={'error': '机器连接中断；写操作可能已执行，请核对目标机器状态'})
+
+            page.route(draft_route, gateway_error)
+            page.on('request', lambda request: turns.append(request.post_data_json)
+                    if request.method == 'POST' and urlsplit(request.url).path == '/api/native-sdk/turn' else None)
+            editor.fill(text)
+            with page.expect_response(turn_route, timeout=8000) as sent:
+                button.click()
+            assert sent.value.ok, sent.value.text()
+            expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: ' + text)
+            expect(editor).to_have_value('')
+            assert len(saves) == 2 and len(turns) == len(fixture.inputs(text)) == 1, (len(saves), turns)
+            first, retry = saves
+            assert first['revision'] == retry['revision'] and first['value'] == retry['value']
+            assert turns[0]['request_id'] == first['value']['sdkSubmission']['id']
+            if screenshots:
+                page.screenshot(path=str(screenshots / f'agy-draft-recovered-{width}-{theme}.png'), full_page=True)
+    print('PASS Agy through Hub: a single Send recovers before/after draft commit, delivers once', flush=True)
 
 
 def exercise(browser, base, fixture, screenshots=None):
@@ -1181,6 +1237,8 @@ def main():
                        help='Exercise warm sends and external writer refusal')
     scope.add_argument('--swarm-only', action='store_true',
                        help='Exercise the read-only Swarm board on a node and through the Hub')
+    scope.add_argument('--draft-recovery-only', action='store_true',
+                       help='Exercise Hub draft save recovery during an Agy send')
     args = parser.parse_args()
     os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', str(Path.home() / '.cache/ms-playwright'))
     if args.frontend:
@@ -1194,7 +1252,7 @@ def main():
             claude_row('navigation-history', 'user', 'navigation-user', None,
                        '另一个会话的历史，用于验证 SDK 切换。'),
         ], [])
-        port = free_port() if args.rewind_echo_only or args.swarm_only else None
+        port = None if args.writer_check_only else free_port()
         extra_env = dict(fixture.extra_env)
         if port is not None:
             extra_env.update(node_env(root, port, '127.0.0.0/8'))
@@ -1213,36 +1271,31 @@ def main():
                         args.screenshots.mkdir(parents=True, exist_ok=True)
                     if args.swarm_only:
                         exercise_swarm_board(browser, base, fixture, args.screenshots, 'node')
+                    elif args.writer_check_only:
+                        blocked_input, warm_input = exercise_writer_admission(browser, base, fixture, args.screenshots)
+                    elif not (args.rewind_echo_only or args.draft_recovery_only):
+                        blocked_input, warm_input = exercise(browser, base, fixture, args.screenshots)
+                    if not (args.writer_check_only or args.swarm_only or args.draft_recovery_only):
+                        exercise_rewind_echo(browser, base, fixture, args.screenshots)
+                    if port is not None:
                         hub_root = root / 'hub'
                         hub_root.mkdir()
                         hub = Hub((args.hub_binary or args.binary.with_name('sessiondock-hub')).resolve(),
-                                  hub_root, [SimpleNamespace(name='AgySwarmNode', token=TOKEN, port=port)])
+                                  hub_root, [SimpleNamespace(name='AgyTestNode', token=TOKEN, port=port)])
                         hub.start()
                         try:
-                            exercise_swarm_board(browser, f'http://127.0.0.1:{hub.port}', fixture,
-                                                 args.screenshots, 'hub')
+                            hub_base = f'http://127.0.0.1:{hub.port}'
+                            if args.swarm_only:
+                                exercise_swarm_board(browser, hub_base, fixture, args.screenshots, 'hub')
+                            elif args.rewind_echo_only:
+                                exercise_rewind_echo(browser, hub_base, fixture, args.screenshots, width=390)
+                            else:
+                                exercise_draft_gateway_recovery(browser, hub_base, fixture, args.screenshots)
                         finally:
                             hub.stop()
-                    elif args.writer_check_only:
-                        blocked_input, warm_input = exercise_writer_admission(browser, base, fixture, args.screenshots)
-                    elif not args.rewind_echo_only:
-                        blocked_input, warm_input = exercise(browser, base, fixture, args.screenshots)
-                    if not args.writer_check_only and not args.swarm_only:
-                        exercise_rewind_echo(browser, base, fixture, args.screenshots)
-                        if args.rewind_echo_only:
-                            hub_root = root / 'hub'
-                            hub_root.mkdir()
-                            hub = Hub((args.hub_binary or args.binary.with_name('sessiondock-hub')).resolve(),
-                                      hub_root, [SimpleNamespace(name='AgyRewindNode', token=TOKEN, port=port)])
-                            hub.start()
-                            try:
-                                exercise_rewind_echo(browser, f'http://127.0.0.1:{hub.port}', fixture,
-                                                     args.screenshots, width=390)
-                            finally:
-                                hub.stop()
                 finally:
                     browser.close()
-        if not args.rewind_echo_only and not args.swarm_only:
+        if not (args.rewind_echo_only or args.swarm_only or args.draft_recovery_only):
             events = diagnostic_events(fixture)
             check_writer_logs(events, blocked_input, warm_input)
             if not args.writer_check_only:
