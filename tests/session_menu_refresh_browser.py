@@ -137,6 +137,8 @@ def check_menu(page, uid, width, theme, screenshots):
     frame = page.frame_locator('#session-content-view iframe')
     expect(frame.get_by_role('heading', name='会话信息', exact=True)).to_be_visible()
     expect(frame.locator('main')).to_contain_text('00000000-1234-4567-89ab-000000000001')
+    src = page.locator('#session-content-view iframe').get_attribute('src')
+    assert 'sid=' in src and 'uid=' not in src and uid not in src, src
 
 
 

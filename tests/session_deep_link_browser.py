@@ -167,6 +167,13 @@ def check_rotated_links(browser, base, corpus):
                     assert query.get('record') == [str(corpus.paths['duplicate-two'])] and query['sid'] == [sid], query
                     page.reload(wait_until='networkidle')
                     expect(page.locator('#msgs')).to_contain_text('Independent copy two')
+                    page.goto(base+'/session-info.html?'+urlencode({'sid':sid}))
+                    info_choice = page.locator('#info-status a').filter(has_text=str(corpus.paths['duplicate-two']))
+                    expect(info_choice).to_have_count(1)
+                    info_choice.click()
+                    expect(page.locator('#info-summary')).to_contain_text('Independent copy two')
+                    info_query = parse_qs(urlparse(page.url).query)
+                    assert 'uid' not in info_query and info_query['sid'] == query['sid'] and info_query['record'] == query['record']
 
             assert not errors, errors
             ctx.unroute_all(behavior='ignoreErrors')  # in-flight history pages must not fail the closed context

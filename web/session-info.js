@@ -10,7 +10,8 @@
     if (link && new URL(link.href).pathname === new URL('./', location.href).pathname) link.target = '_top';
   });
   const params = new URLSearchParams(location.search);
-  let uid = '';
+  const selected = embedded && window.frameElement?.sessionDockInfoTarget;
+  let uid = selected && selected.query === params.toString() ? selected.uid : '';
   const kinds = {continues:'接续', branches:'任务分支', references:'引用'};
   const sourceLabels = {claude:'Claude', codex:'Codex', grok:'Grok', opencode:'OpenCode', agy:'Agy', kiro:'Kiro', codebuddy:'CodeBuddy',droid:'Droid'};
   const badgeClasses = {claude:'b-claude', codex:'b-codex', grok:'b-grok', opencode:'b-opencode', agy:'b-agy', kiro:'b-kiro', codebuddy:'b-codebuddy',droid:'b-droid'};
@@ -66,7 +67,26 @@
       if (!uid && (params.get('sid') || params.get('uid'))) {
         const result = await request('api/sessions/resolve', {links:[{sid:params.get('sid') || params.get('uid'),node:params.get('node') || ''}], record:params.get('record')});
         const match = result.results?.[0];
-        if (match?.status !== 'found') throw new Error('无法唯一确定此会话。');
+        if (version !== sequence) return;
+        if (match?.status === 'ambiguous' && match.alternatives?.length) {
+          const status = $('#info-status');
+          status.textContent = '此标识对应多条记录，请选择要查看的会话。';
+          for (const session of match.alternatives) {
+            const target = new URL(location.href);
+            target.searchParams.delete('uid');
+            target.searchParams.set('sid', session.sid);
+            if (session.node) target.searchParams.set('node', session.node);
+            const record = session.record_required || match.alternatives.some(other => other !== session && other.node === session.node);
+            if (record && session.record) target.searchParams.set('record', session.record);
+            const choice = document.createElement('a');
+            choice.href = target.href;
+            choice.textContent = [session.node_name || session.node, session.title || session.sid, record && session.record].filter(Boolean).join(' · ');
+            status.append(choice);
+          }
+          if (embedded) parent.sessionContentLoad(document, 'ready');
+          return;
+        }
+        if (match?.status !== 'found') throw new Error(match?.status === 'missing' ? '找不到这条会话记录。' : '暂时无法确定会话位置。');
         uid = match.session.uid;
       }
       if (!uid) throw new Error('链接缺少会话标识。');

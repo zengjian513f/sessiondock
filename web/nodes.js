@@ -324,7 +324,9 @@ const SessionContentView = {
         if (row.node_id) params.set('node',row.node_id);
         const record = rowSessionUrl(row, uid, null, false).searchParams.get('record');
         if (record) params.set('record',record);
-      } else params.set('uid',uid);
+      }
+      // The embedded detail is already bound to this exact sidebar selection.
+      frame.sessionDockInfoTarget = {query:params.toString(), uid};
       frame.src = appUrl(`session-info.html?${params}`);
       const syncTheme = () => {
         if (frame.contentDocument?.documentElement)

@@ -12,6 +12,7 @@ body.session-info-page { display: block; height: auto; min-height: 100dvh; overf
 .si-main { display: block; width: min(1120px, 100%); margin: 0 auto; padding: 16px; box-sizing: border-box; }
 #info-status { color: var(--muted); font-size: 12px; margin: 0 0 10px; overflow-wrap: anywhere; }
 #info-status:empty { display: none; }
+#info-status a { display: block; width: fit-content; max-width: 100%; padding: 6px 0; }
 .si-panel { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); padding: 14px; min-width: 0; margin-bottom: 12px; box-shadow: var(--shadow); }
 .si-panel h2 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 #info-summary h2 { font-size: 17px; margin-bottom: 12px; }
