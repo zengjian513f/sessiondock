@@ -68,7 +68,7 @@ def main():
                 rename('原生 Agy 空闲改名')
                 state['stage']=2
                 send(page,'Private active rename fixture')
-                assert state['parent_waiting'].wait(20)
+                assert state['parent_waiting'].wait(20), (state['errors'], state['models'])
                 page.wait_for_function('NativeSdkView.running')
                 hosts=list((root/'state/sdkhost').glob('*/status.json'))
                 pid=json.loads(hosts[0].read_text())['pid']

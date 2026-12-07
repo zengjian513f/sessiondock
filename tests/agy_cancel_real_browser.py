@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -39,8 +40,8 @@ def gateway(root):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             state['models'].append(request.get('model'))
-            if request.get('model') != WIRE_MODEL:
-                state['errors'].append('unexpected wire model'); self.send_error(403); return
+            if self.path != '/v1/chat/completions' or request.get('model') not in (MODEL, WIRE_MODEL):
+                state['errors'].append((self.path, request.get('model'))); self.send_error(403); return
             messages = request.get('messages', [])
             system = str([m for m in messages if m['role'] == 'system'])
             match = re.search(r'Conversation ID: ([a-f0-9-]+)', system)
@@ -56,7 +57,7 @@ def gateway(root):
             elif sid:
                 stage = state['stage']; state['stage'] += 1
                 if stage == 0:
-                    name, args = 'run_command', {'CommandLine':'python3 '+shlex.quote(str(root/'work/worker.py')),
+                    name, args = 'run_command', {'CommandLine':shlex.join([sys.executable, str(root/'work/worker.py')]),
                         'WaitMsBeforeAsync':500,'toolSummary':'Private bounded heartbeat worker'}
                 elif stage == 1:
                     name, args = 'invoke_subagent', {'TypeName':'self', 'Role':'Private cancellation fixture', 'Prompt':'PRIVATE_CHILD_WAIT', 'Model':'inherit'}
@@ -74,7 +75,7 @@ def gateway(root):
             try:
                 self.send_response(200); self.send_header('Content-Type','text/event-stream');self.end_headers()
                 for part,reason in ((delta,None),({},finish)):
-                    chunk={'id':'private-fixture','object':'chat.completion.chunk','model':WIRE_MODEL,
+                    chunk={'id':'private-fixture','object':'chat.completion.chunk','model':request['model'],
                         'choices':[{'index':0,'delta':part,'finish_reason':reason}]}
                     self.wfile.write(('data: '+json.dumps(chunk)+'\n\n').encode())
                 self.wfile.write(b'data: [DONE]\n\n')
@@ -131,7 +132,7 @@ def main():
                 uid=page.evaluate('sid=>S.sessions.find(r=>r.sid===sid).uid',sid)
                 select_sdk(page,uid);watch(page,uid)
                 send(page,'Start the private cancellation fixture')
-                assert state['parent_waiting'].wait(20),'parent request not active'
+                assert state['parent_waiting'].wait(20), ('parent request not active', state['errors'], state['models'])
                 assert state['child_waiting'].wait(20),'subagent request not active'
                 heartbeat=float((root/'work/heartbeat').read_text())
                 hosts=list((root/'state/sdkhost').glob('*/status.json'))
@@ -159,10 +160,11 @@ def main():
                     assert time.monotonic()<deadline,'child did not finish after parent cancel'
                     page.wait_for_timeout(100)
                 send(page,'Continue after cancellation')
-                expect(page.locator('.sdk-live')).to_contain_text('PARENT_CONTINUED_SAME_RUNTIME')
+                expect(page.get_by_role('region', name='Agy SDK').get_by_text(
+                    'PARENT_CONTINUED_SAME_RUNTIME',exact=True)).to_be_visible(timeout=15000)
                 idle(page)
                 assert json.loads(hosts[0].read_text())['pid']==pid
-                assert not state['errors'] and state['models'] and set(state['models'])=={WIRE_MODEL}
+                assert not state['errors'] and state['models'] and set(state['models']) <= {MODEL, WIRE_MODEL}
                 print('PASS real Agy cancel: accepted RPC, same PID/SID, worker and child survive beyond 5s; after tasks finish, next turn succeeds',flush=True)
             finally:browser.close()
 

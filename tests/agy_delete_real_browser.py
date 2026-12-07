@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 from playwright.sync_api import expect
 import agy_real_browser as h
+from session_start_fixtures import choose_mode
 from agy_interactions_real_browser import gateway
 from agy_tools_real_browser import MODEL
 
@@ -45,6 +46,8 @@ def run(browser, base, root, agy, records, evidence, holds):
     try:
         page.goto(base)
         page.wait_for_function('T.listLoaded && T.sources.agy === true')
+        choose_mode(page, 'agy', 'cli')
+        page.locator('#settings-dialog .modal-close').click()
         made = []
         for index in range(2):
             h.open_picker(page)
@@ -109,7 +112,10 @@ def run(browser, base, root, agy, records, evidence, holds):
         if not page.locator('#a-session-toggle').is_visible():
             page.locator('#a-more').click()
         page.locator('#a-session-toggle').click()
-        h.terminal(page)
+        # Resume returns to chat after attaching. Only switch to the terminal
+        # once the resumed instance is waiting for its native trust decision.
+        page.wait_for_function("['cli_question', 'cli_workspace_trust'].includes(composerDraft()?.inputStatus?.code)")
+        page.locator('#a-term').click()
         h.wait_screen(page, 'Do you trust')
         h.terminal(page, key='Enter')
         h.wait_screen(page, '? for shortcuts')

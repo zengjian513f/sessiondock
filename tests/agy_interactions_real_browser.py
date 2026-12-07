@@ -39,7 +39,7 @@ def gateway(root, holds):
             request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             records.append(request)
             (root / f'gateway-{len(records)}.json').write_text(json.dumps(request, indent=2))
-            if request.get('model') != WIRE_MODEL or self.path != '/v1/chat/completions':
+            if request.get('model') not in (MODEL, WIRE_MODEL) or self.path != '/v1/chat/completions':
                 errors.append('unexpected model/destination')
                 self.send_error(403)
                 return
@@ -75,7 +75,7 @@ def gateway(root, holds):
             self.end_headers()
             for part, reason in ((delta, None), ({}, finish)):
                 self.wfile.write(('data: ' + json.dumps({'id': 'local-fixture', 'object': 'chat.completion.chunk',
-                    'model': WIRE_MODEL, 'choices': [{'index': 0, 'delta': part, 'finish_reason': reason}]}) + '\n\n').encode())
+                    'model': request['model'], 'choices': [{'index': 0, 'delta': part, 'finish_reason': reason}]}) + '\n\n').encode())
             self.wfile.write(b'data: [DONE]\n\n')
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)

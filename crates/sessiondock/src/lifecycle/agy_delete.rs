@@ -191,7 +191,19 @@ fn picker_row<'a>(text: &'a str, sid: &str) -> Option<&'a str> {
         return None;
     }
     let row = rows.next()?;
-    (row.starts_with("> [CURRENT] ") && rows.next().is_some_and(delete_shortcut)).then_some(row)
+    if !row.starts_with("> [CURRENT] ") {
+        return None;
+    }
+    let mut footer = rows.next()?;
+    // Agy 1.5.25 shows the matched SID under its row, including during F4
+    // confirmation. Older pickers go straight from the row to the shortcuts.
+    if let Some(matched) = footer.strip_prefix("└ ") {
+        if matched != sid {
+            return None;
+        }
+        footer = rows.next()?;
+    }
+    delete_shortcut(footer).then_some(row)
 }
 
 fn empty_editor(frame: &crate::delivery::driver::ScreenCapture) -> bool {

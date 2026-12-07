@@ -76,7 +76,7 @@ class Evidence:
         self.report.write_text('# AGY real Chromium browser run\n\n'
             f'Machine: {os.uname().nodename}\n\nPrivate evidence: `{self.root}`\n\n'
             'Operator-only; actual AGY binary, empty child environment, synthetic '
-            'loopback gateway, model sessiondock-fake; no paid model or credentials.\n\n'
+            f'loopback gateway, configured models {", ".join(MODELS)}; no paid model or credentials.\n\n'
             + '\n\n'.join(self.results) + '\n')
 
     def pass_(self, text):

@@ -74,9 +74,11 @@ def show(menu=None, draft=''):
     sys.stdout.write('\033[2J\033[H'+text+f'\033[2;{3+len(draft)}H');sys.stdout.flush()
 def picker(confirm=False):
     current = '' if mode == 'wrong' else '[CURRENT] '
+    # The current picker echoes a full SID below the row, the older one has none.
+    detail = ('\r\n    └ ' + (STALE_SID if mode == 'mismatch' else sid)) if mode != 'reload' else ''
     show('   CLI    Other   (tab to cycle)\r\n\r\n  Conversations\r\n  Search: '+sid+
         '\r\n> '+current+'Review Closed Research Reports · 同名 Agy 会话'+(' [Delete? (y/n)]' if confirm else '')+
-        '  2 steps just now\r\n\r\nKeyboard: ↑/↓ Navigate  f4 Delete  esc Go back / Clear search')
+        '  2 steps just now'+detail+'\r\n\r\nKeyboard: ↑/↓ Navigate  f4 Delete  esc Go back / Clear search')
 if mode == 'trust':
     show('Accessing workspace:\r\n\r\n'+str(Path.cwd())+'\r\n\r\nDo you trust the contents of this project?\r\n\r\nAntigravity CLI requires permission to read, edit, and execute files here.\r\n\r\n> Yes, I trust this folder\r\n  No, exit\r\n\r\n  ↑/↓ Navigate · enter Confirm')
 else:

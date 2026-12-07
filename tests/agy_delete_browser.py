@@ -131,7 +131,7 @@ def main():
             print('PASS stale native index does not resurrect a confirmed deletion',flush=True)
             open_sid(base,IDS[1])  # Cache history before its native transcript disappears.
             retain_native_steps(native,IDS[1])
-            for mode,sid in [('trust',IDS[1]),('wrong',IDS[1]),('refuse',IDS[2])]:
+            for mode,sid in [('trust',IDS[1]),('wrong',IDS[1]),('mismatch',IDS[1]),('refuse',IDS[2])]:
                 if mode=='wrong':
                     # Inherited native history is not an empty conversation either.
                     with sqlite3.connect(native/'conversations'/(sid+'.db')) as c:
@@ -142,10 +142,10 @@ def main():
                 with page.expect_response(lambda r:r.request.method=='DELETE',timeout=10000 if mode=='trust' else 40000) as response:popup.locator('[data-popup-action="ok"]').click()
                 assert response.value.status==500 and response.value.json()['code']=='agy_remove_failed',response.value.text()
                 expect(page.locator('dialog.app-popup[open]')).to_contain_text('删除失败')
-                if mode in ('wrong','refuse'):
-                    phase='按完整会话 ID 核对选中行' if mode=='wrong' else '核对原生删除结果'
+                if mode in ('wrong','mismatch','refuse'):
+                    phase='按完整会话 ID 核对选中行' if mode!='refuse' else '核对原生删除结果'
                     expect(page.locator('dialog.app-popup[open]')).to_contain_text(phase)
-                    if mode == 'wrong':
+                    if mode in ('wrong','mismatch'):
                         expect(page.locator('dialog.app-popup[open]')).to_contain_text('未对应唯一选中的当前会话')
                     for width,theme in ((1280,'light'),(390,'dark')):
                         page.set_viewport_size({'width':width,'height':900})
@@ -167,10 +167,10 @@ def main():
                         assert c.execute('SELECT COUNT(*) FROM '+table).fetchone()[0]==1
                 calls=[json.loads(l) for l in (root/'calls.jsonl').read_text().splitlines()]
                 attempt = calls[calls_before:]
-                assert sum(c.get('start') == sid for c in attempt) == (2 if mode == 'wrong' else 1), attempt
+                assert sum(c.get('start') == sid for c in attempt) == (2 if mode in ('wrong','mismatch') else 1), attempt
                 if mode == 'refuse':
                     assert [c.get('input') for c in attempt].count('y') == 1, attempt
-                if mode in ('trust','wrong'):assert not any(c.get('sid')==sid and c.get('input') in ('\x1bOS','y') for c in calls)
+                if mode in ('trust','wrong','mismatch'):assert not any(c.get('sid')==sid and c.get('input') in ('\x1bOS','y') for c in calls)
                 if mode=='trust':assert not any(c.get('sid')==sid and 'input' in c for c in calls)
                 assert not list((root/'host').glob('.agy-delete-*'))
                 print('PASS',mode,'preserves native session (including missing transcript with real steps) and cleans worker',flush=True)
