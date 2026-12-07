@@ -394,7 +394,7 @@ impl LifecycleService {
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
-    /// Delete through Agy's native UI while retaining the serialized execution slot.
+    /// Delete through Agy while retaining the serialized execution slot.
     pub async fn agy_remove(
         &self,
         sid: String,

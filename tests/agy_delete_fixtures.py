@@ -4,7 +4,7 @@ import json
 import sqlite3
 from agy_history_browser import SCHEMA, record
 
-IDS = [f'a6000000-0000-4000-8000-{i:012d}' for i in range(10, 16)]
+IDS = [f'a6000000-0000-4000-8000-{i:012d}' for i in range(10, 17)]
 EMPTY_IDS = [f'a6000000-0000-4000-8000-{i:012d}' for i in range(20, 23)]
 PICKER_RELOADS = {IDS[4]: ('editor', 'unfiltered', 'draft', 'no_match')}
 
@@ -56,12 +56,34 @@ if '--version' in sys.argv:
     print('1.4.0');sys.exit(0)
 if 'models' in sys.argv:
     sys.exit(0)
-if '--conversation' not in sys.argv:
-    sys.exit(2)
-sid = sys.argv[sys.argv.index('--conversation')+1]
 home = Path(os.environ['DELETE_NATIVE'])
 log = Path(os.environ['DELETE_LOG'])
 mode = (home / 'mode').read_text() if (home / 'mode').exists() else 'ok'
+if sys.argv[1:3] == ['conversations', 'clean']:
+    if not mode.startswith('clean'):
+        print('Error: unknown command "conversations"', file=sys.stderr)
+        sys.exit(2)
+    flag, sid = sys.argv[3:]
+    with log.open('a') as f:
+        f.write(json.dumps({'clean':flag,'sid':sid,'cwd':str(Path.cwd())})+'\n')
+    if flag == '--dry-run':
+        if mode == 'clean-cascade':
+            print('Matched 1 main conversation(s) and 1 subagent(s) to delete (1 KB on disk):')
+        else:
+            print('Matched 1 conversation(s) to delete (1 KB on disk):')
+        print('  '+(STALE_SID if mode == 'clean-wrong' else sid)+'  1 KB  2026-12-07  main  Test')
+        if mode == 'clean-cascade':
+            print('  └─ '+STALE_SID+'  1 KB  2026-12-07  subagent  Test child')
+        sys.exit(0)
+    assert flag == '--yes'
+    if mode != 'clean-skipped':
+        with sqlite3.connect(home/'conversation_summaries.db') as c:
+            c.execute('DELETE FROM conversation_summaries WHERE conversation_id=?',(sid,))
+        (home/'conversations'/(sid+'.db')).unlink()
+    sys.exit(0)
+if '--conversation' not in sys.argv:
+    sys.exit(2)
+sid = sys.argv[sys.argv.index('--conversation')+1]
 with sqlite3.connect(home/'conversation_summaries.db') as c:
     empty = c.execute('SELECT step_count FROM conversation_summaries WHERE conversation_id=?',(sid,)).fetchone()==(0,)
 previous_starts = sum(json.loads(line).get('start') == sid for line in log.read_text().splitlines()) if log.exists() else 0

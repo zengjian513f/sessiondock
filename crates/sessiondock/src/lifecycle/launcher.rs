@@ -1138,6 +1138,46 @@ impl Launcher {
         Err(Error::PrepareFailed)
     }
 
+    pub(super) fn agy_clean_command(
+        &self,
+        home: &Path,
+        sid: &str,
+        flag: &str,
+    ) -> Result<Command, Error> {
+        let mut profiles = self.profiles.values().filter(|p| p.source == Source::Agy);
+        let (Some(profile), None) = (profiles.next(), profiles.next()) else {
+            return Err(Error::AdapterUnavailable);
+        };
+        let mut command = Command::new(current_executable(&profile.executable)?);
+        for name in &profile.env_remove {
+            command.env_remove(name);
+        }
+        command.envs(&profile.env);
+        for name in DENIED_ENV {
+            command.env_remove(name);
+        }
+        // Agy resolves its conversation catalog from HOME. Compare the
+        // effective profile HOME before a SID can select another store.
+        let home_override = command
+            .get_envs()
+            .find(|(key, _)| *key == "HOME")
+            .map(|(_, value)| value.map(PathBuf::from));
+        let cli_home = home_override.unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let expected =
+            cli_home.and_then(|path| path.join(".gemini/antigravity-cli").canonicalize().ok());
+        if expected.is_none() || expected != home.canonicalize().ok() {
+            return Err(Error::InvalidSpec);
+        }
+        command
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+            .current_dir(home)
+            .stdin(Stdio::null())
+            .args(&profile.args)
+            .args(["conversations", "clean", flag, sid]);
+        background_command(&mut command);
+        Ok(command)
+    }
+
     /// A short-lived native Agy UI, isolated from the user's managed hosts.
     pub(super) fn agy_delete_command(
         &self,

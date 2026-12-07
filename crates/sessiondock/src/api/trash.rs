@@ -280,7 +280,7 @@ async fn delete_native(
         } else {
             None
         };
-        // Native UI deletion may wait for another request. Re-observe runtime
+        // Native deletion may wait for another request. Re-observe runtime
         // after acquiring the slot, not from the pre-queue inventory snapshot.
         let latest = if agy {
             match frozen_liveness(state).await {

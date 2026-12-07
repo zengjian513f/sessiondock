@@ -1,8 +1,9 @@
-//! Native deletion through Agy's resume picker, or explicit empty-session cleanup.
+//! Native deletion through Agy's clean command or an older CLI's resume picker.
 //! Native SQLite contents are never rewritten.
 use super::launcher::Launcher;
 use ptyhost_client::{CaptureKind, ControlOp, ControlReply, HostClient, Limits};
 use rusqlite::{Connection, OpenFlags};
+use std::fs;
 use std::{path::Path, time::Duration};
 use tokio::time::Instant;
 
@@ -11,6 +12,7 @@ pub(crate) static DELETE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Mutex<
 const NAME: &str = "agy-delete";
 const SELECTION_RESTART_WAIT: Duration = Duration::from_secs(5);
 const FILTER_ECHO_WAIT: Duration = Duration::from_secs(1);
+const TRANSCRIPTS: [&str; 2] = ["transcript_full.jsonl", "transcript.jsonl"];
 
 fn present(home: &Path, sid: &str) -> Result<bool, String> {
     let db = Connection::open_with_flags(
@@ -80,7 +82,7 @@ fn remove_empty_payload(home: &Path, sid: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let brain = home.join("brain").join(sid);
-    for name in ["transcript_full.jsonl", "transcript.jsonl"] {
+    for name in TRANSCRIPTS {
         if brain
             .join(".system_generated/logs")
             .join(name)
@@ -318,6 +320,106 @@ enum PickerOutcome {
     RestartSelection,
 }
 
+async fn clean_output(
+    launcher: &Launcher,
+    home: &Path,
+    sid: &str,
+    flag: &str,
+) -> Result<std::process::Output, String> {
+    let command = launcher
+        .agy_clean_command(home, sid, flag)
+        .map_err(|_| "Agy 启动项不可用")?;
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(25), command.output())
+        .await
+        .map_err(|_| "Agy 原生清理超时，请刷新列表核对后重试".to_owned())?
+        .map_err(|_| "Agy 原生清理命令启动失败".to_owned())
+}
+
+fn clean_preview_matches(output: &str, sid: &str) -> bool {
+    let mut candidates = output.lines().filter_map(|line| {
+        let row = line.trim_start_matches(|c: char| c.is_whitespace() || "│├└─".contains(c));
+        let id = row.split_whitespace().next()?;
+        is_full_sid(id).then_some(id)
+    });
+    let matched_one = output.lines().any(|line| {
+        line.starts_with("Matched 1 conversation(s) to delete ")
+            || line.starts_with("Matched 1 main conversation(s) and 0 subagent(s) to delete ")
+    });
+    matched_one && candidates.next() == Some(sid) && candidates.next().is_none()
+}
+
+fn is_full_sid(sid: &str) -> bool {
+    sid.len() == 36
+        && sid.bytes().enumerate().all(|(index, b)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn remove_residual_transcripts(home: &Path, sid: &str) -> Result<(), String> {
+    let mut logs = home.to_owned();
+    for component in ["brain", sid, ".system_generated", "logs"] {
+        logs.push(component);
+        match fs::symlink_metadata(&logs) {
+            Ok(meta) if meta.is_dir() && !meta.is_symlink() => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            _ => return Err("无法安全访问 Agy 残留会话正文目录".into()),
+        }
+    }
+    for name in TRANSCRIPTS {
+        match fs::remove_file(logs.join(name)) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err("无法清除 Agy 残留会话正文".into()),
+        }
+    }
+    Ok(())
+}
+
+/// Returns false only when the installed CLI does not offer conversations clean.
+async fn remove_with_clean(launcher: &Launcher, sid: &str, home: &Path) -> Result<bool, String> {
+    let preview = clean_output(launcher, home, sid, "--dry-run").await?;
+    if !preview.status.success() {
+        let stderr = String::from_utf8_lossy(&preview.stderr).to_ascii_lowercase();
+        if stderr.contains("unknown conversation subcommand \"clean\"")
+            || stderr.contains("unknown command \"conversations\"")
+        {
+            return Ok(false);
+        }
+        return Err("Agy 原生清理预览失败，请核对会话状态后重试".into());
+    }
+    if !clean_preview_matches(&String::from_utf8_lossy(&preview.stdout), sid) {
+        return Err("Agy 清理预览未匹配唯一的目标 SID，或包含子会话，删除未执行".into());
+    }
+    let result = clean_output(launcher, home, sid, "--yes").await;
+    // The catalog and database, not the exit code alone, confirm deletion.
+    if present(home, sid)? || !database_missing(home, sid)? {
+        result?;
+        return Err("Agy 原生会话仍存在，删除未完成".into());
+    }
+    remove_residual_transcripts(home, sid)?;
+    Ok(true)
+}
+
+fn database_missing(home: &Path, sid: &str) -> Result<bool, String> {
+    for suffix in [".db", ".db-wal", ".db-shm"] {
+        if home
+            .join("conversations")
+            .join(format!("{sid}{suffix}"))
+            .try_exists()
+            .map_err(|_| "无法核对 Agy 原生文件删除结果")?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub async fn remove(launcher: &Launcher, sid: &str, cwd: &Path, home: &Path) -> Result<(), String> {
     // An explicitly deleted index-only remnant has no native payload to remove.
     // Do not resume it: doing so may create a new empty conversation database.
@@ -326,6 +428,14 @@ pub async fn remove(launcher: &Launcher, sid: &str, cwd: &Path, home: &Path) -> 
     }
     if remove_empty_payload(home, sid)? {
         return Ok(());
+    }
+    if is_full_sid(sid) {
+        if !present(home, sid)? && database_missing(home, sid)? {
+            return remove_residual_transcripts(home, sid);
+        }
+        if remove_with_clean(launcher, sid, home).await? {
+            return Ok(());
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(25);
     let mut can_restart = true;

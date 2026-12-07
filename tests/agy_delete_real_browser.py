@@ -92,43 +92,25 @@ def run(browser, base, root, agy, records, evidence, holds):
                 assert target['sid'] in catalog()
         page.set_viewport_size({'width': 1280, 'height': 900})
         before_requests = len(records)
-        # Only this fixture's HOME is changed. A private deletion worker must
-        # surface native trust instead of waiting 25s or granting it itself.
+        # Revoke trust only in the private test HOME before deletion.
         settings = native / 'settings.json'
         config = json.loads(settings.read_text())
         config['trustedWorkspaces'] = []
         settings.write_text(json.dumps(config))
-        popup = open_menu()
-        with page.expect_response(lambda r: r.request.method == 'DELETE', timeout=10000) as blocked:
-            popup.locator('[data-popup-action="ok"]').click()
-        assert blocked.value.status == 500, blocked.value.text()
-        expect(page.locator('dialog.app-popup[open]')).to_contain_text('工作目录信任确认')
-        assert target['sid'] in catalog() and other['sid'] in catalog()
-        assert json.loads(settings.read_text()).get('trustedWorkspaces', []) == []
-        assert len(records) == before_requests, 'blocked deletion invoked a model'
-        assert not list((root / 'host').glob('.agy-delete-*'))
-        page.screenshot(path=str(root / 'delete-trust-blocked.png'), full_page=True)
-        page.locator('dialog.app-popup[open] [data-popup-action="ok"]').click()
-        if not page.locator('#a-session-toggle').is_visible():
-            page.locator('#a-more').click()
-        page.locator('#a-session-toggle').click()
-        # Resume returns to chat after attaching. Only switch to the terminal
-        # once the resumed instance is waiting for its native trust decision.
-        page.wait_for_function("['cli_question', 'cli_workspace_trust'].includes(composerDraft()?.inputStatus?.code)")
-        page.locator('#a-term').click()
-        h.wait_screen(page, 'Do you trust')
-        h.terminal(page, key='Enter')
-        h.wait_screen(page, '? for shortcuts')
-        stop()
-        assert target['sid'] in catalog()
-        evidence.pass_('untrusted workspace fails promptly without changing trust or deleting; explicit browser trust permits retry')
+        brain = native / 'brain' / target['sid']
+        transcript = brain / '.system_generated/logs/transcript_full.jsonl'
+        assert transcript.is_file()
+        artifact = brain / 'implementation_plan.md'
+        artifact.write_text('Private fixture artifact')
         popup = open_menu()
         with page.expect_response(lambda r: r.request.method == 'DELETE', timeout=40000) as response:
             popup.locator('[data-popup-action="ok"]').click()
         assert response.value.status == 200, response.value.text()
         assert target['sid'] not in catalog() and other['sid'] in catalog()
         assert not (native / 'conversations' / (target['sid'] + '.db')).exists()
-        assert not (native / 'brain' / target['sid']).exists()
+        assert not transcript.exists()
+        assert artifact.read_text() == 'Private fixture artifact'
+        assert json.loads(settings.read_text()).get('trustedWorkspaces', []) == []
         assert (native / 'conversations' / (other['sid'] + '.db')).is_file()
         assert len(records) == before_requests, 'delete invoked a model'
         page.reload()
@@ -143,7 +125,7 @@ def run(browser, base, root, agy, records, evidence, holds):
         for _ in range(70):
             page.wait_for_timeout(1000)
             assert target['sid'] not in catalog(), 'another live CLI restored the deleted catalog row'
-        evidence.pass_('real native permanent delete, cancel in four layouts, refresh stays deleted, other SID resumes; delete makes no model request')
+        evidence.pass_('real native clean in an untrusted directory, no model requests, artifact preserved, same-title survivor resumes')
         assert not list((root / 'host').glob('.agy-delete-*'))
         evidence.pass_('private deletion host cleaned up')
     except Exception as error:

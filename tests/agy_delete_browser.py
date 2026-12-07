@@ -28,7 +28,9 @@ def main():
     print('ROOT',root,flush=True)
     for n in ('home','host','ledger','state','work','bin','claude','codex','grok','opencode','mirror','proc','hub'):
         (root/n).mkdir(mode=0o700)
-    native=root/'native';seed(native,root/'work');seed_empty(native,root/'work')
+    native=root/'home/.gemini/antigravity-cli'
+    native.parent.mkdir()
+    seed(native,root/'work');seed_empty(native,root/'work')
     with sqlite3.connect(native/'conversation_summaries.db') as c:
         deleted_row=c.execute('SELECT * FROM conversation_summaries WHERE conversation_id=?',(IDS[0],)).fetchone()
     fake=root/'bin/agy';fake.write_text('#!'+str(Path(sys.executable).resolve())+'\n'+FAKE);fake.chmod(0o700)
@@ -108,15 +110,22 @@ def main():
             page.set_viewport_size({'width':1280,'height':900})
             open_sid(base,IDS[0])
             assert exists(IDS[0]) and not (root/'calls.jsonl').exists()
+            (native/'mode').write_text('clean')
+            brain = native/'brain'/IDS[0]
+            (brain/'plan.md').write_text('Keep this artifact')
+            (brain/'.system_generated/logs/transcript.jsonl').write_text('Older native transcript')
             popup=menu()
             with page.expect_response(lambda r:r.request.method=='DELETE') as response:popup.locator('[data-popup-action="ok"]').click()
             assert response.value.status==200,response.value.text()
             assert not exists(IDS[0]) and exists(IDS[1])
-            commands=[json.loads(line).get('input') for line in (root/'calls.jsonl').read_text().splitlines()]
-            assert commands.count('/resume\r')==1,commands
+            calls=[json.loads(line) for line in (root/'calls.jsonl').read_text().splitlines()]
+            assert calls==[{'clean':flag,'sid':IDS[0],'cwd':str(native)} for flag in ('--dry-run','--yes')],calls
+            assert not (brain/'.system_generated/logs/transcript_full.jsonl').exists()
+            assert not (brain/'.system_generated/logs/transcript.jsonl').exists()
+            assert (brain/'plan.md').read_text()=='Keep this artifact'
             repeat=page.request.delete(base+'/api/session/'+uid)
             assert repeat.status==404,repeat.text()
-            print('PASS cancel, same-title SID deletion, native files, repeated delete',flush=True)
+            print('PASS cancel, native clean by exact same-title SID, transcripts removed, artifact retained',flush=True)
             # Replay the first inconsistent production event: a stale catalog row
             # reappears after confirmed deletion, without either native payload.
             with sqlite3.connect(native/'conversation_summaries.db') as c:
@@ -129,6 +138,22 @@ def main():
             assert not (root/'mirror/cli'/IDS[0]).exists()
             assert exists(IDS[0]), 'the mirror must not rewrite native catalog data'
             print('PASS stale native index does not resurrect a confirmed deletion',flush=True)
+            for mode in ('clean-wrong','clean-cascade','clean-skipped'):
+                sid=IDS[1]
+                (native/'mode').write_text(mode)
+                calls_before=len((root/'calls.jsonl').read_text().splitlines())
+                open_sid(base,sid);popup=menu()
+                with page.expect_response(lambda r:r.request.method=='DELETE') as response:
+                    popup.locator('[data-popup-action="ok"]').click()
+                assert response.value.status==500 and response.value.json()['code']=='agy_remove_failed',response.value.text()
+                error=page.locator('dialog.app-popup[open]')
+                expect(error).to_contain_text('删除未完成' if mode=='clean-skipped' else '删除未执行')
+                error.locator('[data-popup-action="ok"]').click()
+                calls=[json.loads(l) for l in (root/'calls.jsonl').read_text().splitlines()[calls_before:]]
+                expected=['--dry-run','--yes'] if mode=='clean-skipped' else ['--dry-run']
+                assert [(c.get('clean'),c.get('sid')) for c in calls]==[(flag,sid) for flag in expected],calls
+                assert exists(sid) and exists(IDS[5])
+            print('PASS clean refuses wrong SID and cascade; zero exit without deletion reports failure',flush=True)
             open_sid(base,IDS[1])  # Cache history before its native transcript disappears.
             retain_native_steps(native,IDS[1])
             for mode,sid in [('trust',IDS[1]),('wrong',IDS[1]),('mismatch',IDS[1]),('refuse',IDS[2])]:
@@ -184,7 +209,16 @@ def main():
             assert exists(IDS[3]) and exists(IDS[4])
             assert (root/'mirror/deleted'/IDS[3]).is_file()
             assert not (native/'conversations'/(IDS[3]+'.db')).exists()
-            print('PASS actual Hub forwards scoped Agy deletion to owning node',flush=True)
+            (native/'mode').write_text('clean')
+            before=len((root/'calls.jsonl').read_text().splitlines())
+            open_sid(hub_url,IDS[6]);popup=menu()
+            with page.expect_response(lambda r:r.request.method=='DELETE') as response:
+                popup.locator('[data-popup-action="ok"]').click()
+            assert response.value.status==200,response.value.text()
+            assert not exists(IDS[6]) and exists(IDS[4])
+            calls=[json.loads(l) for l in (root/'calls.jsonl').read_text().splitlines()[before:]]
+            assert [(c.get('clean'),c.get('sid')) for c in calls]==[(flag,IDS[6]) for flag in ('--dry-run','--yes')],calls
+            print('PASS actual Hub forwards index-only deletion and native clean to owning node',flush=True)
             # Native catalog refresh can close the picker or clear its search.
             (native/'mode').write_text('reload')
             open_sid(hub_url,IDS[4])

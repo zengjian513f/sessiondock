@@ -419,7 +419,16 @@ fn deleted_receipt(home: &Path, root: &Path, sid: &str) -> io::Result<bool> {
         .join("conversations")
         .join(format!("{sid}.db"))
         .try_exists()?
-        || home.join("brain").join(sid).try_exists()?
+        || home
+            .join("brain")
+            .join(sid)
+            .join(".system_generated/logs/transcript_full.jsonl")
+            .try_exists()?
+        || home
+            .join("brain")
+            .join(sid)
+            .join(".system_generated/logs/transcript.jsonl")
+            .try_exists()?
     {
         fs::remove_file(receipt)?;
         return Ok(false);
