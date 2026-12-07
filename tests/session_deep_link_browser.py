@@ -134,7 +134,7 @@ def check_rotated_links(browser, base, corpus):
                 route.fulfill(response=response, json=data)
             ctx.route('**/api/messages/**', messages)
             page = ctx.new_page(); page.on('pageerror', lambda error:errors.append(str(error)))
-            query = {'sid':sid}
+            query = {'uid' if mode == 'legacy-old' and width == 390 else 'sid':sid}
             if node: query['node'] = node
             page.goto(base+'/?'+urlencode(query), wait_until='networkidle')
             page.wait_for_function('S.sessions.length > 0')
@@ -143,6 +143,7 @@ def check_rotated_links(browser, base, corpus):
                 expect(page.locator('#msgs')).to_contain_text('Rotation inherited answer')
                 assert page.evaluate('S.sel') == selected
                 if selected == current:
+                    assert 'uid' not in parse_qs(urlparse(page.url).query), page.url
                     expect(page.locator('#msgs')).not_to_contain_text('Rotation historical tail')
                     expect(page.locator('#side .item.sel')).to_have_attribute('data-uid', current)
                     page.reload(wait_until='networkidle')
@@ -152,6 +153,20 @@ def check_rotated_links(browser, base, corpus):
                 assert page.evaluate('S.sel') is None, (mode, page.evaluate('S.sel'))
                 expect(page.locator('#side .item.sel')).to_have_count(0)
                 assert parse_qs(urlparse(page.url).query)['sid'] == [sid]
+                if mode == 'independent':
+                    notice = page.locator('#session-link-notice')
+                    choices = notice.get_by_role('button')
+                    choice = choices.filter(has_text=str(corpus.paths['duplicate-two']))
+                    expect(choice).to_have_count(1)
+                    choice.click()
+                    expect(page.locator('#msgs')).to_contain_text('Independent copy two')
+                    lookup = page.request.post(base + '/api/sessions/resolve', data={'identity':'sid','links':[{'sid':'?'+urlencode({'sid':sid,'record':str(corpus.paths['duplicate-two'])})}]})
+                    assert lookup.ok and lookup.json()['results'][0]['session']['record'] == str(corpus.paths['duplicate-two']), lookup.text()
+                    query = parse_qs(urlparse(page.url).query)
+                    assert query.get('record') == [str(corpus.paths['duplicate-two'])] and query['sid'] == [sid], query
+                    page.reload(wait_until='networkidle')
+                    expect(page.locator('#msgs')).to_contain_text('Independent copy two')
+
             assert not errors, errors
             ctx.unroute_all(behavior='ignoreErrors')  # in-flight history pages must not fail the closed context
             ctx.close()
@@ -164,6 +179,7 @@ def main():
   corpus=build_corpus(Path(t));add_rotated_sessions(corpus);add_sidebar_overflow(corpus)
   before={p:p.read_bytes() for p in corpus.paths.values()}
   owner=corpus.uid('codex-parent')
+  (corpus.root / 'state').mkdir(exist_ok=True)
   with isolated_server(corpus,args.binary) as (base,_),sync_playwright() as pw:
    browser=pw.chromium.launch()
    for width in [1280,390]:
@@ -233,6 +249,36 @@ def main():
       ctx.unroute_all(behavior='ignoreErrors');ctx.close();print('PASS native sid deep link',width,'nest' if nest else 'flat',sid,flush=True)
    check_fresh_inventory(browser,base,corpus)
    check_rotated_links(browser,base,corpus)
+   with isolated_server(corpus,args.binary,state_dir=corpus.root/'state') as (persistent,_), browser.new_context() as context:
+    context.request.get(persistent + '/api/sessions?force=1')
+    old_path = corpus.paths['rotation-old']
+    old_uid = corpus.uid('rotation-old')
+    saved = old_path.rename(corpus.root / 'retired-rollout')
+    try:
+     context.request.get(persistent + '/api/sessions?force=1')
+     query = {'links':[{'sid':old_uid}]}
+     found = context.request.post(persistent + '/api/sessions/resolve', data=query).json()['results'][0]
+     assert found.get('session', {}).get('uid') == corpus.uid('rotation-current'), found
+     missing = context.request.post(persistent + '/api/sessions/resolve', data={**query,'exact':True}).json()['results'][0]
+     assert missing['status'] == 'missing', missing
+     # Reuse the old filename for an unrelated native thread. Its path UID can
+     # now mean two different sessions, so a bookmark must offer a choice.
+     old_path.write_bytes(encoded(batch35_meta('codex-independent-reused-path'))
+                          + encoded(codex_message('user', 'Independent thread at reused filename')))
+     context.request.get(persistent + '/api/sessions?force=1')
+     conflict = context.request.post(persistent + '/api/sessions/resolve', data=query).json()['results'][0]
+     assert conflict['status'] == 'ambiguous', conflict
+     assert {r['sid'] for r in conflict['alternatives']} == {'codex:codex-rotation','codex:codex-independent-reused-path'}, conflict
+     page = context.new_page()
+     page.goto(persistent + '/?' + urlencode({'uid':old_uid}))
+     choices = page.locator('#session-link-notice').get_by_role('button')
+     expect(choices).to_have_count(2)
+     choices.filter(has_text=str(old_path)).click()
+     expect(page.locator('#msgs')).to_contain_text('Independent thread at reused filename')
+     assert parse_qs(urlparse(page.url).query)['sid'] == ['codex:codex-independent-reused-path']
+    finally:
+     saved.rename(old_path)
+    print('PASS retired Codex file keeps old bookmark and exact lookup reports missing', flush=True)
    browser.close()
   assert all(p.read_bytes()==v for p,v in before.items())
 if __name__=='__main__':main()

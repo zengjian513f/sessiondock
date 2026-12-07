@@ -666,6 +666,18 @@ impl SessionStore {
             .transpose()
             .map_err(|error| SessionError::new(error.status, error.message))?
             .unwrap_or_default();
+        if let Some(metadata) = &self.metadata
+            && state
+                .published
+                .as_ref()
+                .is_none_or(|p| p.index.sig() != index.sig())
+            && let Err(error) = metadata.observe_continued_records(index.sessions())
+        {
+            crate::log::warn(
+                "sessions.continued_index.write",
+                json!({"error":error.message}),
+            );
+        }
         let metadata = self.metadata_snapshot();
         let revision = metadata.as_ref().map(|snapshot| snapshot.revision());
         if let Some(previous) = &state.published {

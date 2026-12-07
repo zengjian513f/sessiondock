@@ -9,15 +9,17 @@
     const link = event.target.closest('a');
     if (link && new URL(link.href).pathname === new URL('./', location.href).pathname) link.target = '_top';
   });
-  const uid = new URLSearchParams(location.search).get('uid') || '';
+  const params = new URLSearchParams(location.search);
+  let uid = '';
   const kinds = {continues:'接续', branches:'任务分支', references:'引用'};
   const sourceLabels = {claude:'Claude', codex:'Codex', grok:'Grok', opencode:'OpenCode', agy:'Agy', kiro:'Kiro', codebuddy:'CodeBuddy',droid:'Droid'};
   const badgeClasses = {claude:'b-claude', codex:'b-codex', grok:'b-grok', opencode:'b-opencode', agy:'b-agy', kiro:'b-kiro', codebuddy:'b-codebuddy',droid:'b-droid'};
   const kiroIcon = `<svg class="source-icon" data-source="kiro" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.5c-4.7 0-8.5 3.6-8.5 8.2v8.1c0 .9 1 1.4 1.7.8l2.1-1.7c.5-.4 1.2-.4 1.7 0l1.9 1.5c.6.5 1.6.5 2.2 0l1.9-1.5c.5-.4 1.2-.4 1.7 0l2.1 1.7c.7.6 1.7.1 1.7-.8v-8.1c0-4.6-3.8-8.2-8.5-8.2zm-3.1 7.2a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8zm6.2 0a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8z"/></svg>`;
   const sourceIcon = source => source === 'kiro' ? kiroIcon : SessionDockCard.icon(source);
   let data, candidates = [], direction = 'predecessor', sequence = 0, saving = false;
-  const infoUrl = target => `session-info.html?${new URLSearchParams({uid: target, ...(embedded ? {embedded: '1'} : {})})}`;
-  const conversationUrl = target => `./?${new URLSearchParams({sid: target})}`;
+  const address = row => ({sid:`${row.source}:${row.sid}`, ...(row.node_id ? {node:row.node_id} : {}), ...(row.record_required && row.path ? {record:row.path} : {})});
+  const infoUrl = row => `session-info.html?${new URLSearchParams({...address(row), ...(embedded ? {embedded:'1'} : {})})}`;
+  const conversationUrl = row => `./?${new URLSearchParams(address(row))}`;
   async function request(path, body) {
     const response = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({...body, _build:document.querySelector('meta[name="sessiondock-build"]').content})} : {});
     const result = await response.json();
@@ -26,8 +28,8 @@
   }
   function card(item, side) {
     const direct = item.distance === 1;
-    const label = item.title || item.sid || item.session_uid;
-    const title = item.available ? `<a class="si-relation-title t" title="${esc(label)}" href="${esc(infoUrl(item.uid))}">${esc(label)}</a>` : `<span class="si-relation-title t">${esc(label)}</span>`;
+    const label = item.title || item.sid || '会话标识不可用';
+    const title = item.available ? `<a class="si-relation-title t" title="${esc(label)}" href="${esc(infoUrl(item))}">${esc(label)}</a>` : `<span class="si-relation-title t">${esc(label)}</span>`;
     const meta = `${item.node_name || item.node_id || '本机'} · ${kinds[item.kind] || item.kind} · ${direct ? '直接' : `间接 ${item.distance} 层`}`;
     const badgeClass = badgeClasses[item.source] || `b-${item.source || 'unknown'}`;
     return `<article class="si-relation sd-session-card ${esc(badgeClass)}" data-uid="${esc(item.uid)}" data-side="${side}">
@@ -36,17 +38,17 @@
       <div class="m" title="${esc(meta)}">${esc(meta)}${(item.path_status || item.status) === 'candidate' ? ' · <span class="si-candidate">待核实</span>' : ''}${item.available ? '' : ' · 会话不可用'}</div>
       <details class="si-more"><summary aria-label="关系详情与操作" title="关系详情与操作"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg></summary>
       <div class="si-relation-detail">
-      <div class="cwd card-path">${esc(sourceLabels[item.source] || item.source)} · ${esc(item.sid || item.session_uid)}</div>
+      <div class="cwd card-path">${esc(sourceLabels[item.source] || item.source)} · ${esc(item.sid || '会话标识不可用')}</div>
       ${item.artifact ? `<div class="si-artifact">${esc(item.artifact)}</div>` : ''}
       ${item.evidence ? `<details class="si-evidence"><summary>关系依据</summary><pre>${esc(item.evidence)}</pre></details>` : ''}
-      <div class="si-actions">${item.available ? `<a href="${esc(conversationUrl(item.uid))}">打开会话</a>` : ''}
+      <div class="si-actions">${item.available ? `<a href="${esc(conversationUrl(item))}">打开会话</a>` : ''}
       ${direct ? `${item.status === 'candidate' ? '<button type="button" data-confirm>确认关系</button>' : ''}<button type="button" data-remove>移除关系</button>` : ''}</div></div></details></div></article>`;
   }
   function render() {
     const row = data.session;
     document.title = `${row.title || row.sid} · 会话信息`;
-    $('#info-open').href = conversationUrl(uid); $('#info-open').hidden = false;
-    const facts = [['机器', row.node_name || row.node_id || '本机'], ['Agent', row.source], ['UUID', row.sid], ['目录', row.cwd || '—'], ['创建时间', row.created || '—'], ['更新时间', row.updated || '—']];
+    $('#info-open').href = conversationUrl(row); $('#info-open').hidden = false;
+    const facts = [['机器', row.node_name || row.node_id || '本机'], ['Agent', row.source], ['SID', row.sid], ['目录', row.cwd || '—'], ['创建时间', row.created || '—'], ['更新时间', row.updated || '—']];
     $('#info-summary').innerHTML = `<h2>${esc(row.title || row.sid)}</h2><dl class="si-facts">${facts.map(([k,v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>`;
     $('#info-summary').hidden = false; $('#info-relations').hidden = false; $('#info-hints').hidden = !row.relations_top_level;
     for (const [side, all, direct] of [['predecessor', data.ancestors, data.predecessors], ['successor', data.descendants, data.successors]]) {
@@ -61,12 +63,18 @@
     const version = ++sequence;
     $('#info-refresh').disabled = true;
     try {
+      if (!uid && (params.get('sid') || params.get('uid'))) {
+        const result = await request('api/sessions/resolve', {links:[{sid:params.get('sid') || params.get('uid'),node:params.get('node') || ''}], record:params.get('record')});
+        const match = result.results?.[0];
+        if (match?.status !== 'found') throw new Error('无法唯一确定此会话。');
+        uid = match.session.uid;
+      }
       if (!uid) throw new Error('链接缺少会话标识。');
       const next = await request(`api/session/info?${new URLSearchParams({uid})}`);
       if (version !== sequence) return;
       data = next; render();
       if (embedded) parent.sessionContentLoad(document, 'ready');
-      SessionDockResearch.load(data.session, data.research_previous_nodes);
+      SessionDockResearch.load(data.session, data.research_previous_nodes, data.research_previous_refs);
     } catch (error) { if (version === sequence) {
       $('#info-status').textContent = `读取失败：${error.message}`;
       if (embedded) parent.sessionContentLoad(document, 'error');

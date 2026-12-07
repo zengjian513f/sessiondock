@@ -4,6 +4,8 @@
 mod input_queue;
 #[path = "native_sdk_resources.rs"]
 pub(crate) mod resources;
+#[path = "native_sdk_rewinds.rs"]
+mod rewinds;
 pub(crate) use input_queue::Input as QueuedInput;
 
 use serde_json::{Value, json};
@@ -40,6 +42,7 @@ macro_rules! dispatch {
 }
 
 pub struct NativeSdks {
+    metadata: Option<Arc<crate::metadata::MetadataStore>>,
     providers: BTreeMap<&'static str, Provider>,
     lifecycle: Option<Arc<crate::lifecycle::service::LifecycleService>>,
     kiro_catalog: Option<Arc<crate::sessions::kiro::Catalog>>,
@@ -108,6 +111,7 @@ impl NativeSdks {
         lifecycle: Option<Arc<crate::lifecycle::service::LifecycleService>>,
         shutdown: CancellationToken,
         kiro_catalog: Option<Arc<crate::sessions::kiro::Catalog>>,
+        metadata: Option<Arc<crate::metadata::MetadataStore>>,
     ) -> io::Result<Arc<Self>> {
         let mut providers = BTreeMap::new();
         let mut unavailable = BTreeMap::new();
@@ -176,6 +180,7 @@ impl NativeSdks {
         }
         let model_cache_dir = config.state_dir.as_ref().map(|dir| dir.join("models"));
         let sdks = Arc::new(Self {
+            metadata,
             providers,
             lifecycle,
             kiro_catalog,
@@ -195,6 +200,7 @@ impl NativeSdks {
             queue_wake: tokio::sync::Notify::new(),
             shutdown,
         });
+        sdks.recover_rewinds().map_err(io::Error::other)?;
         tokio::spawn(sdks.clone().run_input_queue());
         Ok(sdks)
     }
@@ -504,9 +510,11 @@ impl NativeSdks {
     }
 
     pub(crate) fn claude_sdk_bound(&self, uid: &str) -> bool {
-        self.bindings.lock().expect("SDK bindings").values().any(|target| {
-            target["source"] == "claude" && target["uid"] == uid
-        })
+        self.bindings
+            .lock()
+            .expect("SDK bindings")
+            .values()
+            .any(|target| target["source"] == "claude" && target["uid"] == uid)
     }
 
     /// Kiro identity belongs to the official account catalog, not its mutable
@@ -746,12 +754,20 @@ impl NativeSdks {
                     && row["request_id"] == input["request_id"]
                     && row["request_id"].is_string()
             }) {
-                if matches!(source, "droid" | "agy" | "codebuddy")
+                if (matches!(source, "droid" | "agy" | "codebuddy")
+                    || source == "kiro" && method == "fork")
                     && row
                         .get("action_input")
                         .is_some_and(|previous| *previous != input)
                 {
                     return Err("操作请求 ID 已用于不同的输入".into());
+                }
+                if source == "kiro"
+                    && method == "fork"
+                    && input["intent"] == "rewind"
+                    && row["action_input"]["intent"] != "rewind"
+                {
+                    return Err("操作请求 ID 已用于不同的分支动作".into());
                 }
                 if row["cwd"] != target["cwd"] {
                     return Err("此创建请求已用于不同的目录".into());
@@ -784,6 +800,10 @@ impl NativeSdks {
             // gate before a possibly long native request so stop can kill it.
             _mode = None;
         }
+        let rewind = rewinds::Intent::new(source, method, &target, &input);
+        if let Some(intent) = &rewind {
+            self.admit_rewind(intent)?;
+        }
         let dispatched = if released_claude_creation {
             let Provider::Claude(bridge) = bridge else {
                 unreachable!()
@@ -813,6 +833,15 @@ impl NativeSdks {
             }
             Err(error) => return Err(error),
         };
+        if let Some(intent) = &rewind
+            && self.input_queue.needs_rewind(intent)?
+        {
+            self.project_rewind(
+                intent,
+                result["uid"].as_str().ok_or("回退缺少目标记录")?,
+                result["session_id"].as_str().ok_or("回退缺少目标 SID")?,
+            )?;
+        }
         // Native compaction/rewind and boundary forks retire their source
         // transport. Recovery must not reopen that source as an active writer.
         if source == "droid"
@@ -897,10 +926,12 @@ impl NativeSdks {
                 row["creation_choices"] = json!({"model":input["model"],"effort":input["effort"],"mode":input["mode"],"autopilot":input["autopilot"],"permission_mode":input["permission_mode"]});
             }
             row["sdk_operation"] = json!(method);
-            if matches!(source, "droid" | "agy" | "codebuddy") {
+            if matches!(source, "droid" | "agy" | "codebuddy")
+                || source == "kiro" && method == "fork"
+            {
                 row["action_input"] = input.clone();
             }
-            if matches!(method, "fork" | "compact") {
+            if matches!(method, "fork" | "compact" | "rewind") {
                 row["sdk_parent"] = target["uid"].clone();
             }
             row["sdk_model"] = input["model"].clone();

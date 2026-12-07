@@ -368,6 +368,7 @@ pub async fn nest(
             }
         }
         let child_row = listed_row(rows, &body.uid)
+            .and_then(|r| crate::metadata::nest_row(rows, r))
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "session_missing", "会话不存在"))?;
         let uid = nest_uid(child_row);
         let parent = if let Some(mut remote) = body.remote_parent {
@@ -386,13 +387,15 @@ pub async fn nest(
             remote.binding = binding;
             Some(remote)
         } else if let Some(parent_uid) = parent_uid {
-            let parent_row = listed_row(rows, &parent_uid).ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "nest_parent_missing",
-                    "目标会话不存在",
-                )
-            })?;
+            let parent_row = listed_row(rows, &parent_uid)
+                .and_then(|r| crate::metadata::nest_row(rows, r))
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "nest_parent_missing",
+                        "目标会话不存在",
+                    )
+                })?;
             let parent_uid = nest_uid(parent_row);
             if parent_uid == uid {
                 return Err(ApiError::new(

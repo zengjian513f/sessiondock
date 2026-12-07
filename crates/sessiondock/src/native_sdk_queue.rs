@@ -138,7 +138,8 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS inputs(scope TEXT NOT NULL, id TEXT NOT NULL,
             active INTEGER NOT NULL, row TEXT NOT NULL, PRIMARY KEY(scope,id));
             CREATE INDEX IF NOT EXISTS active_inputs ON inputs(active);
-            CREATE TABLE IF NOT EXISTS create_origins(key TEXT PRIMARY KEY, context TEXT NOT NULL);",
+            CREATE TABLE IF NOT EXISTS create_origins(key TEXT PRIMARY KEY, context TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS rewinds(intent TEXT PRIMARY KEY, projected INTEGER NOT NULL);",
             )
             .map_err(io::Error::other)?;
         // One-time import. Commit before unlinking; INSERT OR IGNORE makes a
@@ -303,6 +304,50 @@ impl Journal {
 
     fn publish(&self, key: &str, rows: &Document) {
         let _=self.events.send(Arc::from(json!({"scope":key,"type":"input_queue","raw":{"input_queue":Self::visible_rows(rows,key)}}).to_string()));
+    }
+
+    pub(super) fn track_rewind(
+        &self,
+        intent: &super::rewinds::Intent,
+        projected: bool,
+    ) -> Result<(), String> {
+        let db = self.database.lock().expect("SDK journal");
+        let key = serde_json::to_string(intent).map_err(|e| e.to_string())?;
+        let sql = if projected {
+            "UPDATE rewinds SET projected=1 WHERE intent=?1"
+        } else {
+            "INSERT OR IGNORE INTO rewinds(intent,projected) VALUES (?1,0)"
+        };
+        db.execute(sql, [key])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn pending_rewinds(&self) -> Result<Vec<super::rewinds::Intent>, String> {
+        let db = self.database.lock().expect("SDK journal");
+        let mut query = db
+            .prepare("SELECT intent FROM rewinds WHERE projected=0 ORDER BY rowid")
+            .map_err(|e| e.to_string())?;
+        query
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .map(|row| {
+                serde_json::from_str(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+            })
+            .collect()
+    }
+
+    pub(super) fn needs_rewind(&self, intent: &super::rewinds::Intent) -> Result<bool, String> {
+        let key = serde_json::to_string(intent).map_err(|e| e.to_string())?;
+        self.database
+            .lock()
+            .expect("SDK journal")
+            .query_row(
+                "SELECT projected=0 FROM rewinds WHERE intent=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
     }
 
     pub fn stop(&self, key: &str) -> Result<(), String> {
@@ -570,6 +615,56 @@ impl super::NativeSdks {
 }
 
 impl super::NativeSdks {
+    pub(crate) fn draft_origin(&self, uid: &str) -> Option<String> {
+        if !uid.starts_with("kiro:") && !uid.starts_with("droid:") {
+            return None;
+        }
+        self.metadata
+            .as_ref()?
+            .snapshot()
+            .rewind_aliases(uid)
+            .next()
+            .map(str::to_owned)
+    }
+    pub(crate) fn rewind_input_records(&self, target: &Value) -> Vec<String> {
+        let uid = target["uid"].as_str().unwrap_or_default();
+        if !matches!(target["source"].as_str(), Some("kiro" | "droid"))
+            || target["agent"].as_str().is_some_and(|s| !s.is_empty())
+        {
+            return vec![uid.into()];
+        }
+        self.metadata
+            .as_ref()
+            .map_or_else(|| vec![uid.into()], |m| m.snapshot().rewind_records(uid))
+    }
+
+    pub(crate) fn prior_turn(
+        &self,
+        target: &Value,
+        request: &str,
+        records: &[String],
+    ) -> Result<Option<Input>, String> {
+        let mut saved = None;
+        if let Some(row) = self
+            .input_queue
+            .stored(&scope(target), &input_id("turn", request))?
+        {
+            return Ok(Some(row));
+        }
+        for uid in records
+            .iter()
+            .filter(|uid| target["uid"].as_str() != Some(uid.as_str()))
+        {
+            let key = scope(&json!({"source":target["source"],"uid":uid,"agent":target["agent"]}));
+            if let Some(row) = self.input_queue.stored(&key, &input_id("turn", request))? {
+                if saved.is_some() {
+                    return Err("多条历史记录包含此请求，请使用精确记录查询".into());
+                }
+                saved = Some(row);
+            }
+        }
+        Ok(saved)
+    }
     pub(crate) fn submission_receipt(
         &self,
         target: &Value,
@@ -583,6 +678,15 @@ impl super::NativeSdks {
                     "error":row.error, "runtime_state":row.runtime_state, "runtime_error":row.runtime_error
                 })));
             }
+        }
+        let records = self.rewind_input_records(target);
+        if records.len() > 1
+            && let Some(row) = self.prior_turn(target, request, &records)?
+        {
+            return Ok(Some(
+                json!({"request_id":row.request_id,"state":row.state,"consumption":row.consumption,
+                "error":row.error,"runtime_state":row.runtime_state,"runtime_error":row.runtime_error}),
+            ));
         }
         Ok(None)
     }

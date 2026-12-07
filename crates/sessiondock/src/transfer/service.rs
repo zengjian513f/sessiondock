@@ -55,6 +55,8 @@ pub struct Operation<N = Native> {
     pub staged: Option<StagedClone>,
     pub metadata_before: BTreeMap<String, Value>,
     pub metadata_after: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub previous_records: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     pub metadata_replaced: BTreeMap<String, Value>,
     #[serde(default)]
@@ -622,6 +624,7 @@ impl TransferService {
             staged: None,
             error: None,
             metadata_before: BTreeMap::new(),
+            previous_records: BTreeMap::new(),
             metadata_after: BTreeMap::new(),
             metadata_replaced: BTreeMap::new(),
             dynamic_tools: Some(dynamic_tools),
@@ -648,6 +651,15 @@ impl TransferService {
         op.target_uid = Some(self.planned_target_uid(&op, selected_file)?);
         if let Some(metadata) = &self.metadata {
             let snapshot = metadata.snapshot();
+            let records = if new_ids {
+                None
+            } else {
+                Some(
+                    metadata
+                        .continued_records()
+                        .map_err(|error| TransferError::new("record_index", error.message))?,
+                )
+            };
             let members = op.group().members.clone();
             for member in &members {
                 let before = snapshot.row(&member.uid);
@@ -663,6 +675,31 @@ impl TransferService {
                 ] {
                     if let Some(v) = before.get(key) {
                         after.insert(key.into(), v.clone());
+                    }
+                }
+                if !new_ids {
+                    for key in ["rewind_sid", "rewind_origins"] {
+                        if let Some(value) = before.get(key) {
+                            after.insert(key.into(), value.clone());
+                        }
+                    }
+                }
+                if let Some(records) = &records {
+                    let mut previous = records.previous(&member.uid, &member.sid);
+                    if before["previous_record_sid"] == member.sid {
+                        previous.extend(
+                            before["previous_records"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned),
+                        );
+                    }
+                    if !previous.is_empty() {
+                        after.insert("previous_record_sid".into(), json!(member.sid));
+                        after.insert("previous_records".into(), json!(previous));
+                        op.previous_records.insert(member.uid.clone(), previous);
                     }
                 }
                 if let Some(mut relation) = before.get("nest_parent").cloned() {
@@ -1119,6 +1156,10 @@ impl TransferService {
                 "fork_parent_visible",
                 "nest_parent",
                 "nest_initialized",
+                "rewind_sid",
+                "rewind_origins",
+                "previous_records",
+                "previous_record_sid",
             ];
             for (uid, row) in &mut op.metadata_after {
                 let before = current.row(uid);
@@ -1363,6 +1404,25 @@ impl TransferService {
                 .get(&format!("{}:{}", member.source, member.sid))
                 .cloned()
             {
+                if !op.new_ids() {
+                    let row = op.metadata_before.get(&member.uid);
+                    for uid in op.previous_records.get(&member.uid).into_iter().flatten() {
+                        map.entry(uid.clone()).or_insert_with(|| target.clone());
+                    }
+                    for origin in row
+                        .and_then(|r| r["rewind_origins"].as_array())
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let (Some(uid), Some(sid)) =
+                            (origin["uid"].as_str(), origin["sid"].as_str())
+                        {
+                            map.entry(uid.to_owned()).or_insert_with(|| target.clone());
+                            map.entry(format!("{}:{sid}", member.source))
+                                .or_insert_with(|| target.clone());
+                        }
+                    }
+                }
                 map.insert(member.uid.clone(), target);
             }
         }

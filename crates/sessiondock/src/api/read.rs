@@ -31,6 +31,7 @@ use crate::{
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct ListQuery {
+    identity: String,
     force: String,
     sig: String,
     children: String,
@@ -63,6 +64,8 @@ pub async fn list(
         .as_ref()
         .map(|node| node.node_id.clone())
         .unwrap_or_default();
+    let host = state.hostname.clone();
+    let public_node = state.local_node_id.clone();
     let scanner = state.proc_scan.clone();
     let metadata = state.metadata.clone();
     let native_sdks = state.native_sdks.clone();
@@ -99,6 +102,20 @@ pub async fn list(
                     Ok(())
                 },
             )?;
+            if query.identity == "sid" {
+                let value = serde_json::from_slice(&bytes).map_err(|e| SessionError {
+                    status: 500,
+                    message: e.to_string(),
+                })?;
+                let value = crate::session_links::public::list(
+                    value,
+                    public_node.as_deref().unwrap_or(&node_id),
+                    &host,
+                );
+                return Ok(JsonBytes(
+                    serde_json::to_vec(&value).expect("inventory JSON").into(),
+                ));
+            }
             Ok(JsonBytes(bytes))
         })
         .await
@@ -780,24 +797,103 @@ pub async fn resolve_links(
         .as_ref()
         .map(|t| t.link_records())
         .unwrap_or_default();
+    let metadata = state.metadata.clone();
+    let native = state.native_sdks.clone();
+    let codex = state.codex_sdk.clone();
+    let node = state
+        .node
+        .as_ref()
+        .map(|n| n.node_id.clone())
+        .or_else(|| state.local_node_id.as_deref().map(str::to_owned));
     state
         .reader
         .run(move |store| {
-            let snapshot = store.search_snapshot()?;
-            let rows = snapshot.list["sessions"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
+            let mut rows = if body.exact {
+                store
+                    .search_snapshot()?
+                    .list
+                    .get_mut("sessions")
+                    .and_then(Value::as_array_mut)
+                    .map(std::mem::take)
+                    .unwrap_or_default()
+            } else {
+                store.search_pool()?.rows.as_ref().clone()
+            };
+            let indexed: std::collections::HashSet<_> =
+                rows.iter().filter_map(|r| r["uid"].as_str()).collect();
+            let mut pending = native.pending();
+            if let Some(sdk) = codex {
+                pending.extend(sdk.pending().map_err(|e| SessionError {
+                    status: 503,
+                    message: e.to_string(),
+                })?);
+            }
+            let pending = pending
+                .into_iter()
+                .filter(|r| r["uid"].as_str().is_some_and(|u| !indexed.contains(u)))
+                .collect::<Vec<_>>();
+            rows.extend(pending);
+            let mut aliases_unavailable = false;
+            if let Some(store) = metadata {
+                let meta = store.snapshot();
+                meta.enrich(&mut rows);
+                if !body.exact {
+                    let graph = store.continued_records().unwrap_or_else(|error| {
+                        crate::log::warn(
+                            "sessions.continued_index.read",
+                            json!({"error":error.message}),
+                        );
+                        aliases_unavailable = true;
+                        Default::default()
+                    });
+                    for row in &mut rows {
+                        let uid = row["uid"].as_str().unwrap_or("");
+                        let sid = row["sid"].as_str().unwrap_or("");
+                        let mut aliases = graph.previous(uid, sid);
+                        aliases.extend(meta.record_aliases(uid, sid).map(str::to_owned));
+                        if !aliases.is_empty() {
+                            row["rewind_uid_aliases"] = json!(aliases);
+                        }
+                    }
+                }
+            }
+            let index = crate::session_links::LinkIndex::new(&rows);
             let results: Vec<_> = body
                 .links
                 .iter()
-                .map(|link| crate::session_links::resolve_rows(rows, &link.sid))
+                .map(|original| {
+                    let Ok(link) = original.normalized(body.record.as_deref()) else {
+                        return json!({"status":"missing"});
+                    };
+                    let scoped = crate::hub::namespace::split(&link.sid, true).ok();
+                    let owner = scoped.as_ref().map(|(n, _)| n.as_str());
+                    if owner.is_some_and(|n| {
+                        node.as_deref() != Some(n) || !link.node.is_empty() && link.node != n
+                    }) || !link.node.is_empty() && node.as_ref().is_some_and(|n| n != &link.node)
+                    {
+                        return json!({"status":"missing"});
+                    }
+                    let local = scoped.as_ref().map_or(&link.sid, |(_, s)| s);
+                    let row = index.resolve(local, body.exact, link.record.as_deref());
+                    if aliases_unavailable
+                        && row["status"] == "missing"
+                        && (local.starts_with("codex:") || !local.contains(':'))
+                    {
+                        json!({"status":"unavailable","reason":"旧记录索引暂不可用"})
+                    } else {
+                        row
+                    }
+                })
                 .collect();
             let records: Vec<_> = records
                 .into_iter()
                 .filter(|r| body.links.iter().any(|l| r.next(&l.sid).is_some()))
                 .collect();
-            Ok(axum::Json(json!({"results":results,"transfers":records})))
+            let mut value = json!({"results":results,"transfers":records,"exact_supported":true});
+            if body.identity == "sid" {
+                crate::session_links::public::resolution(&mut value);
+            }
+            Ok(axum::Json(value))
         })
         .await
 }

@@ -46,10 +46,10 @@ ROOT_SID = "10000000-0000-4000-8000-000000000001"
 CODEX_SID = "619ab056-e5bb-4485-a354-1702d8380640"
 
 
-def _cmd(binary, hub, local, home, *args, error=False):
+def _cmd(binary, hub, local, home, *args, error=False, legacy=True):
     process = subprocess.run(
         [str(binary), "--hub", hub, "--json", *args],
-        env={"PATH": os.defpath, "HOME": str(home), "SESSIONDOCK_LOCAL_URL": local},
+        env={"PATH": os.defpath, "HOME": str(home), "SESSIONDOCK_LOCAL_URL": local, "SESSIONDOCK_IDENTITY": "legacy" if legacy else "sid"},
         capture_output=True,
         text=True,
         timeout=45,
@@ -241,6 +241,8 @@ def _read_catalog(cmd, page, source, uid, sid, owner, dest):
         "10",
     )
     assert find_row(found["results"]), (source, found)
+    public = cmd("search", NEEDLES[source], "--node", owner, "--source", source, legacy=False)
+    assert any(r["sid"] == sid and "uid" not in r for r in public["results"]), (source, public)
     status = cmd("status", uid)
     assert status["uid"] == uid and isinstance(status["sdk"], bool)
     mismatch = cmd("status", uid, "--node", dest, error=True)
@@ -344,7 +346,10 @@ def _archive(cmd, source, root, uid, owner, dest):
         args = ("--tree", "--request-id", preview["request_id"])
         members = ",".join(preview["members"])
         assert uid in preview["members"] and preview["file_count"] > 0
-        cmd("delete", uid, *args, "--confirm", "--members", members)
+        public_ref = cmd("resolve", uid, legacy=False)["session"]["ref"]
+        public_plan = cmd("delete", public_ref, "--tree", "--request-id", preview["request_id"], legacy=False)
+        assert public_plan["members"] and all(public_plan["members"]) and uid not in public_plan["members"], public_plan
+        cmd("delete", public_ref, *args, "--confirm", "--members", ",".join(public_plan["members"]), legacy=False)
         result = _until(
             lambda: cmd("delete", uid, *args, "--status"), lambda r: r["phase"] == "complete", "delete tree"
         )
@@ -403,8 +408,10 @@ def _archive(cmd, source, root, uid, owner, dest):
         assert set(purge["uids"]) == {uid, child_uid}, purge
     rejected = cmd("trash", "purge", entry["id"], "--confirm", "--members", uid, error=True)
     assert "cascade changed" in rejected and any(e["id"] == entry["id"] for e in trash()), rejected
-    extra = ("--members", ",".join(purge["uids"])) if purge["uids"] else ()
-    assert cmd("trash", "purge", entry["id"], "--confirm", *extra)["removed"] == 1
+    modern_purge = cmd("trash", "purge", entry["id"], legacy=False)
+    assert len(modern_purge["sids"]) == len(purge["uids"]) and all(modern_purge["sids"]), modern_purge
+    modern_members = ("--members", ",".join(modern_purge["sids"])) if modern_purge["sids"] else ()
+    assert cmd("trash", "purge", entry["id"], "--confirm", *modern_members, legacy=False)["removed"] == 1
     assert all(e["id"] != entry["id"] for e in trash())
 
 
@@ -598,6 +605,8 @@ def check_catalog_matrix(browser, binary, sources=SOURCES, *, child_history=Fals
             )
             row = next(r for r in rows if not sid or r["sid"] == sid)
             uid, sid = row["uid"], row["sid"]
+            modern = cmd("resolve", "--node", owner, "--source", source, "--sid", sid, legacy=False)["session"]
+            assert modern["sid"] == f"{source}:{sid}" and "uid" not in modern, modern
             boot = work / "proc/sys/kernel/random/boot_id"
             boot.parent.mkdir(parents=True, exist_ok=True)
             boot.write_text("fixture-boot")

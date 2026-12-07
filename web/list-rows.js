@@ -2,7 +2,7 @@
 
 // Apply a session or terminal wire collection delta to its prior rows.
 globalThis.SessionDockListRows = (() => {
-  const rowKey = (row, key) => `${row.node_id || ''}\n${row[key]}`;
+  const rowKey = (row, key) => `${row.node_id || ''}\n${key === 'sid' ? JSON.stringify([row.source, row.sid, row.record ?? null]) : row[key]}`;
 
   function expandRows(baseline, patch) {
     if (!patch.remove.length && !patch.upsert.length && !patch.order) return baseline.slice();

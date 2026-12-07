@@ -405,15 +405,58 @@ async fn execute(
             .unwrap_or_else(crate::conversation::random_id)
             .map_err(super::conversation::error)?;
         body["request_id"] = json!(id);
+        let records = if method == "turn" {
+            state.native_sdks.rewind_input_records(&target)
+        } else {
+            Vec::new()
+        };
+        let mut lock_target = target.clone();
+        if let Some(origin) = records.first() {
+            lock_target["uid"] = json!(origin);
+        }
         let _submission = state
             .native_sdks
-            .submission(&target, &format!("{method}:{id}"))
+            .submission(&lock_target, &format!("{method}:{id}"))
             .lock_owned()
             .await;
-        let entry = state
-            .native_sdks
-            .begin_input(&target, &method, body)
-            .map_err(failure)?;
+        let prior = if records.len() > 1 {
+            state
+                .native_sdks
+                .prior_turn(&target, &id, &records)
+                .map_err(failure)?
+        } else {
+            None
+        };
+        if records.len() > 1
+            && prior.is_none()
+            && let Some(conversations) = &state.conversations
+            && let Some(saved) = conversations
+                .prior_delivery(&records, &id, &crate::conversation::editor_payload(&body))
+                .map_err(super::conversation::error)?
+        {
+            return Ok(Json(response(saved)));
+        }
+        let entry = match prior {
+            Some(prior) => {
+                if prior.target["uid"] != target["uid"] {
+                    let mut retry = body.clone();
+                    retry["uid"] = prior.draft["uid"].clone();
+                    if retry != prior.draft {
+                        return Err(ApiError::new(
+                            StatusCode::CONFLICT,
+                            "request_conflict",
+                            "原请求 ID 已用于其他输入",
+                        ));
+                    }
+                }
+                prior
+            }
+            None => state
+                .native_sdks
+                .begin_input(&target, &method, body)
+                .map_err(failure)?,
+        };
+        let target = entry.target.clone();
         if entry.state != "preparing" {
             return Ok(Json(response(
                 crate::native_sdk::NativeSdks::input_receipt(&entry),

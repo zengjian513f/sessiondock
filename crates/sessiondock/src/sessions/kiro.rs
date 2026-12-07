@@ -610,6 +610,18 @@ impl Catalog {
         self.flush_projections(&mut writes)
     }
 
+    pub(crate) fn recover_native(
+        &self,
+        sid: &str,
+        metadata: &Value,
+    ) -> Result<Option<Entry>, String> {
+        if let Some(entry) = self.resolve_sid(sid) {
+            return Ok(Some(entry));
+        }
+        self.merge_batch(std::iter::once((sid, metadata, None)), None)?;
+        Ok(self.resolve_sid(sid))
+    }
+
     pub async fn remember_native(
         self: &Arc<Self>,
         sid: &str,

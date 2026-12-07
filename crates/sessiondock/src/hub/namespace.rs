@@ -126,7 +126,11 @@ fn rewrite(
             decorate_rows(rows, node, false, false)?;
         }
     }
-    if path == "/api/live" {
+    if path == "/api/live"
+        && result
+            .get("identity")
+            .is_none_or(|identity| identity != "sid")
+    {
         for key in [
             "uids",
             "tmux_uids",

@@ -620,6 +620,7 @@ const NativeSdkControls = {
         body.last_seen_user_message_uuid=messages.map(item=>this.messageIdentity(view,item)).filter(Boolean).at(-1);
       }
       const {restore_text,hide_source,command_text,after_reply,...nativeBody}=body;
+      if (method === 'fork' && view.uid.startsWith('kiro:') && hide_source) nativeBody.intent = 'rewind';
       const sourceUid=view.uid;
       const rewindBefore = method === 'revert' ? body.message_id
         : method === 'rewind' && !droid && body.prompt_index != null ? `prompt:${body.prompt_index}` : null;

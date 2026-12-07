@@ -401,6 +401,26 @@ impl Conversations {
         self.resolve_identity(uid, false).await
     }
     async fn resolve_identity(&self, uid: &str, needs_terminal: bool) -> Result<Identity, Failure> {
+        let mut identity = self.physical_identity(uid, needs_terminal).await?;
+        if let Some(origin) = self
+            .native_sdks
+            .as_ref()
+            .and_then(|sdks| sdks.draft_origin(&identity.uid))
+        {
+            // Draft revisions, attachment paths and accepted SEND receipts belong
+            // to the original editor. Instance/lease verification uses identity.uid.
+            let key = self.store.canonical(&origin);
+            if self.store.draft(&identity.key).revision == 0 {
+                identity.key = key;
+            }
+        }
+        Ok(identity)
+    }
+    async fn physical_identity(
+        &self,
+        uid: &str,
+        needs_terminal: bool,
+    ) -> Result<Identity, Failure> {
         if let Some(row) = self.native_sdks.as_ref().and_then(|sdks| sdks.receipt(uid)) {
             return Ok(Identity {
                 key: self.store.canonical(uid),
@@ -850,12 +870,50 @@ impl Conversations {
         draft: &Value,
         result: Value,
     ) -> Result<(), Failure> {
-        let payload = json!({"text":draft["text"],
-            "attachments":draft["attachments"].as_array().into_iter().flatten().map(|a|json!({"upload_id":a["upload_id"],"number":a["number"]})).collect::<Vec<_>>(),
-            "quotes":draft["quotes"].as_array().cloned().unwrap_or_default()});
+        let payload = editor_payload(draft);
         self.store.begin(key, id, payload)?;
         self.store
             .finish(key, id, "sent", result, draft["draft_revision"].as_u64())
+    }
+    /// Find the submission in its original ledger before considering another write.
+    pub(crate) fn prior_delivery(
+        &self,
+        records: &[String],
+        id: &str,
+        payload: &Value,
+    ) -> Result<Option<Value>, Failure> {
+        let Some(old) = self.family_request(records, id)? else {
+            return Ok(None);
+        };
+        if old.payload != store::fingerprint(payload) {
+            return Err(Failure::new(
+                409,
+                "request_conflict",
+                "相同请求已用于其他输入",
+            ));
+        }
+        submission_result(&old).map(Some)
+    }
+
+    pub(crate) fn family_request(
+        &self,
+        records: &[String],
+        id: &str,
+    ) -> Result<Option<store::Submission>, Failure> {
+        let keys: std::collections::BTreeSet<_> = records
+            .iter()
+            .map(|uid| self.store.canonical(uid))
+            .collect();
+        let mut saved = keys.iter().filter_map(|key| self.store.request(key, id));
+        let first = saved.next();
+        if saved.next().is_some() {
+            return Err(Failure::new(
+                409,
+                "request_conflict",
+                "多条历史记录包含此请求，请使用原记录查询",
+            ));
+        }
+        Ok(first)
     }
     pub async fn send_with_prompt(
         &self,
@@ -866,6 +924,26 @@ impl Conversations {
             return Err(Failure::new(400, "request_id", "缺少稳定提交 ID"));
         }
         let identity = self.identity(&input.uid).await?;
+        let sdks = self
+            .native_sdks
+            .as_ref()
+            .filter(|_| matches!(identity.source.as_str(), "kiro" | "droid"));
+        let target = json!({"source":identity.source,"uid":identity.uid,"agent":""});
+        let records = sdks
+            .map(|bridge| bridge.rewind_input_records(&target))
+            .unwrap_or_default();
+        let _family = if let (Some(bridge), Some(origin)) = (sdks, records.first()) {
+            let mut root = target.clone();
+            root["uid"] = json!(origin);
+            Some(
+                bridge
+                    .submission(&root, &format!("turn:{}", input.request_id))
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
         let lock = self.lock(&identity.key);
         let (_guard, waited) = match lock.try_lock() {
             Ok(guard) => (guard, false),
@@ -883,6 +961,25 @@ impl Conversations {
             let mut response = submission_result(&old)?;
             response["draft"] = serde_json::to_value(self.store.draft(&identity.key)).unwrap();
             return Ok(response);
+        }
+        if records.len() > 1 {
+            if let Some(result) = self.prior_delivery(&records, &input.request_id, &payload)? {
+                return Ok(result);
+            }
+            if let Some(bridge) = sdks
+                && let Some(prior) = bridge
+                    .prior_turn(&target, &input.request_id, &records)
+                    .map_err(|e| Failure::new(409, "request_conflict", e))?
+            {
+                if editor_payload(&prior.draft) != payload {
+                    return Err(Failure::new(
+                        409,
+                        "request_conflict",
+                        "原请求已用于其他 SDK 输入",
+                    ));
+                }
+                return Ok(crate::native_sdk::NativeSdks::input_receipt(&prior));
+            }
         }
         let lease = self.lease(&identity, waited).await?;
         if !input.name.is_empty() && input.name != lease.name {
@@ -1045,6 +1142,12 @@ impl Conversations {
 fn driver_error(e: crate::delivery::driver::DriverError) -> Failure {
     Failure::new(e.status, e.code, e.message)
 }
+pub(crate) fn editor_payload(draft: &Value) -> Value {
+    json!({"text":draft["text"],
+        "attachments":draft["attachments"].as_array().into_iter().flatten().map(|a|json!({"upload_id":a["upload_id"],"number":a["number"]})).collect::<Vec<_>>(),
+        "quotes":draft["quotes"].as_array().cloned().unwrap_or_default()})
+}
+
 pub fn submission_result(row: &store::Submission) -> Result<Value, Failure> {
     if row.phase == "sent" {
         Ok(row.result.clone())

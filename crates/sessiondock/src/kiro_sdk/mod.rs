@@ -161,7 +161,10 @@ impl Bridge {
         Ok(true)
     }
 
-    pub fn subscribe(&self, key: &str) -> Result<(Value, broadcast::Receiver<crate::sdk_frames::Frame>), String> {
+    pub fn subscribe(
+        &self,
+        key: &str,
+    ) -> Result<(Value, broadcast::Receiver<crate::sdk_frames::Frame>), String> {
         let session = self
             .sessions
             .lock()
@@ -345,12 +348,47 @@ impl Bridge {
 
     /// Mutations use their own durable host so a lost HTTP/RPC response never
     /// causes a second fork/delete. This connection never loads the parent.
+    pub(crate) fn completed_rewind(
+        &self,
+        uid: &str,
+        sid: &str,
+        request: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let path = self
+            .root
+            .join("mutations")
+            .join(format!("{}.json", digest(&format!("fork:{uid}:{request}"))));
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let intent: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if intent["rewind"] != true || intent["params"]["sessionId"] != sid {
+            return Ok(None);
+        }
+        let Some(id) = intent["result"]["sessionId"]
+            .as_str()
+            .filter(|s| !s.is_empty() && *s != sid)
+        else {
+            return Ok(None);
+        };
+        let mut meta = intent["result"].clone();
+        meta["cwd"] = intent["cwd"].clone();
+        meta["forked_from_id"] = json!(sid);
+        Ok(self
+            .catalog
+            .recover_native(id, &meta)?
+            .map(|entry| (entry.uid, entry.sid)))
+    }
+
     pub(super) async fn mutate_once(
         &self,
         operation_id: &str,
         method: &str,
         cwd: &str,
         params: Value,
+        rewind: bool,
     ) -> Result<Value, String> {
         let key = format!("mutation:{operation_id}");
         let lock = self.lock_for(&key);
@@ -365,12 +403,16 @@ impl Bridge {
                 false,
             ),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (
-                json!({"method":method,"params":params,"cwd":cwd,"host_key":format!("kiro_mutation_{}",random_key()?)}),
+                json!({"method":method,"params":params,"cwd":cwd,"rewind":rewind,"host_key":format!("kiro_mutation_{}",random_key()?)}),
                 true,
             ),
             Err(e) => return Err(e.to_string()),
         };
-        if intent["method"] != method || intent["params"] != params || intent["cwd"] != cwd {
+        if intent["method"] != method
+            || intent["params"] != params
+            || intent["cwd"] != cwd
+            || (intent["rewind"] == true) != rewind
+        {
             return Err("Kiro mutation request reused with different arguments".into());
         }
         if intent["stopped"] == true {

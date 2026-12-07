@@ -5,10 +5,14 @@ use serde_json::{Value, json};
 use std::{env, time::Duration};
 
 pub(super) async fn detect(client: &Client) -> Result<Option<String>> {
-    if let Ok(uid) = env::var("SESSIONDOCK_SESSION_UID")
-        && !uid.trim().is_empty()
+    if let Some(reference) = env::var("SESSIONDOCK_SESSION_SID")
+        .ok()
+        .or_else(|| env::var("SESSIONDOCK_SESSION_UID").ok())
+        .filter(|v| !v.trim().is_empty())
     {
-        return Ok(Some(uid));
+        return super::session::relation_uid(client, &reference)
+            .await
+            .map(Some);
     }
     // Ask the local node to identify our live loopback socket by process
     // ancestry. This also covers SDK providers without a session-ID variable.
@@ -87,7 +91,7 @@ async fn resolve_sid(
         .await?;
     let row = &result["results"][0];
     match row["status"].as_str() {
-        Some("found") if row["session"]["sid"] == format!("{source}:{sid}") => {
+        Some("found") if row["session"]["copied"] != true => {
             Ok(row["session"]["uid"].as_str().map(str::to_owned))
         }
         Some("missing") => Ok(None),

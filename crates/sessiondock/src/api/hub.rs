@@ -294,20 +294,21 @@ pub struct HubState {
 
 /// The hub router: one gate, one dispatcher.
 pub fn hub_router(state: HubState) -> Router {
-    Router::new()
+    let routes = Router::new()
         .route(
             "/api/syntax/highlight",
             axum::routing::post(super::syntax::highlight)
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .fallback(any(dispatch))
+        .with_state(state.clone());
+    super::session_address::wrap(routes, super::session_address::Owner::Hub(std::sync::Arc::new(state.clone())))
         .layer(middleware::from_fn(crate::log::hub_requests))
         .layer(middleware::from_fn_with_state(
             Arc::new(crate::list_sync::Store::default()),
             crate::list_sync::middleware,
         ))
-        .layer(middleware::from_fn_with_state(state.clone(), hub_gate))
-        .with_state(state)
+        .layer(middleware::from_fn_with_state(state, hub_gate))
 }
 
 /// The registry as the binary's subcommands see it (no monitor, no page).
@@ -1297,10 +1298,20 @@ async fn handle(
             .ok_or_else(|| ProxyError::Invalid("会话不存在".into()))?;
         if state.capabilities["research"] == true
             && let (_, Some(moves)) = registry.nesting_snapshot()
+            && let Some(rows) = inventory["sessions"].as_array()
         {
-            value["research_previous_nodes"] = json!(
-                crate::hub::session_links::previous_move_nodes(&value["session"], &moves,)
-            );
+            let moves = crate::hub::session_links::research_moves(rows, &moves);
+            if let Some(refs) = moves.get(uid) {
+                value["research_previous_refs"] = json!(refs);
+                let session = &value["session"];
+                let key = format!(
+                    "{}:{}",
+                    session["source"].as_str().unwrap_or(""),
+                    session["sid"].as_str().unwrap_or("")
+                );
+                value["research_previous_nodes"] =
+                    json!(refs.get(&key).cloned().unwrap_or_default());
+            }
         }
         return ok(&value);
     }
@@ -1611,6 +1622,42 @@ async fn aggregated(
 ) -> Result<Response, Reply> {
     let registry = &state.registry;
     let client = &state.client;
+    let sid_output = query.iter().any(|(k, v)| k == "identity" && v == "sid");
+    if path == "/api/search" && sid_output && !aggregate::progress_requested(query) {
+        let legacy: Vec<_> = query
+            .iter()
+            .filter(|(k, _)| k != "identity")
+            .cloned()
+            .collect();
+        let mut data = aggregate::search(registry, client, &legacy).await?;
+        crate::session_links::public::search(&mut data, "", "");
+        return ok(&data);
+    }
+    if matches!(path, "/api/sessions" | "/api/live") && sid_output {
+        // Keep the Hub/node transport compatible during rolling upgrades. The
+        // Hub projects node-scoped references only after merging their rows.
+        let legacy: Vec<_> = query
+            .iter()
+            .filter(|(k, _)| k != "identity")
+            .cloned()
+            .collect();
+        if path == "/api/sessions" {
+            let mut list =
+                aggregate::observed_sessions(registry, client, &legacy, observation).await?;
+            if let (_, Some(moves)) = registry.nesting_snapshot()
+                && let Some(rows) = list.get_mut("sessions").and_then(Value::as_array_mut)
+            {
+                let previous = crate::hub::session_links::research_moves(rows, &moves);
+                for row in rows {
+                    if let Some(nodes) = row["uid"].as_str().and_then(|uid| previous.get(uid)) {
+                        row["previous_move_refs"] = json!(nodes);
+                    }
+                }
+            }
+            return ok(&crate::session_links::public::list(list, "", ""));
+        }
+        return ok(&aggregate::sid_live(registry, client, query).await?);
+    }
     if path == "/api/sessions" {
         let bytes =
             aggregate::observed_sessions_bytes(registry, client, query, observation).await?;
@@ -1618,7 +1665,21 @@ async fn aggregated(
     }
     let bytes = match path {
         "/api/search" if aggregate::progress_requested(query) => {
-            let stream = aggregate::search_stream(registry.clone(), client.clone(), query)?;
+            let legacy: Vec<_> = query
+                .iter()
+                .filter(|(k, _)| k != "identity")
+                .cloned()
+                .collect();
+            let stream = aggregate::search_stream(registry.clone(), client.clone(), &legacy)?;
+            let stream = stream.map(move |line| {
+                if !sid_output {
+                    return line;
+                }
+                let mut event: Value =
+                    serde_json::from_str(&line).expect("serialized search event");
+                crate::session_links::public::search(&mut event, "", "");
+                format!("{event}\n")
+            });
             let body = Body::from_stream(
                 stream
                     .take_until(state.shutdown.clone().cancelled_owned())

@@ -162,3 +162,5 @@ DELTA：Kiro 的回退沿用原生 rewind 语义：保留所选用户消息所�
 原生参考：[V3 ACP 迁移](https://kiro.dev/docs/cli/v3/acp-migration/)、
 [CLI 命令](https://kiro.dev/docs/reference/cli-commands/)、
 [认证方式](https://kiro.dev/docs/cli/authentication/)。
+
+SessionDock 在发起消息回退前单独保存 `intent=rewind`。底层 `createdReason` 对两种菜单动作相同，原生历史中的这个值不足以把一个分支判为回退。 [会话元数据](metadata.md)

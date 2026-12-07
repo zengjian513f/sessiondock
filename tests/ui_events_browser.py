@@ -81,7 +81,7 @@ def main():
                         const NativeEventSource=window.EventSource;
                         window.EventSource=class extends NativeEventSource {
                           constructor(url,options){super(url,options);
-                            if(String(url).includes('api/events')) {
+                            if(String(url).includes('api/events') && !String(url).includes('identity=sid')) {
                               this.addEventListener('change', e=>window.uiEventPackets.push(JSON.parse(e.data)));
                               this.addEventListener('error', ()=>window.uiEventErrors++);
                             }
@@ -89,6 +89,16 @@ def main():
                         };""")
                     page.goto(base, wait_until='domcontentloaded')
                     page.wait_for_function('uiEventsReady && S.sessions.length===2 && T.listLoaded && !uiEventApplying', timeout=30000)
+                    page.evaluate('''() => {
+                        window.sidCursors = []; window.sidInitial = false;
+                        const stream = window.sidStream = new EventSource('/api/events?identity=sid');
+                        stream.addEventListener('change', event => {
+                            const data = JSON.parse(event.data);
+                            if (data.initial) window.sidInitial = true;
+                            window.sidCursors.push(...(data.cursors || []));
+                        });
+                    }''')
+                    page.wait_for_function('window.sidInitial && window.sidStream.readyState === EventSource.OPEN')
                     def uid_for(sid):
                         uid = data.uid(sid)
                         return uid.replace(':', f':{nid}~', 1) if hub_mode else uid
@@ -136,6 +146,9 @@ def main():
                         if source == 'codex':
                             assert row['turn'] == 'working', row
                         assert order() == [inactive, selected], order()
+                    page.wait_for_function("() => sidCursors.some(v => v.sid && v.sid.includes('events-0') && v.cursor)")
+                    assert page.evaluate("sidCursors.every(v => !Object.hasOwn(v, 'uid'))")
+                    page.evaluate("sidStream.close()")
                     assert not any('/api/messages/' + inactive in path for _, path in requests), requests
                     assert not any(method == 'GET' and path == '/api/sessions' for method, path in requests), (
                         requests, page.evaluate('window.uiEventPackets'))

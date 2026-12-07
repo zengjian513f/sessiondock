@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 import json
+import time
+import sqlite3
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -84,7 +86,7 @@ def exercise(browser, base, fixture, label, width, theme, screenshots, baseline=
         page.route('**/api/native-sdk/fork', lambda route: route.fulfill(status=503, json={'error': 'synthetic fork failure'}))
         menu.get_by_role('button', name=action, exact=True).click()
         confirmation.get_by_role('button', name=action, exact=True).click()
-        page.wait_for_function("document.querySelector('#sdk-status-menu').textContent.includes('synthetic fork failure')")
+        expect(page.locator('.sdk-input-feedback:visible')).to_contain_text('synthetic fork failure')
         assert page.evaluate('uid => S.sel===uid && !sessionHidden(S.sessions.find(s=>s.uid===uid))', uid)
         page.unroute('**/api/native-sdk/fork')
     native_before = (fixture.v3_dir / 'messages.jsonl').read_bytes()
@@ -107,6 +109,36 @@ def exercise(browser, base, fixture, label, width, theme, screenshots, baseline=
         raise
     request = fork.value.request.post_data_json
     assert 'hide_source' not in request
+    assert (request.get('intent') == 'rewind') == (action == '回退'), request
+    if action == '回退':
+        for spec in (uid, 'kiro:' + fixture.sid):
+            resolved = page.request.post(base + '/api/sessions/resolve', data={'links':[{'sid':spec}]}).json()
+            assert resolved['results'][0]['session']['uid'] == new_uid, resolved
+        exact = page.request.post(base + '/api/sessions/resolve', data={'exact':True, 'links':[{'sid':uid}]}).json()
+        assert exact['results'][0]['session']['uid'] == uid, exact
+    params = {'identity':'sid'}
+    inventory = page.request.get(base + '/api/sessions', params=params, headers={'x-sessiondock-list':'new'}).json()
+    native = next(r for r in inventory['sessions'] if r['source'] == 'kiro' and r['sid'] == result['session_id'])
+    assert 'uid' not in native and new_uid not in json.dumps(native), native
+    delta = page.request.get(base + '/api/sessions', params=params, headers={'x-sessiondock-list':inventory['list_version']}).json()
+    assert delta['list_delta']['collections']['sessions']['key'] == 'sid', delta
+    active = page.request.get(base + '/api/live', params=params).json()
+    assert active['identity'] == 'sid' and 'uids' not in active, active
+    assert any(r['sid'] == native['sid'] and r.get('record') == native.get('record') for r in active['sessions']), active
+    resolved = page.request.post(base + '/api/sessions/resolve', data={'identity':'sid','links':[{'sid':new_uid}]}).json()
+    assert resolved['results'][0]['session']['sid'] == 'kiro:' + result['session_id'] and new_uid not in json.dumps(resolved), resolved
+    scope = {'node':native['node_id'], 'identity':'sid'}
+    address = ('kiro:' + fixture.sid) if action == '回退' else 'kiro:' + result['session_id']
+    info = page.request.get(base + '/api/session/info', params={**scope,'sid':address})
+    assert info.ok and info.json()['session']['sid'] == native['sid'] and 'uid' not in info.json()['session'], info.text()
+    history = page.request.get(base + '/api/messages/' + address, params=scope)
+    assert history.ok and 'uid' not in history.json().get('meta', {}), history.text()
+    mark = page.request.post(base + '/api/session/star', params=scope, data={'sid':address,'starred':True})
+    assert mark.ok, mark.text()
+    info = page.request.get(base + '/api/session/info', params={**scope, 'sid':new_uid}).json()
+    assert info['session']['starred'] is True, info
+    mark = page.request.post(base + '/api/session/star', params=scope, data={'sid':new_uid,'starred':False})
+    assert mark.ok, mark.text()
     assert request['messageId'] == f'user-{turn:02d}', request
     params = fixture.received('session/fork')[-1]['params']
     assert params['_meta']['kiro'] == {'messageId': f'user-{turn:02d}', 'createdReason': 'rewind'}, params
@@ -174,6 +206,99 @@ def capability_gating(browser, base, fixture):
     page.close()
 
 
+def verify_rewind_chain(page, base, fixture, original_sid, middle_sid):
+    def row(spec):
+        query = page.request.post(base + '/api/sessions/resolve', data={'links':[{'sid':spec}]}).json()
+        return query['results'][0]['session']
+
+    def public(action, data):
+        response = page.request.post(base + '/api/session/' + action, params={'identity':'sid'}, data=data)
+        assert response.ok, (action, response.text())
+        return response.json()
+
+    middle = row('kiro:' + middle_sid)['uid']
+    api(page, 'open', {'uid':middle})
+    sibling = api(page, 'fork', {'uid':middle,'request_id':'independent-after-rewind'})
+    child = api(page, 'fork', {'uid':middle,'request_id':'mounted-under-rewind'})
+    public('nest', {'sid':middle, 'parent_sid':sibling['uid']})
+    public('nest', {'sid':child['uid'], 'parent_sid':middle})
+    public('star', {'sid':middle, 'starred':True})
+    public('group', {'sid':middle, 'set_group':True, 'group':'rewind group'})
+    upload_id = 'identity-json-attachment'
+    blob = b'{ "uid": "example-user-content", "spaces": [ 1, 2 ] }'
+    attachment = '/api/session/conversation/attachment'
+    upload = page.request.post(base + attachment, params={'sid':middle,'id':upload_id,'name':'sample.json'},
+                               headers={'content-type':'application/json'}, data=blob)
+    assert upload.ok and upload.json()['size'] == len(blob), upload.text()
+    api(page, 'open', {'uid':middle})
+    prior_count = len(fixture.received('session/prompt'))
+    draft = {'uid':middle,'request_id':'same-turn-through-lineage','text':'verify original receipt'}
+    api(page, 'turn', draft)
+    page.wait_for_function("async uid => ['completed'].includes((await (await fetch('/api/session/submission?' + new URLSearchParams({uid,request_id:'same-turn-through-lineage'}))).json()).state)", arg=middle)
+    # Opening a stopped provider loads the original history again. Its own
+    # request receipt and the private input ledger survive the restart.
+    # The durable admission response can precede the ACP wire write.
+    deadline = time.monotonic() + 10
+    while len(fixture.received('session/prompt')) == prior_count and time.monotonic() < deadline:
+        time.sleep(.05)
+    assert len(fixture.received('session/prompt')) == prior_count + 1, (prior_count,fixture.received('session/prompt'))
+    api(page, 'stop', {'uid':middle})
+    api(page, 'open', {'uid':middle})
+    latest = api(page, 'fork', {'uid':middle, 'intent':'rewind', 'messageId':'user-00', 'request_id':'second-rewind'})
+    assert row('kiro:' + original_sid)['uid'] == latest['uid'] == row(middle)['uid']
+    assert row(sibling['uid'])['uid'] == sibling['uid']
+    staged = page.request.get(base + attachment, params={'sid':'kiro:' + latest['session_id'], 'id':upload_id})
+    assert staged.ok and staged.body() == blob, (staged.status, staged.body())
+    info = lambda sid: page.request.get(base + '/api/session/info', params={'sid':sid}).json()['session']
+    assert info(original_sid)['nest_parent']['sid'] == sibling['session_id']
+    assert info(original_sid)['starred'] and info(original_sid)['group'] == 'rewind group'
+    assert info(child['uid'])['nest_parent']['sid'] == latest['session_id']
+    replay = api(page, 'turn', {**draft,'uid':latest['uid']})
+    assert len(fixture.received('session/prompt')) == prior_count + 1, (prior_count,replay,fixture.received('session/prompt'))
+    mismatch = api_raw(page, 'turn', {**draft,'uid':latest['uid'],'text':'different text'})
+    assert mismatch['status'] == 409 and len(fixture.received('session/prompt')) == prior_count + 1, mismatch
+    receipt = page.request.get(base + '/api/session/submission', params={'sid':'kiro:' + latest['session_id'], 'request_id':draft['request_id']})
+    assert receipt.ok and receipt.json()['request_id'] == draft['request_id'], receipt.text()
+    public('nest', {'sid':original_sid,'parent_sid':None})
+    assert not info(latest['uid']).get('nest_parent')
+    page.goto(base + '/?sid=kiro:' + original_sid)
+    page.wait_for_function('sid => S.sessions.find(r => r.uid === S.sel)?.sid === sid', arg=latest['session_id'])
+    print('PASS two rewinds, separate fork, parent and child, explicit detach, star/group, original submission and retry', flush=True)
+
+
+def recover_native_receipt(root, binary, env, fixture):
+    # Recreate the interruption between the durable provider result and the
+    # metadata write while the fixture node is stopped.
+    state = root / 'state'
+    with sqlite3.connect(state / 'native-sdk-inputs.sqlite') as db:
+        raw, = db.execute('SELECT intent FROM rewinds WHERE projected=1 ORDER BY rowid DESC LIMIT 1').fetchone()
+        intent = json.loads(raw)
+        db.execute('UPDATE rewinds SET projected=0 WHERE intent=?', (raw,))
+    path = state / 'session-metadata.json'
+    doc = json.loads(path.read_text())
+    source = doc['sessions'][intent['uid']]
+    expected_sid = source.pop('rewind_sid')
+    for row in doc['sessions'].values():
+        if any(o['uid'] == intent['uid'] for o in row.get('rewind_origins', [])):
+            row.pop('rewind_origins')
+            row.pop('rewind_request', None)
+    path.write_text(json.dumps(doc))
+    before = len(fixture.received('session/fork'))
+    with server(SimpleNamespace(root=root), binary, 'off', env) as base, sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page()
+            page.goto(base + '/?sid=kiro:' + intent['sid'])
+            page.wait_for_function('sid => S.sessions.find(row => row.uid === S.sel)?.sid === sid', arg=expected_sid)
+            page.reload()
+            page.wait_for_function('sid => S.sessions.find(row => row.uid === S.sel)?.sid === sid', arg=expected_sid)
+            assert len(fixture.received('session/fork')) == before
+            verify_rewind_chain(page, base, fixture, intent['sid'], expected_sid)
+        finally:
+            browser.close()
+    print('PASS recovered confirmed rewind after interrupted publication without another native fork', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
@@ -222,6 +347,7 @@ def main():
                         capability_gating(browser, base, fixture)
                     finally:
                         browser.close()
+            recover_native_receipt(root, args.binary, env, fixture)
         finally:
             stop_private_sdkhosts(root)
     print('Kiro message fork browser: PASS')

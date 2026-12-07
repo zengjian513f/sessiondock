@@ -19,7 +19,7 @@ fn transient(error: &(dyn std::error::Error + 'static)) -> bool {
 
 pub(super) async fn run(args: &Args, client: &Client) -> Result<()> {
     args.max_pos(1)?;
-    let uid = client.resolve(args.required(0, "UID")?).await?;
+    let uid = client.resolve(args.required(0, "SID")?).await?;
     if args.flag("agent") {
         source_support::agent_selector(&uid)?;
     }
@@ -109,7 +109,10 @@ async fn observe(args: &Args, client: &Client, uid: &str, path: &str, is_sdk: bo
                     )?;
                 }
             }
-            emit(&packet, args.flag("json"))?;
+            emit(
+                &super::public::render(client, "watch", packet.clone()).await?,
+                args.flag("json"),
+            )?;
             if args.flag("once") {
                 return Ok(());
             }

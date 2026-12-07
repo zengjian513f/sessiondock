@@ -110,6 +110,13 @@ def server(corpus, binary, index):
 def parity(corpus, base, opener, index, rows):
     listed = get_json(opener, base, "/api/sessions")
     actual = {row["sid"]: row for row in listed["sessions"]}
+    inventory = get_json(opener, base, "/api/sessions?identity=sid")
+    public_root = next(row for row in inventory["sessions"] if row["sid"] == "root")
+    helper = public_root["agent_items"][0]
+    legacy_helper = actual["root"]["agent_items"][0]
+    for key in ("id", "title", "type", "supported", "cwd", "path", "created", "size"):
+        assert helper[key] == legacy_helper[key], (key, helper)
+    assert helper["id"] == "helper" and "uid" not in helper
     assert "helper" not in actual
     assert actual["root"]["title"] == "Root renamed title"
     assert actual["leaf"]["title"] == "Middle renamed title"
@@ -178,6 +185,7 @@ def browser_check(corpus, base, index, rows):
             page.wait_for_function("window.__namePackets.some(p => p.meta?.title === 'SSE renamed title' && p.reset === false && p.messages.length === 0)")
             page.reload(wait_until="networkidle")
             item.click()
+            page.locator("#a-chat").click()
             expect(page.locator(".dtitle h2")).to_contain_text("SSE renamed title")
             expect(page.locator("#msgs")).to_contain_text("standalone synthetic searchable message")
             index.write_bytes(b"{broken}\n")
@@ -230,6 +238,7 @@ def first_input_check(binary):
                 with path.open("ab") as out:
                     out.write(user[:-1])
                 page.reload(wait_until="networkidle")
+                page.locator("#a-chat").click()
                 expect(page.locator(".dtitle h2")).to_contain_text("(无标题)")
                 with path.open("ab") as out:
                     out.write(b"\n")

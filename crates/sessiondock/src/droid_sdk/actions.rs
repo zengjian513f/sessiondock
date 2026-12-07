@@ -2,6 +2,30 @@
 use super::*;
 
 impl Bridge {
+    pub(crate) fn completed_rewind(
+        &self,
+        uid: &str,
+        sid: &str,
+        method: &str,
+        request: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        let Some(state) = &self.state_dir else {
+            return Ok(None);
+        };
+        let path = crate::sdk_common::checkpoint_file(&state.join("sdk-adapters/droid"), uid, sid);
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let saved: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let receipt = &saved["actions"][format!("{method}:{request}")]["receipt"];
+        Ok(receipt["uid"]
+            .as_str()
+            .zip(receipt["session_id"].as_str())
+            .map(|(u, s)| (u.into(), s.into())))
+    }
+
     pub(super) async fn action(
         self: &Arc<Self>,
         session: &Arc<Session>,

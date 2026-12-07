@@ -79,11 +79,24 @@ pub(crate) fn project(document: &mut Value, expanded: &[ExpandedParent], node_id
         }
         let source = text(row, "source");
         let sid = text(row, "sid");
-        let count = local_counts
+        let mut count = local_counts
             .get(&(source.to_owned(), sid.to_owned()))
             .copied()
             .unwrap_or(0)
             + row["agent_items"].as_array().map_or(0, Vec::len);
+        if row["rewind_sid"].is_null() {
+            for old in row["rewind_ancestors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                count += local_counts
+                    .get(&(source.to_owned(), old.to_owned()))
+                    .copied()
+                    .unwrap_or(0);
+            }
+        }
         let open = is_open(source, sid, node_id);
         row["child_count"] = json!(count);
         if !open && let Some(row) = row.as_object_mut() {

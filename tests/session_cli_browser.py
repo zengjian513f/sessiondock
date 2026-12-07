@@ -65,8 +65,10 @@ else:
 """
 
 
-def cli(binary, base, home, local, *args, stdin=None, succeeds=True, parent=None, claude_sid=None):
+def cli(binary, base, home, local, *args, stdin=None, succeeds=True, parent=None, claude_sid=None, legacy=True):
     env = {"PATH": os.defpath, "HOME": str(home), "SESSIONDOCK_LOCAL_URL": local}
+    if legacy:
+        env["SESSIONDOCK_IDENTITY"] = "legacy"
     if parent:
         env["SESSIONDOCK_SESSION_UID"] = parent
     if claude_sid:
@@ -500,6 +502,15 @@ def main():
                            if route.request.url.startswith(base + "/") else route.abort())
                 page.goto(base, wait_until="domcontentloaded")
                 sdk_uid, pty_uid = exercise_sessions(page, cmd, root, sdk, terminal, sdk_node, cli_node)
+                for old_uid in (sdk_uid, pty_uid):
+                    row = cmd("resolve", old_uid, legacy=False)["session"]
+                    assert "uid" not in row and old_uid not in json.dumps(row), row
+                    address = scoped(row["node"], row["sid"])
+                    info = cmd("status", address, legacy=False)
+                    assert old_uid not in json.dumps(info), info
+                    assert cmd("resolve", address, legacy=False)["session"]["sid"] == row["sid"]
+                    rows = cmd("list", "--node", row["node"], "--active", legacy=False)["sessions"]
+                    assert any(r["sid"] == row["sid"].partition(":")[2] for r in rows), rows
                 exercise_terminal(page, binary, base, root, pty_uid, sdk_node.local)
                 exercise_exec(cmd, root, terminal, cli_node)
                 exercise_parent(page, cmd, sdk_uid, terminal, cli_node)

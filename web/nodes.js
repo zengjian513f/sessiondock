@@ -317,7 +317,15 @@ const SessionContentView = {
     if (kind === 'info') {
       const frame = document.createElement('iframe');
       frame.title = '会话信息';
-      frame.src = appUrl(`session-info.html?${new URLSearchParams({uid, embedded: '1'})}`);
+      const row = S.sessions.find(s => s.uid === uid) || cache.get(viewKey(uid, agent))?.meta;
+      const params = new URLSearchParams({embedded:'1'});
+      if (row?.sid && row.source) {
+        params.set('sid', `${row.source}:${row.sid}`);
+        if (row.node_id) params.set('node',row.node_id);
+        const record = rowSessionUrl(row, uid, null, false).searchParams.get('record');
+        if (record) params.set('record',record);
+      } else params.set('uid',uid);
+      frame.src = appUrl(`session-info.html?${params}`);
       const syncTheme = () => {
         if (frame.contentDocument?.documentElement)
           frame.contentDocument.documentElement.dataset.theme = document.documentElement.dataset.theme;

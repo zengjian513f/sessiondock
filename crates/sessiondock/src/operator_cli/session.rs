@@ -23,6 +23,21 @@ pub(super) async fn mode(args: &Args, client: &Client, uid: &str) -> Result<&'st
                 Ok("sdk")
             } else if runtime["tmux"] == true || runtime["external"] == true {
                 Ok("cli")
+            } else if let Some(id) = args.value("request-id")
+                && matches!(args.cmd.as_str(), "send" | "steer")
+            {
+                match wait::receipt(client, uid, id, "auto", args).await {
+                    Ok(row) if row["mode"] == "sdk" => Ok("sdk"),
+                    Ok(row) if row["mode"] == "cli" => Ok("cli"),
+                    Err(error)
+                        if error
+                            .downcast_ref::<super::client::HttpError>()
+                            .is_none_or(|e| e.status.as_u16() != 404) =>
+                    {
+                        Err(error)
+                    }
+                    _ => Err("没有此请求的回执，请指定 --mode sdk 或 cli".into()),
+                }
             } else {
                 Err(
                     "服务未确认运行模式，请指定 --mode sdk 或 cli；可用 resume 恢复已停止的会话"
@@ -71,12 +86,12 @@ async fn send_text(
     let mut result = client
         .post(&path, body)
         .await
-        .map_err(|e| format!("会话 {uid}，请求 {id}: {e}"))?;
+        .map_err(|e| format!("请求 {id} 投递失败：{e}"))?;
     result["request_id"] = json!(id);
     if args.flag("wait") {
         result["completion"] = wait::submission(args, client, uid, Some(id), None, mode)
             .await
-            .map_err(|e| format!("已提交至 {uid}，请求 {id}，等待结果: {e}"))?;
+            .map_err(|e| format!("请求 {id} 已提交，等待回执失败：{e}"))?;
     }
     Ok(result)
 }
@@ -90,16 +105,30 @@ pub(super) async fn send(args: &Args, client: &Client) -> Result<Value> {
     if !steer && args.flag("turn-id") {
         return Err("--turn-id 只用于 steer".into());
     }
-    let uid = client.resolve(args.required(0, "UID")?).await?;
+    let uid = client.resolve(args.required(0, "SID")?).await?;
     let mode = mode(args, client, &uid).await?;
     source_support::sending(args, &uid, mode, steer)?;
     send_text(args, client, &uid, mode, &text, &args.request_id()?, steer).await
 }
 
-async fn relation_uid(client: &Client, reference: &str) -> Result<String> {
+pub(super) async fn relation_uid(client: &Client, reference: &str) -> Result<String> {
     // A parent or predecessor can own a different node than the new session.
-    if namespace::split(reference, true).is_ok() {
-        return Ok(reference.to_owned());
+    if namespace::split(reference, true).is_ok()
+        || reference.starts_with('?')
+        || reference.starts_with("https://")
+        || reference.starts_with("http://")
+    {
+        let row = client.lookup_scoped(reference, "", false).await?;
+        if row["status"] == "found"
+            && row["session"]["copied"] != true
+            && let Some(uid) = row["session"]["uid"].as_str()
+        {
+            return Ok(uid.into());
+        }
+        if row["status"] == "missing" && namespace::split(reference, true).is_ok() {
+            return Ok(reference.to_owned());
+        }
+        return Err("父会话或前序会话无法唯一确定".into());
     }
     client.resolve(reference).await
 }
@@ -230,7 +259,7 @@ pub(super) async fn create(args: &Args, client: &Client) -> Result<Value> {
 
 pub(super) async fn resume(args: &Args, client: &Client) -> Result<Value> {
     args.max_pos(1)?;
-    let uid = client.resolve(args.required(0, "UID")?).await?;
+    let uid = client.resolve(args.required(0, "SID")?).await?;
     let mode = args.value("mode").unwrap_or("sdk");
     let path = match mode {
         "cli" if matches!(source_support::provider(&uid), "shell" | "tmux") => {

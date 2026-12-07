@@ -223,7 +223,38 @@ pub async fn live(
     let force = query
         .as_deref()
         .is_some_and(|query| query.split('&').any(|pair| pair == "force=1"));
-    let value = live_value(&state, force).await?;
+    let mut value = live_value(&state, force).await?;
+    if query
+        .as_deref()
+        .is_some_and(|q| q.split('&').any(|pair| pair == "identity=sid"))
+    {
+        let node = state
+            .node
+            .as_ref()
+            .map(|n| n.node_id.as_str())
+            .or(state.local_node_id.as_deref())
+            .unwrap_or("")
+            .to_owned();
+        let mut pending = state.native_sdks.pending();
+        let codex = state.codex_sdk.clone();
+        value = state
+            .reader
+            .run(move |store| {
+                if let Some(sdk) = codex {
+                    pending.extend(sdk.pending().map_err(|e| crate::sessions::SessionError {
+                        status: 503,
+                        message: e.to_string(),
+                    })?);
+                }
+                let pool = store.search_pool()?;
+                Ok(crate::session_links::public::live(
+                    &value,
+                    pool.rows.iter().chain(&pending),
+                    &node,
+                ))
+            })
+            .await?;
+    }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
 }
 

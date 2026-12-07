@@ -25,6 +25,7 @@ const FLAGS: &[&str] = &[
     "clear",
     "status",
     "cancel",
+    "exact",
     "regex",
     "case",
     "word",
@@ -53,6 +54,7 @@ const VALUES: &[&str] = &[
     "last-seen",
     "scope",
     "to",
+    "record",
     "members",
     "operation-id",
     "project",
@@ -67,7 +69,7 @@ pub(super) fn command_options(cmd: &str, tree: bool) -> Result<&'static str> {
         "models" => "mode source cwd",
         "list" => "source project force active since",
         "search" => "source limit regex case word",
-        "resolve" => "source sid",
+        "resolve" => "source sid record exact",
         "continue" => {
             "mode source cwd prompt prompt-file parent no-parent model effort request-id wait timeout create-cwd"
         }
@@ -76,7 +78,7 @@ pub(super) fn command_options(cmd: &str, tree: bool) -> Result<&'static str> {
         }
         "resume" => "mode prompt prompt-file request-id wait timeout",
         "status" => "job-id request-id mode agent",
-        "history" => "agent cursor limit start",
+        "history" => "agent cursor limit start record exact",
         "watch" => "agent once timeout mode",
         "wait" => "job-id mode agent request-id turn-id timeout",
         "send" => "mode prompt prompt-file model effort request-id wait timeout agent",
@@ -95,8 +97,8 @@ pub(super) fn command_options(cmd: &str, tree: bool) -> Result<&'static str> {
         "parent" | "group" => "clear",
         "resources" => "scope",
         "move" => "to members confirm operation-id status cancel plan",
-        "delete" if tree => "tree confirm members request-id status",
-        "delete" => "confirm",
+        "delete" if tree => "tree confirm members request-id status record",
+        "delete" => "confirm record",
         "trash" => "confirm members",
         _ => return Err(format!("未知的会话命令 {cmd}").into()),
     })

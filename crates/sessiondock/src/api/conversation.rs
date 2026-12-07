@@ -72,12 +72,16 @@ pub async fn get(State(s): State<AppState>, Query(q): Query<Read>) -> Result<Res
     } else if q.request_id.is_empty() {
         json!({"ok":true,"draft":service.store.draft(&identity.key)})
     } else {
-        let request = service
-            .store
-            .request(&identity.key, &q.request_id)
-            .ok_or_else(|| {
-                ApiError::new(StatusCode::NOT_FOUND, "submission_missing", "提交不存在")
-            })?;
+        let request = if let Some(row) = service.store.request(&identity.key, &q.request_id) {
+            Some(row)
+        } else {
+            let target = json!({"uid":identity.uid,"source":identity.source,"agent":""});
+            let records = s.native_sdks.rewind_input_records(&target);
+            service
+                .family_request(&records, &q.request_id)
+                .map_err(error)?
+        }
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "submission_missing", "提交不存在"))?;
         let mut value = crate::conversation::submission_result(&request).map_err(error)?;
         value["draft"] = json!(service.store.draft(&identity.key));
         value

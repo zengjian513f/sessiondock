@@ -231,3 +231,5 @@ DELTA：后台命令以 `droid.session_notification.params.sessionId` 和原生 
 重复动作先读取持久回执，不因服务重启再次执行回退。子代理蓝点仅表示受管 SDK，
 可用通知不制造绿点。隔离 Haiku 5.5 / low 验证子会话恢复发送和实际模型；
 无推理控制探测确认 fork 可保留 callingSessionId，不将它误判为独立主会话。
+
+已确认的 `rewind` 和 `compact` 若返回新原生 SID，节点保存会话接续关系。显式 `fork` 仍是独立会话。 [会话元数据](metadata.md)

@@ -46,7 +46,7 @@ def main():
                     done('sd.sidebar.menu-outside','Outside pointer closes row menu',width)
                     uid=row.get_attribute('data-uid');row.click(button='right')
                     page.locator('#item-menu [data-act=copy-identity]').click()
-                    copied=page.evaluate('navigator.clipboard.readText()');assert 'UUID：' in copied and 'agent：' in copied and '目录：' in copied,copied
+                    copied=page.evaluate('navigator.clipboard.readText()');assert 'SID：' in copied and 'agent：' in copied and '目录：' in copied,copied
                     done('sd.sidebar.menu-copy','Actual menu click writes machine/path/source/UUID clipboard',width)
                     row.click(button='right');page.locator('#item-menu [data-act=pick]').click()
                     page.locator('#side-pick-all').click()

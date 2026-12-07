@@ -1040,6 +1040,10 @@ impl Bridge {
             .as_str()
             .filter(|value| !value.is_empty())
             .ok_or("Kiro 分叉请求缺少稳定 request_id")?;
+        let rewind = payload["intent"] == "rewind";
+        if rewind && !payload["messageId"].is_string() {
+            return Err("Kiro 回退需要原生 messageId".into());
+        }
         let mut params = json!({"sessionId":source.sid, "cwd":cwd, "mcpServers":[]});
         if let Some(message_id) = payload.get("messageId").filter(|value| !value.is_null()) {
             let message_id = message_id
@@ -1056,6 +1060,7 @@ impl Bridge {
                 "session/fork",
                 cwd,
                 params,
+                rewind,
             )
             .await?;
         let sid = result["sessionId"]
@@ -1094,6 +1099,7 @@ impl Bridge {
             "session/delete",
             &entry.cwd,
             json!({"sessionId":entry.sid}),
+            false,
         )
         .await?;
         self.catalog.mark_deleted(uid).await?;

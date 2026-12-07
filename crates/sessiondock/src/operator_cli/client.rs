@@ -18,11 +18,17 @@ impl std::fmt::Display for HttpError {
 impl std::error::Error for HttpError {}
 
 pub(super) struct Client {
+    pub(super) addresses: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+    pub(super) legacy: bool,
     pub base: Url,
     pub node: Option<String>,
     http: reqwest::Client,
     hub: bool,
+    local_node: Option<String>,
+    can_follow_copy: bool,
     build: String,
+    exact: bool,
+    pub(super) record: Option<String>,
 }
 
 impl Client {
@@ -59,14 +65,37 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let mut client = Self {
+            addresses: Default::default(),
+            legacy: std::env::var("SESSIONDOCK_IDENTITY").as_deref() == Ok("legacy"),
             http,
             base,
             node: None,
             hub: false,
+            local_node: None,
+            can_follow_copy: matches!(args.cmd.as_str(), "resolve" | "history" | "tree" | "usage"),
             build: String::new(),
+            record: args.value("record").map(str::to_owned),
+            exact: args.flag("exact")
+                || !matches!(
+                    args.cmd.as_str(),
+                    "resolve"
+                        | "status"
+                        | "send"
+                        | "history"
+                        | "tree"
+                        | "star"
+                        | "unstar"
+                        | "group"
+                        | "parent"
+                        | "usage"
+                )
+                || args.cmd == "status" && (args.flag("request-id") || args.flag("turn-id"))
+                || args.flag("cursor")
+                || args.flag("start"),
         };
         let meta = client.get_global("/api/meta", &[]).await?;
         client.hub = meta["mode"] == "hub";
+        client.local_node = meta["node_id"].as_str().map(str::to_owned);
         client.build = meta["build"].as_str().unwrap_or("").to_owned();
         if let Some(name) = args.value("node") {
             let id = client.resolve_node(name).await?;
@@ -106,18 +135,51 @@ impl Client {
         }
     }
     pub async fn lookup(&self, reference: &str) -> Result<Value> {
-        if let Ok((owner, _)) = namespace::split(reference, true)
-            && (!self.hub || self.node.as_ref().is_some_and(|node| node != &owner))
-        {
-            return Err("会话 UID 的机器与所选服务或 --node 不一致".into());
+        self.lookup_scoped(reference, self.node.as_deref().unwrap_or(""), self.exact)
+            .await
+    }
+    pub(super) async fn lookup_scoped(
+        &self,
+        reference: &str,
+        node: &str,
+        exact: bool,
+    ) -> Result<Value> {
+        let address = crate::session_links::Link::parse(reference, node, self.record.as_deref())?;
+        let mut sid = address.sid;
+        let scope = address.node;
+        let record = address.record;
+        if let Ok((owner, local)) = namespace::split(&sid, true) {
+            if (!scope.is_empty() && scope != owner)
+                || (!self.hub && self.local_node.as_ref() != Some(&owner))
+            {
+                return Err("会话标识的机器与所选服务或 --node 不一致".into());
+            }
+            if !self.hub {
+                sid = local;
+            }
+        }
+        if !self.hub && !scope.is_empty() && self.local_node.as_deref() != Some(&scope) {
+            return Err("会话链接与本机不符".into());
         }
         let result = self
             .post_global(
                 "/api/sessions/resolve",
-                json!({"links":[{
-            "sid":reference,"node":self.node.as_deref().unwrap_or("")}]}),
+                json!({"exact":exact,"record":record,"links":[{"sid":sid,"node":scope}]}),
             )
             .await?;
+        if (exact || record.is_some())
+            && result["exact_supported"] != true
+            && result["results"][0]["status"] == "found"
+            && (record.is_some() || result["results"][0]["session"]["uid"] != reference)
+        {
+            return Err("目标服务尚不支持精确记录，请使用原始记录或升级后重试".into());
+        }
+        let session = &result["results"][0]["session"];
+        if let (Some(uid), Some(address)) =
+            (session["uid"].as_str(), super::public::reference(session))
+        {
+            self.addresses.borrow_mut().insert(uid.into(), address);
+        }
         result["results"]
             .get(0)
             .cloned()
@@ -125,28 +187,34 @@ impl Client {
     }
     pub async fn resolve(&self, reference: &str) -> Result<String> {
         if reference.is_empty() {
-            return Err("需要会话 UID".into());
-        }
-        if let Ok((owner, _)) = namespace::split(reference, true) {
-            if self.node.as_ref().is_some_and(|node| *node != owner) || !self.hub {
-                return Err("会话 UID 的机器与所选服务或 --node 不一致".into());
-            }
-            return Ok(reference.to_owned());
-        }
-        if reference.contains(':') && (!self.hub || self.node.is_some()) {
-            return match &self.node {
-                Some(node) => Ok(namespace::qualify(node, reference, true)?),
-                None => Ok(reference.to_owned()),
-            };
+            return Err("需要会话 SID".into());
         }
         let row = self.lookup(reference).await?;
+        if row["status"] == "missing"
+            && row["successor_sid"].is_null()
+            && self.record.is_none()
+            && reference.contains(':')
+        {
+            // Pending SDK and terminal receipts can precede the first catalog row.
+            if namespace::split(reference, true).is_ok() || !self.hub {
+                return Ok(reference.to_owned());
+            }
+            if let Some(node) = &self.node {
+                return Ok(namespace::qualify(node, reference, true)?);
+            }
+        }
         if row["status"] != "found" {
             return Err(format!("无法唯一解析 {reference}: {}", row["status"]).into());
         }
-        if row["session"]["agent"].is_string() {
-            return Err("子代理需要使用主会话 UID 和 --agent ID".into());
+        if row["session"]["copied"] == true && !self.can_follow_copy {
+            return Err("原会话已不可用。操作副本需要显式选择其 SID 和节点".into());
         }
-        let uid = row["session"]["uid"].as_str().ok_or("解析结果缺少 UID")?;
+        if row["session"]["agent"].is_string() {
+            return Err("子代理需要使用主会话 SID 和 --agent ID".into());
+        }
+        let uid = row["session"]["uid"]
+            .as_str()
+            .ok_or("解析结果缺少会话记录")?;
         if let (Some(node), Ok((owner, _))) = (&self.node, namespace::split(uid, true))
             && node != &owner
         {
@@ -203,7 +271,11 @@ impl Client {
                 path,
                 "/api/sessions" | "/api/search" | "/api/term/list" | "/api/live" | "/api/trash"
             ) {
-                url = self.url(&format!("/api/nodes/{node}{path}"))?;
+                if query.iter().any(|&(k, v)| k == "identity" && v == "sid") {
+                    url.query_pairs_mut().append_pair("nodes", node);
+                } else {
+                    url = self.url(&format!("/api/nodes/{node}{path}"))?;
+                }
             } else if !query.iter().any(|(k, _)| *k == "node") {
                 url.query_pairs_mut().append_pair("node", node);
             }

@@ -659,6 +659,7 @@ pub async fn observed_sessions_bytes(
 
 fn build_merged_sessions(answers: &[Answer]) -> MergedSessions {
     let mut rows = merged_rows(answers, "sessions");
+    crate::metadata::project_rewind_parents(&mut rows);
     // Nodes omit deferred rows, but still publish counts for remote owners.
     let mut counts: HashMap<(&Value, &Value, &Value), u64> = HashMap::new();
     for count in answers
@@ -672,10 +673,18 @@ fn build_merged_sessions(answers: &[Answer]) -> MergedSessions {
             .or_default() += count["count"].as_u64().unwrap_or(0);
     }
     for row in &mut rows {
-        let remote = counts
+        let mut remote = counts
             .get(&(&row["node_id"], &row["source"], &row["sid"]))
             .copied()
             .unwrap_or(0);
+        if row["rewind_sid"].is_null() {
+            for old in row["rewind_ancestors"].as_array().into_iter().flatten() {
+                remote += counts
+                    .get(&(&row["node_id"], &row["source"], old))
+                    .copied()
+                    .unwrap_or(0);
+            }
+        }
         if remote > 0 {
             row["child_count"] = json!(row["child_count"].as_u64().unwrap_or(0) + remote);
         }
@@ -915,6 +924,79 @@ pub async fn observed_live(
     let nodes = registry.public();
     client
         .work(move || live_body(nodes, &answers))
+        .await
+        .map_err(|_| invalid("Hub 聚合任务失败"))
+}
+
+/// New nodes can return SID live rows directly. Only rolling-upgrade peers
+/// need an inventory join, and only while they have an active record.
+pub(crate) async fn sid_live(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+) -> Result<Value, AggregateError> {
+    let nodes = selected(registry, query)?;
+    let answers = gather(registry, client, nodes, "/api/live", &upstream(query)).await;
+    let legacy = answers
+        .iter()
+        .filter(|a| {
+            a.ok()
+                && a.data["identity"] != "sid"
+                && [
+                    "uids",
+                    "tmux_uids",
+                    "working_uids",
+                    "sdk_uids",
+                    "sdk_child_uids",
+                    "retained_sdk_uids",
+                    "external_sdk_uids",
+                ]
+                .iter()
+                .any(|key| a.data[*key].as_array().is_some_and(|v| !v.is_empty()))
+        })
+        .map(|a| a.node.clone())
+        .collect();
+    let old = gather(registry, client, legacy, "/api/sessions", &[]).await;
+    let nodes = registry.public();
+    client
+        .work(move || {
+            let mut result = envelope(nodes, &answers);
+            let mut rows = Vec::new();
+            let mut remote = Vec::new();
+            let mut epochs = Map::new();
+            for answer in answers.iter().filter(|a| a.ok()) {
+                remote.extend(answer.rows("remote_working"));
+                if let Some(epoch) = answer.data.get("draft_epoch") {
+                    epochs.insert(answer.node.id.clone(), epoch.clone());
+                }
+                if answer.data["identity"] == "sid" {
+                    for mut row in answer.rows("sessions") {
+                        row["node_id"] = json!(answer.node.id);
+                        rows.push(row);
+                    }
+                } else if let Some(inventory) = old.iter().find(|a| a.node.id == answer.node.id) {
+                    if let Some(error) = &inventory.failure {
+                        result.insert("partial".into(), json!(true));
+                        if let Some(errors) = result.get_mut("errors").and_then(Value::as_array_mut)
+                        {
+                            errors.push(error.clone());
+                        }
+                        continue;
+                    }
+                    let live = crate::session_links::public::live(
+                        &answer.data,
+                        inventory.data["sessions"].as_array().into_iter().flatten(),
+                        &answer.node.id,
+                    );
+                    rows.extend(live["sessions"].as_array().into_iter().flatten().cloned());
+                }
+            }
+            result.insert("identity".into(), json!("sid"));
+            result.insert("sessions".into(), json!(rows));
+            result.insert("remote_working".into(), json!(remote));
+            result.insert("draft_epochs".into(), Value::Object(epochs));
+            Value::Object(result)
+        })
         .await
         .map_err(|_| invalid("Hub 聚合任务失败"))
 }

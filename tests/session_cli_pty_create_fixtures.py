@@ -149,7 +149,10 @@ def check_create_cli(cmd, source, work, peer, owner, cwd, existing_uid):
         else:
             flag = "--reasoning-effort" if source == "grok" else "--effort"
             assert argv[argv.index(flag) + 1] == "low", argv
-    replay = cmd(*start)
+    replay = cmd(*start, legacy=False)
+    address = replay.get("sid") or replay.get("launch_ref")
+    assert isinstance(address, str) and address and "uid" not in replay, replay
+    assert cmd("status", address, legacy=False)["running"], (source, address)
     assert (
         replay["record_id"] == created["record_id"] and replay["instance_id"] == created["instance_id"]
     ), replay

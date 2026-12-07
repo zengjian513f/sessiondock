@@ -114,7 +114,7 @@ def main():
                     print(f"Copy {sid}, width={width}", flush=True)
                     uid = corpus.uid(sid)
                     row = page.evaluate("uid => S.sessions.find(s => s.uid === uid)", uid)
-                    expected = f"机器：FixtureLocal\n目录：{row['cwd']}\nagent：{row['source']}\nUUID：{sid}"
+                    expected = f"机器：FixtureLocal\n目录：{row['cwd']}\nagent：{row['source']}\nSID：{sid}"
                     identities[uid] = expected
                     copy(page, uid, expected, touch)
                 first, second = identities
@@ -196,7 +196,7 @@ def main():
                 identities = {}
                 for node, source in zip(nodes, ("grok", "opencode")):
                     uid = scoped(node.nid, f"{source}:same-file-hash")
-                    identities[uid] = f"机器：{node.name}\n目录：/synthetic/中文 project\nagent：{source}\nUUID：same-native-id"
+                    identities[uid] = f"机器：{node.name}\n目录：/synthetic/中文 project\nagent：{source}\nSID：same-native-id"
                     copy(page, uid, identities[uid], touch)
                 first = next(iter(identities))
                 pick(page, first, touch)

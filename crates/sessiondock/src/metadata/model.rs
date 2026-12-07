@@ -134,6 +134,12 @@ fn zero(value: &u64) -> bool {
     *value == 0
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct RewindOrigin {
+    uid: String,
+    sid: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Row {
@@ -141,6 +147,16 @@ pub(super) struct Row {
     starred: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rewind_sid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rewind_request: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rewind_origins: Vec<RewindOrigin>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    previous_records: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_record_sid: Option<String>,
     /// Private ownership proof for compensating a clone transaction.
     #[serde(skip_serializing_if = "Option::is_none")]
     clone_operation: Option<String>,
@@ -431,6 +447,130 @@ impl MetadataSnapshot {
                 .is_some_and(|change| change.deleted)
         });
         catalog
+    }
+
+    pub(crate) fn rewind_records(&self, uid: &str) -> Vec<String> {
+        let rows = &self.document.sessions;
+        let Some(saved) = rows.get(uid) else {
+            return vec![uid.into()];
+        };
+        let leaf = if saved.rewind_sid.is_none() {
+            Some((uid, saved))
+        } else {
+            let mut leaves = rows.iter().filter(|(_, r)| {
+                r.rewind_sid.is_none() && r.rewind_origins.iter().any(|o| o.uid == uid)
+            });
+            let first = leaves.next();
+            if leaves.next().is_some() {
+                None
+            } else {
+                first.map(|(k, r)| (k.as_str(), r))
+            }
+        };
+        let Some((leaf_uid, leaf)) = leaf else {
+            return vec![uid.into()];
+        };
+        leaf.rewind_origins
+            .iter()
+            .map(|o| o.uid.clone())
+            .chain(std::iter::once(leaf_uid.into()))
+            .collect()
+    }
+
+    pub(crate) fn rewind_aliases(&self, uid: &str) -> impl Iterator<Item = &str> {
+        self.document
+            .sessions
+            .get(uid)
+            .into_iter()
+            .flat_map(|r| &r.rewind_origins)
+            .map(|o| o.uid.as_str())
+    }
+
+    pub(crate) fn record_aliases<'a>(
+        &'a self,
+        uid: &str,
+        sid: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        self.rewind_aliases(uid).chain(
+            self.document
+                .sessions
+                .get(uid)
+                .into_iter()
+                .filter(move |r| r.previous_record_sid.as_deref() == Some(sid))
+                .flat_map(|row| row.previous_records.iter().map(String::as_str)),
+        )
+    }
+
+    pub(super) fn with_rewind(
+        &self,
+        uid: &str,
+        sid: &str,
+        target_uid: &str,
+        target_sid: &str,
+        request: &str,
+    ) -> Result<Self, MetadataError> {
+        self.change(|rows| {
+            let source = rows.get(uid).cloned().unwrap_or_default();
+            if source.rewind_sid.as_deref() == Some(target_sid)
+                || rows
+                    .get(target_uid)
+                    .is_some_and(|target| target.rewind_request.as_deref() == Some(request))
+            {
+                return Ok(());
+            }
+            if sid == target_sid
+                || uid == target_uid
+                || source
+                    .rewind_origins
+                    .iter()
+                    .any(|origin| origin.uid == target_uid)
+            {
+                return Err(MetadataError::new(
+                    409,
+                    "rewind_conflict",
+                    "回退目标与已记录的会话链冲突",
+                ));
+            }
+            // An explicit rewind can start again from a historical turn on this source.
+            // Only the newest confirmed branch represents that source for navigation.
+            if source.rewind_sid.is_some() {
+                let old: Vec<_> = rows
+                    .iter()
+                    .filter_map(|(k, r)| {
+                        r.rewind_origins
+                            .iter()
+                            .position(|origin| origin.uid == uid)
+                            .map(|i| (k.clone(), i))
+                    })
+                    .collect();
+                for (k, i) in old {
+                    Arc::make_mut(rows.get_mut(&k).unwrap())
+                        .rewind_origins
+                        .drain(..=i);
+                }
+            }
+            let target = Arc::make_mut(rows.entry(target_uid.to_owned()).or_default());
+            target.rewind_request = Some(request.to_owned());
+            target.rewind_origins = source.rewind_origins.clone();
+            target.rewind_origins.push(RewindOrigin {
+                uid: uid.to_owned(),
+                sid: sid.to_owned(),
+            });
+            if target.nest_initialized != Some(true) && target.nest_parent.is_none() {
+                target.nest_parent = source.nest_parent.clone();
+                target.nest_initialized = source.nest_initialized;
+            }
+            if !target.starred {
+                target.starred = source.starred;
+                target.starred_at = source.starred_at;
+            }
+            if target.group.is_none() {
+                target.group = source.group.clone();
+            }
+            Arc::make_mut(rows.entry(uid.to_owned()).or_default()).rewind_sid =
+                Some(target_sid.to_owned());
+            Ok(())
+        })
     }
 
     pub fn with_group_catalog_update(
@@ -818,6 +958,7 @@ impl MetadataSnapshot {
                     .remove("nest_parent");
             }
         }
+        project_rewind_parents(rows);
         super::relations::decorate(rows);
     }
 
@@ -849,10 +990,29 @@ impl MetadataSnapshot {
             "spawned_by",
             "nest_parent",
             "nest_independent",
+            "rewind_sid",
+            "rewind_ancestors",
         ] {
             object.remove(key);
         }
         let saved = self.document.sessions.get(&uid);
+        if let Some(saved) = saved {
+            if let Some(sid) = &saved.rewind_sid {
+                object.insert("rewind_sid".into(), json!(sid));
+            }
+            if !saved.rewind_origins.is_empty() {
+                object.insert(
+                    "rewind_ancestors".into(),
+                    json!(
+                        saved
+                            .rewind_origins
+                            .iter()
+                            .map(|o| &o.sid)
+                            .collect::<Vec<_>>()
+                    ),
+                );
+            }
+        }
         if let Some(saved) = saved.filter(|row| row.starred) {
             object.insert("starred".into(), json!(true));
             object.insert("starred_at".into(), json!(saved.starred_at));
@@ -892,6 +1052,64 @@ pub(crate) fn nest_uid(row: &Value) -> &str {
         return current;
     }
     row["uid"].as_str().unwrap_or_default()
+}
+
+/// A saved parent identifies a logical conversation. Project only confirmed,
+/// unique rewind descendants. The durable choice still belongs to its owner.
+pub(crate) fn project_rewind_parents(rows: &mut [Value]) {
+    let mut current = BTreeMap::<(String, String, String), Option<String>>::new();
+    for row in rows
+        .iter()
+        .filter(|r| r["rewind_sid"].is_null() && r["agent_id"].is_null())
+    {
+        for origin in row["rewind_ancestors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let key = (
+                row["node_id"].as_str().unwrap_or("").into(),
+                row["source"].as_str().unwrap_or("").into(),
+                origin.into(),
+            );
+            current
+                .entry(key)
+                .and_modify(|v| *v = None)
+                .or_insert_with(|| row["sid"].as_str().map(str::to_owned));
+        }
+    }
+    if current.is_empty() {
+        return;
+    }
+    for row in rows {
+        let parent = &row["nest_parent"];
+        if let (Some(source), Some(sid)) = (parent["source"].as_str(), parent["sid"].as_str()) {
+            let node = parent["node_id"]
+                .as_str()
+                .or_else(|| row["node_id"].as_str())
+                .unwrap_or("");
+            if let Some(Some(next)) = current.get(&(node.into(), source.into(), sid.into())) {
+                row["nest_parent"]["sid"] = json!(next);
+            }
+        }
+    }
+}
+
+pub(crate) fn nest_row<'a>(rows: &'a [Value], original: &'a Value) -> Option<&'a Value> {
+    if original["rewind_sid"].is_null() {
+        return Some(original);
+    }
+    let mut candidates = rows.iter().filter(|r| {
+        r["node_id"] == original["node_id"]
+            && r["source"] == original["source"]
+            && r["rewind_sid"].is_null()
+            && r["rewind_ancestors"]
+                .as_array()
+                .is_some_and(|ids| ids.contains(&original["sid"]))
+    });
+    let row = candidates.next()?;
+    candidates.next().is_none().then_some(row)
 }
 
 fn continued_self_parents(rows: &[Value]) -> BTreeSet<String> {

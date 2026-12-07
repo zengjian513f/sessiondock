@@ -3,7 +3,7 @@ use super::{Args, HELP, Result, args::command_options};
 use std::io::{self, Write};
 
 const MODE_CHOICE: &str = "新建默认用 SDK。步骤少、输入和交付物明确、只需最终结果时适合 create exec --ephemeral，例如一次性文档改写、对一批独立条目逐条提取字段。需要追问、分轮修改、回查过程或恢复会话时用 SDK。批量任务也按每项工作的性质选择模式。";
-const PARENT: &str = "从可识别的会话发起时自动记录父会话。--parent UID 显式指定，--no-parent 关闭关联，两者互斥。无痕作业的父级只记在回执 nest_parent 中。";
+const PARENT: &str = "从可识别的会话发起时自动记录父会话。--parent SID 显式指定，--no-parent 关闭关联，两者互斥。无痕作业的父级只记在回执 nest_parent 中。";
 
 struct Topic {
     usage: &'static str,
@@ -29,7 +29,7 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("list", _) => (
             "list [--active] [--since TIME] [--project PATH]",
             "会话目录；有记录的会话可查。",
-            "返回会话 UID 和元数据。--active 用当前活动清单过滤，--since 按更新时间过滤。",
+            "返回会话 SID 和元数据。--active 用当前活动清单过滤，--since 按更新时间过滤。",
             "list --node NODE --source codex --since 7d",
         ),
         ("search", _) => (
@@ -39,9 +39,9 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
             "search '测试失败' --source codex --limit 20",
         ),
         ("resolve", _) => (
-            "resolve SID_OR_UID | resolve --sid SID",
+            "resolve SID | resolve --sid SID",
             "会话目录，与运行模式无关。",
-            "把原生 SID 或 UID 解析为列表中的完整 UID。无法唯一定位时检查候选，用来源或节点缩小范围。",
+            "把原生 SID 或 SID 解析为列表中的完整 SID。无法唯一定位时检查候选，用来源或节点缩小范围。",
             "resolve --sid SID --source codex --node NODE",
         ),
         ("create", None) => (
@@ -53,13 +53,13 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("create", Some("sdk")) => (
             "create sdk --cwd DIR [OPTIONS]",
             "SDK，省略创建模式时使用。",
-            "在目标节点打开可继续对话的 SDK 会话，返回 uid。提供提示词时另有 submission 回执。后续可用 send 发送、history 查看、requests 查交互请求。通过 Hub 创建须带 --node。",
+            "在目标节点打开可继续对话的 SDK 会话，返回 sid。提供提示词时另有 submission 回执。后续可用 send 发送、history 查看、requests 查交互请求。通过 Hub 创建须带 --node。",
             "create sdk --node NODE --cwd /work/demo --prompt-file task.txt --wait",
         ),
         ("create", Some("cli")) => (
             "create cli --cwd DIR [OPTIONS]",
             "交互式 CLI；目标节点需要已配置的启动器。",
-            "启动受控终端。首条提示词只在节点识别到原生消息编辑区后投递。登录页、设置页或尚未就绪时会返回已创建的 UID、submission_error 和非零退出码；处理终端后可向该 UID 发送。原生历史绑定前可用返回的 tmux: 身份查询 status。连接终端用 terminal。通过 Hub 创建须带 --node。",
+            "启动受控终端。首条提示词只在节点识别到原生消息编辑区后投递。登录页、设置页或尚未就绪时会返回已创建的 SID、submission_error 和非零退出码；处理终端后可向该 SID 发送。原生历史绑定前可用返回的 tmux: 身份查询 status。连接终端用 terminal。通过 Hub 创建须带 --node。",
             "create cli --node NODE --source claude --cwd /work/demo -p '检查构建'",
         ),
         ("create", Some("exec")) => (
@@ -69,10 +69,10 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
             "create exec --node NODE --source codex --cwd /work/demo --ephemeral --prompt-file task.txt --detach",
         ),
         ("resume", _) => (
-            "resume UID [--mode sdk|cli] [-p TEXT]",
+            "resume SID [--mode sdk|cli] [-p TEXT]",
             "恢复已有历史为 SDK（默认）或交互式 CLI。",
             "沿用原会话身份。--request-id 只在同时投递提示词时使用。--mode cli 可能需要用户确认接管外部终端。可同时提交下一条提示词；用户停止的会话须由用户显式要求恢复。",
-            "resume UID --mode sdk -p '继续分析' --wait",
+            "resume SID --mode sdk -p '继续分析' --wait",
         ),
         ("continue", _) => (
             "continue PREDECESSOR [--mode sdk|cli] [-p TEXT]",
@@ -81,184 +81,184 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
             "continue PREDECESSOR --node NODE --cwd /work/demo --prompt-file task.txt",
         ),
         ("send", _) => (
-            "send UID [TEXT | -p TEXT | --prompt-file FILE]",
+            "send SID [TEXT | -p TEXT | --prompt-file FILE]",
             "运行中的 SDK 或交互式 CLI，默认根据运行状态选择。",
             "提交普通消息，按运行状态立即投递或排队。三种正文写法任选一种。逐轮 --model、--effort 和子代理 --agent 仅用于 SDK。保存 request_id 供 status / wait 查询。向任务树外发送须用户主动提出或明确批准。",
-            "send UID --prompt-file task.txt --request-id review-01 --wait",
+            "send SID --prompt-file task.txt --request-id review-01 --wait",
         ),
         ("steer", _) => (
-            "steer UID [TEXT | -p TEXT | --prompt-file FILE]",
+            "steer SID [TEXT | -p TEXT | --prompt-file FILE]",
             "仅 SDK，需要来源能引导当前活动轮次。",
             "把补充指令送入正在进行的轮次。Codex 主会话可自动取得活动轮次 ID；引导 Codex 子代理须同时给 --agent 和 --turn-id。其他来源由其引导能力决定，按 turn ID 定位仅限 Codex。",
-            "steer UID -p '先检查测试输出' --turn-id TURN_ID",
+            "steer SID -p '先检查测试输出' --turn-id TURN_ID",
         ),
         ("status", _) => (
-            "status UID [--request-id ID] | status --job-id JOB_REF | status exec JOB_REF",
+            "status SID [--request-id ID] | status --job-id JOB_REF | status exec JOB_REF",
             "SDK、交互式 CLI；普通和无痕 exec 使用 job_ref。",
-            "只读。UID 查询运行状态，tmux: 身份可查启动和绑定进度。带 --request-id 查投递回执；--mode、--agent 用于选择回执。exec 状态查询保留输出，取正文用 wait。",
+            "只读。SID 查询运行状态，tmux: 身份可查启动和绑定进度。带 --request-id 查投递回执；--mode、--agent 用于选择回执。exec 状态查询保留输出，取正文用 wait。",
             "status --job-id JOB_REF",
         ),
         ("history", _) => (
-            "history UID [--start OFFSET | --limit N | --cursor CURSOR [--limit N]]",
+            "history SID [--start OFFSET | --limit N | --cursor CURSOR [--limit N]]",
             "有原生历史的会话；可在停止后读取。",
             "读取会话原文。--start 从原生偏移读取。单独指定 --limit 从最早一条开始分页，随后传 --cursor PAGE_NEXT 读取下一页，直到 page.next 为 null。--agent 选择有单独历史的子代理。无痕 exec 的输出用 wait 获取。",
-            "history UID --start 0",
+            "history SID --start 0",
         ),
         ("watch", _) => (
-            "watch UID [--mode sdk|cli] [--once] [--timeout SECONDS]",
+            "watch SID [--mode sdk|cli] [--once] [--timeout SECONDS]",
             "SDK 事件或 CLI 会话历史变化，默认根据运行状态选择。",
             "只读跟随事件。--once 输出首个数据事件后退出。断线重连会报告 reconnecting，resync 表示可能存在重复或空缺。",
-            "watch UID --once --timeout 15",
+            "watch SID --once --timeout 15",
         ),
         ("wait", _) => (
-            "wait UID (--request-id ID | --turn-id ID) | wait --job-id JOB_REF | wait exec JOB_REF",
+            "wait SID (--request-id ID | --turn-id ID) | wait --job-id JOB_REF | wait exec JOB_REF",
             "SDK、交互式 CLI、普通及无痕 exec。按轮次等待仅限 Codex SDK。",
             "带 request_id 等本次投递。Codex 有关联轮次时等到轮次结束；CLI 和其他仅能证实投递的来源返回 task_status=unknown。exec 等到进程退出并输出结果；读取无痕结果后确认释放输出。超时可带相同回执继续等。",
-            "wait UID --request-id review-01 --timeout 120",
+            "wait SID --request-id review-01 --timeout 120",
         ),
         ("queue", Some("cancel")) => (
-            "queue UID cancel ITEM [--confirm]",
+            "queue SID cancel ITEM [--confirm]",
             "仅 SDK，条目须仍可撤销。",
             "用队列条目 ID 取消待投递输入。来源标记投递状态不明时可能要求 --confirm。处置他人的队列须用户授权。",
-            "queue UID cancel ITEM",
+            "queue SID cancel ITEM",
         ),
         ("queue", Some("retry")) => (
-            "queue UID retry ITEM [--confirm]",
+            "queue SID retry ITEM [--confirm]",
             "仅 SDK，重试能力取决于来源及条目状态。",
-            "用 queue UID 查条目状态。状态不明时有重复投递的可能，核实后按来源要求加 --confirm。",
-            "queue UID retry ITEM",
+            "用 queue SID 查条目状态。状态不明时有重复投递的可能，核实后按来源要求加 --confirm。",
+            "queue SID retry ITEM",
         ),
         ("queue", Some("steer")) => (
-            "queue UID steer ITEM",
+            "queue SID steer ITEM",
             "仅 SDK，来源须支持把待投递项转为进行中轮次的引导。",
             "使用队列里的条目 ID，引导内容取自该条消息。",
-            "queue UID steer ITEM",
+            "queue SID steer ITEM",
         ),
         ("queue", None) => (
-            "queue UID [cancel ITEM | retry ITEM | steer ITEM]",
+            "queue SID [cancel ITEM | retry ITEM | steer ITEM]",
             "仅 SDK；可执行的队列操作随来源及条目状态变化。",
-            "只给 UID 读取当前队列。ITEM 取自队列返回的条目 ID。cancel 撤销待投递项，retry 重试，steer 将可引导的条目送入当前轮。取消或重试投递状态不明的 bridge: 队列项可能需要 --confirm。",
-            "queue UID",
+            "只给 SID 读取当前队列。ITEM 取自队列返回的条目 ID。cancel 撤销待投递项，retry 重试，steer 将可引导的条目送入当前轮。取消或重试投递状态不明的 bridge: 队列项可能需要 --confirm。",
+            "queue SID",
         ),
         ("requests", _) => (
-            "requests UID",
+            "requests SID",
             "仅 SDK，来源须支持待处理交互。",
             "读取当前 SDK 快照中的请求，列出供 respond 使用的 KEY 和请求内容。查看不会替用户答复。",
-            "requests UID",
+            "requests SID",
         ),
         ("respond", _) => (
-            "respond UID KEY --result JSON",
+            "respond SID KEY --result JSON",
             "仅 SDK，且指定请求仍在等待答复。",
             "KEY 来自 requests。按该请求描述构造 JSON 结果，提交会解除对应等待。权限审批的决定须由用户作出或明确授权。",
-            "respond UID KEY --result \"$result_json\"",
+            "respond SID KEY --result \"$result_json\"",
         ),
         ("interrupt", _) => (
-            "interrupt UID",
+            "interrupt SID",
             "仅 SDK，需要正在运行且支持中断的轮次。",
             "请求中断当前轮次，会话保留。执行前须取得用户授权。",
-            "interrupt UID",
+            "interrupt SID",
         ),
         ("stop", _) => (
-            "stop UID [--mode sdk|cli] [--confirm] | stop UID --tree [--confirm]",
+            "stop SID [--mode sdk|cli] [--confirm] | stop SID --tree [--confirm]",
             "SDK、交互式 CLI。exec 作业用 status 或 wait 查询。",
             "停止会话实例。stop 不提供可重放的请求回执，不接受 --request-id。确认空闲时可立即停止；忙碌或状态不明时先返回确认提示。--tree 遍历可见挂载树，可能跨节点，不能同时指定 --mode。读树用 tree；执行 stop 前须取得用户授权。",
-            "stop UID --tree",
+            "stop SID --tree",
         ),
         ("freeze", _) => (
-            "freeze UID [--instance-id ID]",
+            "freeze SID [--instance-id ID]",
             "支持冻结的受控终端实例。",
             "冻结当前终端进程，保留实例。存在多个匹配项时须指定实例 ID。解冻用 thaw；该操作须用户授权。",
-            "freeze UID --instance-id INSTANCE_ID",
+            "freeze SID --instance-id INSTANCE_ID",
         ),
         ("thaw", _) => (
-            "thaw UID [--instance-id ID]",
+            "thaw SID [--instance-id ID]",
             "支持冻结的受控终端实例。",
             "解冻并继续运行已有实例。多个终端同时匹配时指定实例 ID。该操作须用户授权。",
-            "thaw UID --instance-id INSTANCE_ID",
+            "thaw SID --instance-id INSTANCE_ID",
         ),
         ("terminal", _) => (
-            "terminal UID [--link | --force]",
+            "terminal SID [--link | --force]",
             "交互连接需要运行中的受控终端和本地 TTY。",
             "默认申请终端控制权并连接。Ctrl+] 离开连接，会话继续运行。--link 或 --json 只返回浏览器入口。--force 会接管已有控制权，须用户授权。",
-            "terminal UID --link",
+            "terminal SID --link",
         ),
         ("rename", _) => (
-            "rename UID TITLE",
+            "rename SID TITLE",
             "经 SDK 原生改名接口，需要来源支持。",
             "更改指定会话的标题。含空格的标题作为一个参数传入。",
-            "rename UID '构建回归检查'",
+            "rename SID '构建回归检查'",
         ),
         ("fork", _) => (
-            "fork UID [--before POINT]",
+            "fork SID [--before POINT]",
             "经 SDK 原生分支接口，需要来源支持。",
             "从原会话创建有独立身份的分支。--before 选择来源接受的历史点，例如 Codex 的轮次 ID、Grok 的提示序号或 Kiro 的消息 ID。",
-            "fork UID",
+            "fork SID",
         ),
         ("compact", _) => (
-            "compact UID",
+            "compact SID",
             "仅有原生压缩能力的 SDK。",
             "请求来源压缩该会话的上下文，会改变后续轮次使用的历史。执行前须取得用户授权。",
-            "compact UID",
+            "compact SID",
         ),
         ("rewind", _) => (
-            "rewind UID --before POINT [--last-seen UUID] [--confirm]",
+            "rewind SID --before POINT [--last-seen UUID] [--confirm]",
             "经 SDK 操作，需要来源提供回退或分支能力。",
             "默认预览目标点，加 --confirm 执行。Codex 用轮次 ID，Grok 用提示序号，Claude 用消息 UUID，Kiro 从指定消息分支并调整原会话可见性。该操作须用户授权。",
-            "rewind UID --before POINT",
+            "rewind SID --before POINT",
         ),
         ("tree", _) => (
-            "tree UID",
+            "tree SID",
             "挂载会话目录，与启动模式无关。",
-            "只读，列出以 UID 为根的可见挂载树和运行状态。partial 或节点错误表示结果可能不完整。整树删除使用的原生关系范围见 delete --help。",
-            "tree UID",
+            "只读，列出以 SID 为根的可见挂载树和运行状态。partial 或节点错误表示结果可能不完整。整树删除使用的原生关系范围见 delete --help。",
+            "tree SID",
         ),
         ("parent", _) => (
-            "parent UID [PARENT_UID | --clear]",
+            "parent SID [PARENT_UID | --clear]",
             "会话挂载关系，与运行模式无关。",
-            "只给 UID 读取父级；提供 PARENT_UID 重新挂载，--clear 解除挂载。跨机父级可用完整节点 UID。改变或解除归属须用户授权。",
-            "parent UID",
+            "只给 SID 读取父级；提供 PARENT_UID 重新挂载，--clear 解除挂载。跨机父级可用完整节点 SID。改变或解除归属须用户授权。",
+            "parent SID",
         ),
         ("group", _) => (
-            "group UID [NAME | --clear]",
+            "group SID [NAME | --clear]",
             "有目录记录的会话，与运行模式无关。",
-            "只给 UID 读取当前分组；传名称设置分组，--clear 移出分组。",
-            "group UID '回归检查'",
+            "只给 SID 读取当前分组；传名称设置分组，--clear 移出分组。",
+            "group SID '回归检查'",
         ),
         ("star", _) => (
-            "star UID",
+            "star SID",
             "会话目录，与运行模式无关。",
             "把会话标为星标，会更改目录元数据。",
-            "star UID",
+            "star SID",
         ),
         ("unstar", _) => (
-            "unstar UID",
+            "unstar SID",
             "会话目录，与运行模式无关。",
             "移除指定会话的星标。",
-            "unstar UID",
+            "unstar SID",
         ),
         ("usage", _) => (
-            "usage UID",
+            "usage SID",
             "Codex 可查已记录的用量；其他来源走 SDK 的 usage 能力。",
             "读取已有的用量或配额数据，具体字段随来源变化。",
-            "usage UID",
+            "usage SID",
         ),
         ("resources", _) => (
-            "resources UID [--scope direct|inclusive]",
+            "resources SID [--scope direct|inclusive]",
             "有可观察资源的会话，与创建模式无关。",
             "读取会话的资源占用。direct 只取自身；inclusive（默认）计入关联范围。",
-            "resources UID --scope direct",
+            "resources SID --scope direct",
         ),
         ("move", _) => (
-            "move UID --to NODE [--plan [--members UID,UID] | (--apply | --status | --cancel) --operation-id ID]",
+            "move SID --to NODE [--plan [--members SID,SID] | (--apply | --status | --cancel) --operation-id ID]",
             "跨机 Hub 操作，支持已停止的 Claude、Codex、旧版目录格式的 Grok 和 Droid 会话。Grok Unified 的 SQLite 会话暂不支持迁移。",
             "默认准备迁移计划并登记操作。--members 选择源节点成员。Kiro、Agy、OpenCode 和 CodeBuddy 无可选迁移成员时，预览会拒绝。只有成功创建的计划才有 operation_id，可用原目标提交、查询或取消。完成后保留 SID。准备或执行迁移须用户授权。",
-            "move UID --to NODE --status --operation-id OP_ID",
+            "move SID --to NODE --status --operation-id OP_ID",
         ),
         ("delete", _) => (
-            "delete UID [--confirm] | delete UID --tree [--confirm --members UID,UID | --status] [--request-id ID]",
+            "delete SID [--confirm] | delete SID --tree [--confirm --members SID,SID | --status] [--request-id ID]",
             "有记录的会话；单项删除效果取决于来源。",
             "默认预览。单项删除时，OpenCode 永久删除并包含原生子会话，Agy/Kiro 永久删除，Claude、Codex、Grok、Droid 和 CodeBuddy 移入回收站。Grok Unified 的 SQLite 会话也可按单项移入回收站。--tree 适用于 Claude、Codex、旧版目录格式的 Grok 和 Droid 的完整原生树。预览范围限所属节点，可能包含祖先、同级和隐藏历史。预览拒绝的来源没有可确认的成员清单。执行时原样传回预览的 request_id、完整 members 和 --confirm。用 --tree --status --request-id 查询进度。执行删除须用户授权。",
-            "delete UID --tree",
+            "delete SID --tree",
         ),
         ("trash", Some("list")) => (
             "trash list",
@@ -273,15 +273,15 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
             "trash restore ENTRY_ID --node NODE",
         ),
         ("trash", Some("purge")) => (
-            "trash purge ENTRY_ID [--confirm [--members UID,UID]]",
+            "trash purge ENTRY_ID [--confirm [--members SID,SID]]",
             "回收站条目。",
-            "先读预览中的 uids。用户批准永久清除后，加 --confirm；有级联影响时同时传回完整成员清单。",
+            "先读预览中的 sids。用户批准永久清除后，加 --confirm；有级联影响时同时传回完整成员清单。",
             "trash purge ENTRY_ID --node NODE",
         ),
         ("trash", None) => (
-            "trash [list | restore ENTRY_ID | purge ENTRY_ID [--confirm [--members UID,UID]]]",
+            "trash [list | restore ENTRY_ID | purge ENTRY_ID [--confirm [--members SID,SID]]]",
             "回收站条目，与会话运行模式无关。",
-            "默认 list。restore 按条目 ID 立即恢复；purge 先预览，核对后用 --confirm 永久清除。有级联成员时必须同时传回预览中的完整 uids。恢复和永久清除都须用户授权。",
+            "默认 list。restore 按条目 ID 立即恢复；purge 先预览，核对后用 --confirm 永久清除。有级联成员时必须同时传回预览中的完整 sids。恢复和永久清除都须用户授权。",
             "trash list --node NODE",
         ),
         _ => return Err(format!("未知的帮助主题 {cmd} {}", sub.unwrap_or("")).into()),
@@ -307,7 +307,7 @@ fn option(cmd: &str, key: &str) -> Result<&'static str> {
         }
         "mode" if cmd == "steer" => "--mode sdk             指定 SDK 引导通道。",
         "mode" if matches!(cmd, "wait" | "status") => {
-            "--mode auto|sdk|cli    选择 UID 投递回执通道，默认 auto。与 --job-id 互斥。"
+            "--mode auto|sdk|cli    选择 SID 投递回执通道，默认 auto。与 --job-id 互斥。"
         }
         "mode" => "--mode sdk|cli         选择 SDK 或交互式 CLI 通道。",
         "source" => {
@@ -321,7 +321,7 @@ fn option(cmd: &str, key: &str) -> Result<&'static str> {
         "prompt-file" => {
             "--prompt-file FILE|-   读取调用端 UTF-8 文件；用 - 从标准输入读取并保留换行。"
         }
-        "parent" => "--parent UID           显式指定父会话，允许完整跨节点 UID。",
+        "parent" => "--parent SID           显式指定父会话，允许完整跨节点 SID。",
         "no-parent" => "--no-parent            关闭自动父子关联，与 --parent 互斥。",
         "create-cwd" => "--create-cwd           SDK / CLI 工作目录不存在时创建。",
         "model" => "--model MODEL          选择来源支持的模型。交互式 CLI 在创建时指定。",
@@ -347,7 +347,7 @@ fn option(cmd: &str, key: &str) -> Result<&'static str> {
             "--request-id, --request ID  本次请求的标识；重试同一操作沿用原 ID 和参数。"
         }
         "job-id" => {
-            "--job-id JOB_REF       exec 创建回执中的 job_ref。用裸 job_id 访问 Hub 时须带 --node。不能同时指定 UID、请求、轮次、模式或子代理。"
+            "--job-id JOB_REF       exec 创建回执中的 job_ref。用裸 job_id 访问 Hub 时须带 --node。不能同时指定 SID、请求、轮次、模式或子代理。"
         }
         "turn-id" => "--turn-id, --turn ID   Codex SDK 活动或已提交轮次的 ID。",
         "agent" => "--agent AGENT_ID       指定子代理身份；依赖该来源提供子代理数据。",
@@ -370,6 +370,8 @@ fn option(cmd: &str, key: &str) -> Result<&'static str> {
         "regex" => "--regex                把 QUERY 按正则表达式匹配。",
         "case" => "--case                 区分大小写。",
         "word" => "--word                 匹配完整单词。",
+        "exact" => "--exact                读取指定的历史记录，停在该次回退之前。",
+        "record" => "--record PATH          从同一 SID 的候选项中选择指定的记录路径。",
         "sid" => "--sid SID              原生会话标识，与位置参数二选一。",
         "result" => "--result JSON          该交互请求所需的 JSON 答复，作为一个参数传入。",
         "instance-id" => "--instance-id ID       选择确切的受控终端实例。",
@@ -384,7 +386,7 @@ fn option(cmd: &str, key: &str) -> Result<&'static str> {
         "to" => "--to NODE              迁移的目标节点，须与源节点不同。",
         "plan" => "--plan                 准备迁移清单并返回 operation_id（默认动作）。",
         "operation-id" => "--operation-id ID      指定已有迁移计划，用于提交、查询或取消。",
-        "members" => "--members UID,UID      用逗号连接的成员 UID，范围须与当前操作的清单一致。",
+        "members" => "--members SID,SID      用逗号连接的成员 SID，范围须与当前操作的清单一致。",
         "confirm" if cmd == "move" => {
             "--apply, --confirm     向同一目标提交已有 operation_id 的计划。"
         }
@@ -459,7 +461,7 @@ fn write_help(args: &Args, mut out: impl Write) -> Result<()> {
         if sub.is_none() || sub == Some("sdk") {
             writeln!(
                 out,
-                "订阅实测（2026-12-06）  Codex、Grok、Agy、Kiro、Droid、CodeBuddy 已通过原版 SDK 创建与收发。Claude、OpenCode 缺少可用订阅登录。OpenCode SDK 还需要目标机已启动原生共享服务。\nGrok Unified 2.0.13  create sdk --source grok 使用目标机的 Grok 订阅登录。SessionDock 只读同步 session.sqlite 中的当前会话，send、watch、history 和恢复后继续收发均可用。旧版 Grok 目录继续使用原 UID。Unified 会话可移入回收站并恢复，暂不支持文件迁移。"
+                "订阅实测（2026-12-06）  Codex、Grok、Agy、Kiro、Droid、CodeBuddy 已通过原版 SDK 创建与收发。Claude、OpenCode 缺少可用订阅登录。OpenCode SDK 还需要目标机已启动原生共享服务。\nGrok Unified 2.0.13  create sdk --source grok 使用目标机的 Grok 订阅登录。SessionDock 只读同步 session.sqlite 中的当前会话，send、watch、history 和恢复后继续收发均可用。旧版 Grok 目录继续使用原 SID。Unified 会话可移入回收站并恢复，暂不支持文件迁移。"
             )?;
         }
         if sub.is_none() || sub == Some("exec") {

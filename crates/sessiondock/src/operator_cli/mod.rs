@@ -4,6 +4,7 @@ mod client;
 mod help;
 mod manage;
 mod origin;
+mod public;
 mod session;
 mod source_support;
 mod terminal;
@@ -22,8 +23,8 @@ pub const HELP: &str = r#"sessiondock [--hub URL] [--node NAME|ID] [--json] COMM
   list [--active] [--since 7d]             查找会话
   create --cwd DIR [-p TEXT]               新建 SDK 会话（默认）
   create exec --ephemeral --cwd DIR -p TEXT  无痕短任务，只需最终结果时使用
-  send UID -p TEXT                         给 SDK 或交互式 CLI 投递
-  status UID / history UID / wait UID --request ID   查看状态、原文或等待投递结果
+  send SID -p TEXT                         给 SDK 或交互式 CLI 投递
+  status SID / history SID / wait SID --request ID   查看状态、原文或等待投递结果
 
 按用途查命令
   查找          nodes  models  list  search  resolve
@@ -160,6 +161,9 @@ async fn catalog(args: &Args, client: &Client) -> Result<Value> {
                     query.push((field, "1"));
                 }
             }
+            if !client.legacy {
+                query.push(("identity", "sid"));
+            }
             client.get("/api/search", &query).await
         }
         _ => {
@@ -172,16 +176,34 @@ async fn catalog(args: &Args, client: &Client) -> Result<Value> {
                 query.push(("project", v));
             }
             let since = args.value("since").map(cutoff).transpose()?;
+            let identity = if client.legacy {
+                &[][..]
+            } else {
+                &[("identity", "sid")][..]
+            };
+            query.extend_from_slice(identity);
             let live = if args.flag("active") {
-                client.get("/api/live", &[]).await?
+                client.get("/api/live", identity).await?
             } else {
                 Value::Null
             };
             let mut value = client.get("/api/sessions", &query).await?;
+            let key = |r: &Value| {
+                ["node_id", "source", "sid", "record"]
+                    .map(|k| r[k].as_str().unwrap_or("").to_owned())
+            };
+            let active: std::collections::HashSet<_> = live["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["active"] == true)
+                .map(key)
+                .collect();
             if let Some(rows) = value["sessions"].as_array_mut() {
                 rows.retain(|r| {
                     args.value("source").is_none_or(|s| r["source"] == s)
                         && (!args.flag("active")
+                            || active.contains(&key(r))
                             || live["uids"]
                                 .as_array()
                                 .is_some_and(|ids| ids.contains(&r["uid"])))
@@ -220,7 +242,7 @@ async fn query(args: &Args, client: &Client) -> Result<Value> {
         return Ok(row);
     }
     args.max_pos(1)?;
-    let uid = client.resolve(args.required(0, "UID")?).await?;
+    let uid = client.resolve(args.required(0, "SID")?).await?;
     if args.flag("agent") {
         if args.cmd == "history" {
             source_support::agent_selector(&uid)?;
@@ -312,7 +334,10 @@ pub async fn run(arguments: &[OsString]) -> std::result::Result<(), Box<dyn std:
         "send" | "steer" => session::send(&args, &client).await?,
         cmd => manage::run(cmd, &args, &client).await?,
     };
-    emit(&result, args.flag("json"))?;
+    emit(
+        &public::render(&client, &args.cmd, result.clone()).await?,
+        args.flag("json"),
+    )?;
     if result["ephemeral"] == true && result["output"].is_string() {
         let reference = result["job_ref"].as_str().ok_or("无痕回执缺少 job_ref")?;
         let (owner, id) = wait::job_parts(&client, reference)?;

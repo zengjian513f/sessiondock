@@ -116,6 +116,7 @@ impl From<SessionError> for SearchError {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct SearchQuery {
+    pub identity: String,
     pub q: String,
     /// `any` means OR; omitted or any other value means AND.
     pub mode: String,
@@ -856,7 +857,7 @@ pub fn execute(
                         if error.status == 499 {
                             return Err(SearchError::cancelled());
                         }
-                        errors.push(json!({"uid": uid, "source": row["source"], "name": row["title"],
+                        errors.push(json!({"uid": uid, "sid":row["sid"],"source": row["source"], "name": row["title"],
                             "status": error.status, "code": if error.status == 501 { "unsupported_history" } else { "session_error" },
                             "error": error.message}));
                     }

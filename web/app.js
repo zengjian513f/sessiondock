@@ -238,7 +238,8 @@ function layoutTier() { return MOBILE.matches ? 'narrow' : MEDIUM.matches ? 'med
 const APP_BASE = new URL('.', location.href);
 // 深链：?sid=<source>:<sid> 或 ?sid=<sid>，打开指定会话（labdesk 的会话台账用它跳过来）。
 // 用 CLI 原生会话号而不是 uid —— uid 是会话文件路径的散列，换目录就变。
-const DEEP_SID = (new URLSearchParams(location.search).get('sid') || '').trim().slice(0, 128);
+const linkSid = params => (params.get('sid') || params.get('uid') || '').trim();
+const DEEP_SID = linkSid(new URLSearchParams(location.search));
 const deepNode = () => new URLSearchParams(location.search).get('node') || '';
 const appUrl = path => {
   const url = new URL(String(path).replace(/^\//, ''), APP_BASE);
@@ -1194,7 +1195,9 @@ function showMobileList() {
     // The visible list is no longer a session deep link. Keep the detail entry
     // behind it for browser Back, and preserve unrelated query/hash state.
     const url = new URL(location.href);
-    if (url.searchParams.has('sid')) {
+    if (linkSid(url.searchParams)) {
+      url.searchParams.delete('uid');
+      url.searchParams.delete('record');
       url.searchParams.delete('sid');
       url.searchParams.delete('node');
       history.pushState(history.state, '', url);
@@ -2946,17 +2949,22 @@ function indexedSessions() {
   if (sessionIndexRows !== S.sessions) {
     sessionIndexRows = S.sessions;
     const byUid = new Map(), byNative = new Map(), forkChildren = new Map();
+    const currentNative = new Set(), copies = new Set();
     for (const row of S.sessions) {
       byUid.set(row.uid, row);
       const key = JSON.stringify([row.node_id || '', row.source, String(row.sid)]);
       if (!byNative.has(key)) byNative.set(key, row);
+      if (!row.continued_in) {
+        if (currentNative.has(key)) copies.add(key);
+        currentNative.add(key);
+      }
       if (row.sid && row.forked_from_id) {
         const parent = JSON.stringify([row.node_id || '', row.source, String(row.forked_from_id)]);
         if (!forkChildren.has(parent)) forkChildren.set(parent, []);
         forkChildren.get(parent).push(row);
       }
     }
-    sessionIndex = {byUid, byNative, forkChildren};
+    sessionIndex = {byUid, byNative, forkChildren, copies};
   }
   return sessionIndex;
 }
@@ -2988,11 +2996,23 @@ function forkChildren(session) {
     .sort((a, b) => (S.live.has(b.uid) - S.live.has(a.uid))
       || String(b.created || '').localeCompare(String(a.created || '')));
 }
+function rewindTarget(row, sessions = S.sessions) {
+  if (!row?.rewind_sid) return null;
+  const targets = sessions.filter(s => s.sid === row.rewind_sid && s.source === row.source
+    && (s.node_id || '') === (row.node_id || '') && !s.agent_id);
+  return targets.length === 1 ? targets[0] : null;
+}
 function forkLeaf(session) {
   const seen = new Set();
   let cur = session;
   while (cur && !seen.has(cur.uid)) {
     seen.add(cur.uid);
+    if (cur.source === 'kiro' || cur.source === 'droid') {
+      const next = rewindTarget(cur);
+      if (!next) break;
+      cur = next;
+      continue;
+    }
     const children = forkChildren(cur);
     if (!children.length) break;
     cur = children[0];
@@ -3233,11 +3253,17 @@ function refreshSessionMeta() {
   }
 }
 
+function expandedSidebarParents() {
+  return [...S.lazyOpen].flatMap(([uid, parent]) => {
+    const row = indexedSessions().byUid.get(uid);
+    return [parent, ...(row?.rewind_ancestors || []).map(sid => ({...parent, sid}))];
+  });
+}
 function sidebarChildVisible(s) {
   if (S.childMode !== 'hidden') return true;
   if (s.agent_id) return false;
   const parent = s.nest_parent;
-  return !parent?.sid || [...S.lazyOpen.values()].some(open =>
+  return !parent?.sid || expandedSidebarParents().some(open =>
     open.source === parent.source && open.sid === parent.sid
     && (open.node_id || '') === (parent.node_id || s.node_id || ''));
 }
@@ -3265,7 +3291,7 @@ function pruneLazyRows() {
 function sessionListUrl(params = {}) {
   if (S.childMode === 'hidden') {
     params.children = 'hidden';
-    if (S.lazyOpen.size) params.expanded = JSON.stringify([...S.lazyOpen.values()]);
+    if (S.lazyOpen.size) params.expanded = JSON.stringify(expandedSidebarParents());
   }
   const query = PROJECT_VIEW.scope(new URLSearchParams(params)).toString();
   return appUrl('api/sessions' + (query ? '?' + query : ''));
@@ -4590,7 +4616,7 @@ async function copySessionIdentities(rows) {
   const text = rows.map(row => {
     const machine = row.node_name || Nodes.list.find(node => node.id === row.node_id)?.name
       || (!HUB_MODE ? serverHostname : '') || '(未知)';
-    return `机器：${machine}\n目录：${row.cwd || '(未知)'}\nagent：${row.source}\nUUID：${row.sid}`;
+    return `机器：${machine}\n目录：${row.cwd || '(未知)'}\nagent：${row.source}\nSID：${row.sid}`;
   }).join('\n\n');
   try {
     await copyFileText(text);
@@ -5142,7 +5168,8 @@ function nestParentOf(session, byKey, allByKey = new Map(S.sessions.map(s =>
       const next = indexedSessions().byUid.get(row.continued_in);
       row = next?.source === row.source && (next.node_id || '') === (row.node_id || '') ? next : null;
     } else if (hiddenForkParent(row)) {
-      row = forkChildren(row)[0];
+      row = row.rewind_sid || row.source === 'kiro' || row.source === 'droid'
+        ? rewindTarget(row) : forkChildren(row)[0];
     } else {
       return null;
     }
@@ -6603,6 +6630,8 @@ async function followSelectedTimeline(followFork = true, operation = null) {
     await openSession(current.uid, null, {exact: true, historyMode: 'none', follow: true});
     return true;
   }
+  const route = new URL(location.href).searchParams;
+  if (route.get('record') === current.path && route.get('sid') === `${current.source}:${current.sid}`) return false;
   const continued = followContinuedSession(current.uid);
   const leaf = continued !== current.uid ? S.sessions.find(row => row.uid === continued)
     : followFork && hiddenForkParent(current) ? forkLeaf(current) : null;
@@ -6631,9 +6660,15 @@ function sessionUrl(uid, agent = null) {
 function rowSessionUrl(row, uid, agent, pending) {
   const node = row.node_id;
   const url = new URL(location.href);
+  url.searchParams.delete('uid');
   url.searchParams.set('sid', pending
     ? uid.replace(`tmux:${node}~`, 'tmux:')
     : `${row.source}:${row.sid}${agent ? '/agent:' + agent : ''}`);
+  url.searchParams.delete('record');
+  const copies = indexedSessions().copies;
+  if (row.path && (row.rewind_sid || row.continued_in || copies.has(JSON.stringify([node || '', row.source, String(row.sid)])))) {
+    url.searchParams.set('record', row.path);
+  }
   if (node) url.searchParams.set('node', node);
   else url.searchParams.delete('node');
   return url;
@@ -6712,7 +6747,7 @@ function revealSessionInSidebar(uid, agent, catalog = null) {
 
 async function openSession(uid, agent = null, {exact = false, historyMode = 'push', follow = false, sidebarCatalog = null} = {}) {
   const selectedAgent = agent || null;
-  if (!selectedAgent) uid = followContinuedSession(uid, sidebarCatalog || S.sessions);
+  if (!selectedAgent && !exact) uid = followContinuedSession(uid, sidebarCatalog || S.sessions);
   if (!selectedAgent && !exact && hiddenForkParent(S.sessions.find(s => s.uid === uid))) {
     uid = forkLeafUid(uid);
   }
@@ -14257,8 +14292,31 @@ async function openExternalSession(spec, historyMode = 'replace', node = deepNod
     }
     return true;
   }
-  let route = routeSession(spec, S.sessions, node), sidebarCatalog = null;
-  if (!route && hasSdkReceiptSource(spec)) {
+  const params = new URL(location.href).searchParams;
+  const record = linkSid(params) === spec ? params.get('record') : null;
+  const physicalMatch = rows => !record && rows.some(row => row.uid === spec
+    && spec !== row.sid && spec !== `${row.source}:${row.sid}`);
+  const localRoute = rows => {
+    // A reused filename has the same legacy UID. The node also knows the
+    // retired rollout edges that cannot be read from the current sidebar.
+    if (physicalMatch(rows)) return null;
+    let route = routeSession(spec, record ? rows.filter(r => r.path === record) : rows, node);
+    if (!route || record || route.agent) return route;
+    const current = followContinuedSession(route.uid, rows);
+    let row = rows.find(r => r.uid === current);
+    if (row) route = {uid:row.uid, agent:null};
+    const seen = new Set();
+    while (row?.rewind_sid) {
+      if (seen.has(row.uid)) return null;
+      seen.add(row.uid);
+      row = rewindTarget(row, rows);
+      if (!row) return null;
+      route = {uid:row.uid, agent:null};
+    }
+    return route;
+  };
+  let route = localRoute(S.sessions), sidebarCatalog = null;
+  if (!route && !record && !physicalMatch(S.sessions) && hasSdkReceiptSource(spec)) {
     await waitForTermList();
     if (sequence !== deepLinkSequence || href !== location.href || selected !== S.sel) return true;
     const pendingRoute = routeSession(spec, T.sdkSessions || [], node);
@@ -14277,7 +14335,7 @@ async function openExternalSession(spec, historyMode = 'replace', node = deepNod
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       if (!Array.isArray(data.sessions)) throw new Error('会话列表格式错误');
       sidebarCatalog = PROJECT_VIEW.rows(data.sessions);
-      route = routeSession(spec, sidebarCatalog, node);
+      route = localRoute(sidebarCatalog);
     } catch (error) { console.warn('链接会话列表读取失败', error); }
     // Let an earlier compact load finish before installing this link's branches.
     while (sessionLoadActive) await sessionLoadDone;
@@ -14287,25 +14345,43 @@ async function openExternalSession(spec, historyMode = 'replace', node = deepNod
     if (document.body.classList.contains('side-collapsed')) setSideCollapsed(false);
     await openSession(route.uid, route.agent, {exact:true, historyMode, sidebarCatalog}); return true;
   }
-  if (PROJECT_VIEW.cwd) {
+  if (!route && sidebarCatalog && !record) {
+    const candidates = sidebarCatalog.filter(r => (!node || node === r.node_id)
+      && (spec === r.sid || spec === `${r.source}:${r.sid}`));
+    if (candidates.length > 1) {
+      const leaves = candidates.filter(r => !r.continued_in && !r.rewind_sid && r.path && !r.stale);
+      showSessionLinkNotice('此链接对应多条记录，请选择要打开的记录。', '', leaves.map(row => ({
+        label:[row.title || row.sid, row.node_name, row.path].filter(Boolean).join(' · '),
+        open:() => openSession(row.uid, null, {exact:true, historyMode:'replace', sidebarCatalog}),
+      })));
+      return true;
+    }
+  }
+  if (PROJECT_VIEW.cwd && !physicalMatch(sidebarCatalog || S.sessions)) {
     showSessionLinkNotice('找不到此会话，请从会话列表选择其他会话。');
     return true;
   }
-  if (!HUB_MODE || !SessionDockCapabilities.config.session_link_lineage) return false;
+  if (HUB_MODE && !SessionDockCapabilities.config.session_link_lineage) return false;
   let result;
   try {
     const response = await fetch(appUrl('api/sessions/resolve'), {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({links:[{sid:spec, node}]}),
+      body:JSON.stringify({links:[{sid:spec, node}], record}),
     });
     if (!response.ok) throw new Error('链接解析暂时不可用');
     result = (await response.json()).results[0];
   } catch { result = {status:'unavailable', alternatives:[]}; }
   if (sequence !== deepLinkSequence || href !== location.href || selected !== S.sel) return true;
-  const open = async session => {
+  if (PROJECT_VIEW.cwd) {
+    const allowed = new Set((sidebarCatalog || S.sessions).map(row => row.uid));
+    if (result.session && !allowed.has(result.session.uid)) result = {status:'missing'};
+    if (result.alternatives) result.alternatives = result.alternatives.filter(row => allowed.has(row.uid));
+  }
+  const open = async (session, selectedRecord = false) => {
     if (document.body.classList.contains('side-collapsed')) setSideCollapsed(false);
     await openSession(session.uid, session.agent || null, {exact:true, historyMode, sidebarCatalog});
-    const url = new URL(location.href); url.searchParams.set('sid',session.sid); url.searchParams.set('node',session.node);
+    const url = new URL(location.href); url.searchParams.delete('uid'); url.searchParams.set('sid',session.sid); if (session.node) url.searchParams.set('node',session.node);
+    if ((selectedRecord || record) && session.record) url.searchParams.set('record',session.record);
     history.replaceState(history.state,'',url);
     if (session.via?.length) showSessionLinkNotice(session.copied
       ? `原会话已不可用，当前打开其副本 · ${session.node_name}。`
@@ -14316,13 +14392,13 @@ async function openExternalSession(spec, historyMode = 'replace', node = deepNod
     : result.status === 'ambiguous' ? '此链接对应多个会话，请选择要打开的记录。'
     : '原位置暂不可达，尚不能确认会话是否已删除。';
   showSessionLinkNotice(text, '', (result.alternatives || []).map(session => ({
-    label:`${session.copied ? '打开副本' : '打开后继'} · ${session.node_name || session.node}`,
-    open:() => open(session),
+    label:[session.title || session.sid, session.node_name || session.node, session.record || session.cwd].filter(Boolean).join(' · '),
+    open:() => open(session, true),
   })));
   return true;
 }
 addEventListener('popstate', () => {
-  const sid = new URL(location.href).searchParams.get('sid') || '';
+  const sid = linkSid(new URL(location.href).searchParams);
   if (!sid) {
     ++deepLinkSequence;
     if (PROJECT_VIEW.cwd) showSessionLinkNotice('');

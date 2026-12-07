@@ -27,6 +27,12 @@ struct Rows {
 fn key(row: &Value, field: &str) -> Option<String> {
     let node_id = row.get("node_id").and_then(Value::as_str).unwrap_or("");
     let id = row.get(field).and_then(Value::as_str)?;
+    if field == "sid" {
+        return Some(format!(
+            "{node_id}\n{}",
+            json!([row["source"], id, row["record"]])
+        ));
+    }
     let mut out = String::with_capacity(node_id.len() + 1 + id.len());
     out.push_str(node_id);
     out.push('\n');
@@ -357,7 +363,14 @@ impl Store {
         let fields = if terminal {
             vec![("sessions", "name"), ("pending", "record_id")]
         } else {
-            vec![("sessions", "uid")]
+            vec![(
+                "sessions",
+                if data["identity"] == "sid" {
+                    "sid"
+                } else {
+                    "uid"
+                },
+            )]
         };
         let mut rows = BTreeMap::new();
         for (name, field) in fields {

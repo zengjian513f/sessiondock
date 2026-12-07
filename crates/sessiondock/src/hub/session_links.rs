@@ -11,7 +11,7 @@ type Key = (String, String);
 
 /// Walk the Hub's ordered, completed moves backward without crossing copies
 /// or changes of native identity. A return move can revisit a node.
-pub(crate) fn previous_move_nodes(row: &Value, moves: &[Record]) -> Vec<String> {
+fn previous_move_nodes(row: &Value, moves: &[Record], alias: &str) -> Vec<String> {
     let (Some(uid), Some(source), Some(sid)) = (
         row["uid"].as_str(),
         row["source"].as_str(),
@@ -46,7 +46,8 @@ pub(crate) fn previous_move_nodes(row: &Value, moves: &[Record]) -> Vec<String> 
             break;
         }
         node = &record.source_node;
-        if seen.insert(node.to_owned()) {
+        if record.next(alias).as_deref() == Some(identity.as_str()) && seen.insert(node.to_owned())
+        {
             previous.push(node.to_owned());
         }
     }
@@ -54,6 +55,8 @@ pub(crate) fn previous_move_nodes(row: &Value, moves: &[Record]) -> Vec<String> 
 }
 
 struct Resolver<'a> {
+    exact: bool,
+    record: Option<String>,
     registry: &'a Registry,
     client: &'a Client,
     transfers: &'a Transfers,
@@ -74,11 +77,16 @@ impl Resolver<'_> {
                 groups.entry(node.clone()).or_default().insert(sid.clone());
             }
         }
-        let (registry, client) = (self.registry, self.client);
+        let (registry, client, exact, record) = (
+            self.registry,
+            self.client,
+            self.exact,
+            self.record.as_deref(),
+        );
         let replies = futures_util::future::join_all(groups.into_iter().map(|(node,ids)| async move {
             let ids: Vec<_> = ids.into_iter().collect();
             let response = match registry.get(&node) {
-                Some(peer) => registry.request(client,&peer,"/api/sessions/resolve","POST",Some(&json!({"links":ids.iter().map(|sid|json!({"sid":sid})).collect::<Vec<_>>()})),Duration::from_secs(5)).await.ok(),
+                Some(peer) => registry.request(client,&peer,"/api/sessions/resolve","POST",Some(&json!({"exact":exact,"record":record,"links":ids.iter().map(|sid|json!({"sid":sid})).collect::<Vec<_>>()})),Duration::from_secs(5)).await.ok(),
                 None => None,
             };
             (node,ids,response)
@@ -96,20 +104,33 @@ impl Resolver<'_> {
                     .and_then(|d| d["results"].get(i))
                     .cloned()
                     .unwrap_or_else(|| json!({"status":"unavailable"}));
-                if row["status"] == "found" {
-                    if let Some(uid) = row["session"]["uid"]
+                if (self.exact || self.record.is_some())
+                    && data.as_ref().is_some_and(|d| d["exact_supported"] != true)
+                    && (self.record.is_some()
+                        || row["status"] == "found" && row["session"]["uid"] != *sid)
+                {
+                    row = json!({"status":"unavailable","reason":"节点尚不支持精确记录解析"});
+                }
+                let qualify = |session: &mut Value| {
+                    if let Some(uid) = session["uid"]
                         .as_str()
                         .and_then(|s| namespace::qualify(&node, s, true).ok())
                     {
-                        row["session"]["uid"] = uid.into();
+                        session["uid"] = uid.into();
                     }
-                    row["session"]["node"] = node.clone().into();
-                    row["session"]["node_name"] = self
+                    session["node"] = node.clone().into();
+                    session["node_name"] = self
                         .registry
                         .find(&node)
                         .map(|n| n.name)
                         .unwrap_or_else(|| node.clone())
                         .into();
+                };
+                if row["status"] == "found" {
+                    qualify(&mut row["session"]);
+                }
+                if let Some(alts) = row["alternatives"].as_array_mut() {
+                    alts.iter_mut().for_each(qualify);
                 }
                 self.cache.insert((node.clone(), sid.clone()), row);
             }
@@ -167,10 +188,22 @@ impl Resolver<'_> {
                         continue;
                     }
                     Some("ambiguous") if path.is_empty() => {
-                        return json!({"status":"ambiguous","alternatives":[]});
+                        return row;
                     }
                     Some("missing") => {}
                     _ => uncertain = true,
+                }
+                if self.exact || self.record.is_some() {
+                    continue;
+                }
+                if let Some(sid) = row["successor_sid"].as_str() {
+                    next.push((
+                        (key.0.clone(), sid.to_owned()),
+                        path,
+                        copied,
+                        (0, String::new()),
+                    ));
+                    continue;
                 }
                 // Old Hub receipts predate identity maps. Backfill only records
                 // relevant to this link, under their existing journal gate.
@@ -250,6 +283,9 @@ impl Resolver<'_> {
 }
 fn roots(registry: &Registry, link: &Link) -> Vec<Key> {
     if let Ok((node, sid)) = namespace::split(&link.sid, true) {
+        if !link.node.is_empty() && link.node != node {
+            return Vec::new();
+        }
         return vec![(node, sid)];
     }
     if !link.node.is_empty() {
@@ -274,24 +310,123 @@ pub async fn resolve(
     transfers: &Transfers,
     body: Request,
 ) -> Value {
-    let roots: Vec<_> = body.links.iter().map(|l| roots(registry, l)).collect();
-    let mut resolver = Resolver {
-        registry,
-        client,
-        transfers,
-        records: transfers.link_records(),
-        cache: BTreeMap::new(),
-        unavailable: BTreeSet::new(),
-        hydrated: BTreeSet::new(),
-    };
-    resolver
-        .fetch(&roots.iter().flatten().cloned().collect::<Vec<_>>())
-        .await;
-    let mut results = Vec::new();
-    for (link, roots) in body.links.into_iter().zip(roots) {
-        let mut result = resolver.resolve(roots).await;
-        result["requested"] = json!(link);
-        results.push(result);
+    let sid_output = body.identity == "sid";
+    let mut results = vec![json!({"status":"missing"}); body.links.len()];
+    let mut groups = BTreeMap::<Option<String>, Vec<_>>::new();
+    for (index, link) in body.links.iter().enumerate() {
+        if let Ok(link) = link.normalized(body.record.as_deref()) {
+            groups
+                .entry(link.record.clone())
+                .or_default()
+                .push((index, roots(registry, &link)));
+        }
     }
-    json!({"results":results})
+    for (record, items) in groups {
+        let mut resolver = Resolver {
+            exact: body.exact,
+            record,
+            registry,
+            client,
+            transfers,
+            records: transfers.link_records(),
+            cache: BTreeMap::new(),
+            unavailable: BTreeSet::new(),
+            hydrated: BTreeSet::new(),
+        };
+        resolver
+            .fetch(
+                &items
+                    .iter()
+                    .flat_map(|(_, keys)| keys.iter().cloned())
+                    .collect::<Vec<_>>(),
+            )
+            .await;
+        for (index, keys) in items {
+            results[index] = resolver.resolve(keys).await;
+        }
+    }
+    for (row, link) in results.iter_mut().zip(body.links) {
+        row["requested"] = json!(link);
+    }
+    let mut value = json!({"results":results, "exact_supported":true});
+    if sid_output {
+        crate::session_links::public::resolution(&mut value);
+    }
+    value
+}
+
+/// Attribute an old research link only to a completed ID-preserving move.
+/// A preceding rewind can have a different registered SID.
+pub(crate) fn research_moves(
+    rows: &[Value],
+    moves: &[Record],
+) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
+    let mut result = BTreeMap::new();
+    if moves.is_empty() {
+        return result;
+    }
+    let moved: BTreeSet<_> = moves.iter().flat_map(|r| r.mappings.keys()).collect();
+    let mut origins = BTreeMap::new();
+    for row in rows {
+        let key = (
+            row["node_id"].as_str(),
+            row["source"].as_str(),
+            row["sid"].as_str(),
+        );
+        origins
+            .entry(key)
+            .and_modify(|v| *v = None)
+            .or_insert(Some(row));
+    }
+    for row in rows {
+        let (Some(uid), Some(src), Some(sid)) = (
+            row["uid"].as_str(),
+            row["source"].as_str(),
+            row["sid"].as_str(),
+        ) else {
+            continue;
+        };
+        let Ok((_, local)) = namespace::split(uid, true) else {
+            continue;
+        };
+        let mut refs = BTreeMap::new();
+        for id in std::iter::once(sid).chain(
+            row["rewind_ancestors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        ) {
+            let mut addr = format!("{src}:{id}");
+            if src == "claude"
+                && let Some(agent) = row["agent_id"].as_str()
+                && !id.contains("/agent:")
+            {
+                addr.push_str("/agent:");
+                addr.push_str(agent);
+            }
+            let mut nodes = if moved.contains(&local) {
+                previous_move_nodes(row, moves, &addr)
+            } else {
+                Vec::new()
+            };
+            if id != sid
+                && let Some(Some(prior)) =
+                    origins.get(&(row["node_id"].as_str(), Some(src), Some(id)))
+            {
+                for node in previous_move_nodes(prior, moves, &addr) {
+                    if !nodes.contains(&node) {
+                        nodes.push(node);
+                    }
+                }
+            }
+            if !nodes.is_empty() {
+                refs.insert(addr, nodes);
+            }
+        }
+        if !refs.is_empty() {
+            result.insert(uid.to_owned(), refs);
+        }
+    }
+    result
 }

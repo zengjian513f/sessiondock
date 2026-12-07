@@ -34,6 +34,7 @@ mod relations;
 pub(crate) mod runtime;
 pub(crate) mod sdk_resume;
 mod search;
+pub(crate) mod session_address;
 mod shell_env;
 mod syntax;
 mod terminal;

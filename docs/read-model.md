@@ -544,3 +544,11 @@ AST 在其记账预算内保留，满足前缀校验时可复用已解码记录�
 - 不做跨文件的"一致性快照"：没有任何消费者需要它。
 - 不为搜索预建倒排/全文索引：正文缓存 + 折叠副本预筛 + 正则流式匹配已经够快，
   倒排索引才是超出范围。
+
+## 面向调用方的 SID
+
+DELTA（会话寻址）。节点和 Hub 的列表、活跃状态、搜索支持 `?identity=sid`。列表行由 `node_id`、`source`、原生 `sid` 及可选的 `record` 标识；`record` 是索引中已有的路径。增量响应和活跃响应使用同一组字段。活跃响应的 `sessions` 逐条给出 `active`、`managed`、`working` 等标记。滚动升级期间，无版本参数的旧接口保留原有 JSON 合同。
+
+`POST /api/sessions/resolve` 接受 `{"identity":"sid","links":[{"node":"…","sid":"来源:原生标识"}]}`。也可以传旧 SID 或旧 UID。普通读取跟随有依据的接续关系；`exact: true` 或 `record` 选择物理记录。同 SID 独立副本返回 `ambiguous`，候选给出来源、机器和记录路径。节点不可用时 Hub 返回 `unavailable`。
+
+会话信息、历史、运行状态、偏好、投递和 SDK 接口支持同样的表示。例如 `GET /api/session/info?sid=来源:标识&node=节点`，以及 `POST /api/session/star?identity=sid`，正文为 `{"sid":{"node":"…","sid":"来源:标识"},"starred":true}`。流式观察保留事件游标和供应商消息正文。实例控制与请求回执按原记录核对。

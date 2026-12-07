@@ -12,7 +12,13 @@ pub(super) async fn run(cmd: &str, args: &Args, client: &Client) -> Result<Value
         _ => 1,
     };
     args.max_pos(max)?;
-    let uid = client.resolve(args.required(0, "UID")?).await?;
+    let reference = args.required(0, "SID")?;
+    let uid =
+        if cmd == "delete" && args.flag("tree") && (args.flag("confirm") || args.flag("status")) {
+            deletion_uid(client, reference).await?
+        } else {
+            client.resolve(reference).await?
+        };
     if matches!(
         cmd,
         "queue"
@@ -190,6 +196,7 @@ async fn history_action(cmd: &str, args: &Args, client: &Client, uid: &str) -> R
                 }
                 "kiro" => {
                     method = "fork";
+                    body["intent"] = json!("rewind");
                     body["messageId"] = json!(before);
                 }
                 _ => {
@@ -458,6 +465,11 @@ async fn mounted_tree(client: &Client, uid: &str) -> Result<Value> {
             }
             parent = if let Some(next) = continued(p) {
                 (p["source"] == next["source"] && p["node_id"] == next["node_id"]).then_some(next)
+            } else if matches!(p["source"].as_str(), Some("kiro" | "droid")) {
+                p["rewind_sid"].as_str().and_then(|sid| {
+                    let (node, source, _) = own_key(p);
+                    by_key.get(&(node, source, sid.into())).copied()
+                })
             } else if hidden_fork(p) {
                 forks.get(&own_key(p)).and_then(|v| v.first()).copied()
             } else {
@@ -680,21 +692,16 @@ async fn move_session(args: &Args, client: &Client, uid: &str) -> Result<Value> 
         .post_global("/api/session/transfer/tree", json!({"uid":uid}))
         .await?;
     let members = if let Some(list) = args.value("members") {
-        list.split(',')
-            .map(|item| {
-                if item.is_empty() {
-                    return Err("empty UID in --members".into());
-                }
-                if let Ok((node, _)) = crate::hub::namespace::split(item, true) {
-                    if node != source {
-                        return Err("move members must belong to the source node".into());
-                    }
-                    Ok(item.to_owned())
-                } else {
-                    Ok(crate::hub::namespace::qualify(&source, item, true)?)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?
+        let mut selected = Vec::new();
+        for item in list.split(',') {
+            let row = client.lookup_scoped(item, &source, true).await?;
+            let id = row["session"]["uid"]
+                .as_str()
+                .filter(|_| row["status"] == "found")
+                .ok_or("迁移成员无法唯一定位到源节点上的记录")?;
+            selected.push(id.to_owned());
+        }
+        selected
     } else {
         tree["sessions"]
             .as_array()
@@ -723,6 +730,79 @@ async fn move_session(args: &Args, client: &Client, uid: &str) -> Result<Value> 
         return Err("source did not return a bound, ID-preserving move preview".into());
     }
     Ok(plan)
+}
+
+// Trash manifests are the authority after the native file leaves the index.
+// Match the confirmed selector against the retained rows without opening paths.
+fn manifest_uid(client: &Client, reference: &str, rows: &[Value]) -> Result<Option<String>> {
+    let address = crate::session_links::Link::parse(
+        reference,
+        client.node.as_deref().unwrap_or(""),
+        client.record.as_deref(),
+    )?;
+    let mut node = (!address.node.is_empty()).then_some(address.node);
+    let mut name = address.sid;
+    let record = address.record;
+    if let Ok((scope, unscoped)) = crate::hub::namespace::split(&name, true) {
+        if node.as_ref().is_some_and(|n| *n != scope) {
+            return Err("会话与所选机器不符".into());
+        }
+        node = Some(scope);
+        name = unscoped;
+    }
+    let mut matched = BTreeSet::new();
+    for row in rows {
+        let Some(uid) = row["uid"].as_str() else {
+            continue;
+        };
+        let scoped = crate::hub::namespace::split(uid, true).ok();
+        let local = scoped.as_ref().map_or(uid, |(_, v)| v.as_str());
+        if node
+            .as_ref()
+            .is_some_and(|n| scoped.as_ref().is_some_and(|(s, _)| s != n))
+            || record
+                .as_ref()
+                .is_some_and(|p| row["path"] != *p && row["origin"] != *p)
+        {
+            continue;
+        }
+        if local == name
+            || row["sid"] == name
+            || row["source"]
+                .as_str()
+                .zip(row["sid"].as_str())
+                .is_some_and(|(s, id)| format!("{s}:{id}") == name)
+        {
+            matched.insert(uid.to_owned());
+        }
+    }
+    if matched.len() > 1 {
+        return Err("多条已归档记录匹配。请使用预览中的精确记录链接".into());
+    }
+    Ok(matched.pop_first())
+}
+
+async fn deletion_uid(client: &Client, reference: &str) -> Result<String> {
+    let active = client.lookup(reference).await?;
+    if active["status"] != "missing" {
+        return client.resolve(reference).await;
+    }
+    let trash = client.get("/api/trash", &[]).await?;
+    let mut rows = Vec::new();
+    for entry in trash["items"].as_array().into_iter().flatten() {
+        rows.push(entry.clone());
+        for key in ["sessions", "cascade_sessions"] {
+            rows.extend(entry[key].as_array().into_iter().flatten().cloned());
+        }
+    }
+    if let Some(uid) = manifest_uid(client, reference, &rows)? {
+        let mut ids = BTreeSet::new();
+        for row in &rows {
+            crate::session_links::receipt::scan(row, &mut ids, &mut client.addresses.borrow_mut());
+        }
+        return Ok(uid);
+    }
+    client.resolve(reference).await
 }
 
 async fn delete_tree(args: &Args, client: &Client, uid: &str) -> Result<Value> {
@@ -754,7 +834,7 @@ async fn delete_tree(args: &Args, client: &Client, uid: &str) -> Result<Value> {
                 row["uid"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .ok_or("删除清单成员缺少 UID")
+                    .ok_or("删除清单成员缺少会话标识")
             })
             .collect::<std::result::Result<BTreeSet<_>, _>>()?;
         if members.is_empty() {
@@ -770,9 +850,9 @@ async fn delete_tree(args: &Args, client: &Client, uid: &str) -> Result<Value> {
     let path = if confirm {
         // Replay the operator's exact set, even if the sessions have since been
         // restored or deleted. The owner verifies the set under its member locks.
-        let members: BTreeSet<_> = args.option("members")?.split(',').collect();
-        if members.contains("") {
-            return Err("--members 包含空的会话 UID".into());
+        let mut members = BTreeSet::new();
+        for reference in args.option("members")?.split(',') {
+            members.insert(deletion_uid(client, reference).await?);
         }
         body["uids"] = json!(members);
         "/api/session/tree/delete"
@@ -845,13 +925,20 @@ async fn trash(args: &Args, client: &Client) -> Result<Value> {
         .as_array()
         .and_then(|rows| rows.iter().find(|r| r["id"] == qualified))
         .ok_or("trash entry absent from selected node inventory")?;
+    let retained: Vec<_> = ["sessions", "cascade_sessions"]
+        .into_iter()
+        .flat_map(|key| item[key].as_array().into_iter().flatten())
+        .cloned()
+        .collect();
     let mut affected = BTreeSet::new();
     if item["deferred"] == true {
-        for row in ["sessions", "cascade_sessions"]
-            .iter()
-            .flat_map(|key| item[*key].as_array().into_iter().flatten())
-        {
-            affected.insert(row["uid"].as_str().ok_or("missing cascade member UID")?);
+        for row in &retained {
+            affected.insert(
+                row["uid"]
+                    .as_str()
+                    .ok_or("missing cascade member SID")?
+                    .to_owned(),
+            );
         }
     }
     if !args.flag("confirm") {
@@ -859,13 +946,14 @@ async fn trash(args: &Args, client: &Client) -> Result<Value> {
     }
     // The confirmed scope belongs to the operator's preview. Rebuilding that
     // scope here would authorize children added between preview and execution.
-    let confirmed: BTreeSet<_> = args
-        .value("members")
-        .into_iter()
-        .flat_map(|value| value.split(','))
-        .collect();
+    let mut confirmed = BTreeSet::new();
+    for reference in args.value("members").into_iter().flat_map(|v| v.split(',')) {
+        let uid = manifest_uid(client, reference, &retained)?
+            .ok_or("cascade changed or unconfirmed; inspect the purge preview")?;
+        confirmed.insert(uid);
+    }
     if confirmed != affected {
-        return Err("cascade changed or unconfirmed; inspect trash purge ID and pass its uids with --members UID,UID".into());
+        return Err("cascade changed or unconfirmed; inspect trash purge ID and pass its members with --members SID,SID".into());
     }
     let result = client
         .post_global("/api/trash/purge", json!({"id":qualified,"uids":confirmed}))

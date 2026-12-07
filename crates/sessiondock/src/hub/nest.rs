@@ -394,7 +394,11 @@ pub async fn prepare(
     let rows = inventory["sessions"]
         .as_array()
         .ok_or(ProxyError::Upstream)?;
-    let find = |uid: &str| rows.iter().find(|row| row["uid"] == uid);
+    let find = |uid: &str| {
+        rows.iter()
+            .find(|row| row["uid"] == uid)
+            .and_then(|r| crate::metadata::nest_row(rows, r))
+    };
     let child = find(uid).ok_or_else(|| ProxyError::Invalid("会话不存在".into()))?;
     let parent = find(&parent_uid).ok_or_else(|| ProxyError::Invalid("目标会话不存在".into()))?;
     let mut seen = BTreeSet::from([nest_uid(child)]);

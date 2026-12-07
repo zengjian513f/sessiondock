@@ -10,11 +10,11 @@ SOURCES = "codex claude grok opencode agy kiro droid codebuddy".split()
 CREATE = "mode source cwd prompt prompt-file parent no-parent model effort request-id wait timeout create-cwd"
 COMMANDS = {
     "nodes": "", "models": "mode source cwd", "list": "source project active since force",
-    "search": "source limit regex case word", "resolve": "source sid", "create": CREATE + " ephemeral detach",
+    "search": "source limit regex case word", "resolve": "source sid record exact", "create": CREATE + " ephemeral detach",
     "continue": CREATE, "resume": "mode prompt prompt-file request-id wait timeout",
     "send": "mode prompt prompt-file model effort request-id wait timeout agent",
     "steer": "mode prompt prompt-file request-id turn-id wait timeout agent",
-    "status": "job-id request-id mode agent", "history": "agent cursor limit start",
+    "status": "job-id request-id mode agent", "history": "agent cursor limit start record exact",
     "watch": "agent once timeout mode", "wait": "job-id mode agent request-id turn-id timeout",
     "queue": "confirm request-id", "requests": "", "respond": "result",
     "interrupt": "", "stop": "tree mode confirm", "freeze": "instance-id",
@@ -22,9 +22,9 @@ COMMANDS = {
     "group": "clear", "star": "", "unstar": "", "usage": "", "resources": "scope",
     "rename": "request-id", "compact": "request-id", "fork": "before request-id",
     "rewind": "before last-seen confirm request-id", "move": "to members confirm operation-id status cancel plan",
-    "delete": "tree confirm members request-id status", "trash": "confirm members",
+    "delete": "tree confirm members request-id status record", "trash": "confirm members",
 }
-FLAGS = set("ephemeral detach create-cwd no-parent wait once plan active link force confirm tree clear status cancel regex case word".split())
+FLAGS = set("ephemeral detach create-cwd no-parent wait once plan active link force confirm tree clear status cancel regex case word exact".split())
 SOURCE_ALIAS = set("models list search resolve create continue".split())
 
 

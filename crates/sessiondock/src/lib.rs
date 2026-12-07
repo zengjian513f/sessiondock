@@ -300,8 +300,20 @@ fn build_app(
     if let Some(catalog) = &kiro_catalog {
         config.roots.kiro = Some(catalog.root.clone());
     }
-    let native_sdks =
-        native_sdk::NativeSdks::new(&config, lifecycle.clone(), shutdown.clone(), kiro_catalog)?;
+    let metadata = config
+        .state_dir
+        .as_deref()
+        .map(metadata::MetadataStore::open)
+        .transpose()
+        .map_err(io::Error::other)?
+        .map(Arc::new);
+    let native_sdks = native_sdk::NativeSdks::new(
+        &config,
+        lifecycle.clone(),
+        shutdown.clone(),
+        kiro_catalog,
+        metadata.clone(),
+    )?;
     let audit = config
         .audit_dir
         .clone()
@@ -337,13 +349,6 @@ fn build_app(
     } else {
         None
     };
-    let metadata = config
-        .state_dir
-        .as_deref()
-        .map(metadata::MetadataStore::open)
-        .transpose()
-        .map_err(io::Error::other)?
-        .map(Arc::new);
     let mut capabilities = state::capabilities();
     config.integrations.apply(&mut capabilities);
     capabilities["session_clone_local_codex"] = serde_json::json!(
@@ -765,18 +770,22 @@ fn build_app(
     runtime::spawn::spawn(state.clone());
     // Same state, own gate, no static fallback: everything the hub proxies.
     let node_router = state.node.as_ref().map(|_| {
-        api::node_router()
+        let routes = api::node_router()
             .layer(middleware::from_fn_with_state(
                 state.clone(),
                 api::transfer_fence::middleware,
             ))
-            .layer(middleware::from_fn(log::requests))
-            .layer(DefaultBodyLimit::disable())
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                api::node_auth::node_auth,
-            ))
-            .with_state(state.clone())
+            .with_state(state.clone());
+        api::session_address::wrap(
+            routes,
+            api::session_address::Owner::Node(std::sync::Arc::new(state.clone())),
+        )
+        .layer(middleware::from_fn(log::requests))
+        .layer(DefaultBodyLimit::disable())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            api::node_auth::node_auth,
+        ))
     });
     let router = Router::new()
         .nest("/api", api::router())
@@ -785,13 +794,17 @@ fn build_app(
             api::transfer_fence::middleware,
         ))
         .fallback(assets::serve)
-        .layer(middleware::from_fn(log::requests))
-        .layer(DefaultBodyLimit::disable())
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            security::local_only,
-        ))
         .with_state(state.clone());
+    let router = api::session_address::wrap(
+        router,
+        api::session_address::Owner::Node(std::sync::Arc::new(state.clone())),
+    )
+    .layer(middleware::from_fn(log::requests))
+    .layer(DefaultBodyLimit::disable())
+    .layer(middleware::from_fn_with_state(
+        state.clone(),
+        security::local_only,
+    ));
     Ok(BuiltApp {
         router,
         node_router,

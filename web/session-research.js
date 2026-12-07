@@ -55,9 +55,9 @@
     if (!['ok', ...Object.keys(labels)].includes(value.status) || !['experiments','reports','related_reports'].every(k => Array.isArray(value[k]))) throw new Error('研究台账返回了无效结果');
     return value;
   }
-  async function load(row, previousNodes = []) {
+  async function load(row, previousNodes = [], previousRefs = {}) {
     if (!base) { $('#info-research').hidden = true; return; }
-    current = {row, previousNodes};
+    current = {row, previousNodes, previousRefs};
     controller?.abort(); controller = new AbortController();
     const version = ++generation, signal = controller.signal;
     $('#info-research').hidden = false;
@@ -75,14 +75,40 @@
       const sid = row.source === 'claude' && row.agent_id && !row.sid.includes('/agent:')
         ? `${row.sid}/agent:${row.agent_id}` : row.sid;
       const sessionUid = `${row.source}:${sid}`;
-      let value = await query(sessionUid, node, signal);
-      if (value.status === 'host_mismatch' || value.status === 'node_unmapped') {
-        for (const previous of previousNodes) {
-          const registered = await query(sessionUid, previous, signal);
-          if (registered.status === 'ok' || registered.status === 'unregistered') {
-            value = registered;
-            break;
+      async function lookup(id) {
+        let value = await query(id, node, signal);
+        if (value.status === 'host_mismatch' || value.status === 'node_unmapped') {
+          for (const previous of previousRefs[id] || (id === sessionUid ? previousNodes : [])) {
+            const registered = await query(id, previous, signal);
+            if (registered.status === 'ok' || registered.status === 'unregistered') {
+              value = registered;
+              break;
+            }
           }
+        }
+        return value;
+      }
+      let value = await lookup(sessionUid);
+      if (row.rewind_ancestors?.length && !row.agent_id) {
+        const origins = await Promise.all(row.rewind_ancestors.map(old => lookup(`${row.source}:${old}`)));
+        const known = [value, ...origins].filter(item => item.status === 'ok');
+        if (known.length) {
+          const experiments = new Map(), reports = new Map(), related = new Map();
+          for (const entry of known) {
+            for (const exp of entry.experiments) {
+              const key = JSON.stringify([exp.project, exp.experiment_id]), prior = experiments.get(key);
+              if (!prior) experiments.set(key, {...exp, steps:[...exp.steps]});
+              else {
+                prior.direct ||= exp.direct;
+                const steps = new Set(prior.steps.map(s => s.step_id));
+                prior.steps.push(...exp.steps.filter(s => !steps.has(s.step_id)));
+              }
+            }
+            for (const report of entry.reports) reports.set(JSON.stringify([report.project, report.report_id]), report);
+            for (const report of entry.related_reports) related.set(JSON.stringify([report.project, report.report_id]), report);
+          }
+          for (const id of reports.keys()) related.delete(id);
+          value = {...known[0], experiments:[...experiments.values()], reports:[...reports.values()], related_reports:[...related.values()]};
         }
       }
       if (version === generation) render(value);
@@ -93,6 +119,6 @@
       $('#research-retry').hidden = false;
     } finally { clearTimeout(timer); }
   }
-  $('#research-retry').onclick = () => current && load(current.row, current.previousNodes);
+  $('#research-retry').onclick = () => current && load(current.row, current.previousNodes, current.previousRefs);
   window.SessionDockResearch = {load};
 })();

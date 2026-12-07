@@ -122,6 +122,8 @@ fn entry(
             "title",
             "source",
             "sid",
+            "path",
+            "record_required",
             "cwd",
             "node_id",
             "node_name",
@@ -138,6 +140,29 @@ fn entry(
 
 pub fn info(inventory: &Value, uid: &str) -> Option<Value> {
     let mut rows = inventory["sessions"].as_array()?.clone();
+    // Use record-qualified links only for a historical generation or an
+    // independent copy. The ordinary info link should survive a later rewind.
+    let mut active = std::collections::BTreeMap::<(String, String, String), usize>::new();
+    let key = |r: &Value| {
+        (
+            r["node_id"].as_str().unwrap_or("").to_owned(),
+            r["source"].as_str().unwrap_or("").to_owned(),
+            r["sid"].as_str().unwrap_or("").to_owned(),
+        )
+    };
+    for r in &rows {
+        if r["continued_in"].is_null() {
+            *active.entry(key(r)).or_default() += 1;
+        }
+    }
+    for r in &mut rows {
+        if r["continued_in"].is_string()
+            || r["rewind_sid"].is_string()
+            || active.get(&key(r)).is_some_and(|n| *n > 1)
+        {
+            r["record_required"] = json!(true);
+        }
+    }
     decorate(&mut rows);
     let known: BTreeMap<_, _> = rows
         .iter()

@@ -1,10 +1,11 @@
 //! SessionDock preferences with reads and atomic publication.
 
+mod continued;
 mod disk;
 mod model;
 pub mod relations;
 pub(crate) use model::launches::{Reporter, SshLaunch, ThreadDecision};
-pub(crate) use model::nest_uid;
+pub(crate) use model::{nest_row, nest_uid, project_rewind_parents};
 pub use relations::Predecessor;
 
 use std::{
@@ -151,6 +152,33 @@ impl MetadataStore {
             state.version = version;
             return Ok(state.snapshot.clone());
         }
+    }
+
+    /// The Codex index sets continued_in only after checking the native
+    /// generation chain. Remember the retired record before it leaves the index.
+    pub(crate) fn observe_continued_records(
+        &self,
+        rows: &[serde_json::Value],
+    ) -> Result<(), MetadataError> {
+        continued::observe(self.directory(), rows)
+            .map_err(|e| MetadataError::new(503, "record_index", e.to_string()))
+    }
+
+    pub(crate) fn continued_records(&self) -> Result<continued::Records, MetadataError> {
+        continued::Records::read(self.directory())
+            .map_err(|e| MetadataError::new(503, "record_index", e.to_string()))
+    }
+
+    pub(crate) fn record_rewind(
+        &self,
+        uid: &str,
+        sid: &str,
+        target_uid: &str,
+        target_sid: &str,
+        request: &str,
+    ) -> Result<(), MetadataError> {
+        self.update(|snapshot| snapshot.with_rewind(uid, sid, target_uid, target_sid, request))?;
+        Ok(())
     }
 
     pub fn transfer_rows(

@@ -123,9 +123,24 @@ pub async fn get(
             error.body_text(),
         )
     })?;
+    let sid_output = query.identity == "sid";
+    let node = state
+        .node
+        .as_ref()
+        .map(|n| n.node_id.as_str())
+        .or(state.local_node_id.as_deref())
+        .unwrap_or("")
+        .to_owned();
+    let host = state.hostname.clone();
+    let project = move |mut value: Value| {
+        if sid_output {
+            crate::session_links::public::search(&mut value, &node, &host);
+        }
+        value
+    };
     let query = query.prepare().map_err(api_error)?;
     if query.is_empty() {
-        let data = search::empty_result();
+        let data = project(search::empty_result());
         return Ok(if query.progress {
             ndjson(Body::from(packet(json!({"type": "result", "data": data}))))
         } else {
@@ -148,7 +163,7 @@ pub async fn get(
             let _permit = job_permit;
             let pool = service.store.search_pool().map_err(SearchError::from)?;
             let result = run(&service, &pool, &query, &cancelled, |_| Ok(()))?;
-            Ok::<_, SearchError>(JsonBytes::new(&result))
+            Ok::<_, SearchError>(JsonBytes::new(&project(result)))
         });
         let result = tokio::select! {
             _ = state.shutdown.cancelled() => return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "search_cancelled", "服务正在退出，搜索已取消")),
@@ -161,7 +176,7 @@ pub async fn get(
     tokio::task::spawn_blocking(move || {
         let _permit = job_permit;
         let send = |value| {
-            tx.blocking_send(packet(value))
+            tx.blocking_send(packet(project(value)))
                 .map_err(|_| SearchError::cancelled())
         };
         let result = service

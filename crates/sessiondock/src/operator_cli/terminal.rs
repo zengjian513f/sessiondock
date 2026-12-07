@@ -24,6 +24,11 @@ pub(super) async fn link(client: &Client, uid: &str) -> Result<Value> {
     if let Some(node) = row["node_id"].as_str().filter(|node| !node.is_empty()) {
         params.append_pair("node", node);
     }
+    if row["record_required"] == true
+        && let Some(record) = row["path"].as_str()
+    {
+        params.append_pair("record", record);
+    }
     drop(params);
     Ok(json!({"uid":uid,"url":url.as_str(),"action":"在浏览器打开链接，选择会话的终端视图。"}))
 }

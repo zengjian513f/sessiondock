@@ -443,3 +443,11 @@ uses Chromium, two private nodes and a Hub for cross-node edits, native/subordin
 exclusion, same-SID isolation, restart persistence, offline references, finite
 cycles, failure/retry, hints, navigation and unchanged native bytes. Desktop/mobile
 light/dark screenshots accompany actual interaction checks.
+
+## 换 SID 的回退
+
+DELTA。Kiro 的显式消息回退，以及 Droid 已确认且改变原生 SID 的回退或压缩，在私有元数据中登记原记录和结果。节点先保存调用意图，收到原生成功结果后保存映射。服务重启可以从原动作回执补齐映射；恢复过程只读原生结果。旧 SID 和已知旧 UID 都能打开当前会话，精确历史仍能选择旧文件。普通分支独立，不参与回退寻址。
+
+接续会话继承原会话的侧栏父级、明确解除的决定、星标和分组。父会话回退时，列表按确认的关系投影子会话的父 SID。可以继续手动改挂或解绑。已有原生文件无需批量迁移。
+
+Codex 在同一原生 SID 下轮换日志时，节点把已核实的前后记录记入私有 `continued-records.sqlite`。读列表不会因此改动用户偏好。旧文件从索引消失后，普通书签仍可打开接续记录；指定旧文件的精确查询返回缺失。
