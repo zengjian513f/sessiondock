@@ -13,12 +13,62 @@ pub(super) async fn run(cmd: &str, args: &Args, client: &Client) -> Result<Value
     };
     args.max_pos(max)?;
     let reference = args.required(0, "SID")?;
+    if cmd == "move" {
+        return move_session(args, client, reference).await;
+    }
     let uid =
         if cmd == "delete" && args.flag("tree") && (args.flag("confirm") || args.flag("status")) {
             deletion_uid(client, reference).await?
         } else {
             client.resolve(reference).await?
         };
+    if uid.starts_with("tmux:") && matches!(cmd, "freeze" | "thaw" | "stop") {
+        if args.flag("tree") || args.value("mode") == Some("sdk") {
+            return Err("终端启动回执只标识单个 CLI 实例；会话树和 SDK 需要原生 SID".into());
+        }
+        let launch = super::terminal::launch(client, &uid).await?;
+        if let Some(native) = launch["native_uid"].as_str()
+            && launch["record_id"].is_null()
+        {
+            return match cmd {
+                "freeze" | "thaw" => freeze(args, client, native, cmd == "freeze").await,
+                _ if args.flag("confirm") => stop(client, native, Some("cli")).await,
+                _ => Ok(json!({"uid":uid,"preview":true,"confirm_required":true,"mode":"cli"})),
+            };
+        }
+        let instance = launch["instance_id"]
+            .as_str()
+            .ok_or("启动回执缺少实例 ID")?;
+        let record = launch["record_id"].as_str().ok_or("启动回执缺少记录 ID")?;
+        if args.value("instance-id").is_some_and(|id| id != instance) {
+            return Err("指定实例与当前启动回执不一致".into());
+        }
+        if cmd == "stop" {
+            if !args.flag("confirm") {
+                return Ok(
+                    json!({"uid":uid,"preview":true,"confirm_required":true,"mode":"cli","instance_id":instance}),
+                );
+            }
+            let result = client
+                .post(
+                    "/api/term/kill",
+                    json!({"name":launch["name"],"record_id":record,"instance_id":instance}),
+                )
+                .await?;
+            let stopped = matches!(result["state"].as_str(), Some("exited" | "failed"));
+            return Ok(
+                json!({"uid":uid,"ok":stopped,"state":result["state"],"stopped":stopped,
+                "record_id":record,"instance_id":instance}),
+            );
+        }
+        return client
+            .post(
+                "/api/session/freeze",
+                json!({"uid":uid,"instance_id":instance,
+            "record_id":record,"launch_id":launch["launch_id"],"frozen":cmd=="freeze"}),
+            )
+            .await;
+    }
     if matches!(
         cmd,
         "queue"
@@ -113,7 +163,6 @@ pub(super) async fn run(cmd: &str, args: &Args, client: &Client) -> Result<Value
                 .await
         }
         "rename" | "fork" | "rewind" | "compact" => history_action(cmd, args, client, &uid).await,
-        "move" => move_session(args, client, &uid).await,
         "delete" if args.flag("tree") => delete_tree(args, client, &uid).await,
         "delete" => delete_session(args, client, &uid).await,
         _ => Err(format!("unknown session command: {cmd}").into()),
@@ -619,7 +668,52 @@ async fn stop_tree(args: &Args, client: &Client, uid: &str) -> Result<Value> {
     )
 }
 
-async fn move_session(args: &Args, client: &Client, uid: &str) -> Result<Value> {
+async fn move_source(client: &Client, reference: &str, id: Option<&str>) -> Result<(String, bool)> {
+    let Some(id) = id else {
+        return Ok((client.resolve(reference).await?, false));
+    };
+    let response = client
+        .get_global("/api/session/transfers", &[("operation_id", id)])
+        .await?;
+    let Some(task) = response.get("operation") else {
+        // Older Hubs return the task drawer even for a single operation.
+        let submitted = ["operations", "recent"].iter().any(|key| {
+            response[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|row| row["request"]["operation_id"] == id)
+        });
+        return Ok((client.resolve(reference).await?, submitted));
+    };
+    let Some(bound) = task["request"]["uid"].as_str() else {
+        return Ok((client.resolve(reference).await?, false));
+    };
+    let mut anchor = task["anchor"].clone();
+    anchor["uid"] = json!(bound);
+    let link = crate::session_links::Link::parse(
+        reference,
+        client.node.as_deref().unwrap_or(""),
+        client.record.as_deref(),
+    )?;
+    if let Some(path) = &link.record {
+        let (_, local_uid) = crate::hub::namespace::split(bound, true)?;
+        if let Some((source, _)) = local_uid.split_once(':')
+            && crate::sessions::uid_for(source, std::path::Path::new(path)) == local_uid
+        {
+            anchor["path"] = json!(path);
+        }
+    }
+    let uid = match manifest_uid(client, reference, &[anchor])? {
+        Some(uid) => uid,
+        None => client.resolve(reference).await?,
+    };
+    Ok((uid, true))
+}
+
+async fn move_session(args: &Args, client: &Client, reference: &str) -> Result<Value> {
+    let (uid, submitted) = move_source(client, reference, args.value("operation-id")).await?;
+    let uid = uid.as_str();
     let (source, _) = crate::hub::namespace::split(uid, true)
         .map_err(|_| "cross-machine move requires a Hub URL and node-qualified session")?;
     let dest = client
@@ -649,27 +743,13 @@ async fn move_session(args: &Args, client: &Client, uid: &str) -> Result<Value> 
                 .await;
         }
         // A prepared preview lives on the source. After submission, the Hub owns its durable journal.
-        let tasks = client.get_global("/api/session/transfers", &[]).await?;
-        let running = tasks["operations"]
-            .as_array()
-            .ok_or("invalid transfer task list")?;
-        let active = running
-            .iter()
-            .any(|task| task["request"]["operation_id"] == id)
-            || tasks["recent"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|task| task["request"]["operation_id"] == id);
-        let endpoint = match (active, args.flag("cancel")) {
+        let endpoint = match (submitted, args.flag("cancel")) {
             (true, true) => "/api/session/transfer/cancel",
             (true, false) => "/api/session/transfer/progress",
             (false, true) => "/api/session/clone/cancel",
             (false, false) => "/api/session/clone/progress",
         };
-        // The source can retain its operation after completion, where the Hub has already retired
-        // the task. Its receipt may be inspected, but cancellation is allowed only on a preview.
-        if !active {
+        if !submitted {
             let preview = client
                 .post_global("/api/session/clone/progress", body.clone())
                 .await?;

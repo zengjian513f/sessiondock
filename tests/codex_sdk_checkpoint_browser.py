@@ -38,8 +38,10 @@ def main():
                 with server(corpus, args.binary, root/'native.sock', env) as base:
                     uid = open_sid(page, base, THREAD)
                     before_sends = len(native.methods('turn/start'))
-                    receipt = page.evaluate("""async uid => {const r=await fetch("/api/codex-sdk/turn",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,text:"must not replay old input",request_id:"legacy-complete-0"})});return {ok:r.ok,body:await r.json()}}""", uid)
-                    assert receipt['ok'] and receipt['body']['raw']['state'] == 'sent', receipt
+                    receipt = page.evaluate("""async uid => {const r=await fetch("/api/codex-sdk/turn",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({uid,text:"must not replay old input",request_id:"legacy-complete-0"})});return {status:r.status,body:await r.json()}}""", uid)
+                    assert receipt['status'] == 409 and receipt['body']['code'] == 'request_conflict', receipt
+                    saved = page.request.get(base + '/api/session/submission', params={'uid':uid, 'request_id':'legacy-complete-0'})
+                    assert saved.ok and saved.json()['state'] == 'sent', saved.text()
                     assert len(native.methods('turn/start')) == before_sends
                     with sqlite3.connect(root/'state/codex-sdk-queue.sqlite') as db:
                         assert db.execute('SELECT count(*) FROM records WHERE active=0').fetchone()[0] == 5000

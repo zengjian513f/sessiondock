@@ -35,6 +35,22 @@ pub(crate) struct Input {
     pub runtime_error: Option<String>,
 }
 
+pub(crate) const REQUEST_CONFLICT: &str = "原请求 ID 已用于其他输入";
+
+impl Input {
+    pub(crate) fn verify_replay(&self, draft: &Value) -> Result<(), String> {
+        if crate::conversation::editor_payload(&self.draft)
+            != crate::conversation::editor_payload(draft)
+            || ["model", "effort", "effortLevel"]
+                .iter()
+                .any(|key| self.draft[key] != draft[key])
+        {
+            return Err(REQUEST_CONFLICT.into());
+        }
+        Ok(())
+    }
+}
+
 type Document = BTreeMap<String, Vec<Input>>;
 pub(super) struct Journal {
     database: Mutex<rusqlite::Connection>,
@@ -377,7 +393,16 @@ impl Journal {
         let id = input_id(operation, request);
         let mut rows = self.rows.lock().map_err(|_| "SDK input journal poisoned")?;
         if let Some(input) = self.stored(&key, &id)? {
+            input.verify_replay(&draft)?;
             return Ok(input);
+        }
+        let other = if operation == "steer" {
+            "turn"
+        } else {
+            "steer"
+        };
+        if self.stored(&key, &input_id(other, request))?.is_some() {
+            return Err(REQUEST_CONFLICT.into());
         }
         let input = Input {
             id,
@@ -439,6 +464,18 @@ impl Journal {
                 row.operation == "turn" && (!terminal(row) || !row.runtime_state.is_empty())
             })
             .cloned()
+    }
+
+    pub fn has_queued_turn(&self, key: &str) -> bool {
+        self.rows
+            .lock()
+            .expect("SDK input journal")
+            .get(key)
+            .into_iter()
+            .flatten()
+            .any(|row| {
+                row.operation == "turn" && matches!(row.state.as_str(), "preparing" | "queued")
+            })
     }
 
     pub fn runnable(&self) -> Vec<(String, Value)> {

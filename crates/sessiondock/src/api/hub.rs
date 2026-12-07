@@ -800,6 +800,12 @@ async fn handle(
         );
     }
     if method == Method::GET && path == "/api/session/transfers" {
+        if let Some(id) = query.get("operation_id").and_then(|values| values.first()) {
+            return match state.transfers.task(id).await {
+                Ok(task) => ok(&json!({"operation":task})),
+                Err(e) => Ok(error_json(StatusCode::CONFLICT, &e.message, &e.code)),
+            };
+        }
         return ok(&state.transfers.tasks());
     }
     if method == Method::GET && path == "/api/session/frozen" {

@@ -501,6 +501,21 @@ impl Transfers {
         let recent: Vec<_> = tasks.recent.values().rev().collect();
         json!({"operations":operations,"recent":recent})
     }
+    /// The task drawer is bounded; callers retrying a specific operation can
+    /// still use its original source identity after its row moved or aged out.
+    pub async fn task(&self, id: &str) -> Result<Option<Value>, TransferError> {
+        if !self.path(id)?.try_exists()? {
+            return Ok(None);
+        }
+        let journal = self.load(id).await?;
+        let anchor = journal.preview.as_ref().and_then(|plan| {
+            plan["sessions"]
+                .as_array()?
+                .iter()
+                .find(|row| row["uid"] == journal.request.uid)
+        });
+        Ok(Some(json!({"request":journal.request,"anchor":anchor})))
+    }
     pub fn frozen(&self) -> Value {
         let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let mut uids = std::collections::BTreeSet::new();

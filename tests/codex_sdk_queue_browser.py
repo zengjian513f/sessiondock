@@ -198,6 +198,11 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     row_receipt = receipt.json()
     assert (row_receipt['turn_id'], row_receipt['turn_status'], row_receipt['consumption']) == (
         working_turn, 'completed', 'observed'), row_receipt
+    replay = page.request.post(base + '/api/codex-sdk/turn', data=submitted)
+    assert replay.ok and replay.json()['raw']['state'] == 'sent', replay.text()
+    for changed in ({'text': 'changed after completion'}, {'effort': 'high'}, {'expected_turn_id': fake.turn}):
+        conflict = page.request.post(base + '/api/codex-sdk/turn', data={**submitted, **changed})
+        assert conflict.status == 409 and conflict.json()['code'] == 'request_conflict', conflict.text()
     fake.complete()
     expect(page.locator('.sdk-live')).to_contain_text(second)
     expect(page.locator('.sdk-queued')).to_have_count(0)

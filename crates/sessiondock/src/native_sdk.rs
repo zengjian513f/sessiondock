@@ -6,7 +6,7 @@ mod input_queue;
 pub(crate) mod resources;
 #[path = "native_sdk_rewinds.rs"]
 mod rewinds;
-pub(crate) use input_queue::Input as QueuedInput;
+pub(crate) use input_queue::{Input as QueuedInput, REQUEST_CONFLICT};
 
 use serde_json::{Value, json};
 use std::{
@@ -1235,13 +1235,7 @@ impl NativeSdks {
         operation: &str,
         draft: Value,
     ) -> Result<QueuedInput, String> {
-        let input = self.input_queue.begin(target, operation, draft)?;
-        if target["source"] == "kiro"
-            && let Some(Provider::Kiro(bridge)) = self.providers.get("kiro")
-        {
-            bridge.cancel_model_retry(target["uid"].as_str().unwrap_or_default());
-        }
-        Ok(input)
+        self.input_queue.begin(target, operation, draft)
     }
 
     pub(crate) fn input_receipt(input: &QueuedInput) -> Value {
@@ -1327,6 +1321,11 @@ impl NativeSdks {
                 }
                 Ok(())
             })?;
+        if target["source"] == "kiro"
+            && let Some(Provider::Kiro(bridge)) = self.providers.get("kiro")
+        {
+            bridge.cancel_model_retry(target["uid"].as_str().unwrap_or_default());
+        }
         if row.operation == "turn" {
             self.queue_wake.notify_one();
         }
@@ -1563,10 +1562,15 @@ impl NativeSdks {
                     if let Some(input) = self.input_queue.first(&scope) {
                         // A fast failure can precede the original send receipt.
                         // Wait for confirmation; pending new input owns the next turn.
-                        if input.state != "sending" && input.runtime_state.is_empty() {
-                            bridge.cancel_model_retry(&uid);
+                        if input.state == "sending" {
+                            continue;
                         }
-                        continue;
+                        if input.runtime_state != "observing"
+                            || self.input_queue.has_queued_turn(&scope)
+                        {
+                            bridge.cancel_model_retry(&uid);
+                            continue;
+                        }
                     }
                     let bridge = bridge.clone();
                     tokio::spawn(async move {
@@ -1794,7 +1798,7 @@ impl NativeSdks {
                                 !error.is_null() && error.as_str() != Some("")
                             }))
                 } else {
-                    raw["running"] != true
+                    (raw["running"] != true && !(source == "kiro" && raw["retry"].is_object()))
                         || (source == "agy" && observed && raw["foreground_idle"] == true)
                 };
                 if done {

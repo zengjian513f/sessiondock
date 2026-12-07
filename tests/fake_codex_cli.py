@@ -346,6 +346,7 @@ class Fake:
                     return
             if not self.sid:
                 self.sid = str(uuid.uuid4())
+                self.new_thread_identified = True
             self.transcript.append('Session: ' + self.sid)
             self.render()
             return
@@ -371,7 +372,7 @@ class Fake:
                 self.transcript.append('LOCAL_COMMAND ' + text.split('\n', 1)[0])
                 self.render()
                 return
-        if not self.path and getattr(self, 'thread_name', None):
+        if not self.path and (getattr(self, 'thread_name', None) or getattr(self, 'new_thread_identified', False)):
             from pathlib import Path
             root = Path(os.environ['SESSIONDOCK_TEST_CODEX_ROOT'])
             self.path = root / ('rollout-' + self.sid + '.jsonl')

@@ -12,7 +12,7 @@ sessiondock --json create --node build-node --source codex --cwd /work/demo \
 
 节点部署目录中的 `bin/sessiondock` 同时提供 CLI。仅安装了 Hub 的机器可用 `sessiondock-hub operator ...` 执行同一组命令。也可用 `--hub URL` 指定单次调用的入口。使用带认证的代理时，可从环境变量 `SESSIONDOCK_AUTHORIZATION` 或 `SESSIONDOCK_COOKIE` 提供该代理要求的请求头。Hub 到节点的连接沿用现有注册和鉴权配置。[Hub 配置](hub.md)
 
-旧的记录 UID、旧网页链接及环境变量 `SESSIONDOCK_SESSION_UID` 仍可作为输入。回退后，普通历史和发送使用已确认的接续会话。需要查看旧记录时使用 `resolve --exact` 或 `history --exact`。同一节点有两份独立文件使用相同 SID 时，`resolve` 返回候选的 `record`，可用 `--record PATH` 或候选的会话链接选择。终端、审批、队列和分页游标始终核对原记录或实例。CLI 启动回执的 `launch_ref` 可用于原生历史出现前查询状态。
+旧的记录 UID、旧网页链接及环境变量 `SESSIONDOCK_SESSION_UID` 仍可作为输入。回退后，普通历史和发送使用已确认的接续会话。需要查看旧记录时使用 `resolve --exact` 或 `history --exact`。同一节点有两份独立文件使用相同 SID 时，`resolve` 返回候选的 `record`，可用 `--record PATH` 或候选的会话链接选择。终端、审批、队列和分页游标始终核对原记录或实例。CLI 启动回执的 `launch_ref` 可用于原生历史出现前查询状态、打开终端、冻结、解冻和停止该实例。
 
 读取旧版 JSON 字段的脚本可在迁移期间设置 `SESSIONDOCK_IDENTITY=legacy`。它保留旧字段和取值；新版命令默认输出 SID。
 
@@ -40,7 +40,7 @@ sessiondock status --node build-node --job-id "$job_id"
 sessiondock wait --node build-node --job-id "$job_id"
 ```
 
-`--prompt` 可简写为 `-p`。`--prompt-file FILE` 读取**调用端**的 UTF-8 文件，`--prompt-file -` 读取标准输入并保留换行。`send` 也接受单个位置参数作正文。一次调用只用一种输入方式。重试同一项派活时沿用同一节点、`--request-id` 和原参数，以免重复创建或重复投递。任务变化时换一个请求 ID。对 exec，已有 ID 只能用于同一来源及同一种持久化模式。更换来源或切换无痕模式时重用 ID，节点会返回 `409 exec_request_conflict`。
+`--prompt` 可简写为 `-p`。`--prompt-file FILE` 读取**调用端**的 UTF-8 文件，`--prompt-file -` 读取标准输入并保留换行。`send` 也接受单个位置参数作正文。一次调用只用一种输入方式。重试同一项派活时沿用同一节点、`--request-id` 和原参数，以免重复创建或重复投递。任务变化时换一个请求 ID。SDK 消息的 ID 已对应不同正文、附件、引用或模型选项时返回 `409 request_conflict`。已省略原始输入的旧 Codex 回执可用 `status` 或 `wait` 查询。对 exec，已有 ID 只能用于同一来源及同一种持久化模式。更换来源或切换无痕模式时重用 ID，节点会返回 `409 exec_request_conflict`。
 
 ## 父子关系
 
@@ -67,7 +67,9 @@ sessiondock create cli --node build-node --source claude --cwd /work/demo --no-p
 | 整理与资源 | `group SID NAME`、`star SID`、`unstar SID`、`usage SID`、`resources SID` |
 | 迁移与回收站 | `move SID --to NODE`、`delete SID`、`delete SID --tree`、`trash list --node NODE`、`trash restore ID --node NODE`、`trash purge ID --node NODE` |
 
-普通 `send` 根据会话状态立即发送或排队。`wait SID --request-id ID` 根据来源返回已投递状态或可核实的轮次结果。返回 `task_status: "unknown"` 表示轮次是否完成仍待确认。`queue SID` 和 `requests SID` 只读取当前状态。
+`create cli -p TEXT --wait` 会等普通首条输入出现在原生历史中，`consumption: "observed"` 表示已看到用户输入。超过 `--timeout` 时保留原请求回执并以非零状态退出，可用原 `request_id` 继续等。Shell 输入和不产生原生历史的菜单命令只确认终端投递。
+
+普通 `send` 根据会话状态立即发送或排队。`wait SID --request-id ID` 在 SDK 提供轮次或执行观察时等待该请求结算。原生执行报错时回执保留投递状态及错误，CLI 以非零状态退出。返回 `task_status: "unknown"` 表示轮次是否完成仍待确认。`queue SID` 和 `requests SID` 只读取当前状态。
 
 要干预 Codex 当前回合，带着活动回合的 ID 调用 `steer` 并检查返回的投递状态。停止单个会话或用 `stop SID --tree` 停止整棵树时，若有忙碌或状态未知的实例，先返回 `confirm_required`。核实后加 `--confirm` 执行。[投递状态](conversation.md)
 

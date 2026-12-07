@@ -27,7 +27,7 @@ impl Conversations {
         let key = self
             .store
             .canonical(&format!("launch:{}", record.record_id()));
-        let receipt = ["report-rename", "continue-rename"]
+        let receipt = ["report-rename", "continue-rename", "cli-status"]
             .into_iter()
             .find_map(|prefix| {
                 self.store
@@ -72,7 +72,7 @@ impl Conversations {
         (sent.phase == "sent").then(|| id.to_owned())
     }
 
-    pub(super) async fn prepare_report_name(
+    pub(super) async fn prepare_codex_launch(
         &self,
         identity: &Identity,
         lease: &LeaseHandle,
@@ -93,14 +93,27 @@ impl Conversations {
             .as_ref()
             .and_then(|reports| reports.pending_decoration(record.record_id()));
         let (title, request) = if let Some(title) = continuation {
-            (title, format!("continue-rename:{}", record.record_id()))
+            (
+                Some(title),
+                format!("continue-rename:{}", record.record_id()),
+            )
         } else if let Some(note) = note.as_ref().filter(|note| {
             input.request_id == format!("report-send:{}", note["report_id"].as_str().unwrap_or(""))
         }) {
             (
-                note["title"].as_str().unwrap_or("BUG:"),
+                Some(note["title"].as_str().unwrap_or("BUG:")),
                 format!("report-rename:{}", record.record_id()),
             )
+        } else if record.spec().codex_socket().is_some()
+            && matches!(
+                record.spec().launch(),
+                crate::lifecycle::model::Launch::NewPending
+            )
+            && record.binding().is_none()
+        {
+            // The remote app-server owns the rollout outside the TUI process tree.
+            // Ask this exact guarded terminal for its SID before its first user input.
+            (None, format!("cli-status:{}", record.record_id()))
         } else {
             return Ok(());
         };
@@ -119,8 +132,10 @@ impl Conversations {
                     submission_result(&old)?;
                     return Ok(old.result["sid"].as_str().map(str::to_owned));
                 }
-                self.report_local_command(identity, lease, &format!("/rename {title}"))
-                    .await?;
+                if let Some(title) = title {
+                    self.report_local_command(identity, lease, &format!("/rename {title}"))
+                        .await?;
+                }
             }
             self.report_local_command(identity, lease, "/status")
                 .await?;
@@ -134,6 +149,10 @@ impl Conversations {
                     .await
                     .map_err(driver_error)?;
                 if let Some(sid) = status_sid(&history) {
+                    let Some(title) = title else {
+                        self.ensure_sendable(identity, lease).await?;
+                        return Ok(Some(sid));
+                    };
                     let native_sid = sid.clone();
                     let name = self
                         .reader
@@ -148,12 +167,14 @@ impl Conversations {
                 if tokio::time::Instant::now() >= deadline {
                     return Err(Failure::new(
                         409,
-                        if continuation.is_some() {
+                        if title.is_none() {
+                            "cli_session_unconfirmed"
+                        } else if continuation.is_some() {
                             "continue_rename_unconfirmed"
                         } else {
                             "report_rename_unconfirmed"
                         },
-                        "未确认 Codex 原生命名成功，任务尚未发送；请检查终端，草稿已保留",
+                        "未确认 Codex 原生会话身份或命名，任务尚未发送，请检查终端",
                     ));
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;

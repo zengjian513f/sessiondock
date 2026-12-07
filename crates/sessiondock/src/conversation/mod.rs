@@ -1061,7 +1061,7 @@ impl Conversations {
             return Err(Failure::new(400, "invalid_send", "请输入消息"));
         }
         self.ensure_sendable(identity, lease).await?;
-        self.prepare_report_name(identity, lease, input).await?;
+        self.prepare_codex_launch(identity, lease, input).await?;
         if let Some(old) = self
             .store
             .begin(&identity.key, &input.request_id, payload)?
@@ -1106,8 +1106,19 @@ impl Conversations {
             return Err(error);
         }
         // Match native history without archiving another copy of the prompt.
-        let result = json!({"ok":true,"request_id":input.request_id,"state":"sent",
+        let expects_echo = cli_state::expects_native_echo(&identity.source, &prompt);
+        let mut result = json!({"ok":true,"request_id":input.request_id,"state":"sent",
+            "delivery":"terminal","consumption":"unverified",
             "echo_hash":store::fingerprint(&json!(prompt.trim()))});
+        if identity.source != "shell"
+            && expects_echo
+            && identity
+                .record
+                .as_ref()
+                .is_some_and(|record| record.request_id() == input.request_id)
+        {
+            result["await_native_echo"] = json!(true);
+        }
         self.store.finish(
             &identity.key,
             &input.request_id,
@@ -1117,7 +1128,7 @@ impl Conversations {
         )?;
         // Verified native menu commands do not echo the original text.
         self.remember_cli_identity(&input.uid, identity);
-        if cli_state::expects_native_echo(&identity.source, &prompt) {
+        if expects_echo {
             self.store.enqueue(
                 &identity.key,
                 store::QueuedSend {

@@ -189,6 +189,26 @@ impl Client {
         if reference.is_empty() {
             return Err("需要会话 SID".into());
         }
+        if reference.starts_with("tmux:") {
+            // A launch reference names an exact PTY, even before a native
+            // catalog row exists. Keep node ownership when routing through a Hub.
+            if let Ok((owner, local)) = namespace::split(reference, true) {
+                if self.node.as_ref().is_some_and(|node| node != &owner)
+                    || (!self.hub && self.local_node.as_ref() != Some(&owner))
+                {
+                    return Err("终端启动回执与所选节点不一致".into());
+                }
+                return Ok(if self.hub { reference.into() } else { local });
+            }
+            if !self.hub {
+                return Ok(reference.into());
+            }
+            let owner = self
+                .node
+                .as_deref()
+                .ok_or("Hub 需要完整 launch_ref 或 --node")?;
+            return Ok(namespace::qualify(owner, reference, true)?);
+        }
         let row = self.lookup(reference).await?;
         if row["status"] == "missing"
             && row["successor_sid"].is_null()

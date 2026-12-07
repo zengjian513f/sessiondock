@@ -38,6 +38,7 @@ pub enum RpcError {
     Storage(String),
     NoActiveTurn,
     UnknownRequest,
+    RequestConflict(&'static str),
 }
 
 impl std::fmt::Display for RpcError {
@@ -48,6 +49,7 @@ impl std::fmt::Display for RpcError {
             Self::Remote { message, .. } => write!(f, "Codex app-server：{message}"),
             Self::Storage(message) => f.write_str(message),
             Self::NoActiveTurn => f.write_str("当前没有进行中的回合"),
+            Self::RequestConflict(reason) => f.write_str(reason),
             Self::UnknownRequest => f.write_str("该请求已被处理或已失效"),
         }
     }
@@ -85,7 +87,8 @@ impl Connection {
     }
 
     pub(super) fn disable_background_list(&self) {
-        self.background_list_unsupported.store(true, Ordering::Relaxed);
+        self.background_list_unsupported
+            .store(true, Ordering::Relaxed);
     }
 
     pub async fn open(

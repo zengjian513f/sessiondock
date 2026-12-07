@@ -1641,6 +1641,8 @@ pub async fn stop(
 #[derive(Deserialize)]
 pub struct FreezeRequest {
     uid: String,
+    record_id: Option<String>,
+    launch_id: Option<String>,
     instance_id: String,
     frozen: bool,
     #[serde(default)]
@@ -1660,6 +1662,17 @@ pub async fn freeze(
     enabled(&state)?;
     let permit = admit(&state).await?;
     let body = parse_body(body)?;
+    let launch = match (
+        body.uid.strip_prefix("tmux:"),
+        &body.record_id,
+        &body.launch_id,
+    ) {
+        (Some(name), Some(record), Some(launch)) => Some(
+            super::terminal::launch_target(&state, name, record, launch, &body.instance_id).await?,
+        ),
+        (None, None, None) => None,
+        _ => return Err(invalid()),
+    };
     let observed = super::runtime::observe(&state)
         .await?
         .ok_or_else(|| ApiError::unavailable("会话冻结"))?;
@@ -1667,9 +1680,13 @@ pub async fn freeze(
         .hosts
         .iter()
         .filter(|host| {
-            host.bound_target()
-                .is_some_and(|target| target.uid() == body.uid)
-                && host.instance_id.as_deref() == Some(body.instance_id.as_str())
+            host.instance_id.as_deref() == Some(body.instance_id.as_str())
+                && match &launch {
+                    Some(target) => host.summary.name == target.name(),
+                    None => host
+                        .bound_target()
+                        .is_some_and(|target| target.uid() == body.uid),
+                }
         })
         .collect();
     let [host] = targets.as_slice() else {

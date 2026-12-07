@@ -17,7 +17,9 @@ use std::{convert::Infallible, time::Duration};
 use tokio::sync::broadcast;
 
 fn failure(message: String) -> ApiError {
-    let (status, code) = if message.starts_with("agy_sdk_history_busy:") {
+    let (status, code) = if message == crate::native_sdk::REQUEST_CONFLICT {
+        (StatusCode::CONFLICT, "request_conflict")
+    } else if message.starts_with("agy_sdk_history_busy:") {
         (StatusCode::CONFLICT, "agy_sdk_history_busy")
     } else if message == "agy_sdk_idle" {
         (StatusCode::CONFLICT, "agy_sdk_idle")
@@ -438,17 +440,7 @@ async fn execute(
         }
         let entry = match prior {
             Some(prior) => {
-                if prior.target["uid"] != target["uid"] {
-                    let mut retry = body.clone();
-                    retry["uid"] = prior.draft["uid"].clone();
-                    if retry != prior.draft {
-                        return Err(ApiError::new(
-                            StatusCode::CONFLICT,
-                            "request_conflict",
-                            "原请求 ID 已用于其他输入",
-                        ));
-                    }
-                }
+                prior.verify_replay(&body).map_err(failure)?;
                 prior
             }
             None => state

@@ -824,7 +824,7 @@ async fn authorize_native(
     }
     Ok(())
 }
-async fn launch_target(
+pub(super) async fn launch_target(
     state: &AppState,
     name: &str,
     record: &str,
@@ -999,6 +999,7 @@ async fn build_list_value(
             .unwrap_or_default(),
             None => Default::default(),
         };
+    let mut frozen_instances = std::collections::BTreeMap::new();
     let final_screen_json = |name: &str| {
         final_screens.get(name).map(|entry| {
             json!({"id": entry.id, "ended_ms": entry.ended_ms, "created_ms": entry.created_ms})
@@ -1024,6 +1025,19 @@ async fn build_list_value(
         response["hosts"] = json!(hosts);
         if let Some(runtime) = &state.runtime {
             let observed = super::runtime::shared(state, runtime, force).await?;
+            if cfg!(target_os = "linux") && state.lifecycle.is_some() {
+                for host in &observed.snapshot.hosts {
+                    if let Some(instance) = &host.instance_id
+                        && let crate::runtime::ProcessEvidence::Verified { child, .. } =
+                            host.process
+                    {
+                        frozen_instances.insert(
+                            (host.summary.name.clone(), instance.clone()),
+                            crate::runtime::freeze::frozen(child),
+                        );
+                    }
+                }
+            }
             let has_bound_host = observed
                 .snapshot
                 .hosts
@@ -1080,12 +1094,10 @@ async fn build_list_value(
                     row["uid"] = json!(target.uid());
                     row["sid"] = json!(target.sid());
                     row["source"] = json!(target.source().as_str());
-                    if cfg!(target_os = "linux")
-                        && state.lifecycle.is_some()
-                        && let crate::runtime::ProcessEvidence::Verified { child, .. } =
-                            host.process
+                    if let Some(frozen) = frozen_instances
+                        .get(&(host.summary.name.clone(), target.instance_id().to_owned()))
                     {
-                        row["frozen"] = json!(crate::runtime::freeze::frozen(child));
+                        row["frozen"] = json!(frozen);
                     }
                     row["instance_id"] = json!(target.instance_id());
                     row["origin_launch_id"] = json!(target.origin_launch_id());
@@ -1130,6 +1142,12 @@ async fn build_list_value(
                 .map(|record| {
                     let mut row = super::lifecycle::project(record);
                     row["grid"] = json!(grid_hosts.contains(record.host_name()));
+                    if let Some(frozen) = frozen_instances.get(&(
+                        record.host_name().to_owned(),
+                        record.instance_id().to_owned(),
+                    )) {
+                        row["frozen"] = json!(frozen);
+                    }
                     if let Some(screen) = final_screen_json(record.host_name()) {
                         row["final_screen"] = screen;
                     }

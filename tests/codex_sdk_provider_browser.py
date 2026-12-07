@@ -33,8 +33,10 @@ class ProviderServer(QueueServer):
             return
         if method == 'thread/read':
             assert params == {'threadId': THREAD, 'includeTurns': False}, params
-            await self.send(writer, {'id': message['id'], 'result': {
-                'thread': {'id': THREAD, 'modelProvider': self.provider}}})
+            thread = {'id': THREAD, 'modelProvider': self.provider}
+            if self.provider:
+                thread.update(source='exec', model='fake-luna', reasoningEffort='medium')
+            await self.send(writer, {'id': message['id'], 'result': {'thread': thread}})
             return
         if method == 'thread/resume':
             provider = params.get('modelProvider', self.default_provider)
@@ -42,6 +44,8 @@ class ProviderServer(QueueServer):
                 await self.send(writer, {'id': message['id'], 'error': {'code': -32602,
                     'message': f'This chat uses {self.provider}, but your current provider is {provider}.'}})
                 return
+            self.settings.update(model=params.get('model', 'fake-sol'),
+                                 effort=params.get('config', {}).get('model_reasoning_effort', 'low'))
         await super()._handle(writer, message)
 
 
@@ -54,6 +58,13 @@ def exercise(browser, base, fake, screenshots, label):
     expect(page.locator('.sdk-history')).to_contain_text('earlier synthetic answer')
     resumes = len(fake.methods('thread/resume'))
     assert resumes and fake.methods('thread/resume')[-1]['params'].get('modelProvider') == (fake.provider or None)
+    params = fake.methods('thread/resume')[-1]['params']
+    if fake.provider:
+        assert params['model'] == 'fake-luna' and params['config']['model_reasoning_effort'] == 'medium', params
+        settings = page.evaluate('CodexSdkView.summary.settings')
+        assert settings['model'] == 'fake-luna' and settings['effort'] == 'medium', settings
+    else:
+        assert 'model' not in params and 'config' not in params, params
     assert not fake.methods('turn/start'), 'opening submitted input'
     page.locator('#sdk-input').fill('Continue with the original provider')
     page.locator('#sdk-send').click()

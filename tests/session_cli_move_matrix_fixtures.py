@@ -5,6 +5,7 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlencode
 
 from playwright.sync_api import expect
 
@@ -106,7 +107,8 @@ def check_move_matrix(browser, binary, peer_host):
                 return result
 
             original = path.read_bytes()
-            uid = cmd("resolve", "--node", source.nid, "--source", kind, "--sid", sid)["session"]["uid"]
+            origin = cmd("resolve", "--node", source.nid, "--source", kind, "--sid", sid)["session"]
+            uid = origin["uid"]
             page.locator(f'#side .item[data-uid="{uid}"]').click()
             expect(page.get_by_text(text, exact=True)).to_be_visible()
             plan = cmd("move", uid, "--to", target.name, "--plan", "--members", uid)
@@ -125,6 +127,17 @@ def check_move_matrix(browser, binary, peer_host):
                 seconds=75,
             )
             assert done["phase"] == "complete", done
+            public_sid = f"{kind}:{source.nid}~{sid}"
+            record_link = "?" + urlencode({"sid": f"{kind}:{sid}", "node": source.nid, "record": origin["record"]})
+            for reference in (public_sid, record_link):
+                for action in ("--status", "--apply"):
+                    retry = _cmd(binary, hub_url, local, home, "move", reference, "--to", target.name,
+                                 action, "--operation-id", operation, legacy=False)
+                    assert retry["phase"] == "complete", retry
+            other_sid = f"{kind}:{source.nid}~unrelated"
+            error = _cmd(binary, hub_url, local, home, "move", other_sid, "--to", target.name,
+                         "--status", "--operation-id", operation, error=True, legacy=False)
+            assert "move_conflict" in error, error
             target_uid = done["result"]["target_uid"]
             assert target_uid.startswith(f"{kind}:{target.nid}~"), done
             assert not path.exists() and peer.read(path) == original

@@ -13,7 +13,7 @@ def recorder(work, source):
     return [sys.executable, __file__, "--observe", source, str(work)]
 
 
-def _draw(source, draft):
+def _draw(source, draft, status=""):
     from cli_chat_fixtures import screen
     from fake_grok_composer import COMPOSER
     from fake_opencode_composer import composer
@@ -28,7 +28,7 @@ def _draw(source, draft):
     elif source == "codex":
         prompt = draft if draft else "\x1b[2mExplain this codebase\x1b[0m"
         frame = (
-            "Temporary Codex\n\n› "
+            (status or "Temporary Codex") + "\n\n› "
             + prompt
             + "\n\ngpt-6-luna low · /tmp\x1b[3;"
             + str(3 + len(draft))
@@ -58,16 +58,22 @@ def _observe(source, work, argv):
     with (work / "created-argv.jsonl").open("a") as output:
         output.write(json.dumps({"args": argv, "cwd": os.getcwd(), "tty": os.isatty(0)}) + "\n")
     draft = ""
+    status = ""
     _draw(source, draft)
     with (work / "created-input.bin").open("ab", buffering=0) as received:
         while data := os.read(0, 8192):
             received.write(data)
             text = data.replace(b"\x1b[200~", b"").replace(b"\x1b[201~", b"").decode(errors="replace")
-            draft = "" if "\r" in text or "\n" in text else draft + text
-            _draw(source, draft)
+            if "\r" in text or "\n" in text:
+                if source == "codex" and (draft + text).strip() == "/status":
+                    status = "Session: 70000000-0000-4000-8000-000000000001"
+                draft = ""
+            else:
+                draft += text
+            _draw(source, draft, status)
 
 
-def check_create_cli(cmd, source, work, peer, owner, cwd, existing_uid):
+def check_create_cli(cmd, page, source, work, peer, owner, cwd, existing_uid):
     models = {
         "claude": "claude-haiku-5-5",
         "grok": "grok-4.7",
@@ -160,6 +166,38 @@ def check_create_cli(cmd, source, work, peer, owner, cwd, existing_uid):
     _, pasted, after_prompt = received.partition(prompt.encode())
     assert pasted and (b"\r" in after_prompt or b"\n" in after_prompt), (source, received)
     assert received.count(prompt.encode()) == 1 and len(argv_log.read_text().splitlines()) == 1
+    if replay.get("launch_ref"):
+        from urllib.parse import parse_qs, urlsplit
+
+        link = cmd("terminal", address, "--link", legacy=False)["url"]
+        query = parse_qs(urlsplit(link).query)
+        assert query.get("node") == [owner], link
+        if query.get("sid") == ["tmux:" + replay["name"].split("~")[-1]]:
+            selected = address
+        else:
+            selected = cmd("status", address)["native_uid"]
+            assert cmd("resolve", query["sid"][0], "--node", owner)["session"]["uid"] == selected, link
+        assert page.goto(link, wait_until="domcontentloaded").ok, link
+        page.wait_for_function("uid => typeof S !== 'undefined' && S.sel === uid", arg=selected)
+        instance = replay["instance_id"]
+        refused = cmd("freeze", address, "--instance-id", "incorrect-instance", error=True)
+        assert "不一致" in refused and cmd("status", address)["frozen"] is False, refused
+        assert cmd("freeze", address, "--instance-id", instance)["frozen"] is True
+        assert cmd("status", address)["frozen"] is True
+        assert cmd("thaw", address)["frozen"] is False
+        assert cmd("status", address)["frozen"] is False
+        # This particular recorder consumes PTY input but writes no native turn.
+        # Replaying the creation with --wait must retain the original receipt
+        # and wait for native consumption without sending a second input.
+        assert replay["submission"].get("await_native_echo"), replay
+        error = cmd(*start, "--wait", "--timeout", "2", error=True, legacy=False)
+        assert '"consumption":"unverified"' in error and '"state":"sent"' in error, error
+        assert first_input.read_bytes().count(prompt.encode()) == 1
+        assert cmd("stop", address, "--mode", "cli")["confirm_required"] is True
+        stopped = cmd("stop", address, "--mode", "cli", "--confirm")
+        assert stopped["stopped"] is True and stopped["instance_id"] == instance, stopped
+        assert cmd("status", address)["running"] is False
+
     print(
         f"PASS {source} create cli sent its model settings and first prompt to the new PTY once", flush=True
     )

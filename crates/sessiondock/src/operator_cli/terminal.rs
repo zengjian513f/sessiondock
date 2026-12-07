@@ -1,9 +1,87 @@
 use super::{Client, Result};
 use serde_json::{Value, json};
 
-// The native SID in a browser link can differ from the inventory UID. The browser
-// retains terminal lease ownership and obtains a fresh claim on user interaction.
+async fn listing(client: &Client, uid: &str) -> Result<Value> {
+    if client.is_hub()
+        && let Ok((node, _)) = crate::hub::namespace::split(uid, true)
+    {
+        return client
+            .get_global("/api/term/list", &[("nodes", &node), ("force", "1")])
+            .await;
+    }
+    client.get("/api/term/list", &[("force", "1")]).await
+}
+
+pub(super) async fn launch(client: &Client, uid: &str) -> Result<Value> {
+    let name = uid.strip_prefix("tmux:").ok_or("需要终端启动回执")?;
+    let list = listing(client, uid).await?;
+    let find = |rows: &Value| rows.as_array()?.iter().find(|r| r["name"] == name).cloned();
+    let bound = find(&list["sessions"]);
+    let mut status = find(&list["pending"])
+        .or_else(|| bound.clone())
+        .ok_or("终端启动回执不在当前会话清单中")?;
+    status["uid"] = json!(uid);
+    if let Some(row) = bound {
+        status["native_uid"] = row["uid"].clone();
+        if row["frozen"].is_boolean() {
+            status["frozen"] = row["frozen"].clone();
+        }
+    }
+    Ok(status)
+}
+
+/// A declared SID selects its native catalog record only after that record exists.
+pub(super) async fn observe_first_input(client: &Client, uid: &str) -> Result<()> {
+    let native = if uid.starts_with("tmux:") {
+        let launch = launch(client, uid).await?;
+        if let Some(native) = launch["native_uid"].as_str() {
+            native.to_owned()
+        } else if let (Some(source), Some(sid)) =
+            (launch["source"].as_str(), launch["declared_sid"].as_str())
+        {
+            let qualified = format!("{source}:{sid}");
+            let row = client
+                .lookup_scoped(&qualified, launch["node_id"].as_str().unwrap_or(""), true)
+                .await?;
+            let Some(native) = row["session"]["uid"].as_str() else {
+                return Ok(());
+            };
+            native.to_owned()
+        } else if launch["running"] == false {
+            return Err("终端已退出，原生历史尚未确认这条输入".into());
+        } else {
+            return Ok(());
+        }
+    } else {
+        uid.to_owned()
+    };
+    // Reading the native history reconciles user echoes with the ordered PTY
+    // submissions; only that reconciliation marks this particular request observed.
+    let path = format!("/api/messages/{}", super::route_segment(&native)?);
+    client.get_global(&path, &[]).await?;
+    Ok(())
+}
+
 pub(super) async fn link(client: &Client, uid: &str) -> Result<Value> {
+    if uid.starts_with("tmux:") {
+        let launch = launch(client, uid).await?;
+        if let Some(native) = launch["native_uid"].as_str() {
+            return native_link(client, native).await;
+        }
+        let mut url = client.base.clone();
+        let scoped = crate::hub::namespace::split(uid, true).ok();
+        let mut query = url.query_pairs_mut();
+        query.append_pair("sid", scoped.as_ref().map_or(uid, |(_, local)| local));
+        if let Some((owner, _)) = &scoped {
+            query.append_pair("node", owner);
+        }
+        drop(query);
+        return Ok(json!({"uid":uid,"url":url.as_str(),"action":"打开启动回执的终端视图。"}));
+    }
+    native_link(client, uid).await
+}
+
+async fn native_link(client: &Client, uid: &str) -> Result<Value> {
     let data = client
         .get_global("/api/session/info", &[("uid", uid)])
         .await?;
@@ -15,10 +93,6 @@ pub(super) async fn link(client: &Client, uid: &str) -> Result<Value> {
         .as_str()
         .ok_or("session is missing its native SID")?;
     let mut url = client.base.clone();
-    let path = url.path().to_owned();
-    if path == "/" {
-        url.set_path("/sessiondock/");
-    }
     let mut params = url.query_pairs_mut();
     params.append_pair("sid", &format!("{source}:{sid}"));
     if let Some(node) = row["node_id"].as_str().filter(|node| !node.is_empty()) {
@@ -52,7 +126,7 @@ pub(super) async fn open(args: &super::Args, client: &Client, uid: &str) -> Resu
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err("交互式终端需要 TTY；用 terminal --link 获取浏览器地址".into());
     }
-    let listing = client.get("/api/term/list", &[("force", "1")]).await?;
+    let listing = listing(client, uid).await?;
     let host = uid.strip_prefix("tmux:");
     let mut matches = listing["sessions"]
         .as_array()

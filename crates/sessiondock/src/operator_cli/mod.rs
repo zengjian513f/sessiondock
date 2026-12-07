@@ -252,27 +252,8 @@ async fn query(args: &Args, client: &Client) -> Result<Value> {
     }
     match args.cmd.as_str() {
         "status" if !args.flag("request-id") => {
-            if let Some(name) = uid.strip_prefix("tmux:") {
-                let list = client.get("/api/term/list", &[("force", "1")]).await?;
-                let bound = list["sessions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|r| r["name"] == name);
-                let receipt = list["pending"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|r| r["name"] == name);
-                let mut status = receipt
-                    .or(bound)
-                    .cloned()
-                    .ok_or("终端启动回执不在当前会话清单中")?;
-                status["uid"] = json!(uid);
-                if let Some(row) = bound {
-                    status["native_uid"] = row["uid"].clone();
-                }
-                return Ok(status);
+            if uid.starts_with("tmux:") {
+                return terminal::launch(client, &uid).await;
             }
             client.get("/api/session/runtime", &[("uid", &uid)]).await
         }
@@ -358,6 +339,7 @@ pub async fn run(arguments: &[OsString]) -> std::result::Result<(), Box<dyn std:
     .iter()
     .any(|row| {
         row["ok"] == false
+            || row["task_status"] == "failed"
             || (matches!(
                 args.cmd.as_str(),
                 "send" | "steer" | "create" | "continue" | "resume"

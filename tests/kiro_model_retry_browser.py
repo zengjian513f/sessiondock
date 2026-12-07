@@ -29,6 +29,9 @@ class RetryPeer(FakeKiroAcp):
             self.update('agent_message_chunk', content={'type':'text','text':'Waiting for explicit stop'})
             self.cancel.wait(timeout=90)
             self.send({'jsonrpc':'2.0', 'id':message['id'], 'error':TRANSIENT_ERROR})
+        elif text == 'FAIL model catalog':
+            self.send({'jsonrpc':'2.0', 'id':message['id'], 'error':{
+                'code':-32000, 'message':'Kiro could not load the available models. Please try again.'}})
         elif text.startswith('FAIL') or text == CONTINUE and not (self.sessions_root / 'recover').exists():
             self.update('tool_call', toolCallId='done-' + str(message['id']), title='Already executed work', kind='edit', status='completed')
             error = TRANSIENT_ERROR if (self.sessions_root / 'transient-error').exists() else {
@@ -53,7 +56,7 @@ def fake_main():
         from kiro_sdk_fixtures import main
         sys.argv.remove('--fake-model-retry'); main()
 
-def exercise(browser, base, fixture, width, theme, shots, long=False):
+def exercise(browser, base, fixture, width, theme, shots, long=False, binary=None):
     from playwright.sync_api import expect
     from sdk_ui_fixtures import start_sdk
     context = browser.new_context(viewport={'width':width,'height':900}, color_scheme=theme)
@@ -117,6 +120,22 @@ def exercise(browser, base, fixture, width, theme, shots, long=False):
     if long: print('PASS actual 15/30/60-second backoff and 120-second next interval',flush=True)
     cancel();page.reload(wait_until='domcontentloaded')
     page.wait_for_function('SdkView.connected && !SdkView.raw.retry')
+    if binary:
+        from session_cli_browser import cli
+        prior = len(attempts())
+        recovered = fixture.sessions / 'recover'
+        recovered.touch()
+        try:
+            with page.expect_request(lambda request: request.url.endswith('/api/native-sdk/turn')) as original:
+                send('FAIL model catalog')
+            wait(15)
+            receipt = cli(binary, base, fixture.sessions, base, 'wait', uid, '--mode', 'sdk',
+                          '--request-id', original.value.post_data_json['request_id'], '--timeout', '35')
+            assert receipt['state'] == 'completed' and not receipt['runtime_error'], receipt
+            assert [row['text'] for row in attempts()[prior:]] == ['FAIL model catalog', CONTINUE]
+            expect(page.locator('.sdk-live')).to_contain_text('Recovered without replaying original work')
+        finally:
+            recovered.unlink(missing_ok=True)
     send('FAIL reset delay');wait(15)
     send('New user input cancels the timer')
     page.wait_for_function('SdkView.raw.last_turn?.status==="completed" && !SdkView.raw.retry')
@@ -225,7 +244,7 @@ def main():
                 def restart():
                     node.close()
                     return node.enter_context(server(SimpleNamespace(root=root),args.binary,'off',env))
-                exercise(browser,base,fixture,1280,'light',args.screenshots,not args.skip_long)
+                exercise(browser,base,fixture,1280,'light',args.screenshots,not args.skip_long,args.binary.resolve())
                 exercise(browser,base,fixture,390,'dark',args.screenshots)
                 restart_case(browser,base,fixture,restart)
                 hubroot=root/'hub';hubroot.mkdir()

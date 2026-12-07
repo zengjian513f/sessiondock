@@ -66,6 +66,9 @@ pub(super) fn rpc(error: RpcError) -> ApiError {
             ApiError::new(StatusCode::BAD_GATEWAY, "codex_sdk_rejected", message)
         }
         RpcError::NoActiveTurn => ApiError::new(StatusCode::CONFLICT, "codex_sdk_idle", message),
+        RpcError::RequestConflict(_) => {
+            ApiError::new(StatusCode::CONFLICT, "request_conflict", message)
+        }
         RpcError::UnknownRequest => {
             ApiError::new(StatusCode::CONFLICT, "codex_sdk_request_gone", message)
         }
@@ -345,6 +348,36 @@ pub async fn turn(
         ));
     }
     let thread = thread_id(&state, &body.uid, &body.agent).await?;
+    let request_id = match body.request_id {
+        Some(id) => id,
+        None => crate::conversation::random_id().map_err(super::conversation::error)?,
+    };
+    let editor = crate::conversation::editor_payload(&json!({
+        "text": body.text, "attachments":body.attachments, "quotes":body.quotes
+    }));
+    let payload = crate::conversation::store::fingerprint(&json!([
+        editor,
+        body.model,
+        body.effort,
+        body.expected_turn_id
+    ]));
+    let lock = sdk.input_lock(&thread).lock_owned().await;
+    let legacy_text =
+        (body.attachments.is_empty() && body.quotes.is_empty() && body.expected_turn_id.is_none())
+            .then_some(body.text.as_str());
+    if let Some(result) = sdk
+        .replay_input(
+            &thread,
+            &request_id,
+            &payload,
+            legacy_text,
+            body.model.as_deref(),
+            body.effort.as_deref(),
+        )
+        .map_err(rpc)?
+    {
+        return Ok(Json(json!({"ok":true,"raw":result})));
+    }
     let attachments = if body.attachments.is_empty() {
         Vec::new()
     } else {
@@ -369,23 +402,25 @@ pub async fn turn(
     if !text.is_empty() {
         input.push(json!({"type":"text","text":text,"text_elements":[]}));
     }
-    let request_id = match body.request_id {
-        Some(id) => id,
-        None => crate::conversation::random_id().map_err(super::conversation::error)?,
-    };
-    let result = if let Some(expected_turn) = body.expected_turn_id {
-        tokio::spawn(async move {
-            sdk.send_steer(&thread, request_id, text, input, expected_turn)
-                .await
-        })
+    // A disconnected HTTP caller must not abandon an admitted steer halfway
+    // through its native write. The guard moves into the delivery task.
+    let result = tokio::spawn(async move {
+        let _lock = lock;
+        sdk.send(
+            &thread,
+            request_id,
+            text,
+            input,
+            body.model,
+            body.effort,
+            payload,
+            body.expected_turn_id,
+        )
         .await
-        .map_err(|_| rpc(RpcError::Disconnected))?
-        .map_err(rpc)?
-    } else {
-        sdk.send(&thread, request_id, text, input, body.model, body.effort)
-            .await
-            .map_err(rpc)?
-    };
+    })
+    .await
+    .map_err(|_| rpc(RpcError::Disconnected))?
+    .map_err(rpc)?;
     Ok(Json(json!({"ok": true, "raw": result})))
 }
 

@@ -237,11 +237,17 @@ def exercise_sessions(page, cmd, root, sdk, terminal, sdk_node, cli_node):
     cmd("send", uid, "-p", "conflicting text", "--prompt-file", prompt_file, succeeds=False)
     assert len(sdk.frames("user")) == count
 
-    # A delivery receipt for this native SDK must not claim the task
-    # finished while the synthetic peer is still waiting for an interrupt.
+    replay = cmd("send", uid, "--prompt-file", prompt_file, "--request-id", "sdk-second")
+    assert replay["accepted"] and len(sdk.frames("user")) == count, replay
+    conflict = cmd("send", uid, "-p", "different body", "--request-id", "sdk-second", succeeds=False)
+    assert "request_conflict" in conflict and len(sdk.frames("user")) == count, conflict
+    failed = cmd("send", uid, "-p", "error", "--request-id", "sdk-error", "--wait", "--timeout", "10", succeeds=False)
+    assert '"task_status":"failed"' in failed and "synthetic native execution failure" in failed, failed
+
+    # Wait tracks the provider while the synthetic peer is holding the turn.
     cmd("send", uid, "hold", "--request-id", "sdk-held")
-    delivery = cmd("wait", uid, "--mode", "sdk", "--request-id", "sdk-held", "--timeout", "8")
-    assert delivery["task_status"] == "unknown", delivery
+    delivery = cmd("wait", uid, "--mode", "sdk", "--request-id", "sdk-held", "--timeout", "2", succeeds=False)
+    assert "等待超时" in delivery, delivery
     expect(page.locator(".sdk-live")).to_contain_text("streaming Claude progress", timeout=10000)
     page.locator("#sdk-stop").click()
     expect(page.locator(".sdk-live")).to_contain_text("Claude interrupted")

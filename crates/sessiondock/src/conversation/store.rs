@@ -478,7 +478,7 @@ impl Store {
     }
     /// Removes the named sends; nothing is written when none of them is queued.
     pub fn retire_queued(&self, key: &str, request_ids: &[String]) -> Result<bool> {
-        self.retire_echoes(key, request_ids, &[])
+        self.remove_queued(key, request_ids, None)
     }
     /// Persist merged-echo consumption in the same write as queue retirement.
     pub fn retire_echoes(
@@ -486,6 +486,14 @@ impl Store {
         key: &str,
         request_ids: &[String],
         merged_echoes: &[String],
+    ) -> Result<bool> {
+        self.remove_queued(key, request_ids, Some(merged_echoes))
+    }
+    fn remove_queued(
+        &self,
+        key: &str,
+        request_ids: &[String],
+        native_echoes: Option<&[String]>,
     ) -> Result<bool> {
         let present = self
             .state
@@ -504,11 +512,20 @@ impl Store {
                     doc.queued.remove(key);
                 }
             }
-            if !merged_echoes.is_empty() {
-                doc.merged_echoes
-                    .entry(key.into())
-                    .or_default()
-                    .extend(merged_echoes.iter().cloned());
+            if let Some(merged_echoes) = native_echoes {
+                for id in request_ids {
+                    if let Some(request) = doc.requests.get_mut(&Self::request_key(key, id))
+                        && request.phase == "sent"
+                    {
+                        request.result["consumption"] = json!("observed");
+                    }
+                }
+                if !merged_echoes.is_empty() {
+                    doc.merged_echoes
+                        .entry(key.into())
+                        .or_default()
+                        .extend(merged_echoes.iter().cloned());
+                }
             }
             Ok(true)
         })

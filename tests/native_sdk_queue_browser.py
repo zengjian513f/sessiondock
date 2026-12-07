@@ -197,6 +197,9 @@ def basic_queue(browser, fixture, screenshots):
             page.locator('.draft-quote textarea').fill('撤回需要保留的引用')
             recalled = send(page, 'recall with attachment ' + fixture.source)
             state(page, recalled['request_id'], 'queued')
+            for changed in ({'attachments': []}, {'quotes': []}, {'text': 'changed queued text'}):
+                conflict = page.request.post(base + '/api/native-sdk/turn', data={**recalled, **changed})
+                assert conflict.status == 409 and conflict.json()['code'] == 'request_conflict', conflict.text()
             page.locator('#sdk-input').fill('保留后续草稿')
             if screenshots:
                 pictures(page, uid, screenshots, fixture.source + '-recall', all_sizes=True)
@@ -239,6 +242,9 @@ def basic_queue(browser, fixture, screenshots):
             assert entry['consumption'] == ('unverified' if fixture.source == 'grok' else 'observed'), entry
             repeat = replay(page, base, 'turn', follower)
             assert repeat['accepted'] and repeat['state'] == 'completed'
+            conflict = page.request.post(base + '/api/native-sdk/turn', data={**follower, 'text':'changed completed text'})
+            assert conflict.status == 409 and conflict.json()['code'] == 'request_conflict', conflict.text()
+            assert not fixture.inputs('changed completed text')
             assert len(fixture.inputs('queued after blocker ')) == 1
             print(f'{fixture.source}: shared SSE/cancel, STOP advances, durable request receipt, consumption={entry["consumption"]} passed', flush=True)
         except Exception:

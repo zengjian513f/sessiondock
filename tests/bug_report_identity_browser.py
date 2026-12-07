@@ -151,9 +151,33 @@ def run(browser, root, binary, screenshots):
             assert len(commands) == 2 and all(command.startswith('/rename ') for command in commands), commands
             assert (root / 'status.log').read_text().splitlines() == ['/status', '/status']
             assert len((root / 'submissions.jsonl').read_text().splitlines()) == 2
+            # An ordinary launch using the same shared daemon has no report
+            # title/rename handshake and no descendant holding its rollout.
+            from session_cli_browser import cli
+            user_text = 'ordinary first input through the shared daemon'
+            args = ('create', 'cli', '--source', 'codex', '--cwd', str(root / 'work'),
+                    '--no-parent', '--request-id', 'ordinary-first', '-p', user_text)
+            created = cli(binary, base, root / 'home', base, *args, legacy=False)
+            launch = created['launch_ref']
+            assert created['submission']['consumption'] == 'unverified', created
+            state = read_document(ledger_path)
+            receipt = next(r for r in state['requests'].values()
+                           if r['id'] == 'cli-status:' + created['record_id'])
+            sid = receipt['result']['sid']
+            assert sid not in [decoy, *(prior for _, prior in reports)]
+            page.expose_function('ordinary_written', lambda: (root / 'staged' / f'rollout-{sid}.jsonl').exists())
+            wait_for_async(page, 'async () => await ordinary_written()', timeout=10000)
+            fake.thread_id, fake.rollout = sid, publish(sid)
+            ready = cli(binary, base, root / 'home', base, *args, '--wait', '--timeout', '25', legacy=False)
+            assert ready['submission']['completion']['consumption'] == 'observed', ready
+            link = cli(binary, base, root / 'home', base, 'terminal', launch, '--link', legacy=False)
+            page.goto(link['url'], wait_until='domcontentloaded')
+            page.locator('#a-chat').click()
+            expect(page.locator('#msgs')).to_contain_text(user_text)
+            assert (root / 'status.log').read_text().splitlines().count('/status') == 3
             page.close()
     print('PASS report status binding: same-title isolation, shared daemon writer, delayed native '
-          'history, current/old receipts, restart, terminal; no duplicate SEND/status', flush=True)
+          'history, current/old receipts, restart, terminal; ordinary create waits for native input without duplicate SEND/status', flush=True)
 
 
 def main():

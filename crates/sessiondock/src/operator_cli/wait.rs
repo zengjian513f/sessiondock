@@ -95,6 +95,12 @@ pub(super) async fn receipt(
         match client.get("/api/session/submission", &query).await {
             Ok(mut row) => {
                 row["mode"] = json!("sdk");
+                if row["runtime_error"]
+                    .as_str()
+                    .is_some_and(|message| !message.is_empty())
+                {
+                    row["task_status"] = json!("failed");
+                }
                 return Ok(row);
             }
             Err(error)
@@ -192,8 +198,15 @@ pub(super) async fn submission(
                             row["task_status"] = json!("unknown");
                             return Ok(row);
                         }
-                    } else {
-                        row["task_status"] = json!("unknown");
+                    } else if row["mode"] == "cli"
+                        && row["await_native_echo"] == true
+                        && row["consumption"] != "observed"
+                    {
+                        super::terminal::observe_first_input(client, uid).await?;
+                    } else if row["runtime_state"].as_str().is_none_or(str::is_empty) {
+                        if row["task_status"].is_null() {
+                            row["task_status"] = json!("unknown");
+                        }
                         return Ok(row);
                     }
                 }

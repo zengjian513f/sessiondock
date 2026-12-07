@@ -18,6 +18,7 @@ impl super::live::LiveState {
         let message = error["message"].as_str().unwrap_or_default();
         let confirmed = error["data"]["retryErrorType"] == "TRANSIENT"
             || error["data"]["errorType"] == "InvalidModelError"
+            || message == "Kiro could not load the available models. Please try again."
             || ((message.starts_with("The model '") || message.starts_with("The selected model "))
                 && message
                     .contains("is not available. Please select a different model and try again."));

@@ -89,9 +89,15 @@ async fn send_text(
         .map_err(|e| format!("请求 {id} 投递失败：{e}"))?;
     result["request_id"] = json!(id);
     if args.flag("wait") {
-        result["completion"] = wait::submission(args, client, uid, Some(id), None, mode)
-            .await
-            .map_err(|e| format!("请求 {id} 已提交，等待回执失败：{e}"))?;
+        result["completion"] = match wait::submission(args, client, uid, Some(id), None, mode).await
+        {
+            Ok(receipt) => receipt,
+            Err(error) if mode == "cli" && result["await_native_echo"] == true => {
+                json!({"ok":false,"request_id":id,"state":"sent","consumption":"unverified",
+                    "error":format!("提示已提交到终端，原生历史尚未确认：{error}")})
+            }
+            Err(error) => return Err(format!("请求 {id} 已提交，等待回执失败：{error}").into()),
+        };
     }
     Ok(result)
 }
@@ -247,10 +253,19 @@ pub(super) async fn create(args: &Args, client: &Client) -> Result<Value> {
     result["request_id"] = json!(id);
     if let Some(text) = prompt {
         match send_text(args, client, &uid, mode, &text, &id, false).await {
-            Ok(submission) => result["submission"] = submission,
+            Ok(submission) => {
+                if submission["completion"]["ok"] == false {
+                    result["ok"] = json!(false);
+                }
+                result["submission"] = submission;
+            }
             Err(error) => {
                 result["ok"] = json!(false);
                 result["submission_error"] = json!(error.to_string());
+                if mode == "cli" {
+                    result["action"] =
+                        json!("使用 terminal 打开本次启动回执，处理原生界面后用原请求 ID 重试。");
+                }
             }
         }
     }

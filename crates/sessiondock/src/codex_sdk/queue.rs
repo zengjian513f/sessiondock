@@ -16,6 +16,9 @@ pub(super) struct Input {
     pub id: String,
     pub text: String,
     pub input: Vec<Value>,
+    /// The native input is cleared after delivery. Retain the compact replay key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_payload: Option<Value>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub state: String,
@@ -363,7 +366,47 @@ impl CodexSdk {
         })))
     }
 
-    pub async fn send(
+    pub(crate) fn input_lock(&self, thread: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.inner.queue.lock(thread)
+    }
+
+    pub(crate) fn replay_input(
+        &self,
+        thread: &str,
+        id: &str,
+        payload: &Value,
+        legacy_text: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Option<Value>, RpcError> {
+        let Some(item) = self.inner.queue.get(thread, id)? else {
+            return Ok(None);
+        };
+        let matches = if let Some(original) = &item.request_payload {
+            original == payload
+        } else if !item.direct_steer && !item.input.is_empty() {
+            legacy_text.is_some_and(|text| text == item.text)
+                && model == item.model.as_deref()
+                && effort == item.effort.as_deref()
+        } else {
+            return Err(RpcError::RequestConflict(
+                "旧回执未保留原始输入，无法核对重试；请按原请求 ID 查询投递结果",
+            ));
+        };
+        if !matches {
+            return Err(RpcError::RequestConflict("原请求 ID 已用于其他输入"));
+        }
+        Ok(Some(if item.direct_steer {
+            json!({"id":id,"state":item.state,"accepted":item.state=="sent",
+                "steered":item.state=="sent","error":item.error})
+        } else {
+            json!({"id":id,"queued":item.state!="sent","state":item.state,"steered":false})
+        }))
+    }
+
+    /// The HTTP turn admission holds the thread input lock from replay lookup
+    /// through attachment publication and the first durable queue write.
+    pub(crate) async fn send(
         &self,
         thread: &str,
         id: String,
@@ -371,84 +414,47 @@ impl CodexSdk {
         input: Vec<Value>,
         model: Option<String>,
         effort: Option<String>,
+        request_payload: Value,
+        expected_turn: Option<String>,
     ) -> Result<Value, RpcError> {
-        let lock = self.inner.queue.lock(thread);
-        let _guard = lock.lock().await;
         let live = self.inner.ensure(thread).await?;
-        if self.inner.queue.get(thread, &id)?.is_none() {
-            self.inner.queue.update(
-                thread,
-                Input {
-                    id: id.clone(),
-                    text,
-                    input,
-                    model,
-                    effort,
-                    state: "queued".into(),
-                    error: None,
-                    turn_id: None,
-                    native_item_id: None,
-                    direct_steer: false,
-                    turn_status: None,
-                    receipt_dismissed: false,
-                    recovery_cursor: None,
-                },
-            )?;
+        let steer = expected_turn.is_some();
+        if steer && live.active_turn() != expected_turn {
+            return Err(RpcError::NoActiveTurn);
+        }
+        let item = Input {
+            id: id.clone(),
+            text,
+            input,
+            model,
+            effort,
+            request_payload: Some(request_payload),
+            state: if steer { "failed" } else { "queued" }.into(),
+            error: steer.then(|| "引导尚未投递".into()),
+            turn_id: None,
+            native_item_id: None,
+            direct_steer: steer,
+            turn_status: None,
+            receipt_dismissed: false,
+            recovery_cursor: None,
+        };
+        self.inner.queue.update(thread, item.clone())?;
+        if let Some(turn) = expected_turn {
+            self.inner.deliver(&live, item, Some(turn)).await?;
+            let item = self
+                .inner
+                .queue
+                .get(thread, &id)?
+                .ok_or(RpcError::UnknownRequest)?;
+            Ok(
+                json!({"id":id,"state":item.state,"accepted":item.state=="sent",
+                "steered":item.state=="sent","error":item.error}),
+            )
+        } else {
             live.cancel_capacity_retry();
             self.inner.queue_event(&live);
+            Ok(json!({"id":id,"queued":true,"state":"queued","steered":false}))
         }
-        let item = self
-            .inner
-            .queue
-            .get(thread, &id)?
-            .ok_or(RpcError::UnknownRequest)?;
-        Ok(json!({"id":id,"queued":item.state != "sent","state":item.state,"steered":false}))
-    }
-
-    /// Submit directly to a specific live turn under the same lock as FIFO.
-    /// Never create a queued entry: a closing turn must not convert this to start.
-    pub async fn send_steer(
-        &self,
-        thread: &str,
-        id: String,
-        text: String,
-        input: Vec<Value>,
-        expected_turn: String,
-    ) -> Result<Value, RpcError> {
-        let lock = self.inner.queue.lock(thread);
-        let _guard = lock.lock().await;
-        let live = self.inner.ensure(thread).await?;
-        if self.inner.queue.get(thread, &id)?.is_none() {
-            if live.active_turn().as_deref() != Some(expected_turn.as_str()) {
-                return Err(RpcError::NoActiveTurn);
-            }
-            let item = Input {
-                id: id.clone(),
-                text,
-                input,
-                model: None,
-                effort: None,
-                state: "failed".into(),
-                error: Some("引导尚未投递".into()),
-                turn_id: None,
-                native_item_id: None,
-                direct_steer: true,
-                turn_status: None,
-                receipt_dismissed: false,
-                recovery_cursor: None,
-            };
-            self.inner.queue.update(thread, item.clone())?;
-            self.inner.deliver(&live, item, Some(expected_turn)).await?;
-        }
-        let item = self
-            .inner
-            .queue
-            .get(thread, &id)?
-            .ok_or(RpcError::UnknownRequest)?;
-        Ok(
-            json!({"id":id,"state":item.state,"accepted":item.state == "sent",
-            "steered":item.state == "sent","error":item.error}),
-        )
     }
 
     pub async fn queue_action(

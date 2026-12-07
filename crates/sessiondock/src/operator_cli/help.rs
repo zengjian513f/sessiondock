@@ -59,7 +59,7 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("create", Some("cli")) => (
             "create cli --cwd DIR [OPTIONS]",
             "交互式 CLI；目标节点需要已配置的启动器。",
-            "启动受控终端。首条提示词只在节点识别到原生消息编辑区后投递。登录页、设置页或尚未就绪时会返回已创建的 SID、submission_error 和非零退出码；处理终端后可向该 SID 发送。原生历史绑定前可用返回的 tmux: 身份查询 status。连接终端用 terminal。通过 Hub 创建须带 --node。",
+            "启动受控终端。首条提示词只在节点识别到原生消息编辑区后投递。普通首条提示加 --wait 会等到原生历史确认用户输入，--timeout 超时会保留已投递回执并返回非零。原生菜单命令或 shell 只确认终端投递。登录、信任授权或选择界面需用户通过 terminal LAUNCH_REF 处理，之后用原 --request-id 和相同正文重试。绑定前返回的 launch_ref 可用于 status、terminal、freeze、thaw 和 stop。通过 Hub 创建须带 --node。",
             "create cli --node NODE --source claude --cwd /work/demo -p '检查构建'",
         ),
         ("create", Some("exec")) => (
@@ -83,7 +83,7 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("send", _) => (
             "send SID [TEXT | -p TEXT | --prompt-file FILE]",
             "运行中的 SDK 或交互式 CLI，默认根据运行状态选择。",
-            "提交普通消息，按运行状态立即投递或排队。三种正文写法任选一种。逐轮 --model、--effort 和子代理 --agent 仅用于 SDK。保存 request_id 供 status / wait 查询。向任务树外发送须用户主动提出或明确批准。",
+            "提交普通消息，按运行状态立即投递或排队。三种正文写法任选一种。逐轮 --model、--effort 和子代理 --agent 仅用于 SDK。相同 request_id 仅可重发相同输入。正文或选项冲突时返回 409；仅保留投递结果的旧 Codex 请求可用 status / wait 查询。向任务树外发送须用户主动提出或明确批准。",
             "send SID --prompt-file task.txt --request-id review-01 --wait",
         ),
         ("steer", _) => (
@@ -113,7 +113,7 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("wait", _) => (
             "wait SID (--request-id ID | --turn-id ID) | wait --job-id JOB_REF | wait exec JOB_REF",
             "SDK、交互式 CLI、普通及无痕 exec。按轮次等待仅限 Codex SDK。",
-            "带 request_id 等本次投递。Codex 有关联轮次时等到轮次结束；CLI 和其他仅能证实投递的来源返回 task_status=unknown。exec 等到进程退出并输出结果；读取无痕结果后确认释放输出。超时可带相同回执继续等。",
+            "带 request_id 等本次投递。SDK 有关联轮次或执行观察时等待终态。原生执行错误会返回非零退出码；CLI 和仅有投递证据的来源返回 task_status=unknown。exec 等到进程退出并输出结果；读取无痕结果后确认释放输出。超时可带相同回执继续等。",
             "wait SID --request-id review-01 --timeout 120",
         ),
         ("queue", Some("cancel")) => (
@@ -161,25 +161,25 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("stop", _) => (
             "stop SID [--mode sdk|cli] [--confirm] | stop SID --tree [--confirm]",
             "SDK、交互式 CLI。exec 作业用 status 或 wait 查询。",
-            "停止会话实例。stop 不提供可重放的请求回执，不接受 --request-id。确认空闲时可立即停止；忙碌或状态不明时先返回确认提示。--tree 遍历可见挂载树，可能跨节点，不能同时指定 --mode。读树用 tree；执行 stop 前须取得用户授权。",
+            "停止会话实例。终端启动回执 launch_ref 可用 stop LAUNCH_REF --mode cli --confirm 直接停止该实例。stop 不提供可重放的请求回执，不接受 --request-id。确认空闲时可立即停止；忙碌或状态不明时先返回确认提示。--tree 遍历可见挂载树，可能跨节点，不能同时指定 --mode。读树用 tree；执行 stop 前须取得用户授权。",
             "stop SID --tree",
         ),
         ("freeze", _) => (
             "freeze SID [--instance-id ID]",
             "支持冻结的受控终端实例。",
-            "冻结当前终端进程，保留实例。存在多个匹配项时须指定实例 ID。解冻用 thaw；该操作须用户授权。",
+            "冻结当前终端进程，保留实例。也接受创建返回的 launch_ref，适用于尚无原生 SID 的受控进程。存在多个匹配项时须指定实例 ID。解冻用 thaw；该操作须用户授权。",
             "freeze SID --instance-id INSTANCE_ID",
         ),
         ("thaw", _) => (
             "thaw SID [--instance-id ID]",
             "支持冻结的受控终端实例。",
-            "解冻并继续运行已有实例。多个终端同时匹配时指定实例 ID。该操作须用户授权。",
+            "解冻并继续运行已有实例。也接受创建返回的 launch_ref。多个终端同时匹配时指定实例 ID。该操作须用户授权。",
             "thaw SID --instance-id INSTANCE_ID",
         ),
         ("terminal", _) => (
             "terminal SID [--link | --force]",
             "交互连接需要运行中的受控终端和本地 TTY。",
-            "默认申请终端控制权并连接。Ctrl+] 离开连接，会话继续运行。--link 或 --json 只返回浏览器入口。--force 会接管已有控制权，须用户授权。",
+            "传入原生 SID 或创建回执的 launch_ref。默认申请终端控制权并连接。Ctrl+] 离开连接，会话继续运行。--link 或 --json 只返回浏览器入口。--force 会接管已有控制权，须用户授权。",
             "terminal SID --link",
         ),
         ("rename", _) => (
@@ -251,7 +251,7 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("move", _) => (
             "move SID --to NODE [--plan [--members SID,SID] | (--apply | --status | --cancel) --operation-id ID]",
             "跨机 Hub 操作，支持已停止的 Claude、Codex、旧版目录格式的 Grok 和 Droid 会话。Grok Unified 的 SQLite 会话暂不支持迁移。",
-            "默认准备迁移计划并登记操作。--members 选择源节点成员。Kiro、Agy、OpenCode 和 CodeBuddy 无可选迁移成员时，预览会拒绝。只有成功创建的计划才有 operation_id，可用原目标提交、查询或取消。完成后保留 SID。准备或执行迁移须用户授权。",
+            "默认准备迁移计划并登记操作。--members 选择源节点成员。Kiro、Agy、OpenCode 和 CodeBuddy 无可选迁移成员时，预览会拒绝。查询或重试时沿用预览的源会话 SID 或记录链接、--to 和 --operation-id，迁移完成后也可查询。目标节点保留原生 SID。准备或执行迁移须用户授权。",
             "move SID --to NODE --status --operation-id OP_ID",
         ),
         ("delete", _) => (
@@ -332,7 +332,7 @@ fn option(cmd: &str, key: &str) -> Result<&'static str> {
         "detach" => {
             "--detach               仅 exec。先返回 job_ref，稍后用 wait --job-id JOB_REF 取结果。与 --timeout 互斥。"
         }
-        "wait" => "--wait                 提交提示词后按该请求等待。CLI 回执仅能证实投递。",
+        "wait" => "--wait                 提交后按请求等待。交互式 CLI 新建时，对普通首条提示核对原生输入；这项确认不含模型答复。",
         "timeout" => {
             "--timeout SECONDS      本次等待上限，单位为秒。新建、恢复和发送时须配合 --wait 或前台 exec。"
         }

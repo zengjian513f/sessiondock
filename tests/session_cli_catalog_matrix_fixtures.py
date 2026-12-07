@@ -642,7 +642,7 @@ def check_catalog_matrix(browser, binary, sources=SOURCES, *, child_history=Fals
                 expect(page.locator("#session-content-view")).to_contain_text(
                     NEEDLES[source], timeout=20000
                 )
-                check_create_cli(cmd, source, work, peer, owner, Path(row["cwd"]), uid)
+                check_create_cli(cmd, page, source, work, peer, owner, Path(row["cwd"]), uid)
                 continue
             _read_catalog(cmd, page, source, uid, sid, owner, dest)
             if child_history:

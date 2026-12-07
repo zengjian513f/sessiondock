@@ -813,9 +813,8 @@ impl Inner {
             self.recover_active_turn(connection, &thread).await?;
             return Ok(thread);
         }
-        // Resume the thread with its own provider, not the daemon's current
-        // default (which may have changed since this history was created).
-        // Native read also resolves loaded and not-yet-persisted threads.
+        // The daemon's current defaults can differ from the settings saved
+        // with this thread, especially for exec history moved to another node.
         let result = async {
             let native = connection
                 .request(
@@ -853,6 +852,15 @@ impl Inner {
                 .filter(|provider| !provider.is_empty())
             {
                 params["modelProvider"] = json!(provider);
+            }
+            if let Some(model) = native["thread"]["model"].as_str().filter(|s| !s.is_empty()) {
+                params["model"] = json!(model);
+            }
+            if let Some(effort) = native["thread"]["reasoningEffort"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                params["config"] = json!({"model_reasoning_effort":effort});
             }
             connection.request("thread/resume", params).await
         }
