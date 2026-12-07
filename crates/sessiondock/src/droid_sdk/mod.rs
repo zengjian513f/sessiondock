@@ -72,6 +72,7 @@ struct Live {
     #[serde(default)]
     host_key: Option<String>,
     seq: u64,
+    #[serde(deserialize_with = "protocol::restore_items")]
     items: crate::sdk_frames::Rows,
     #[serde(skip)]
     message_time: crate::sdk_message_time::MessageTime,

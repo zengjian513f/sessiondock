@@ -184,7 +184,13 @@ def fake_cli():
             elif p['text']=='tool':
                 tool={'type':'tool_use','id':'tool-example','name':'Read','input':{'path':'synthetic.txt'}}
                 note({'type':'tool_call','toolUse':tool})
-                note({'type':'create_message','message':{'id':'tool-message','role':'assistant','content':[tool],'createdAt':1794186000000}})
+                note({'type':'create_message','message':{'id':'tool-message','role':'assistant',
+                      'content':[{'type':'thinking','thinking':'','signature':'OpaqueDroidSignature',
+                                  'signatureProvider':'anthropic','durationMs':200},
+                                 {'type':'thinking','thinking':' \n '},
+                                 {'type':'thinking','thinking':'Check the synthetic tool result before replying.'},
+                                 tool],
+                      'createdAt':1794186000000,'modelId':'claude-opus-5-5'}})
                 note({'type':'tool_result','messageId':'tool-result','toolUseId':'tool-example','content':'synthetic tool output','isError':False})
                 finish(v['id'],p['text'])
             elif p['text']=='error':

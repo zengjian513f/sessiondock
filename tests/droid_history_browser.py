@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Droid internal records must not flash as messages before SDK replay connects."""
+"""Droid history and SDK replay show only user-visible conversation records."""
 import argparse
 import json
 import tempfile
@@ -26,6 +26,10 @@ def reminder(suffix):
 def seed(f):
     rows = list(map(json.loads, f.path.read_text().splitlines()))
     rows[-1]['message']['openaiPhase'] = 'final_answer'
+    rows[-1]['message']['content'].insert(0, {
+        'type': 'thinking', 'thinking': '', 'signature': 'OpaqueHistorySignature',
+        'signatureProvider': 'anthropic', 'durationMs': 200,
+    })
     # Unknown records still have a visible fallback, before the replay boundary.
     rows.insert(1, {'type': 'future_native_record', 'text': 'UnknownRecordPreserved'})
     rows.insert(3, {'type': 'todo_state', 'id': 'todo-1',
@@ -63,6 +67,8 @@ def check(browser, base, f, label, shots):
     page.locator('#a-turns').click()
 
     def assert_history():
+        expect(pane.locator('.msg[data-role="thinking"]')).to_have_count(0)
+        expect(pane).not_to_contain_text('OpaqueHistorySignature')
         expect(pane).not_to_contain_text('agent_turn_outcome')
         expect(pane).not_to_contain_text('todo_state')
         expect(pane).not_to_contain_text('InternalReminderOnlyNeedle')
@@ -97,6 +103,7 @@ def check(browser, base, f, label, shots):
     open_sdk(page, f, expect, uid=uid)
     page.wait_for_function('NativeSdkView.items.some(i => i.role === "assistant")')
     assert not page.evaluate('NativeSdkView.raw.items.some(i => (i.text || "").includes("InternalReminderOnlyNeedle"))')
+    assert not page.evaluate('NativeSdkView.raw.items.some(i => i.role === "thinking")')
     assert_history()
 
     # Hold the transport on both cold reload and warm cached re-open. History

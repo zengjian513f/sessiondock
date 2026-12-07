@@ -60,6 +60,20 @@ fn text(v: &Value) -> String {
     }
     v.to_string()
 }
+
+fn thinking_text(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.trim().is_empty())
+}
+
+pub(super) fn restore_items<'de, D>(deserializer: D) -> Result<crate::sdk_frames::Rows, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut items: crate::sdk_frames::Rows = serde::Deserialize::deserialize(deserializer)?;
+    items.retain(|row| row["role"] != "thinking" || thinking_text(&row["text"]).is_some());
+    Ok(items)
+}
+
 pub(super) fn upsert(live: &mut Live, mut row: Value) {
     live.message_time.stamp(&mut row);
     if let Some(old) = live.items.find_mut(|r| r["id"] == row["id"]) {
@@ -163,11 +177,15 @@ fn message(live: &mut Live, n: &Value) {
         }
         let (row_id, projected, content) = match kind {
             "text" => (format!("text:{id}:{index}"), role, text(&b["text"])),
-            "thinking" => (
-                format!("thinking:{id}:{index}"),
-                "thinking",
-                text(&b["thinking"]),
-            ),
+            "thinking" => {
+                let row_id = format!("thinking:{id}:{index}");
+                // Droid can supply a signature without any visible thinking.
+                let Some(content) = thinking_text(&b["thinking"]) else {
+                    live.items.retain(|row| row["id"] != row_id);
+                    continue;
+                };
+                (row_id, "thinking", content.to_owned())
+            }
             "tool_use" => (
                 format!("tool:{}", b["id"].as_str().unwrap_or(id)),
                 "tool",

@@ -12,6 +12,7 @@ from claude_sdk_browser import delta_burst, post, receipt, snapshot, wait_snapsh
 
 
 THINKING = '检查 M2-E014/S002 的实验目录。\n也要核对 M2-E014 的研究登记。'
+TOOL_THINKING = 'Check the synthetic tool result before replying.'
 
 
 def thinking_references(page, expect, screenshot=None):
@@ -41,6 +42,32 @@ def thinking_references(page, expect, screenshot=None):
     if screenshot:
         body.scroll_into_view_if_needed()
         page.screenshot(path=str(screenshot),full_page=True)
+
+
+def tool_thinking(page, uid, expect, screenshot=None):
+    send(page, 'tool')
+    raw = wait_snapshot(page, uid, lambda r: not r['running'] and any(
+        i.get('text') == 'Droid final tool' for i in r['items']))['raw']
+    thoughts = [(i['id'], i['text']) for i in raw['items']
+                if i.get('native_id') == 'tool-message' and i['role'] == 'thinking']
+    assert thoughts == [('thinking:tool-message:2', TOOL_THINKING)], thoughts
+    assert any(i.get('result', {}).get('text') == 'synthetic tool output' for i in raw['items'])
+    live = page.locator('.sdk-live')
+    expect(live.get_by_text('Droid final tool', exact=True)).to_be_visible()
+    toggle = live.locator('.turn-process').last.locator('.turn-toolbar .fold-toggle')
+    if toggle.count() and toggle.get_attribute('aria-expanded') == 'false':
+        toggle.click()
+    expect(live).not_to_contain_text('OpaqueDroidSignature')
+    thought = live.locator('.msg[data-role="thinking"]').filter(has_text=TOOL_THINKING)
+    disclosure = thought.locator('.thinking-disclosure')
+    expect(disclosure).to_be_visible()
+    if disclosure.get_attribute('aria-expanded') == 'false':
+        disclosure.click()
+    expect(thought.locator('.mb')).to_be_visible()
+    expect(thought.locator('.mb')).to_have_text(TOOL_THINKING)
+    if screenshot:
+        thought.scroll_into_view_if_needed()
+        page.screenshot(path=str(screenshot), full_page=True)
 
 
 def check(fixture,base,screenshots):
@@ -79,9 +106,7 @@ def check(fixture,base,screenshots):
         assert req['questions'][0]['question']=='Choose one?'
         card=page.locator(f'[data-sdk-request="{req["key"]}"]');card.get_by_text('Beta',exact=True).click();card.get_by_role('button',name='提交',exact=True).click()
         wait_snapshot(page,fixture.uid,lambda r:not r['running'])
-        send(page,'tool')
-        raw=wait_snapshot(page,fixture.uid,lambda r:not r['running'] and any(i.get('name')=='Read' for i in r['items']))['raw']
-        assert any(i.get('result',{}).get('text')=='synthetic tool output' for i in raw['items']),raw
+        tool_thinking(page,fixture.uid,expect,screenshots/'droid-tool-thinking-wide-light.png' if screenshots else None)
         send(page,'error')
         raw=wait_snapshot(page,fixture.uid,lambda r:(r.get('last_turn') or {}).get('status')=='failed')['raw']
         assert raw['error']=='Synthetic authentication failure'
@@ -121,15 +146,23 @@ def restart_check(fixture):
         with fixture.server(BINARY,preserve_sdkhosts=True) as base:
             page=browser.new_page();page.goto(base,wait_until='networkidle');open_sdk(page,fixture,expect)
             send(page,'hold');wait_snapshot(page,fixture.uid,lambda r:r['running']);page.close()
+        checkpoint = fixture.root / 'state' / 'sdk-adapters' / 'droid' / (fixture.uid.encode().hex() + '.json')
+        saved = json.loads(checkpoint.read_text())
+        saved['items'].append({'id':'thinking:old:0', 'native_id':'old', 'role':'thinking',
+                               'native_type':'thinking', 'text':'', 'content':''})
+        checkpoint.write_text(json.dumps(saved))
         with fixture.server(BINARY) as base:
             page=browser.new_page();page.goto(base,wait_until='networkidle');open_sdk(page,fixture,expect)
             assert len(fixture.frames('spawn'))==1
+            raw = snapshot(page,fixture.uid)['raw']
+            assert raw['running']
+            assert not any(i['id'] == 'thinking:old:0' for i in raw['items'])
             assert sum(f.get('method')=='droid.add_user_message' for f in fixture.frames())==1
             page.locator('#sdk-stop').click();wait_snapshot(page,fixture.uid,lambda r:not r['running'])
         browser.close()
 
 
-def hub_check(root):
+def hub_check(root, screenshots):
     from node_auth_fixtures import node_env,free_port,TOKEN
     from hub_fixtures import Hub
     from types import SimpleNamespace
@@ -141,9 +174,12 @@ def hub_check(root):
         hub.start()
         try:
             with sync_playwright() as p:
-                browser=p.chromium.launch(headless=True);page=browser.new_page();page.goto(f'http://127.0.0.1:{hub.port}',wait_until='networkidle')
+                browser=p.chromium.launch(headless=True)
+                page=browser.new_page(viewport={'width':390,'height':844},color_scheme='dark')
+                page.goto(f'http://127.0.0.1:{hub.port}',wait_until='networkidle')
                 row=page.locator('#side .item[data-uid^="droid:"]').first;expect(row).to_be_visible();uid=row.get_attribute('data-uid')
                 open_sdk(page,f,expect,uid=uid);send(page,'hub Droid');expect(page.locator('.native-sdk-pane')).to_contain_text('Droid final hub Droid')
+                tool_thinking(page,uid,expect,screenshots/'droid-tool-thinking-hub-mobile-dark.png' if screenshots else None)
                 delta_burst(page,f,expect,thinking_frames=150)
                 browser.close()
         finally:hub.stop()
@@ -208,7 +244,7 @@ def main():
         with f.server(BINARY, {'SESSIONDOCK_LABDESK_URL': '/research-ledger/'}) as base:
             check(f,base,args.screenshots)
     with tempfile.TemporaryDirectory(prefix='sessiondock-droid-restart-') as root:restart_check(DroidFixture(root))
-    with tempfile.TemporaryDirectory(prefix='sessiondock-droid-hub-') as root:hub_check(root)
+    with tempfile.TemporaryDirectory(prefix='sessiondock-droid-hub-') as root:hub_check(root,args.screenshots)
     with tempfile.TemporaryDirectory(prefix='sessiondock-droid-cli-') as root:cli_check(root,args.screenshots)
     with tempfile.TemporaryDirectory(prefix='sessiondock-droid-trash-') as root:trash_check(root)
     print('Droid SDK Chromium: PASS')
