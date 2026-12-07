@@ -552,6 +552,24 @@ def check_model_switch(page, base, fixture, uid, shots, label):
     box = page.locator('#sdk-input')
     button = page.locator('#sdk-send')
     note = page.locator('[data-agy-next-launch]')
+    model_status = note.get_by_role('status')
+    settings_text = '当前回合使用 Gemini 4 Neon (XHigh)。下一回合将使用 Gemini 4 Carbon (High)。'
+    expect(box).to_have_value('')
+    expect(model_status).to_have_text(settings_text)
+    expect(page.locator('.sdk-queue')).to_be_hidden()
+    assert fixture.inputs() == [old]
+    for width, theme in product((1280, 390), ('light', 'dark')):
+        resize_sdk(page, uid, width)
+        page.emulate_media(color_scheme=theme)
+        expect(model_status).to_be_in_viewport()
+        capture(page, shots, f'{label}-model-pending-empty-{width}-{theme}')
+    page.emulate_media(color_scheme='light')
+    resize_sdk(page, uid, 1280)
+    page.reload(wait_until='domcontentloaded')
+    open_sdk(page, fixture, expect, uid=uid)
+    expect(model_status).to_have_text(settings_text)
+    expect(page.locator('.sdk-queue')).to_be_hidden()
+
     following = 'Continue with Carbon ' + label
     box.fill(following)
     with page.expect_response(lambda response: response.url.endswith(('/api/native-sdk/turn', '/api/native-sdk/steer'))) as sent:
@@ -562,8 +580,9 @@ def check_model_switch(page, base, fixture, uid, shots, label):
     expect(box).to_have_value('')
     queued = page.locator('.sdk-queued').filter(has_text=following)
     expect(queued).to_be_visible()
+    expect(queued.locator('.queued-send-state')).to_have_text('排队中')
     expect(queued.get_by_role('button', name='立即引导', exact=True)).to_have_count(0)
-    expect(note.get_by_role('status')).to_have_text('当前回合使用 Gemini 4 Neon (XHigh)。新消息排队，下一回合使用 Gemini 4 Carbon (High)。')
+    expect(model_status).to_have_text(settings_text)
     expect(note.get_by_role('button', name='沿用当前设置', include_hidden=True)).to_be_hidden()
     capture(page, shots, f'{label}-model-switch-wide-light')
 
@@ -582,7 +601,7 @@ def check_model_switch(page, base, fixture, uid, shots, label):
     resize_sdk(page, uid, 390)
     page.reload(wait_until='domcontentloaded')
     open_sdk(page, fixture, expect, uid=uid)
-    expect(note).to_contain_text('下一回合使用 Gemini 4 Carbon (High)')
+    expect(model_status).to_have_text(settings_text)
     expect(button).to_have_text('排队')
     expect(queued).to_be_visible()
     capture(page, shots, f'{label}-model-switch-narrow-dark')
@@ -593,6 +612,8 @@ def check_model_switch(page, base, fixture, uid, shots, label):
     raw = wait_snapshot(page, uid, lambda raw: not raw['running'] and not raw.get('input_queue'))['raw']
     assert raw['model'] == 'gemini-4-carbon-high' and raw['last_turn']['status'] == 'completed', raw['last_turn']
     expect(note).to_be_hidden()
+    expect(queued).to_have_count(0)
+    expect(messages.get_by_text(following, exact=True)).to_have_count(1)
     error = 'HTTP 503: No capacity available for model gemini-4-neon-xhigh'
     assert any(error in (item.get('content') or '') for item in raw['items'])
     expect(page.locator('.sdk-history')).to_contain_text('Synthetic Agy reply: ' + fallback)
@@ -678,6 +699,31 @@ def check_settings_wait(page, base, fixture, uid, shots, label, restart_server):
             capture(page, shots, f'{label}-settings-sent-{effort}-{width}-{theme}')
     assert not any(event['kind'] == 'signal' for event in fixture.events())
     status.write_text('IDLE')
+    expect(notice).to_have_text('就绪', timeout=20000)
+    mode = page.locator('#native-sdk-mode')
+    if not mode.is_visible():
+        page.locator('#sdk-more').click()
+    with page.expect_response('**/api/native-sdk/settings') as settings:
+        mode.select_option('plan')
+    assert settings.value.ok, settings.value.text()
+    page.keyboard.press('Escape')
+    expect(notice).to_have_text('等待设置生效')
+    expect(note.get_by_role('status')).to_have_text(
+        '新设置将在下一回合生效。 后台任务仍在等待回合结束；沿用当前设置可继续发送。')
+    expect(page.locator('.sdk-queue')).to_be_hidden()
+    for width, theme in product((1280, 390), ('light', 'dark')):
+        resize_sdk(page, uid, width)
+        page.emulate_media(color_scheme=theme)
+        notice.click()
+        details = page.locator('#sdk-status-menu')
+        expect(details).to_be_visible()
+        expect(details).to_have_text(
+            '等待设置生效\n当前没有可停止的前台任务；后台任务仍在等待回合结束回执。可沿用当前设置继续发送。')
+        capture(page, shots, f'{label}-mode-pending-empty-{width}-{theme}')
+        page.keyboard.press('Escape')
+    note.get_by_role('button', name='沿用当前设置').click()
+    expect(note).to_be_hidden()
+    expect(box).to_have_value('Keep my later draft')
     fixture.release('settings-wait')
     wait_snapshot(page, uid, lambda raw: not raw['running'])
     status.unlink()
