@@ -158,6 +158,7 @@ def check_rotated_links(browser, base, corpus):
                     choices = notice.get_by_role('button')
                     choice = choices.filter(has_text=str(corpus.paths['duplicate-two']))
                     expect(choice).to_have_count(1)
+                    assert choices.evaluate_all('items => items.every(b => b.scrollWidth <= b.clientWidth + 1)')
                     choice.click()
                     expect(page.locator('#msgs')).to_contain_text('Independent copy two')
                     lookup = page.request.post(base + '/api/sessions/resolve', data={'identity':'sid','links':[{'sid':'?'+urlencode({'sid':sid,'record':str(corpus.paths['duplicate-two'])})}]})

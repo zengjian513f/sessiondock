@@ -8995,8 +8995,10 @@ function showSessionLinkNotice(text, uid = '', actions = []) {
   node.setAttribute('role', 'status');
   node.setAttribute('aria-live', 'polite');
   node.append(document.createTextNode(text));
-  for (const {label, open} of actions) {
-    const button = el('button', 'btn', label);
+  for (const {label, detail, open} of actions) {
+    const button = el('button', 'btn session-link-choice');
+    button.append(el('span', '', label));
+    if (detail) button.append(el('small', '', detail));
     button.type = 'button'; button.onclick = open;
     node.append(button);
   }
@@ -14348,10 +14350,16 @@ async function openExternalSession(spec, historyMode = 'replace', node = deepNod
   if (!route && sidebarCatalog && !record) {
     const candidates = sidebarCatalog.filter(r => (!node || node === r.node_id)
       && (spec === r.sid || spec === `${r.source}:${r.sid}`));
-    if (candidates.length > 1) {
+    // Let the Hub reconcile duplicate records across nodes with its move receipts.
+    // Cached rows from offline nodes cannot identify the current owner.
+    const needsHub = HUB_MODE && SessionDockCapabilities.config.session_link_lineage && !PROJECT_VIEW.cwd
+      && (candidates.some(r => r.stale) || new Set(candidates.map(r => r.node_id)).size > 1);
+    if (candidates.length > 1 && !needsHub) {
       const leaves = candidates.filter(r => !r.continued_in && !r.rewind_sid && r.path && !r.stale);
-      showSessionLinkNotice('此链接对应多条记录，请选择要打开的记录。', '', leaves.map(row => ({
-        label:[row.title || row.sid, row.node_name, row.path].filter(Boolean).join(' · '),
+      const notice = leaves.length ? '此链接对应多条记录，请选择要打开的记录。' : '暂时无法确认该会话的当前记录。';
+      showSessionLinkNotice(notice, '', leaves.map(row => ({
+        label:[row.node_name, row.title || row.sid].filter(Boolean).join(' · '),
+        detail:row.path,
         open:() => openSession(row.uid, null, {exact:true, historyMode:'replace', sidebarCatalog}),
       })));
       return true;
@@ -14377,11 +14385,16 @@ async function openExternalSession(spec, historyMode = 'replace', node = deepNod
     if (result.session && !allowed.has(result.session.uid)) result = {status:'missing'};
     if (result.alternatives) result.alternatives = result.alternatives.filter(row => allowed.has(row.uid));
   }
-  const open = async (session, selectedRecord = false) => {
+  const alternatives = result.alternatives || [];
+  const needsRecord = session => session.record_required
+    || alternatives.some(other => other !== session && other.node === session.node);
+  const open = async session => {
     if (document.body.classList.contains('side-collapsed')) setSideCollapsed(false);
     await openSession(session.uid, session.agent || null, {exact:true, historyMode, sidebarCatalog});
     const url = new URL(location.href); url.searchParams.delete('uid'); url.searchParams.set('sid',session.sid); if (session.node) url.searchParams.set('node',session.node);
-    if ((selectedRecord || record) && session.record) url.searchParams.set('record',session.record);
+    if (session.record && (record || needsRecord(session))) {
+      url.searchParams.set('record',session.record);
+    }
     history.replaceState(history.state,'',url);
     if (session.via?.length) showSessionLinkNotice(session.copied
       ? `原会话已不可用，当前打开其副本 · ${session.node_name}。`
@@ -14391,9 +14404,10 @@ async function openExternalSession(spec, historyMode = 'replace', node = deepNod
   const text = result.status === 'missing' ? '原会话及已记录的后继均不存在。'
     : result.status === 'ambiguous' ? '此链接对应多个会话，请选择要打开的记录。'
     : '原位置暂不可达，尚不能确认会话是否已删除。';
-  showSessionLinkNotice(text, '', (result.alternatives || []).map(session => ({
-    label:[session.title || session.sid, session.node_name || session.node, session.record || session.cwd].filter(Boolean).join(' · '),
-    open:() => open(session, true),
+  showSessionLinkNotice(text, '', alternatives.map(session => ({
+    label:[session.node_name || session.node, session.title || session.sid].filter(Boolean).join(' · '),
+    detail:needsRecord(session) ? session.record || session.cwd : '',
+    open:() => open(session),
   })));
   return true;
 }

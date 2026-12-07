@@ -2203,6 +2203,11 @@ body.stale-build #composer-input-status { display: none; }
   font-size: 12px; line-height: 1.4; overflow-wrap: anywhere;
 }
 .session-link-notice { margin: 0 18px; color: var(--muted); border-top: 0; }
+.session-link-choice.btn {
+  display: grid; gap: 3px; width: 100%; height: auto; padding: 6px 10px;
+  text-align: start; white-space: normal; overflow-wrap: anywhere;
+}
+.session-link-choice small { color: var(--muted); }
 #term-output-notice { white-space: pre-line; }
 #termpane.output-incomplete > #xterm { overflow: hidden; }
 #termpane.term-collapsed > #term-output-notice { display: none; }
