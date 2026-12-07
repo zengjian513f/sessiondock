@@ -106,6 +106,50 @@ def send(page, text):
     page.locator("#sdk-send").click()
 
 
+def confirm_permission_after_receipt(page, mode, capture, layout):
+    from playwright.sync_api import expect
+    draft = '保留这条草稿'
+    editor = page.locator('#sdk-input')
+    editor.fill(draft)
+    # Delay painting the native confirmation while the real settings response arrives.
+    gate = page.evaluate_handle("""mode => {
+      const view = NativeSdkView, apply = view.applySnapshot;
+      const gate = {view, apply, latest: null};
+      view.applySnapshot = function(raw) {
+        if (raw.settings?.permission_mode === mode) gate.latest = raw;
+        else apply.call(this, raw);
+      };
+      return gate;
+    }""", mode)
+    permission = reveal(page, '#native-sdk-permission_mode')
+    feedback = page.locator('.native-sdk-pane .sdk-input-feedback')
+    send_button = page.locator('#sdk-send')
+    try:
+        with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/settings')) as result:
+            permission.select_option(mode)
+        receipt = result.value.json()
+        assert receipt['configured'] and receipt['settings']['permission_mode'] == mode, receipt
+        expect(permission).to_be_disabled()
+        expect(send_button).to_be_disabled()
+        expect(feedback).to_have_text('设置已交给原生确认')
+        close_more(page)
+        capture(page, f'claude-sdk-{layout}-settings-pending.png')
+        page.wait_for_function('gate => !!gate.latest', arg=gate)
+    finally:
+        gate.evaluate("""({view, apply, latest}) => {
+          view.applySnapshot = apply;
+          if (latest) apply.call(view, latest);
+        }""")
+        gate.dispose()
+    expect(permission).to_be_enabled()
+    expect(permission).to_have_value(mode)
+    expect(send_button).to_be_enabled()
+    expect(feedback).to_be_hidden()
+    expect(editor).to_have_value(draft)
+    capture(page, f'claude-sdk-{layout}-settings-confirmed.png')
+    editor.fill('')
+
+
 def delta_burst(page, fixture, expect, *, thinking_frames=0):
     parts = [f"[{i:03}]" + ("界🙂" if i in (0, 149, 150, 299) else "") for i in range(300)]
     thinking = "".join(parts[:thinking_frames])
@@ -203,9 +247,7 @@ def browser_check(fixture, base, screenshots):
         capture(page, 'claude-sdk-wide-light-usage.png')
         # Multiple assistant blocks and a repeated HTTP acknowledgement never
         # add the cumulative native modelUsage a second time.
-        reveal(page, '#native-sdk-permission_mode').select_option('plan')
-        wait_snapshot(page, fixture.uid, lambda raw: raw.get('settings', {}).get('permission_mode') == 'plan')
-        expect(page.locator('#native-sdk-permission_mode')).to_have_value('plan')
+        confirm_permission_after_receipt(page, 'plan', capture, 'wide-light')
         reveal(page, '#native-sdk-fast_mode').select_option('true')
         wait_snapshot(page, fixture.uid, lambda raw: raw.get('settings', {}).get('fast_mode') is True)
         expect(page.locator('#native-sdk-fast_mode')).to_have_value('true')
@@ -234,6 +276,7 @@ def browser_check(fixture, base, screenshots):
         assert snapshot(page, fixture.uid)["raw"]["running"] is True
         assert len(fixture.frames("spawn")) == 1, "reload launched another independent runtime"
         assert len([frame for frame in fixture.frames("user") if frame["message"]["content"] == "hold"]) == 1
+        confirm_permission_after_receipt(page, 'default', capture, 'mobile-dark')
         page.locator("#sdk-stop").click()
         expect(page.locator(".sdk-live")).to_contain_text("Claude interrupted")
         wait_snapshot(page, fixture.uid, lambda raw: not raw["running"])

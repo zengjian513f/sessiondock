@@ -357,9 +357,9 @@ const NativeSdkControls = {
       uid:view.uid,...values,request_id:crypto.randomUUID(),
     }),()=>{view.paintPickers();this.paintSettings(view);this.layout(view);});
     if(!view.current(generation))return;
-    // The authoritative snapshot may confirm before this receipt. Then no later
-    // snapshot repaints the status, so restore it now instead of a stale notice.
-    if(view.settingChoices.size)view.setNotice('设置已交给原生确认');
+    // Tie the feedback to the send lock so a later snapshot clears it.
+    // If the snapshot already confirmed, restore its status immediately.
+    if(view.settingChoices.size)view.setFeedback('设置已交给原生确认',false,true);
     else view.paintStatus();
   },
   paintQueue(view) {
