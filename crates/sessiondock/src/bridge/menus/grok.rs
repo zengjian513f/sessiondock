@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 
 static ROW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([1-9a-z])\s+(?:\(([●•○])\)|\[([ xX])\])\s+(.+)$").unwrap());
+static UNNUMBERED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\([●•○]\)\s+\S").unwrap());
 static SGR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[([0-9;]*)m").unwrap());
 static PAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([0-9]+)/([0-9]+)\]").unwrap());
 fn hash(s: &str) -> String {
@@ -172,8 +173,10 @@ pub fn screen_prompt(screen: &str) -> Option<Value> {
     // The live shortcuts bar must terminate the captured frame.
     let question_footer =
         tail.contains("next answer") && tail.contains("Tab") && tail.contains("Esc");
+    // Grok Unified (2.0.x) dropped the Ctrl+O always-approve hint from the
+    // permission footer; it keeps `Tab:next option` and `Ctrl+c:cancel`.
     let permission_footer = tail.contains("select")
-        && tail.contains("always-approve")
+        && (tail.contains("always-approve") || tail.contains("next option"))
         && tail.contains("cancel")
         && tail.contains("Ctrl");
     let cancel_turn_footer = tail.contains("next choice") && tail.contains("confirm");
@@ -327,6 +330,11 @@ pub fn screen_prompt(screen: &str) -> Option<Value> {
         let next = rows.get(i + 1).map_or(contents.len() - 1, |r| r.0);
         let mut desc = text.strip_prefix(label)?.trim().to_string();
         for extra in &contents[line + 1..next] {
+            // Grok Unified lists the always-approve mode switch as an
+            // unnumbered row; it has no digit and is not offered.
+            if permission_footer && UNNUMBERED.is_match(extra) {
+                continue;
+            }
             if !extra.is_empty() && !extra.contains("navigate") && !extra.contains("Enter:") {
                 if !desc.is_empty() {
                     desc.push('\n');
@@ -380,6 +388,9 @@ pub fn screen_prompt(screen: &str) -> Option<Value> {
         }
         if question.contains("edit pattern") {
             actions.push(json!({"label":"Edit permission pattern","keys":["e"]}));
+        }
+        if tail.to_ascii_lowercase().contains("ctrl+f:expand") {
+            actions.push(json!({"label":"Expand permission details","keys":["ctrl-f"]}));
         }
     }
     let semantic = stable_lines

@@ -1,5 +1,29 @@
 # 历史事故与验收记录
 
+## Grok Unified 2.0.13 升级验收（2026-12-07）
+
+在隔离 `GROK_HOME` 下用 `grok-4.7`/low 复测 CLI、SDK、历史与菜单。发现并修复四处变化：
+
+- 全新 home 没有 `agent-host/models_cache.json` 时，initialize 只列配置的模型，完整目录约 1 秒后经
+  `_x.ai/models/update` 推送。新建页模型列表因此只剩一项；现在两条模型路径都会等该通知（见
+  [Grok SDK 合同](grok-sdk.md)）。
+- `_x.ai/rewind/execute` 的 `force:false` 变成预演，总是 `success:false`；旧代码当成功处理，界面显示已回退，
+  原生会话实际没动。现在先预演再以 `force:true` 提交，拒绝和冲突如实报错。提交后 Unified 只写
+  `pending_rewind.json`，存储轮次要等下一条 prompt 才截断（实测：回退到 0 后三轮仍在，下一条 prompt 后只剩新的一轮）。
+  历史投影现在按匹配的待应用回退截断，真实回退后 Chromium 立即只剩保留的轮次。
+- Unified 存储里 steer 消息带 `<user_query>` 信封和新的尾句，历史把协议文本当成用户正文。按原生
+  protobuf 字段 24（steer 标志）解包，手打的同样文本保持原样（见 [Grok 元数据](grok-metadata.md)）。
+- PTY 权限卡页脚去掉了 `Ctrl+O:always-approve`，选项编号会跳号，末行多了无编号的 always-approve 切换，
+  卡片不再被识别。`cli_menus_grok.json` 补了两张实机画面夹具。
+
+排障时踩到的测试环境问题：
+
+- 独立 `CARGO_TARGET_DIR` 只构建默认成员 `sessiondock` 时，二进制旁边没有 `sdkhost`/`ptyhost`，SDK 接口返回 502。
+  需要 `cargo build -p sessiondock -p sdkhost -p ptyhost`。
+- `send_readiness_browser.py` 不接受 `--binary`，要用 `SESSIONDOCK_TEST_BINARY` 指定。
+- real 套件在 `patch.dict(os.environ, env, clear=True)` 后再启动 Chromium，Playwright 会去私有 `HOME` 找浏览器。
+  要先启动浏览器，再切换环境。
+- 新建会话默认是 SDK 模式；覆盖 Grok PTY 的套件要先把 `agentStartMode.grok` 设为 `cli`。
 ## BUG-20261128-142447-10e243 公网响应再次中断
 
 11 月 28 日北京时间 22:24:14，Codex SDK 页面的历史增量请求 `4528f76d…` 在 Lyra

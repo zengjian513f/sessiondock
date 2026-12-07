@@ -237,7 +237,11 @@ impl Bridge {
             state.error = None;
             state.publish();
         }
-        let result = session.connection.request(native, params).await;
+        let result = if method == "rewind" {
+            rewind(session, params).await
+        } else {
+            session.connection.request(native, params).await
+        };
         if self.shutdown.is_cancelled() {
             return Err("grok_sdk_shutdown".into());
         }
@@ -282,6 +286,43 @@ impl Bridge {
         receipt["native"] = result;
         Ok(receipt)
     }
+}
+
+/// Native `force:false` is a dry-run preview (`success:false`, plus an error
+/// or conflicts when files would be overwritten); `force:true` commits it.
+/// Older Grok builds committed on the preview call and report `success:true`.
+async fn rewind(session: &Session, mut params: Value) -> Result<Value, String> {
+    let preview = session
+        .connection
+        .request("x.ai/rewind/execute", params.clone())
+        .await?;
+    if preview["success"] == true {
+        return Ok(preview);
+    }
+    rewind_refusal(&preview)?;
+    params["force"] = json!(true);
+    let result = session
+        .connection
+        .request("x.ai/rewind/execute", params)
+        .await?;
+    if result["success"] == true {
+        return Ok(result);
+    }
+    rewind_refusal(&result)?;
+    Err("grok_sdk_rewind_failed".into())
+}
+
+fn rewind_refusal(response: &Value) -> Result<(), String> {
+    if let Some(error) = response["error"].as_str().filter(|e| !e.trim().is_empty()) {
+        return Err(format!("grok_sdk_rewind_refused: {error}"));
+    }
+    if response["conflicts"]
+        .as_array()
+        .is_some_and(|conflicts| !conflicts.is_empty())
+    {
+        return Err("grok_sdk_rewind_conflicts".into());
+    }
+    Ok(())
 }
 
 pub(super) fn response_result(request: &Value, result: &Value) -> Result<Value, String> {

@@ -281,6 +281,29 @@ impl Live {
             self.publish();
             return Outcome::Published;
         }
+        if message.get("id").is_none()
+            && matches!(
+                message["method"].as_str(),
+                Some("_x.ai/models/update" | "x.ai/models/update")
+            )
+            && params["availableModels"]
+                .as_array()
+                .is_some_and(|rows| rows.len() > 1)
+        {
+            // Without a native models cache, initialize and session/new list
+            // only the configured model; the full catalog arrives here.
+            let current = self
+                .models
+                .get("currentModelId")
+                .filter(|value| !value.is_null())
+                .cloned();
+            self.models = params.clone();
+            if let Some(current) = current {
+                self.models["currentModelId"] = current;
+            }
+            self.publish();
+            return Outcome::Published;
+        }
         if let Some(id) = message.get("id") {
             let method = message["method"].as_str().unwrap_or("");
             let method = method.strip_prefix('_').unwrap_or(method);

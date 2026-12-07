@@ -226,7 +226,9 @@ static GROK_USER_QUERY: LazyLock<Regex> = LazyLock::new(|| {
         r"(?:The user (?:sent a message while you were working|interrupted the previous turn):\s*)?",
         r"(?:<image_files>.*?</image_files>\s*)*",
         r"<user_query>(.*?)</user_query>\s*",
-        r"(?:Make sure to complete any unfinished tasks from previous turns\.)?\s*",
+        r"(?:Make sure to complete any unfinished tasks from previous turns\.",
+        r"|If the user is asking for a response, address the user first\. ",
+        r"After replying, complete any unfinished tasks from previous turns\.)?\s*",
         r"(?:<skill_information>.*?</skill_information>\s*)?$",
     ))
     .unwrap()

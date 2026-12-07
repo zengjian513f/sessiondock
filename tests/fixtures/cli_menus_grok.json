@@ -366,6 +366,146 @@
     "fixture_origin": "Synthetic frame constructed from the public native renderer and input-handler definitions; not an installed-binary screenshot."
   },
   {
+    "name": "approval_unified_pattern",
+    "screen": "  ┃\n  ┃  ›  \u001b[1;3mRemove d.txt if it exists\u001b[0m\n  ┃  │ rm -f /tmp/project/d.txt\n  ┃  e\u001b[2m edit pattern\u001b[0m\n  ┃\n  ┃  1 (○) Always allow: rm -f /tmp/project/d.txt\n  ┃  \u001b[7m3 \u001b[1m(●) Yes, proceed\u001b[0;7m          \u001b[0m\n  ┃  4 (○) No, reject (type to add feedback)\n  ┃  5 (○) Never allow: rm -f\n  ┃    (○) Yes, and don't ask again for anything (always-approve mode)\n  ┃\n\n  \u001b[1m1\u001b[0;2m/\u001b[0;1m5\u001b[0;2m:select  │  \u001b[0;1mTab\u001b[0;2m:next option  │  \u001b[0;1me\u001b[0;2m:edit pattern  │  \u001b[0;1mCtrl+c\u001b[0;2m:cancel  │  \u001b[0;1mEsc\u001b[0;2m:scrollback\u001b[0m          [unified]\n",
+    "expected": {
+      "kind": "screen_menu",
+      "source": "grok",
+      "state": "waiting",
+      "menu_type": "approval",
+      "questions": [
+        {
+          "options": [
+            {
+              "label": "Always allow: rm -f /tmp/project/d.txt",
+              "keys": [
+                "1"
+              ]
+            },
+            {
+              "label": "Yes, proceed",
+              "keys": [
+                "3"
+              ]
+            },
+            {
+              "label": "No, reject (type to add feedback)",
+              "keys": [
+                "4"
+              ]
+            },
+            {
+              "label": "Never allow: rm -f",
+              "keys": [
+                "5"
+              ]
+            }
+          ],
+          "multiple": false
+        }
+      ],
+      "cancel_keys": [
+        "ctrl-c"
+      ],
+      "actions": [
+        {
+          "label": "Previous options",
+          "keys": [
+            "Up"
+          ]
+        },
+        {
+          "label": "Next options",
+          "keys": [
+            "Down"
+          ]
+        },
+        {
+          "label": "Edit permission pattern",
+          "keys": [
+            "e"
+          ]
+        }
+      ]
+    },
+    "native_source": "views/permission_view.rs + app/agent_view/interactions.rs::handle_permission_key",
+    "native_outcome": "The displayed shortcut digit selects that option natively; the next native frame is recaptured.",
+    "fixture_origin": "Installed grok 2.0.13 [unified] permission card captured from an isolated home; colors reduced to the bold/reverse focus styling, paths replaced with synthetic ones."
+  },
+  {
+    "name": "approval_unified_auto_review",
+    "screen": "  ┃\n  ┃  ›  \u001b[1;3mFetch example.com header\u001b[0m\n  ┃  │ curl -sI https://example.com | head -1\n  ┃  ←/→ widen/narrow scope\n  ┃\n  ┃  \u001b[3mAuto-review blocked this action.\u001b[0m  Ctrl+F to view explanation\n  ┃\n  ┃  \u001b[7m2 \u001b[1m(●) Yes, proceed\u001b[0;7m          \u001b[0m\n  ┃  3 (○) No, reject (type to add feedback)\n  ┃  4 (○) Never allow: curl -sI\n  ┃    (○) Yes, and don't ask again for anything (always-approve mode)\n  ┃\n\n  \u001b[1m2\u001b[0;2m/\u001b[0;1m4\u001b[0;2m:select  │  \u001b[0;1mTab\u001b[0;2m:next option  │  \u001b[0;1m←\u001b[0;2m/\u001b[0;1m→\u001b[0;2m:scope  │  \u001b[0;1mCtrl+f\u001b[0;2m:expand  │  \u001b[0;1mCtrl+c\u001b[0;2m:cancel  │  \u001b[0;1mEsc\u001b[0;2m:scrollback\u001b[0m          [unified]\n",
+    "expected": {
+      "kind": "screen_menu",
+      "source": "grok",
+      "state": "waiting",
+      "menu_type": "approval",
+      "questions": [
+        {
+          "options": [
+            {
+              "label": "Yes, proceed",
+              "keys": [
+                "2"
+              ]
+            },
+            {
+              "label": "No, reject (type to add feedback)",
+              "keys": [
+                "3"
+              ]
+            },
+            {
+              "label": "Never allow: curl -sI",
+              "keys": [
+                "4"
+              ]
+            }
+          ],
+          "multiple": false
+        }
+      ],
+      "cancel_keys": [
+        "ctrl-c"
+      ],
+      "actions": [
+        {
+          "label": "Previous options",
+          "keys": [
+            "Up"
+          ]
+        },
+        {
+          "label": "Next options",
+          "keys": [
+            "Down"
+          ]
+        },
+        {
+          "label": "Narrow permission scope",
+          "keys": [
+            "Left"
+          ]
+        },
+        {
+          "label": "Widen permission scope",
+          "keys": [
+            "Right"
+          ]
+        },
+        {
+          "label": "Expand permission details",
+          "keys": [
+            "ctrl-f"
+          ]
+        }
+      ]
+    },
+    "native_source": "views/permission_view.rs + app/agent_view/interactions.rs::handle_permission_key",
+    "native_outcome": "The displayed shortcut digit selects that option natively; the next native frame is recaptured.",
+    "fixture_origin": "Installed grok 2.0.13 [unified] permission card captured from an isolated home; colors reduced to the bold/reverse focus styling, paths replaced with synthetic ones."
+  },
+  {
     "name": "question_single",
     "screen": "┃\n┃  Which build should run?\n┃\n┃  1 (●) \u001b[1mDebug\u001b[22m\n┃  2 (○) Release\n┃  z (○) Type your answer here\n  ↑/↓ navigate · y copy       Enter:submit\n┃\nTab:next answer  Esc:back  X:dismiss\n",
     "expected": {

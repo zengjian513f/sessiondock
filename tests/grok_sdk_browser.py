@@ -316,11 +316,20 @@ def exercise(browser, base, fixture, screenshots):
         page.get_by_role("button",name="回退",exact=True).click()
     assert rewind_response.value.status < 300
     expect(page.locator("#sdk-input")).to_have_value("")
-    rewind = fixture.received("x.ai/rewind/execute")[-1]["params"]
-    assert rewind["mode"] == "conversation_only" and rewind["force"] is False
+    # Preview first (force:false), then the explicit conversation-only commit.
+    rewinds = [call["params"] for call in fixture.received("x.ai/rewind/execute")]
+    assert [(r["mode"], r["force"]) for r in rewinds] == [("conversation_only", False), ("conversation_only", True)], rewinds
     rewind_body = next(body for method,body in reversed(operations) if method == "rewind")
     api(page,"rewind",rewind_body)
-    assert len(fixture.received("x.ai/rewind/execute")) == 1
+    assert len(fixture.received("x.ai/rewind/execute")) == 2
+    # A refused preview is an error and is never forced.
+    refused = page.evaluate("""async body => {
+      const r = await fetch('/api/native-sdk/rewind', {method:'POST',
+        headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+      return {status:r.status, text:await r.text()};
+    }""", {**rewind_body, "request_id": rewind_body["request_id"] + "-refused", "prompt_index": 5})
+    assert refused["status"] >= 400 and "Cannot rewind to prompt #5" in refused["text"], refused
+    assert [r["params"]["force"] for r in fixture.received("x.ai/rewind/execute")[2:]] == [False]
 
     # Acceptance precedes the host pipe write. Count before admission so this
     # proves exactly one native dispatch even when detach happens before delivery.

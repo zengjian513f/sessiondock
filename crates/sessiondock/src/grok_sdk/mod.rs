@@ -363,10 +363,28 @@ impl Bridge {
             }
             let cwd = required(&target, "cwd")?;
             let live = Arc::new(Mutex::new(Live::new(String::new())));
-            let connection = self.connection(cwd, live, None).await?;
+            let connection = self.connection(cwd, live.clone(), None).await?;
             let initialized = connection.initialized.lock().unwrap().clone();
+            let mut models = initialized["_meta"]["modelState"].clone();
+            if models["availableModels"]
+                .as_array()
+                .is_some_and(|rows| rows.len() <= 1)
+            {
+                // A fresh GROK_HOME follows initialize with `_x.ai/models/update`.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while tokio::time::Instant::now() < deadline {
+                    let update = live.lock().unwrap().models.clone();
+                    if update["availableModels"]
+                        .as_array()
+                        .is_some_and(|rows| rows.len() > 1)
+                    {
+                        models = update;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
             connection.stop.cancel();
-            let models = &initialized["_meta"]["modelState"];
             if models.is_null() {
                 return Err(
                     "grok_sdk_models_unsupported: initialize did not advertise modelState".into(),

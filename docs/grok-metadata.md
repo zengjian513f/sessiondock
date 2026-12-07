@@ -58,6 +58,12 @@ user's text and it is stripped with the tags (`GROK_USER_QUERY` in
 whole-text and case-insensitive, one leading and one trailing newline of the
 body are removed and the user's indentation is kept; any other text outside
 the tags (or a tag quoted inside ordinary text) leaves the record verbatim.
+Grok Unified 2.0.13 appends `If the user is asking for a response, address
+the user first. After replying, complete any unfinished tasks from previous
+turns.` instead, which is stripped the same way. Unified stores typed text
+verbatim, so its projection unwraps only user turns whose native protobuf
+carries the steer flag (field 24); a typed message that merely looks like the
+envelope stays literal.
 `tests/grok_metadata_browser.py` asserts the `inflight` session's user texts.
 
 ## Missing files, cursors and live updates

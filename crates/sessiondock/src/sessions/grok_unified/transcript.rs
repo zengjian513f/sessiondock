@@ -39,6 +39,8 @@ struct User {
     simulated: bool,
     #[prost(bytes = "vec", tag = "18")]
     text_blob: Vec<u8>,
+    #[prost(bool, tag = "24")]
+    steer: bool,
     #[prost(uint64, optional, tag = "25")]
     started: Option<u64>,
 }
@@ -252,12 +254,36 @@ fn selected_root(db: &Connection, manifest: &Value) -> io::Result<Conversation> 
     }
 }
 
-pub(super) fn history(db: &Connection, manifest: &Value) -> io::Result<Vec<u8>> {
+/// A committed `/rewind` that Grok Unified writes back to the stored turns
+/// only with the next prompt. Until then Grok shows the conversation as cut.
+#[derive(serde::Deserialize)]
+pub(super) struct PendingRewind {
+    turn_count: usize,
+    last_turn_id: Vec<u8>,
+    prompts_before: usize,
+}
+
+pub(super) fn history(
+    db: &Connection,
+    manifest: &Value,
+    pending: Option<&PendingRewind>,
+) -> io::Result<Vec<u8>> {
     let root = selected_root(db, manifest)?;
+    // A pending rewind picked on another conversation state no longer applies.
+    let keep_prompts = pending
+        .filter(|p| p.turn_count == root.turns.len() && root.turns.last() == Some(&p.last_turn_id))
+        .map(|p| p.prompts_before);
+    let mut prompts = 0;
     let mut out = Vec::new();
     let mut tools = None;
     for (index, id) in root.turns.iter().enumerate() {
         let turn: Turn = decode(db, id)?;
+        if turn.agent.is_some() {
+            if keep_prompts == Some(prompts) {
+                break;
+            }
+            prompts += 1;
+        }
         if let Some(agent) = turn.agent {
             let user: User = decode(db, &agent.user)?;
             if !user.simulated {
@@ -266,10 +292,13 @@ pub(super) fn history(db: &Connection, manifest: &Value) -> io::Result<Vec<u8>> 
                 } else {
                     user.text
                 };
-                line(
-                    &mut out,
-                    json!({"type":"user","timestamp":user.started,"prompt_index":index,"content":text}),
-                )?;
+                let mut record = json!({"type":"user","timestamp":user.started,"prompt_index":index,"content":text});
+                // Only a message sent while Grok was working is stored
+                // inside the <user_query> envelope; typed text is verbatim.
+                if user.steer {
+                    record["steer"] = json!(true);
+                }
+                line(&mut out, record)?;
             }
             for id in agent.steps {
                 let step: Step = decode(db, &id)?;

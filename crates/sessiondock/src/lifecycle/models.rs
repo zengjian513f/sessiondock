@@ -691,26 +691,48 @@ fn grok_model_state(profile: &CliProfile) -> Option<serde_json::Value> {
         let mut spec = sdkhost_client::LaunchSpec::from_command(&command);
         spec.lifetime_ms = Some(15_000);
         let client = sdkhost_client::Client::launch_spec(&root, &key, spec).await.ok()?;
+        // Without a native models cache (a fresh GROK_HOME), initialize lists
+        // only the configured model and the full catalog follows shortly in
+        // `_x.ai/models/update`. Keep the initialize state as the fallback.
+        let mut initial = None;
         let outcome = tokio::time::timeout(Duration::from_secs(15), async {
             let mut bytes = serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize",
                 "params":{"protocolVersion":1,"clientInfo":{"name":"sessiondock-models","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{}}})).ok()?;
             bytes.push(b'\n');
             if client.write("initialize", &bytes).await.ok()?.state != "written" { return None; }
             let mut offset = 0; let mut buffer = Vec::new();
+            let mut update: Option<serde_json::Value> = None;
+            let mut deadline = None;
             loop {
-                let chunk = client.read(sdkhost_client::Stream::Stdout, offset).await.ok()?;
+                let read = client.read(sdkhost_client::Stream::Stdout, offset);
+                let chunk = match deadline {
+                    Some(at) => match tokio::time::timeout_at(at, read).await {
+                        Ok(chunk) => chunk.ok()?,
+                        Err(_) => return None,
+                    },
+                    None => read.await.ok()?,
+                };
                 offset = chunk.next_offset; buffer.extend(chunk.bytes);
                 while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
                     let line: Vec<_> = buffer.drain(..=end).collect();
-                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line)
-                        && value["id"] == 1 {
+                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else { continue };
+                    if value["id"] == 1 {
                         let state = value["result"]["_meta"]["modelState"].clone();
-                        return state["availableModels"].is_array().then_some(state);
+                        let count = state["availableModels"].as_array()?.len();
+                        if count > 1 { return Some(state); }
+                        if update.is_some() { return update; }
+                        initial = Some(state);
+                        deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                    } else if value["method"] == "_x.ai/models/update"
+                        && value["params"]["availableModels"].as_array().is_some_and(|rows| rows.len() > 1) {
+                        if initial.is_some() { return Some(value["params"].clone()); }
+                        update = Some(value["params"].clone());
                     }
                 }
                 if chunk.eof { return None; }
             }
         }).await.ok().flatten();
+        let outcome = outcome.or(initial);
         let _ = client.signal(9).await;
         let _ = client.wait().await;
         let _ = client.remove().await;

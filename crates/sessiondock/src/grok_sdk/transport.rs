@@ -343,6 +343,8 @@ impl Connection {
                         }
                     }
                 }
+                // A rewind preview (`success:false`) is followed by its commit.
+                "_x.ai/rewind/execute" if result.as_ref().is_ok_and(|r| r["success"] != true) => {}
                 "_x.ai/compact_conversation" | "_x.ai/rewind/execute" | "_x.ai/session/fork" => {
                     state.running = false;
                     state.prompt_started = false;

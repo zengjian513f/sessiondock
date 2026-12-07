@@ -236,10 +236,17 @@ class FakeGrok:
                 self.update("auto_compact_completed",tokens_after=300)
                 self.reply(message,{})
             elif method == "x.ai/rewind/execute":
-                assert params["sessionId"] == self.sid and params["mode"] == "conversation_only" and params["force"] is False
-                assert params["targetPromptIndex"] == 0
-                (self.path / "chat_history.jsonl").write_text("")
-                self.reply(message,{"success":True,"mode":"conversation_only"})
+                assert params["sessionId"] == self.sid and params["mode"] == "conversation_only"
+                index = params["targetPromptIndex"]
+                # Native force:false is a dry-run preview; only force:true commits.
+                result = {"success":params["force"] is True,"target_prompt_index":index,"mode":"conversation_only",
+                          "reverted_files":[],"clean_files":[],"conflicts":[],"prompt_text":None,"error":None}
+                if index != 0:
+                    result.update(success=False, error=f"Cannot rewind to prompt #{index} — current prompt index is 1. Valid targets: 0..0")
+                elif params["force"] is True:
+                    (self.path / "chat_history.jsonl").write_text("")
+                    result["prompt_text"] = "first synthetic prompt"
+                self.reply(message,result)
             elif method == "x.ai/session/fork":
                 assert params["sourceSessionId"] == self.sid and params["sourceCwd"] == self.cwd
                 sid = str(uuid.uuid4())

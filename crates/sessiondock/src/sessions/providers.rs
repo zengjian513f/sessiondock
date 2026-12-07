@@ -924,9 +924,9 @@ impl Parser<'_> {
                     &mut self.skipped,
                 )?;
                 let mut user_query = unified;
-                if kind == "user" && !unified {
+                if kind == "user" && (!unified || truthy(&record["steer"])) {
                     let unwrapped = strip_grok_user_query(&text);
-                    user_query = unwrapped != text;
+                    user_query = unified || unwrapped != text;
                     text = unwrapped;
                 }
                 // Grok CLI writes the session preamble as the first

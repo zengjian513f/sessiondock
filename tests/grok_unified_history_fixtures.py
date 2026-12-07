@@ -45,8 +45,9 @@ class Store:
         self.db.execute('INSERT INTO cursorDiskKV VALUES (?,?)', ('agentKv:blob:' + key.hex(), data))
         return key
 
-    def turn(self, question, answer):
-        user = self.blob(field(1, question))
+    def turn(self, question, answer, steer=False):
+        # Field 24 is the native flag on a message sent while Grok was working.
+        user = self.blob(field(1, question) + (varint(24 << 3) + varint(1) if steer else b''))
         reply = self.blob(field(1, field(1, answer)))
         return self.blob(field(1, field(1, user) + field(2, reply)))
 
@@ -130,13 +131,44 @@ def exercise_history(root: Path, binary):
                     {'role': 'tool', 'content': [{'type': 'tool-result', 'toolCallId': 'call-1',
                       'toolName': 'read_file', 'output': {'type': 'text', 'value': 'observed file output'}}]},
                 ]
-                store.select([tool_turn], model_messages=[store.blob(json.dumps(m).encode()) for m in context])
-                expect(page.locator('#msgs')).to_contain_text('the tool has finished', timeout=15000)
+                steer_turn = store.turn(
+                    'The user sent a message while you were working:\n<user_query>\nname the cat Mochi\n</user_query>\n\n'
+                    'If the user is asking for a response, address the user first. After replying, '
+                    'complete any unfinished tasks from previous turns.', 'steered answer', steer=True)
+                store.select([tool_turn, steer_turn], model_messages=[store.blob(json.dumps(m).encode()) for m in context])
+                expect(page.locator('#msgs')).to_contain_text('steered answer', timeout=15000)
+                expect(page.locator('#msgs')).to_contain_text('name the cat Mochi')
+                expect(page.locator('#msgs')).not_to_contain_text('sent a message while you were working')
                 messages = api(opener, base, uid)['messages']
                 assert messages[0]['text'] == literal
+                assert [m['text'] for m in messages if m['role'] == 'user'] == [literal, 'name the cat Mochi'], messages
                 assert {m['role'] for m in messages} >= {'user', 'tool', 'tool_result', 'assistant'}, messages
                 assert 'internal workspace context' not in json.dumps(messages)
                 assert 'observed file output' in json.dumps(messages) and 'read_file' in json.dumps(messages)
+                # A committed /rewind stays pending until Grok's next prompt rewrites the
+                # stored turns; Grok already shows the cut conversation meanwhile.
+                pending = native / 'pending_rewind.json'
+
+                def rewind(last, keep):
+                    pending.write_text(json.dumps({'checkpoint_id': [7] * 32, 'turn_count': 2,
+                        'last_turn_id': list(last), 'drops_first_prompt': keep == 0, 'reset_failed': False,
+                        'prompts_before': keep, 'picked_at_ms': 1700000000000}))
+
+                def users():
+                    return [m['text'] for m in api(opener, base, uid)['messages'] if m['role'] == 'user']
+                rewind(steer_turn, 1)
+                expect(page.locator('#msgs')).not_to_contain_text('steered answer', timeout=15000)
+                expect(page.locator('#msgs')).to_contain_text('the tool has finished')
+                assert users() == [literal]
+                rewind(tool_turn, 1)  # picked on another conversation state
+                expect(page.locator('#msgs')).to_contain_text('steered answer', timeout=15000)
+                assert users() == [literal, 'name the cat Mochi']
+                rewind(steer_turn, 0)
+                expect(page.locator('#msgs')).not_to_contain_text('the tool has finished', timeout=15000)
+                assert users() == []
+                pending.unlink()
+                expect(page.locator('#msgs')).to_contain_text('steered answer', timeout=15000)
+                assert users() == [literal, 'name the cat Mochi']
                 assert not (home / 'sessions').exists()
             finally:
                 browser.close()

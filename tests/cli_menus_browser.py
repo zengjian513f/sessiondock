@@ -362,6 +362,12 @@ def main():
                         if source == 'claude' and fixture['name'] == 'workspace_permission_backstop':
                             assert all(not option.get('description') for option in prompt['questions'][0]['options'])
                             expect(card.locator('.question-option small')).to_have_count(0)
+                        if source == 'grok' and fixture['name'].startswith('approval_unified'):
+                            # The unnumbered always-approve row has no key and is not an option.
+                            assert 'always-approve' not in json.dumps(prompt['questions'][0]['options']), prompt
+                            expect(card.locator('.question-option')).to_have_count(len(expected['questions'][0]['options']))
+                            for index in range(len(expected['questions'][0]['options'])):
+                                expect(card.locator(f'[data-question-option="{index}"]')).not_to_contain_text('always-approve')
                         if source == 'codex' and prompt.get('kind') == 'screen_menu':
                             labels = [action['label'] for action in prompt.get('actions', [])]
                             if fixture['name'] in ('slow_response', 'model_picker', 'request_options', 'checkbox_experiments'):

@@ -153,6 +153,8 @@ def main():
                 options['executable_path'] = os.environ['PLAYWRIGHT_CHROMIUM_EXECUTABLE']
             browser = pw.chromium.launch(**options)
             context = browser.new_context(service_workers='block')
+            # New sessions default to SDK mode; this suite covers the Grok PTY composer.
+            context.add_init_script("localStorage.setItem('sessiondock.agentStartMode.grok', JSON.stringify('cli'))")
             context.route('**/*', lambda route: route.continue_() if route.request.url.startswith(base + '/') else route.abort())
             page = context.new_page()
             errors, dialogs = [], []

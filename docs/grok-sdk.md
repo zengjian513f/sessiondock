@@ -66,7 +66,7 @@ ACP JSON-RPC wire 的自定义方法必须带前导下划线，即 `_x.ai/...`�
 | `x.ai/ask_user_question` / `x.ai/exit_plan_mode` | 原生问题及计划批准反向请求，网页明确提交后才回复 |
 | `x.ai/session/usage` / `x.ai/session/info` / `x.ai/billing` | 进程累计用量、独立的原生上下文估计、账号额度 |
 | `x.ai/compact_conversation` / `x.ai/session/fork` | 原生压缩及分支，不用模型提示词模拟 |
-| `x.ai/rewind/points` / `x.ai/rewind/execute` | 原生 prompt index；明确 conversation_only、force:false |
+| `x.ai/rewind/points` / `x.ai/rewind/execute` | 原生 prompt index；明确 conversation_only，先 force:false 预演再 force:true 提交 |
 | `x.ai/session/rename` | `{sessionId,cwd,title}`；网页 `/rename` 改原生标题，不改写会话文件 |
 
 ## 启用与进程归属
@@ -130,7 +130,10 @@ PID 为空的匹配原生活动标记也会报告冲突；已退出或 zombie PI
   随后关闭该探测进程，不创建会话。没有原生模型数据时明确报 unsupported。
   网页新建的 `/api/term/models?source=grok` 同样从当前 profile 的专用
   `agent --no-leader stdio` 进程执行 initialize，读取原生 modelState；不依赖
-  `models_cache.json`，不加载会话、不发送 prompt。目录缓存十分钟，原生握手
+  `models_cache.json`，不加载会话、不发送 prompt。2.0.13 实测：GROK_HOME 尚无
+  `agent-host/models_cache.json` 时，initialize 只列出配置的模型，约 1 秒后以无 id 的
+  `_x.ai/models/update` 推送完整目录。initialize 不超过一个模型时，两条路径都再等最多
+  5 秒取该通知，未到则沿用 initialize 结果；已打开会话收到该通知也更新模型目录并保留当前模型。目录缓存十分钟，原生握手
   最长等待十五秒，结束及超时均回收此探测进程组；Linux 父进程退出时也回收探测进程。
   每个模型的推理强度来自其 `_meta.reasoningEfforts`。
 - `session/set_config_option.value` 使用原生字符串（例如 `"low"`），不是
@@ -224,8 +227,16 @@ DELTA：`raw.background_commands` 来自所选原生 `sessionId` 的
   uid/session_id/cwd/session，不自动发 prompt。可传原生 `prompt_index`，转为
   `targetPromptIndex`；不自写或重序列化历史。分支仍使用原会话 cwd。
 - `rewind_points` 保留原生 `rewind_points` 数组的 `prompt_index`、`prompt_preview`；
-  `rewind` 用精确 prompt_index，始终显式 `mode:"conversation_only"`、`force:false`，
-  不回滚工作区文件，不猜文本匹配点。回退成功清除旧实时投影，历史由现有 read model 刷新。
+  `rewind` 用精确 prompt_index，始终显式 `mode:"conversation_only"`，
+  不回滚工作区文件，不猜文本匹配点。2.0.13 起 `force:false` 只是预演，总返回
+  `success:false`：预演带 `error`（例如目标不早于当前 prompt）报 `grok_sdk_rewind_refused`，
+  列出外部修改冲突报 `grok_sdk_rewind_conflicts`，二者都不提交；预演无误才以 `force:true` 提交，
+  提交仍非 success 报错。旧版预演直接 `success:true` 时视为已回退，不再提交。
+  Unified 提交后只把回退记在会话目录的 `pending_rewind.json`（`turn_count`、`last_turn_id`、
+  `prompts_before`），存储的轮次等下一条 prompt 才改写，Grok 在此之前显示截断后的对话。投影只在该记录的
+  轮数与最后一轮 blob 都与当前根一致时，保留前 `prompts_before` 个 agent 轮次（之间的 shell 轮次保留）；
+  不一致或读不了的记录忽略，文件出现或消失都会重新投影。只读，不改写原生文件。
+  回退成功清除旧实时投影，历史由现有 read model 刷新。
 - `shell` 接 `{command,request_id?}`，通过原生 `session/prompt` 文本块
   `_meta.bash_command` 直接执行，使用 CLI 的实际执行权限；不经过模型。其回执沿用 turn 去重。
 - 图片与普通文件统一经共享 HTTP 发布并追加文本路径引用；已移除原生图片适配，

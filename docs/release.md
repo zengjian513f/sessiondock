@@ -69,7 +69,7 @@ credits and need the operator's CLI logins.
 | `prompt_claude_real` | Claude (`claude-haiku-5-5`) | AskUserQuestion card pushed to the page, answered in the browser, answer in the native record, card cleared |
 | `send_codex_startup_browser_real` | Codex (`gpt-6-luna`) | cold-start SEND from a new session: one exact native user message and a reply |
 | `bug_report_codex_browser_real` | Codex (`gpt-6-luna`) | report dialog, native rename and the worker's first task |
-| `send_grok_browser_real` | Grok (`grok-4.6`, low) | model and effort chosen in the picker, one composer SEND, one native user query and a reply |
+| `send_grok_browser_real` | Grok Unified (`grok-4.7`, low) | catalog listed without a native model cache, model and effort chosen in the picker, one composer SEND, one native user query and a reply |
 | `agy_real_browser` | Agy, loopback synthetic gateway | models/argv, composer, native binding and history, menu guards, stopped-session continuation |
 | `agy_interactions_real_browser` | Agy, loopback synthetic gateway | native approvals, questions, write-in answers and menu commands |
 | `agy_tools_real_browser` | Agy, loopback synthetic gateway | native `view_file` text and PNG results opened in Chromium |

@@ -126,9 +126,10 @@ pub(crate) fn project_session(home: &Path, root: &Path, sid: &str) -> io::Result
         .as_array()
         .and_then(|paths| paths.first())
         .and_then(Value::as_str);
+    let pending = pending_rewind(&dir)?;
     let tx = db.transaction().map_err(io::Error::other)?;
     let manifest = read_manifest(&tx, sid)?;
-    let history = transcript::history(&tx, &manifest)?;
+    let history = transcript::history(&tx, &manifest, pending.as_ref())?;
     let listing = native_item(&tx, "agentHost:listingProjection")?.unwrap_or_default();
     let model = native_item(&tx, "agentHost:turnModel")?.unwrap_or_default();
     tx.commit().map_err(io::Error::other)?;
@@ -151,6 +152,19 @@ pub(crate) fn project_session(home: &Path, root: &Path, sid: &str) -> io::Result
         false,
     )?;
     Ok(Some(projected))
+}
+
+/// Grok drops a pending rewind it cannot read, so an unreadable one is ignored.
+fn pending_rewind(dir: &Path) -> io::Result<Option<transcript::PendingRewind>> {
+    let path = dir.join("pending_rewind.json");
+    if optional_stamp(&path)?.is_none() {
+        return Ok(None);
+    }
+    match fs::read(&path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn native_session_for_trash(home: &Path, sid: &str) -> io::Result<PathBuf> {
@@ -202,6 +216,7 @@ struct NativeVersion {
     wal: Option<Stamp>,
     meta: Option<Stamp>,
     model: Option<Stamp>,
+    rewind: Option<Stamp>,
 }
 
 impl NativeVersion {
@@ -214,6 +229,7 @@ impl NativeVersion {
             wal: optional_stamp(&dir.join("session.sqlite-wal"))?,
             meta: optional_stamp(&dir.join("meta.json"))?,
             model: optional_stamp(&dir.join("grok-session-model"))?,
+            rewind: optional_stamp(&dir.join("pending_rewind.json"))?,
         }))
     }
 }
