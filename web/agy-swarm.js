@@ -9,30 +9,26 @@ const AgySwarmBoard = {
     dialog.innerHTML = `
       <div class="modal-head agy-swarm-header">
         <div><h2 id="agy-swarm-heading">Swarm 看板</h2><p hidden></p></div>
-        <button class="btn agy-swarm-members-toggle" type="button" aria-expanded="false" aria-controls="agy-swarm-roster" hidden>
-          <span class="agy-swarm-members-label"></span><span class="agy-swarm-chevron" aria-hidden="true"></span>
-        </button>
         <button class="modal-close" type="button" title="关闭" aria-label="关闭" autofocus>×</button>
       </div>
       <p class="agy-swarm-notice" role="status">正在读取看板…</p>
-      <section class="agy-swarm-roster" id="agy-swarm-roster" aria-label="成员" tabindex="0" hidden><ul></ul></section>
-      <section class="agy-swarm-feed" aria-labelledby="agy-swarm-posts" hidden>
-        <h3 id="agy-swarm-posts">帖子</h3>
-        <div class="agy-swarm-posts" tabindex="0"></div>
-      </section>`;
-    const board = {dialog, read: new AbortController(), data: null, timer: null};
+      <div class="agy-swarm-columns" hidden>
+        <section class="agy-swarm-roster" aria-labelledby="agy-swarm-members">
+          <div class="agy-swarm-roster-head">
+            <h3 id="agy-swarm-members">成员</h3>
+            <button class="btn agy-swarm-all" type="button" aria-controls="agy-swarm-post-list" aria-pressed="true">全部成员</button>
+          </div>
+          <ul></ul>
+        </section>
+        <section class="agy-swarm-feed" aria-labelledby="agy-swarm-posts">
+          <h3 id="agy-swarm-posts">帖子</h3>
+          <div class="agy-swarm-posts" id="agy-swarm-post-list" tabindex="0"></div>
+        </section>
+      </div>`;
+    const board = {dialog, read: new AbortController(), data: null, member: null, visiblePosts: null, timer: null};
     view.agyBoard = board;
     dialog.querySelector('.modal-close').onclick = () => this.close(view);
-    const toggle = dialog.querySelector('.agy-swarm-members-toggle');
-    const roster = dialog.querySelector('.agy-swarm-roster');
-    const feed = dialog.querySelector('.agy-swarm-posts');
-    toggle.onclick = () => {
-      const atEnd = this.atEnd(feed);
-      const opening = roster.hidden;
-      roster.hidden = !opening;
-      toggle.setAttribute('aria-expanded', String(opening));
-      if (atEnd) feed.scrollTop = feed.scrollHeight;
-    };
+    dialog.querySelector('.agy-swarm-all').onclick = () => this.selectMember(board, null);
     dialog.addEventListener('close', () => {
       if (view.agyBoard === board) this.close(view);
     }, {once:true});
@@ -90,8 +86,27 @@ const AgySwarmBoard = {
       && a?.time === b?.time && a?.text === b?.text;
   },
 
-  atEnd(feed) {
-    return feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 1;
+  selectMember(board, name) {
+    if (board.member === name) return;
+    this.setMember(board, name);
+    this.paintFilter(board);
+    this.renderPosts(board);
+  },
+
+  setMember(board, name) {
+    const columns = board.dialog.querySelector('.agy-swarm-columns');
+    if (name === null) columns.style.removeProperty('flex-basis');
+    else if (board.member === null) columns.style.flexBasis = `${columns.offsetHeight}px`;
+    board.member = name;
+    board.visiblePosts = null;
+  },
+
+  paintFilter({dialog, member}) {
+    dialog.querySelector('.agy-swarm-all').setAttribute('aria-pressed', String(member === null));
+    for (const button of dialog.querySelectorAll('.agy-swarm-member')) {
+      button.setAttribute('aria-pressed', String(button.dataset.member === member));
+    }
+    dialog.querySelector('#agy-swarm-posts').textContent = member === null ? '帖子' : `帖子 · @${member}`;
   },
 
   render(board, raw) {
@@ -102,28 +117,41 @@ const AgySwarmBoard = {
     const titleHidden = !nextTitle;
     if (title.textContent !== nextTitle) title.textContent = nextTitle;
     if (title.hidden !== titleHidden) title.hidden = titleHidden;
-    const feedSection = dialog.querySelector('.agy-swarm-feed');
-    const feedHidden = !next;
-    if (feedSection.hidden !== feedHidden) feedSection.hidden = feedHidden;
+    const columns = dialog.querySelector('.agy-swarm-columns');
+    const columnsHidden = !next;
+    if (columns.hidden !== columnsHidden) columns.hidden = columnsHidden;
     this.notice(dialog, next ? '' : raw?.unavailable === 'remote'
       ? '远程 Swarm 看板需在 Agy 中打开。' : '当前会话还没有 Swarm 看板。');
     board.data = next;
-    const members = next?.members || [];
-    const feed = dialog.querySelector('.agy-swarm-posts');
-    if (!this.sameMembers(previous?.members || [], members)) {
-      const atEnd = this.atEnd(feed);
-      this.renderMembers(dialog, members);
+    if (!next) {
+      this.setMember(board, null);
+      return;
+    }
+    if (!this.sameMembers(previous?.members, next.members)) {
+      if (board.member !== null && !next.members.some(member => member.name === board.member)) {
+        this.setMember(board, null);
+      }
+      const feed = dialog.querySelector('.agy-swarm-posts');
+      const atEnd = feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 1;
+      this.renderMembers(board, next.members);
+      this.paintFilter(board);
       if (atEnd) feed.scrollTop = feed.scrollHeight;
     }
-    if (!next) return;
+    this.renderPosts(board);
+  },
 
-    const oldPosts = previous?.posts || [];
-    const nextPosts = next.posts || [];
+  renderPosts(board) {
+    const {dialog, data, member, visiblePosts} = board;
+    const feed = dialog.querySelector('.agy-swarm-posts');
+    const allPosts = data.posts || [];
+    const oldPosts = visiblePosts || [];
+    const nextPosts = member === null ? allPosts : allPosts.filter(post => post.agent === member);
     const appended = oldPosts.length <= nextPosts.length
       && (!oldPosts.length || (this.samePost(oldPosts[oldPosts.length - 1], nextPosts[oldPosts.length - 1])
         && oldPosts.every((post, index) => this.samePost(post, nextPosts[index]))));
-    if (previous && appended && oldPosts.length === nextPosts.length) return;
-    const follow = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
+    if (visiblePosts && appended && oldPosts.length === nextPosts.length) return;
+    const follow = !visiblePosts || feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
+    board.visiblePosts = nextPosts;
     if (!appended || !oldPosts.length) feed.replaceChildren();
     const slice = nextPosts.slice(appended ? oldPosts.length : 0);
     if (slice.length) {
@@ -142,34 +170,42 @@ const AgySwarmBoard = {
       }
       feed.append(fragment);
     }
-    if (!nextPosts.length) feed.append(el('p', 'agy-swarm-empty', '暂无帖子'));
+    if (!nextPosts.length) feed.append(el('p', 'agy-swarm-empty', member === null ? '暂无帖子' : '该成员暂无帖子'));
     if (follow) feed.scrollTop = feed.scrollHeight;
   },
 
-  renderMembers(dialog, members) {
-    const toggle = dialog.querySelector('.agy-swarm-members-toggle');
+  renderMembers(board, members) {
+    const {dialog} = board;
     const roster = dialog.querySelector('.agy-swarm-roster');
-    const label = toggle.querySelector('.agy-swarm-members-label');
-    const text = `成员 · ${members.length}`;
-    if (label.textContent !== text) label.textContent = text;
-    toggle.hidden = !members.length;
-    if (toggle.hidden) {
-      roster.hidden = true;
-      toggle.setAttribute('aria-expanded', 'false');
-    }
+    const list = roster.querySelector('ul');
+    const focused = list.contains(document.activeElement) ? document.activeElement.dataset.member : null;
+    const restoreFocus = roster.contains(document.activeElement);
+    let focusTarget;
     const states = {RUNNING:'运行中', WAITING:'等待中', STOPPED:'已停止',
       STARTING:'启动中', PARKED:'等待中', KILLED:'已结束'};
     const roles = {coordinator:'协调者', worker:'成员', verifier:'验证者',
       monitor:'监控员', narrator:'进度记录'};
     const rows = members.map(member => {
-      const item = el('li', 'agy-swarm-member');
+      const item = el('li');
+      const button = el('button', 'agy-swarm-member');
+      button.type = 'button';
+      button.dataset.member = member.name;
+      button.setAttribute('aria-controls', 'agy-swarm-post-list');
+      button.onclick = () => this.selectMember(board, member.name);
       const state = member.killed ? states.KILLED : states[member.phase] || member.phase;
-      item.append(el('strong', '', '@' + member.name),
+      button.append(el('strong', '', '@' + member.name),
         el('span', 'agy-swarm-member-detail',
           [roles[member.role] || member.role, state].filter(Boolean).join(' · ')));
-      if (member.model) item.append(el('span', 'agy-swarm-member-detail', member.model));
+      if (member.model) button.append(el('span', 'agy-swarm-member-detail', member.model));
+      if (member.name === focused) focusTarget = button;
+      item.append(button);
       return item;
     });
-    roster.querySelector('ul').replaceChildren(...rows);
+    roster.hidden = !members.length;
+    list.replaceChildren(...rows);
+    if (restoreFocus && (focused !== null || roster.hidden)) {
+      const fallback = dialog.querySelector(roster.hidden ? '.modal-close' : '.agy-swarm-all');
+      (focusTarget || fallback).focus({preventScroll: true});
+    }
   },
 };

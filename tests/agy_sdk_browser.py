@@ -1221,6 +1221,12 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
                      '- 草稿在关闭看板后仍可继续编辑。\n- 停止协调会话后仍可查看成员和帖子。\n\n'
                      '补充检查了任务执行期间的刷新。成员状态和帖子分别更新，第一轮核对时可以停留在旧帖子阅读。'
                      '等验证者发来结果，再往下查看结论。窄屏时也测试了草稿区与看板来回切换。'}
+    new_posts = [
+        {'seq': 4, 'agent': 'coordinator', 'time': '2026-12-04T10:05:00Z', 'text': '请 @docs 补充窄屏的操作说明。'},
+        {'seq': 5, 'agent': 'docs', 'time': '2026-12-04T10:06:00Z', 'text': '已补充窄屏筛选与键盘操作说明。'},
+    ]
+    post_count = 3
+    docs_count = 1
     title = 'SDK 文档和入口验收'
     task = '/swarm 让成员核对 SDK 文档，并由验证者验收。'
     css_value = '(node, prop) => getComputedStyle(node).getPropertyValue(prop)'
@@ -1250,9 +1256,11 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
             expect(dialog).to_be_visible()
             heading = dialog.get_by_role('heading', name='Swarm 看板')
             close = dialog.get_by_role('button', name='关闭')
-            toggle = dialog.get_by_role('button', name=re.compile(r'^成员 · \d+$'))
             member_panel = dialog.get_by_role('region', name='成员')
+            all_members = member_panel.get_by_role('button', name='全部成员', exact=True)
+            docs_member = member_panel.get_by_role('button', name=re.compile(r'^@docs\b'))
             posts = dialog.get_by_role('article')
+            authors = posts.locator('.message-header strong')
             for element, reference, properties in (
                 (heading, page.locator('#settings-title'), ('font-family', 'font-size', 'line-height')),
                 (close, page.locator('#settings-dialog .modal-close'), ('border-radius', 'background-color')),
@@ -1262,14 +1270,14 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
             expect(close).to_have_text('×')
             if index == 0:
                 expect(dialog).to_contain_text('当前会话还没有 Swarm 看板')
-                expect(toggle).to_be_hidden()
+                expect(member_panel).to_be_hidden()
                 if screenshots:
                     page.screenshot(path=screenshots / f'agy-swarm-{surface}-empty.png')
                 roster.write_text(json.dumps({'title': title, 'members': {}}))
                 feed.write_text('')
                 anchor.write_text(json.dumps({'version': 1, 'backend': 'local', 'swarm_id': SID}))
                 expect(dialog.get_by_text('暂无帖子')).to_be_visible()
-                expect(toggle).to_be_hidden()
+                expect(member_panel).to_be_hidden()
                 if screenshots:
                     page.screenshot(path=screenshots / f'agy-swarm-{surface}-no-posts.png')
                 roster.write_text(json.dumps({'title': title, 'members': members}))
@@ -1280,12 +1288,18 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
                     file.write('\n')
                 expect(posts.last).to_contain_text('验证完成')
             expect(dialog).to_contain_text(title)
-            expect(toggle).to_have_text(f'成员 · {len(members)}')
-            expect(toggle).to_have_attribute('aria-expanded', 'false')
-            expect(member_panel).to_be_hidden()
-            assert dialog.evaluate('node => node.clientWidth') == dialog.get_by_role('region', name='帖子').evaluate(
-                'node => node.clientWidth')
-            expect(posts).to_have_count(3)
+            expect(member_panel.get_by_role('listitem')).to_have_count(len(members))
+            expect(all_members).to_have_attribute('aria-pressed', 'true')
+            expect(docs_member).to_have_attribute('aria-pressed', 'false')
+            expect(member_panel).to_contain_text('等待中')
+            expect(member_panel).to_contain_text(MODEL)
+            roster_rect = member_panel.bounding_box()
+            feed_rect = dialog.get_by_role('region', name='帖子').bounding_box()
+            if width > 720:
+                assert roster_rect['x'] + roster_rect['width'] <= feed_rect['x'] + 1
+            else:
+                assert roster_rect['y'] + roster_rect['height'] <= feed_rect['y'] + 1
+            expect(posts).to_have_count(post_count)
             expect(posts.first.get_by_role('heading', name='本轮任务')).to_be_visible()
             expect(posts.nth(1).get_by_role('link', name='SDK 文档')).to_be_visible()
             expect(posts.nth(1).locator('pre')).to_have_css('white-space', 'pre-wrap')
@@ -1299,46 +1313,58 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
                 assert scroll.evaluate('node => node.scrollHeight > node.clientHeight')
             if screenshots:
                 page.screenshot(path=screenshots / f'agy-swarm-{surface}-{width}-{theme}.png')
+            dialog_top = dialog.bounding_box()['y']
             if theme == 'dark':
-                toggle.press('Space')
+                docs_member.press('Space')
             else:
-                toggle.click()
-            expect(toggle).to_have_attribute('aria-expanded', 'true')
-            expect(member_panel.get_by_role('listitem')).to_have_count(len(members))
-            expect(member_panel).to_contain_text('等待中')
-            expect(member_panel).to_contain_text(MODEL)
+                docs_member.click()
+            expect(docs_member).to_have_attribute('aria-pressed', 'true')
+            expect(all_members).to_have_attribute('aria-pressed', 'false')
+            expect(dialog.get_by_role('heading', name='帖子 · @docs')).to_be_visible()
+            expect(authors).to_have_text(['@docs'] * docs_count)
+            assert abs(dialog.bounding_box()['y'] - dialog_top) <= 1
             if index == 0:
                 members['monitor'] = {'role': 'monitor', 'phase': 'WAITING', 'model': MODEL}
                 members['docs']['phase'] = 'STOPPED'
                 roster.write_text(json.dumps({'title': title, 'members': members}))
-                expect(toggle).to_have_text('成员 · 4')
-                expect(toggle).to_have_attribute('aria-expanded', 'true')
-                expect(toggle).to_be_focused()
-                expect(member_panel).to_contain_text('@monitor')
-                expect(member_panel).to_contain_text('已停止')
-            if width <= 720:
-                expect(scroll).to_have_js_property('scrollTop', 0)
-                expect(posts.first).to_be_in_viewport()
+                with feed.open('a') as file:
+                    for entry in new_posts:
+                        file.write(json.dumps(entry) + '\n')
+                post_count += len(new_posts)
+                docs_count += 1
+                expect(docs_member).to_contain_text('已停止')
+                expect(docs_member).to_have_attribute('aria-pressed', 'true')
+                expect(docs_member).to_be_focused()
+                expect(authors).to_have_text(['@docs'] * docs_count)
+                expect(posts.last).to_contain_text('已补充窄屏筛选与键盘操作说明。')
             if screenshots:
-                page.screenshot(path=screenshots / f'agy-swarm-{surface}-{width}-{theme}-members.png')
-            toggle.click()
-            expect(toggle).to_have_attribute('aria-expanded', 'false')
-            expect(member_panel).to_be_hidden()
+                page.screenshot(path=screenshots / f'agy-swarm-{surface}-{width}-{theme}-filtered.png')
+            member_panel.get_by_role('button', name=re.compile(r'^@monitor\b')).click()
+            expect(dialog.get_by_text('该成员暂无帖子')).to_be_visible()
+            expect(posts).to_have_count(0)
+            assert abs(dialog.bounding_box()['y'] - dialog_top) <= 1
+            if screenshots and index == 0:
+                page.screenshot(path=screenshots / f'agy-swarm-{surface}-member-empty.png')
+            all_members.click()
+            expect(all_members).to_have_attribute('aria-pressed', 'true')
+            expect(docs_member).to_have_attribute('aria-pressed', 'false')
+            expect(posts).to_have_count(post_count)
             if width > 720:
                 page.keyboard.press('Escape')
             else:
-                expect(scroll).to_have_js_property('scrollTop', 0)
                 scroll.press('End')
                 page.wait_for_function('node => node.scrollHeight - node.clientHeight - node.scrollTop <= 1',
                                        arg=scroll.element_handle())
-                toggle.click()
-                assert scroll.evaluate('node => node.scrollHeight - node.clientHeight - node.scrollTop <= 1')
-                if index == 2:
-                    members['progress-notes'] = {'role': 'narrator', 'phase': 'RUNNING', 'model': MODEL}
+                expect(posts.last).to_be_in_viewport()
+                if index == 3:
+                    docs_member.click()
+                    del members['docs']
                     roster.write_text(json.dumps({'title': title, 'members': members}))
-                    expect(toggle).to_have_text('成员 · 5')
-                    expect(member_panel).to_contain_text('@progress-notes')
-                    assert scroll.evaluate('node => node.scrollHeight - node.clientHeight - node.scrollTop <= 1')
+                    expect(docs_member).to_have_count(0)
+                    expect(all_members).to_have_attribute('aria-pressed', 'true')
+                    expect(all_members).to_be_focused()
+                    expect(posts).to_have_count(post_count)
+                    expect(posts.last).to_contain_text('@docs')
                 close.click()
             expect(dialog).to_be_hidden()
             expect(composer).to_have_value('准备保留的会话草稿')
@@ -1350,7 +1376,7 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
                 composer.fill('/swarm board')
                 page.locator('#sdk-send').click()
                 expect(dialog).to_contain_text(title)
-                expect(toggle).to_have_attribute('aria-expanded', 'false')
+                expect(all_members).to_have_attribute('aria-pressed', 'true')
                 assert not fixture.inputs('/swarm board')
                 dialog.get_by_role('button', name='关闭').click()
                 old = len(fixture.inputs(task))
