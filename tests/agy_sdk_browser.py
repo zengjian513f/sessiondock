@@ -1231,8 +1231,9 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
     task = '/swarm 让成员核对 SDK 文档，并由验证者验收。'
     css_value = '(node, prop) => getComputedStyle(node).getPropertyValue(prop)'
     for index, (width, theme) in enumerate(((1280, 'light'), (1280, 'dark'), (390, 'light'), (390, 'dark'))):
-        viewport = {'width': width, 'height': 900 if width > 720 else 650}
-        context = browser.new_context(viewport=viewport, color_scheme=theme,
+        mobile = width <= 720
+        viewport = {'width': width, 'height': 580 if mobile else 900}
+        context = browser.new_context(viewport=viewport, color_scheme=theme, is_mobile=mobile, has_touch=mobile,
                                       service_workers='block', permissions=['local-network-access'])
         try:
             page = context.new_page()
@@ -1246,11 +1247,11 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
             expect(prose).to_be_visible()
             if screenshots and surface == 'node' and index in (0, 3):
                 page.screenshot(path=screenshots / f'agy-session-{width}-{theme}.png')
-            if width > 720:
-                actions = page.locator('.sdk-pickers')
-            else:
-                page.locator('#sdk-more').click()
+            if mobile:
+                page.locator('#sdk-more').tap()
                 actions = page.locator('#sdk-more-menu')
+            else:
+                actions = page.locator('.sdk-pickers')
             actions.get_by_role('button', name='Swarm 看板', exact=True).click()
             dialog = page.get_by_role('dialog', name='Swarm 看板')
             expect(dialog).to_be_visible()
@@ -1259,6 +1260,7 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
             member_panel = dialog.get_by_role('region', name='成员')
             all_members = member_panel.get_by_role('button', name='全部成员', exact=True)
             docs_member = member_panel.get_by_role('button', name=re.compile(r'^@docs\b'))
+            picker = dialog.get_by_role('combobox', name='筛选成员')
             posts = dialog.get_by_role('article')
             authors = posts.locator('.message-header strong')
             for element, reference, properties in (
@@ -1288,17 +1290,24 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
                     file.write('\n')
                 expect(posts.last).to_contain_text('验证完成')
             expect(dialog).to_contain_text(title)
-            expect(member_panel.get_by_role('listitem')).to_have_count(len(members))
-            expect(all_members).to_have_attribute('aria-pressed', 'true')
-            expect(docs_member).to_have_attribute('aria-pressed', 'false')
-            expect(member_panel).to_contain_text('等待中')
-            expect(member_panel).to_contain_text(MODEL)
-            roster_rect = member_panel.bounding_box()
             feed_rect = dialog.get_by_role('region', name='帖子').bounding_box()
-            if width > 720:
-                assert roster_rect['x'] + roster_rect['width'] <= feed_rect['x'] + 1
+            if mobile:
+                expect(member_panel).to_be_hidden()
+                expect(picker).to_be_visible()
+                expect(picker).to_have_value('')
+                expect(picker.locator('option')).to_have_count(len(members) + 1)
+                assert dialog.bounding_box() == {'x': 0, 'y': 0, **viewport}
+                assert feed_rect['width'] == width and feed_rect['y'] < 100
+                assert picker.bounding_box()['height'] <= 44
             else:
-                assert roster_rect['y'] + roster_rect['height'] <= feed_rect['y'] + 1
+                expect(picker).to_be_hidden()
+                expect(member_panel.get_by_role('listitem')).to_have_count(len(members))
+                expect(all_members).to_have_attribute('aria-pressed', 'true')
+                expect(docs_member).to_have_attribute('aria-pressed', 'false')
+                expect(member_panel).to_contain_text('等待中')
+                expect(member_panel).to_contain_text(MODEL)
+                roster_rect = member_panel.bounding_box()
+                assert roster_rect['x'] + roster_rect['width'] <= feed_rect['x'] + 1
             expect(posts).to_have_count(post_count)
             expect(posts.first.get_by_role('heading', name='本轮任务')).to_be_visible()
             expect(posts.nth(1).get_by_role('link', name='SDK 文档')).to_be_visible()
@@ -1306,7 +1315,7 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
             for prop in ('font-family', 'font-size', 'line-height', 'white-space'):
                 expect(posts.first.locator('p')).to_have_css(prop, prose.evaluate(css_value, prop))
             scroll = dialog.locator('.agy-swarm-posts')
-            if width <= 720:
+            if mobile:
                 scroll.press('Home')
                 expect(scroll).to_have_js_property('scrollTop', 0)
                 expect(posts.first).to_be_in_viewport()
@@ -1314,13 +1323,18 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
             if screenshots:
                 page.screenshot(path=screenshots / f'agy-swarm-{surface}-{width}-{theme}.png')
             dialog_top = dialog.bounding_box()['y']
-            if theme == 'dark':
-                docs_member.press('Space')
+            if mobile:
+                picker.select_option('docs')
+                expect(picker).to_have_value('docs')
+                expect(dialog.get_by_role('heading', name='帖子', exact=True)).to_be_visible()
             else:
-                docs_member.click()
-            expect(docs_member).to_have_attribute('aria-pressed', 'true')
-            expect(all_members).to_have_attribute('aria-pressed', 'false')
-            expect(dialog.get_by_role('heading', name='帖子 · @docs')).to_be_visible()
+                if theme == 'dark':
+                    docs_member.press('Space')
+                else:
+                    docs_member.click()
+                expect(docs_member).to_have_attribute('aria-pressed', 'true')
+                expect(all_members).to_have_attribute('aria-pressed', 'false')
+                expect(dialog.get_by_role('heading', name='帖子 · @docs')).to_be_visible()
             expect(authors).to_have_text(['@docs'] * docs_count)
             assert abs(dialog.bounding_box()['y'] - dialog_top) <= 1
             if index == 0:
@@ -1339,17 +1353,35 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
                 expect(posts.last).to_contain_text('已补充窄屏筛选与键盘操作说明。')
             if screenshots:
                 page.screenshot(path=screenshots / f'agy-swarm-{surface}-{width}-{theme}-filtered.png')
-            member_panel.get_by_role('button', name=re.compile(r'^@monitor\b')).click()
+            if index == 2:
+                landscape = {'width': 844, 'height': 390}
+                page.set_viewport_size(landscape)
+                expect(picker).to_have_value('docs')
+                expect(picker).to_be_visible()
+                expect(member_panel).to_be_hidden()
+                expect(close).to_be_in_viewport()
+                assert dialog.bounding_box() == {'x': 0, 'y': 0, **landscape}
+                if screenshots:
+                    page.screenshot(path=screenshots / f'agy-swarm-{surface}-landscape.png')
+                page.set_viewport_size(viewport)
+            if mobile:
+                picker.select_option('monitor')
+            else:
+                member_panel.get_by_role('button', name=re.compile(r'^@monitor\b')).click()
             expect(dialog.get_by_text('该成员暂无帖子')).to_be_visible()
             expect(posts).to_have_count(0)
             assert abs(dialog.bounding_box()['y'] - dialog_top) <= 1
-            if screenshots and index == 0:
-                page.screenshot(path=screenshots / f'agy-swarm-{surface}-member-empty.png')
-            all_members.click()
-            expect(all_members).to_have_attribute('aria-pressed', 'true')
-            expect(docs_member).to_have_attribute('aria-pressed', 'false')
+            if screenshots and index in (0, 3):
+                page.screenshot(path=screenshots / f'agy-swarm-{surface}-{width}-member-empty.png')
+            if mobile:
+                picker.select_option('')
+                expect(picker).to_have_value('')
+            else:
+                all_members.click()
+                expect(all_members).to_have_attribute('aria-pressed', 'true')
+                expect(docs_member).to_have_attribute('aria-pressed', 'false')
             expect(posts).to_have_count(post_count)
-            if width > 720:
+            if not mobile:
                 page.keyboard.press('Escape')
             else:
                 scroll.press('End')
@@ -1357,15 +1389,23 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
                                        arg=scroll.element_handle())
                 expect(posts.last).to_be_in_viewport()
                 if index == 3:
-                    docs_member.click()
+                    picker.focus()
+                    picker.select_option('docs')
+                    expect(picker).to_have_value('docs')
                     del members['docs']
                     roster.write_text(json.dumps({'title': title, 'members': members}))
-                    expect(docs_member).to_have_count(0)
-                    expect(all_members).to_have_attribute('aria-pressed', 'true')
-                    expect(all_members).to_be_focused()
+                    expect(picker.locator('option[value="docs"]')).to_have_count(0)
+                    expect(picker).to_have_value('')
+                    expect(picker).to_be_focused()
                     expect(posts).to_have_count(post_count)
                     expect(posts.last).to_contain_text('@docs')
-                close.click()
+                    anchor.unlink()
+                    expect(dialog).to_contain_text('当前会话还没有 Swarm 看板')
+                    expect(picker).to_be_hidden()
+                    assert dialog.bounding_box() == {'x': 0, 'y': 0, **viewport}
+                    if screenshots:
+                        page.screenshot(path=screenshots / f'agy-swarm-{surface}-{width}-empty.png')
+                close.tap()
             expect(dialog).to_be_hidden()
             expect(composer).to_have_value('准备保留的会话草稿')
             assert len(fixture.inputs()) == request_count

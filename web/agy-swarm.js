@@ -21,7 +21,12 @@ const AgySwarmBoard = {
           <ul></ul>
         </section>
         <section class="agy-swarm-feed" aria-labelledby="agy-swarm-posts">
-          <h3 id="agy-swarm-posts">帖子</h3>
+          <div class="agy-swarm-feed-head">
+            <h3 id="agy-swarm-posts">帖子<span class="agy-swarm-post-author"></span></h3>
+            <select class="agy-swarm-select" aria-label="筛选成员" aria-controls="agy-swarm-post-list" hidden>
+              <option value="">全部成员</option>
+            </select>
+          </div>
           <div class="agy-swarm-posts" id="agy-swarm-post-list" tabindex="0"></div>
         </section>
       </div>`;
@@ -29,6 +34,8 @@ const AgySwarmBoard = {
     view.agyBoard = board;
     dialog.querySelector('.modal-close').onclick = () => this.close(view);
     dialog.querySelector('.agy-swarm-all').onclick = () => this.selectMember(board, null);
+    const select = dialog.querySelector('.agy-swarm-select');
+    select.onchange = () => this.selectMember(board, select.selectedIndex === 0 ? null : select.value);
     dialog.addEventListener('close', () => {
       if (view.agyBoard === board) this.close(view);
     }, {once:true});
@@ -106,7 +113,10 @@ const AgySwarmBoard = {
     for (const button of dialog.querySelectorAll('.agy-swarm-member')) {
       button.setAttribute('aria-pressed', String(button.dataset.member === member));
     }
-    dialog.querySelector('#agy-swarm-posts').textContent = member === null ? '帖子' : `帖子 · @${member}`;
+    const select = dialog.querySelector('.agy-swarm-select');
+    select.selectedIndex = member === null ? 0 : Array.from(select.options)
+      .findIndex((option, index) => index > 0 && option.value === member);
+    dialog.querySelector('.agy-swarm-post-author').textContent = member === null ? '' : ` · @${member}`;
   },
 
   render(board, raw) {
@@ -178,8 +188,9 @@ const AgySwarmBoard = {
     const {dialog} = board;
     const roster = dialog.querySelector('.agy-swarm-roster');
     const list = roster.querySelector('ul');
+    const select = dialog.querySelector('.agy-swarm-select');
     const focused = list.contains(document.activeElement) ? document.activeElement.dataset.member : null;
-    const restoreFocus = roster.contains(document.activeElement);
+    const restoreFocus = roster.contains(document.activeElement) || select === document.activeElement;
     let focusTarget;
     const states = {RUNNING:'运行中', WAITING:'等待中', STOPPED:'已停止',
       STARTING:'启动中', PARKED:'等待中', KILLED:'已结束'};
@@ -201,7 +212,10 @@ const AgySwarmBoard = {
       item.append(button);
       return item;
     });
-    roster.hidden = !members.length;
+    roster.hidden = select.hidden = !members.length;
+    if (select.length !== members.length + 1 || members.some(({name}, index) => select.options[index + 1].value !== name)) {
+      select.replaceChildren(select.options[0], ...members.map(({name}) => new Option(`@${name}`, name)));
+    }
     list.replaceChildren(...rows);
     if (restoreFocus && (focused !== null || roster.hidden)) {
       const fallback = dialog.querySelector(roster.hidden ? '.modal-close' : '.agy-swarm-all');
