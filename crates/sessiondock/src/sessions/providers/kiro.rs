@@ -24,6 +24,12 @@ impl Parser<'_> {
         }
         let item = &record["item"];
         let role = item["role"].as_str().unwrap_or("system");
+        if self.unretained {
+            if role != "tool" {
+                self.emit(end, role, string(&item["text"]), &Value::Null, Value::Null);
+            }
+            return Ok(());
+        }
         let mut text = string(&item["text"]);
         let mut extra = item.clone();
         if let Some(object) = extra.as_object_mut() {

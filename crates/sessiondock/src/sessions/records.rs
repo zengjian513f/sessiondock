@@ -94,6 +94,10 @@ impl RecordCache {
             max_entries,
         }
     }
+
+    pub(crate) fn accepts_entries(&self) -> bool {
+        self.max_entries > 0 && self.max_weight > 0
+    }
 }
 impl RecordCache {
     /// Lend exclusive AST ownership to a lock-free parse. The lender stops
@@ -116,7 +120,7 @@ impl RecordCache {
     /// move into the return value so their destruction happens after unlock.
     pub(crate) fn absorb(&mut self, mut local: Self) -> RetiredRecords {
         let mut discarded = RetiredRecords::default();
-        if self.max_entries == 0 || self.max_weight == 0 {
+        if !self.accepts_entries() {
             discarded
                 .entries
                 .extend(std::mem::take(&mut local.entries).into_values());
@@ -129,7 +133,7 @@ impl RecordCache {
     }
 
     fn insert_entry(&mut self, key: String, mut entry: Entry, discarded: &mut Vec<Entry>) {
-        if entry.weight > self.max_weight || self.max_entries == 0 {
+        if !self.accepts_entries() || entry.weight > self.max_weight {
             discarded.push(entry);
             return;
         }
@@ -226,7 +230,8 @@ impl RecordCache {
                 .raw_index
                 .committed_digest()
         });
-        let mut decoder = Decoder::new(prior);
+        let track_weight = self.accepts_entries();
+        let mut decoder = Decoder::new(prior, track_weight);
         let mut index = scan(&mut decoder, probe)?;
         let matched = expected.is_none_or(|expected| index.probe_digest() == Some(expected));
         if !matched {
@@ -234,7 +239,7 @@ impl RecordCache {
             // let a failed speculative prefix prove any old event authority.
             drop(decoder);
             drop(index);
-            decoder = Decoder::new(None);
+            decoder = Decoder::new(None, track_weight);
             index = scan(&mut decoder, None)?;
         }
         let batch = decoder.finish(index.committed() as usize);
@@ -242,7 +247,7 @@ impl RecordCache {
     }
 
     pub fn retain(&mut self, candidate: Candidate, batch: Batch) {
-        if batch.error.is_some() {
+        if batch.error.is_some() || !self.accepts_entries() {
             return;
         }
         let key = candidate.uid.clone();
@@ -271,6 +276,7 @@ pub(super) struct Decoder {
     records: Vec<(Value, u64)>,
     sidecars: BTreeMap<u64, Vec<native_images::Sidecar>>,
     weight: usize,
+    track_weight: bool,
     skip: u64,
     offset: u64,
     line: Vec<u8>,
@@ -278,7 +284,7 @@ pub(super) struct Decoder {
     error: Option<String>,
 }
 impl Decoder {
-    fn new(prior: Option<Entry>) -> Self {
+    fn new(prior: Option<Entry>, track_weight: bool) -> Self {
         let (records, sidecars, skip, invalid, weight) = prior.map_or_else(
             || (Vec::new(), BTreeMap::new(), 0, 0, 0),
             |entry| {
@@ -295,6 +301,7 @@ impl Decoder {
             records,
             sidecars,
             weight,
+            track_weight,
             skip,
             offset: 0,
             line: Vec::new(),
@@ -303,7 +310,7 @@ impl Decoder {
         }
     }
     pub(super) fn cold() -> Self {
-        Self::new(None)
+        Self::new(None, false)
     }
     fn feed(&mut self, mut bytes: &[u8]) {
         if self.offset < self.skip {
@@ -328,10 +335,12 @@ impl Decoder {
             if !self.line.iter().all(u8::is_ascii_whitespace) {
                 match decode_resident_record(&self.line) {
                     Ok(row) if row.is_object() => {
-                        self.weight = self
-                            .weight
-                            .saturating_add(value_weight(&row))
-                            .saturating_add(32);
+                        if self.track_weight {
+                            self.weight = self
+                                .weight
+                                .saturating_add(value_weight(&row))
+                                .saturating_add(32);
+                        }
                         self.records.push((row, self.offset));
                     }
                     _ => self.invalid += 1,

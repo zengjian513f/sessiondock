@@ -40,12 +40,13 @@ impl Commands {
             client: tokio::sync::Mutex::new(None),
         })
     }
-    async fn client(&self) -> io::Result<Client> {
+    async fn client(&self) -> io::Result<(Client, Option<sdkhost_client::Status>)> {
         let mut slot = self.client.lock().await;
-        if let Some(client) = &*slot
-            && client.status().await?.exit.is_none()
-        {
-            return Ok(client.clone());
+        if let Some(client) = &*slot {
+            let status = client.status().await?;
+            if status.exit.is_none() {
+                return Ok((client.clone(), Some(status)));
+            }
         }
         let executable = std::fs::canonicalize(&self.profile.executable)?;
         let command = host::command(&self.profile);
@@ -63,7 +64,7 @@ impl Commands {
         let client =
             host::instance_spec(&self.root, &self.directory, "command-channel", spec).await?;
         *slot = Some(client.clone());
-        Ok(client)
+        Ok((client, None))
     }
     pub async fn run(
         &self,
@@ -75,22 +76,26 @@ impl Commands {
         if shutdown.is_cancelled() {
             return Err(io::Error::other("SDK channel shutdown"));
         }
-        let client = self.client().await?;
+        let (client, status) = self.client().await?;
         let receipt = identity
             .map(|id| {
                 host::directory(&self.directory.join("calls"), std::ffi::OsStr::new(id))
                     .map(|dir| dir.join("call.json"))
             })
             .transpose()?;
-        let call = match receipt.as_ref().map(std::fs::read) {
-            Some(Ok(bytes)) => serde_json::from_slice::<Call>(&bytes)?,
+        let (call, from_receipt) = match receipt.as_ref().map(std::fs::read) {
+            Some(Ok(bytes)) => (serde_json::from_slice::<Call>(&bytes)?, true),
             Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {
                 let id = super::uuid_v4().map_err(io::Error::other)?;
+                let offset = match status {
+                    Some(status) => status.stdout_len,
+                    None => client.status().await?.stdout_len,
+                };
                 let call = Call {
                     frame: json!({"id":id,"args":args,"cwd":sdkhost_client::platform::encode(cwd.as_os_str())}),
                     id,
-                    offset: client.status().await?.stdout_len,
+                    offset,
                     host: client
                         .directory()
                         .file_name()
@@ -101,7 +106,7 @@ impl Commands {
                 if let Some(path) = &receipt {
                     save_atomic(path, &call)?;
                 }
-                call
+                (call, false)
             }
         };
         // A prior invocation is always read from its original host, even after worker exit.
@@ -112,9 +117,13 @@ impl Commands {
         };
         let mut bytes = serde_json::to_vec(&call.frame)?;
         bytes.push(b'\n');
-        let written = match client.receipt(&call.id).await? {
-            Some(r) => r,
-            None => client.write(&call.id, &bytes).await?,
+        let written = if from_receipt {
+            match client.receipt(&call.id).await? {
+                Some(r) => r,
+                None => client.write(&call.id, &bytes).await?,
+            }
+        } else {
+            client.write(&call.id, &bytes).await?
         };
         if written.state != "written" {
             return Err(io::Error::other(

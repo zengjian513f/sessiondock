@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{Parser, clip, image_content, normalized, string};
+use super::{Parser, clip, image_content, is_question, normalized, string};
 
 /// View metadata from the mirrored session row; an untitled session is named
 /// by its first prompt, like its list row (`index::summary::opencode`).
@@ -179,6 +179,17 @@ impl Parser<'_> {
         let state = &item["state"];
         self.tool(end, name, &id, &state["input"], ts)?;
         let error = state["status"] == "error";
+        if self.unretained && !is_question(name) {
+            if let Value::Array(items) = &state["content"]
+                && !items.is_empty()
+            {
+                self.validate_unretained_tool_items(items)?;
+                self.emit(end, "tool_result", String::new(), ts, Value::Null);
+            } else if error {
+                self.emit(end, "tool_result", String::new(), ts, Value::Null);
+            }
+            return Ok(());
+        }
         let content = match &state["content"] {
             Value::Array(items) if !items.is_empty() => Value::Array(items.clone()),
             _ if error => json!([{"type": "text", "text": string(&state["error"])}]),

@@ -40,7 +40,7 @@ pub(crate) mod sidebar;
 pub(crate) mod text;
 pub(crate) use scope::CatalogEntry as NativeCatalogEntry;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -357,6 +357,8 @@ type CrossRowInputs = (
     Vec<crate::metadata::Predecessor>,
 );
 
+type ProjectedRowCache = Option<(bool, usize, Arc<Value>)>;
+
 #[derive(Clone)]
 struct PublishedRow {
     uid: Arc<str>,
@@ -366,7 +368,58 @@ struct PublishedRow {
     enriched_bytes: Arc<[u8]>,
     wire_row: Arc<Value>,
     wire_bytes: Arc<[u8]>,
+    collapsed_wire_row: Option<Arc<Value>>,
+    collapsed_wire_bytes: Option<Arc<[u8]>>,
+    sidebar: sidebar::RowSidebar,
+    projected_cache: Arc<Mutex<ProjectedRowCache>>,
     ui: crate::ui_events::NormalizedRowUi,
+}
+
+impl PublishedRow {
+    fn in_project(&self, project: &crate::project_scope::ProjectScope) -> bool {
+        self.ui
+            .cwd
+            .as_deref()
+            .is_some_and(|path| project.contains(path))
+    }
+
+    fn projected_wire_row(&self, open: bool, count: usize) -> Arc<Value> {
+        let mut cache = self
+            .projected_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_open, cached_count, cached_row)) = cache.as_ref()
+            && *cached_open == open
+            && *cached_count == count
+        {
+            return Arc::clone(cached_row);
+        }
+        let base = if open {
+            &self.wire_row
+        } else {
+            self.collapsed_wire_row.as_ref().unwrap_or(&self.wire_row)
+        };
+        let mut row = (**base).clone();
+        row["child_count"] = json!(count);
+        let arc = Arc::new(row);
+        *cache = Some((open, count, Arc::clone(&arc)));
+        arc
+    }
+}
+
+fn write_row_with_child_count(out: &mut Vec<u8>, base_bytes: &[u8], count: usize) {
+    if let Some(prefix) = base_bytes.strip_suffix(b"}") {
+        out.extend_from_slice(prefix);
+        if prefix.ends_with(b"{") {
+            out.extend_from_slice(b"\"child_count\":");
+        } else {
+            out.extend_from_slice(b",\"child_count\":");
+        }
+        serde_json::to_writer(&mut *out, &count).expect("usize serializes");
+        out.push(b'}');
+    } else {
+        out.extend_from_slice(base_bytes);
+    }
 }
 
 /// The list as published by the facade: the index snapshot it came from,
@@ -512,6 +565,8 @@ struct ListState {
     search_rows: Option<SearchRows>,
 }
 
+const SERIALIZED_LIST_CACHE_CAP: usize = 16;
+
 /// The serialized `/api/sessions` body of one view (docs/read-model.md
 /// "列表响应字节缓存"): the exact bytes a hot request returns while the view
 /// document (`sig`, `built_at`, rows) and the cached-view set it borrowed
@@ -522,6 +577,7 @@ struct SerializedList {
     /// `Views::revision` when the decorations were borrowed.
     revision: u64,
     bytes: Bytes,
+    prepared: crate::list_sync::PreparedArcList,
     projection: String,
 }
 
@@ -573,7 +629,7 @@ pub struct SessionStore {
     /// Serialized list body; its lock also makes
     /// concurrent renders of one view single-flight (the second waits and
     /// then hits). Never held while waiting for the list or view lock.
-    serialized: Mutex<[Option<SerializedList>; 4]>,
+    serialized: Mutex<VecDeque<SerializedList>>,
     ui_sessions: Mutex<Option<UiSessionsCache>>,
 }
 
@@ -612,7 +668,7 @@ impl SessionStore {
             }),
             views: Mutex::new(views),
             views_revision,
-            serialized: Mutex::new([None, None, None, None]),
+            serialized: Mutex::new(VecDeque::with_capacity(SERIALIZED_LIST_CACHE_CAP)),
             ui_sessions: Mutex::new(None),
         }
     }
@@ -1089,7 +1145,7 @@ impl SessionStore {
         projection: Option<(&[sidebar::ExpandedParent], &str)>,
         project: Option<&crate::project_scope::ProjectScope>,
         prepare: impl Fn(&[Value]) -> Result<(), SessionError>,
-    ) -> Result<Bytes, SessionError> {
+    ) -> Result<(Bytes, Option<crate::list_sync::PreparedArcList>), SessionError> {
         let published = self.publish_prepared(force, index::CHECK_TTL, Some(&prepare))?;
         self.published_view_bytes(published, force, sig, projection, project)
     }
@@ -1101,7 +1157,7 @@ impl SessionStore {
         sig: &str,
         projection: Option<(&[sidebar::ExpandedParent], &str)>,
         project: Option<&crate::project_scope::ProjectScope>,
-    ) -> Result<Bytes, SessionError> {
+    ) -> Result<(Bytes, Option<crate::list_sync::PreparedArcList>), SessionError> {
         let mut projection_key = projection.map_or_else(String::new, |(expanded, _)| {
             format!(
                 ":main:{}",
@@ -1119,89 +1175,165 @@ impl SessionStore {
         };
         if !force && !sig.is_empty() && view_sig == sig {
             let unchanged = json!({"unchanged": true, "sig": sig});
-            return Ok(Bytes::from(
-                serde_json::to_vec(&unchanged).expect("serde_json::Value serializes"),
+            return Ok((
+                Bytes::from(serde_json::to_vec(&unchanged).expect("serde_json::Value serializes")),
+                None,
             ));
         }
         let mut caches = self
             .serialized
             .lock()
             .map_err(|_| SessionError::new(500, "会话列表缓存锁不可用"))?;
-        let cache =
-            &mut caches[usize::from(projection.is_some()) + 2 * usize::from(project.is_some())];
-        if !force
-            && let Some(entry) = cache.as_ref()
-            && entry.projection == projection_key
-            && Arc::ptr_eq(&entry.doc_token, &published.doc_token)
-            && entry.revision == self.views_revision.load(Ordering::Acquire)
-        {
-            return Ok(entry.bytes.clone());
+        if !force {
+            let current_revision = self.views_revision.load(Ordering::Acquire);
+            if let Some(idx) = caches.iter().position(|entry| {
+                entry.projection == projection_key
+                    && Arc::ptr_eq(&entry.doc_token, &published.doc_token)
+                    && entry.revision == current_revision
+            }) {
+                let entry = caches.remove(idx).expect("matched cache index");
+                let out = (entry.bytes.clone(), Some(entry.prepared.clone()));
+                caches.push_back(entry);
+                return Ok(out);
+            }
         }
-        if projection.is_none() && project.is_none() {
-            let cached = self
-                .views
-                .try_lock()
-                .ok()
-                .map(|views| (views.decorations(), views.revision()));
-            let (patched, revision) = match cached {
-                Some((views, revision)) => {
-                    (decorated_wire_rows(&published, &views), Some(revision))
-                }
-                None => (HashMap::new(), None),
-            };
-            let mut out = Vec::with_capacity(
+        let cached = self
+            .views
+            .try_lock()
+            .ok()
+            .map(|views| (views.decorations(), views.revision()));
+        let (mut patched, revision) = match cached {
+            Some((views, revision)) => (decorated_wire_rows(&published, &views), Some(revision)),
+            None => (HashMap::new(), None),
+        };
+        let (mut out, session_arcs, child_counts) = if let Some((expanded, node_id)) = projection {
+            let plan = sidebar::plan(
                 published
-                    .total_wire_bytes
-                    .saturating_add(published.rows.len())
-                    .saturating_add(128),
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| project.is_none_or(|scope| row.in_project(scope)))
+                    .map(|(pos, row)| (pos, &row.sidebar)),
+                expanded,
+                node_id,
             );
+            let est_bytes = plan.retained.iter().fold(160usize, |acc, item| {
+                let row = &published.rows[item.pos];
+                let base_len = if item.open {
+                    row.wire_bytes.len()
+                } else {
+                    row.collapsed_wire_bytes
+                        .as_ref()
+                        .map_or(row.wire_bytes.len(), |bytes| bytes.len())
+                };
+                acc.saturating_add(base_len).saturating_add(28)
+            });
+            let mut out = Vec::with_capacity(est_bytes);
             out.extend_from_slice(b"{\"sessions\":[");
-            for (pos, row) in published.rows.iter().enumerate() {
-                if pos > 0 {
+            let mut session_arcs = Vec::with_capacity(plan.retained.len());
+            for (out_idx, item) in plan.retained.iter().enumerate() {
+                if out_idx > 0 {
                     out.push(b',');
                 }
-                if let Some(decorated) = patched.get(&pos) {
-                    serde_json::to_writer(&mut out, decorated)
+                let row = &published.rows[item.pos];
+                if let Some(mut decorated) = patched.remove(&item.pos) {
+                    if !item.open
+                        && let Some(object) = decorated.as_object_mut()
+                    {
+                        object.remove("agent_items");
+                    }
+                    decorated["child_count"] = json!(item.child_count);
+                    serde_json::to_writer(&mut out, &decorated)
                         .expect("serde_json::Value serializes");
+                    session_arcs.push(Arc::new(decorated));
                 } else {
-                    out.extend_from_slice(&row.wire_bytes);
+                    let base_bytes = if item.open {
+                        &row.wire_bytes
+                    } else {
+                        row.collapsed_wire_bytes.as_ref().unwrap_or(&row.wire_bytes)
+                    };
+                    write_row_with_child_count(&mut out, base_bytes, item.child_count);
+                    session_arcs.push(row.projected_wire_row(item.open, item.child_count));
                 }
             }
-            out.extend_from_slice(b"],\"sig\":");
-            serde_json::to_writer(&mut out, &published.sig).expect("serde_json::Value serializes");
-            out.extend_from_slice(b",\"built_at\":");
-            serde_json::to_writer(&mut out, &Value::from(published.built_at))
-                .expect("serde_json::Value serializes");
-            out.push(b'}');
-            let bytes = Bytes::from(out);
-            if let Some(revision) = revision {
-                *cache = Some(SerializedList {
-                    doc_token: Arc::clone(&published.doc_token),
-                    revision,
-                    bytes: bytes.clone(),
-                    projection: projection_key,
-                });
+            (out, session_arcs, Some(plan.child_counts))
+        } else {
+            let (est_bytes, est_rows) = if let Some(scope) = project {
+                published
+                    .rows
+                    .iter()
+                    .filter(|row| row.in_project(scope))
+                    .fold((128usize, 0usize), |(bytes, count), row| {
+                        (bytes.saturating_add(row.wire_bytes.len() + 1), count + 1)
+                    })
+            } else {
+                (
+                    published
+                        .total_wire_bytes
+                        .saturating_add(published.rows.len())
+                        .saturating_add(128),
+                    published.rows.len(),
+                )
+            };
+            let mut out = Vec::with_capacity(est_bytes);
+            out.extend_from_slice(b"{\"sessions\":[");
+            let mut session_arcs = Vec::with_capacity(est_rows);
+            let mut first = true;
+            for (pos, row) in published.rows.iter().enumerate() {
+                if let Some(scope) = project
+                    && !row.in_project(scope)
+                {
+                    continue;
+                }
+                if !first {
+                    out.push(b',');
+                }
+                first = false;
+                if let Some(decorated) = patched.remove(&pos) {
+                    serde_json::to_writer(&mut out, &decorated)
+                        .expect("serde_json::Value serializes");
+                    session_arcs.push(Arc::new(decorated));
+                } else {
+                    out.extend_from_slice(&row.wire_bytes);
+                    session_arcs.push(Arc::clone(&row.wire_row));
+                }
             }
-            return Ok(bytes);
+            (out, session_arcs, None)
+        };
+        let built_at_value = Value::from(published.built_at);
+        out.extend_from_slice(b"],\"sig\":");
+        serde_json::to_writer(&mut out, &view_sig).expect("serde_json::Value serializes");
+        out.extend_from_slice(b",\"built_at\":");
+        serde_json::to_writer(&mut out, &built_at_value).expect("serde_json::Value serializes");
+        let mut envelope = serde_json::Map::with_capacity(3);
+        envelope.insert("sig".into(), Value::String(view_sig));
+        envelope.insert("built_at".into(), built_at_value);
+        if let Some(child_counts) = child_counts {
+            out.extend_from_slice(b",\"child_counts\":");
+            serde_json::to_writer(&mut out, &child_counts).expect("serde_json::Value serializes");
+            envelope.insert("child_counts".into(), child_counts);
         }
-        let (mut value, revision) = self.render_wire_value(&published);
-        if let Some(project) = project {
-            project.retain_rows(&mut value, &["sessions"]);
-        }
-        if let Some((expanded, node_id)) = projection {
-            sidebar::project(&mut value, expanded, node_id);
-        }
-        value["sig"] = Value::String(view_sig);
-        let bytes = Bytes::from(serde_json::to_vec(&value).expect("serde_json::Value serializes"));
+        out.push(b'}');
+        let bytes = Bytes::from(out);
+        let prepared = crate::list_sync::PreparedArcList {
+            rows_token: Arc::new(()),
+            envelope,
+            collections: vec![("sessions", "uid", Arc::new(session_arcs))],
+        };
         if let Some(revision) = revision {
-            *cache = Some(SerializedList {
+            caches.retain(|entry| entry.projection != projection_key);
+            if caches.len() >= SERIALIZED_LIST_CACHE_CAP {
+                caches.pop_front();
+            }
+            caches.push_back(SerializedList {
                 doc_token: Arc::clone(&published.doc_token),
                 revision,
                 bytes: bytes.clone(),
+                prepared: prepared.clone(),
                 projection: projection_key,
             });
         }
-        Ok(bytes)
+        Ok((bytes, Some(prepared)))
     }
 
     /// The published list rendered for the wire: assembled from pre-stripped
@@ -1669,6 +1801,22 @@ fn build_published_row(
         let wire_bytes = Arc::clone(&enriched_bytes);
         (enriched, wire_row, wire_bytes, ui)
     };
+    let sidebar = sidebar::RowSidebar::from_wire_row(&wire_row);
+    let (collapsed_wire_row, collapsed_wire_bytes) = if wire_row
+        .as_object()
+        .is_some_and(|object| object.contains_key("agent_items"))
+    {
+        let mut collapsed = (*wire_row).clone();
+        if let Some(object) = collapsed.as_object_mut() {
+            object.remove("agent_items");
+        }
+        let bytes: Arc<[u8]> = serde_json::to_vec(&collapsed)
+            .expect("row serialize")
+            .into();
+        (Some(Arc::new(collapsed)), Some(bytes))
+    } else {
+        (None, None)
+    };
     PublishedRow {
         uid,
         index_row,
@@ -1677,6 +1825,10 @@ fn build_published_row(
         enriched_bytes,
         wire_row,
         wire_bytes,
+        collapsed_wire_row,
+        collapsed_wire_bytes,
+        sidebar,
+        projected_cache: Arc::new(Mutex::new(None)),
         ui,
     }
 }

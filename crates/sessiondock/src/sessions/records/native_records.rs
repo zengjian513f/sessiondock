@@ -25,9 +25,32 @@ const CODEX_HISTORY: Projection = Projection::Except(&[(
     ])),
 )]);
 
-// Claude and CodeBuddy `file-history-snapshot` rows store file backup maps
-// under top-level `snapshot` that no view, summary or media reader consumes.
+// CodeBuddy `file-history-snapshot` rows store file backup maps under
+// top-level `snapshot` that no view, summary or media reader consumes.
 const SNAPSHOT_HISTORY: Projection = Projection::Except(&[("snapshot", None)]);
+
+// Claude tool results and progress rows duplicate full file/stdout payloads
+// under top-level `toolUseResult` and `data`; `claude::background` only reads
+// these 11 scalar task/schedule keys from `toolUseResult`.
+const CLAUDE_TOOL_USE_RESULT: Projection = Projection::Fields(&[
+    ("backgroundOutputPath", Projection::All),
+    ("backgroundTaskId", Projection::All),
+    ("clampedDelaySeconds", Projection::All),
+    ("durable", Projection::All),
+    ("id", Projection::All),
+    ("nextFireAt", Projection::All),
+    ("recurring", Projection::All),
+    ("scheduledFor", Projection::All),
+    ("stopped", Projection::All),
+    ("taskId", Projection::All),
+    ("task_id", Projection::All),
+]);
+
+const CLAUDE_HISTORY: Projection = Projection::Except(&[
+    ("data", None),
+    ("snapshot", None),
+    ("toolUseResult", Some(CLAUDE_TOOL_USE_RESULT)),
+]);
 
 /// Why a complete line produced no row: not a JSON object (skipped and
 /// counted), or a media failure that still fails the
@@ -103,10 +126,13 @@ pub(in crate::sessions) fn scan_native_records(
 ) -> Result<RawIndex, SessionError> {
     let mut index = super::super::native_input::RawIndexBuilder::new(probe)?;
     let codex = candidate.source == "codex";
-    let snapshot_source = matches!(candidate.source, "claude" | "codebuddy");
+    let claude = candidate.source == "claude";
+    let codebuddy = candidate.source == "codebuddy";
     let projection = if codex {
         CODEX_HISTORY
-    } else if snapshot_source {
+    } else if claude {
+        CLAUDE_HISTORY
+    } else if codebuddy {
         SNAPSHOT_HISTORY
     } else {
         Projection::All
@@ -162,11 +188,13 @@ pub(in crate::sessions) fn scan_native_records(
                             || memchr::memmem::find(&prefix, b"\"item\"").is_some()
                             || memchr::memmem::find(&prefix, b"\"replacement_history\"")
                                 .is_some()))
-                        || (snapshot_source
-                            && memchr::memmem::find(&prefix, b"\"snapshot\"").is_some()))
+                        || (claude
+                            && (memchr::memmem::find(&prefix, b"\"toolUseResult\"").is_some()
+                                || memchr::memmem::find(&prefix, b"\"snapshot\"").is_some()
+                                || memchr::memmem::find(&prefix, b"\"data\"").is_some()))
+                        || (codebuddy && memchr::memmem::find(&prefix, b"\"snapshot\"").is_some()))
                 {
-                    scanner::scan_selected(&prefix[..], record_limits(), projection)
-                        .and_then(scanner::Document::into_value)
+                    scanner::scan_projected(&prefix[..], projection)
                 } else {
                     decode_record(&prefix)
                 })
@@ -205,21 +233,25 @@ pub(in crate::sessions) fn scan_native_records(
                 Ok((row, sidecars)) if row.is_object() => {
                     // Saturating accounting; the cache applies its budget at
                     // `retain` (budgets are per cache, not global).
-                    decoder.weight = decoder
-                        .weight
-                        .saturating_add(value_weight(&row))
-                        .saturating_add(32);
-                    for sidecar in &sidecars {
-                        decoder.weight = decoder.weight.saturating_add(sidecar.retained_weight());
-                    }
-                    if !sidecars.is_empty() {
+                    if decoder.track_weight {
                         decoder.weight = decoder
                             .weight
-                            .saturating_add(
-                                (sidecars.capacity() - sidecars.len())
-                                    .saturating_mul(std::mem::size_of::<native_images::Sidecar>()),
-                            )
-                            .saturating_add(128); // outer ordered-map slot/bookkeeping
+                            .saturating_add(value_weight(&row))
+                            .saturating_add(32);
+                        for sidecar in &sidecars {
+                            decoder.weight =
+                                decoder.weight.saturating_add(sidecar.retained_weight());
+                        }
+                        if !sidecars.is_empty() {
+                            decoder.weight = decoder
+                                .weight
+                                .saturating_add(
+                                    (sidecars.capacity() - sidecars.len()).saturating_mul(
+                                        std::mem::size_of::<native_images::Sidecar>(),
+                                    ),
+                                )
+                                .saturating_add(128); // outer ordered-map slot/bookkeeping
+                        }
                     }
                     if !sidecars.is_empty() {
                         decoder.sidecars.insert(decoder.offset, sidecars);

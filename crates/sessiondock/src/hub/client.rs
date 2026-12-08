@@ -389,6 +389,31 @@ impl Client {
         request: Request<'_>,
         limit: usize,
     ) -> Result<BufferedResponse, ClientError> {
+        let idempotent = request.method.eq_ignore_ascii_case("HEAD")
+            || request.method.eq_ignore_ascii_case("GET");
+        self.request_with_retry(target, request, limit, idempotent)
+            .await
+    }
+
+    /// Like `request`, for read-only endpoints that send a query filter in a
+    /// `POST` body (such as `/api/resources/compact`), allowing a stale pooled
+    /// socket closed before any response bytes arrive to reconnect once.
+    pub(crate) async fn request_idempotent(
+        &self,
+        target: &Target,
+        request: Request<'_>,
+        limit: usize,
+    ) -> Result<BufferedResponse, ClientError> {
+        self.request_with_retry(target, request, limit, true).await
+    }
+
+    async fn request_with_retry(
+        &self,
+        target: &Target,
+        request: Request<'_>,
+        limit: usize,
+        idempotent: bool,
+    ) -> Result<BufferedResponse, ClientError> {
         let caller_set_connection = request
             .headers
             .iter()
@@ -399,7 +424,6 @@ impl Client {
         let use_pool = !caller_wants_close;
         let head = encode_head_mode(target, &request, !caller_set_connection)?;
         let head_only = request.method.eq_ignore_ascii_case("HEAD");
-        let idempotent = head_only || request.method.eq_ignore_ascii_case("GET");
         let pool_key = PoolKey::from_target(target);
 
         let pooled = if use_pool {
@@ -880,6 +904,7 @@ impl Pending {
             buffer: Vec::new(),
             pos: 0,
             pending: Vec::new(),
+            pending_pos: 0,
             framing: Framing::UntilClose,
             idle: self.idle,
             closed: false,
@@ -1075,6 +1100,7 @@ pub struct Body {
     pos: usize,
     /// Decoded bytes not yet handed out (`read_line` keeps partial lines here).
     pending: Vec<u8>,
+    pending_pos: usize,
     framing: Framing,
     idle: Duration,
     closed: bool,
@@ -1088,17 +1114,31 @@ impl Body {
 
     /// Hand back the socket plus raw bytes already read beyond the response
     /// head (for a 101 upgrade; nothing has been decoded from them).
-    pub fn into_raw(self) -> (UpstreamStream, Vec<u8>) {
-        let mut raw = self.pending;
+    pub fn into_raw(mut self) -> (UpstreamStream, Vec<u8>) {
+        let mut raw = if self.pending_pos == 0 {
+            std::mem::take(&mut self.pending)
+        } else {
+            self.pending[self.pending_pos..].to_vec()
+        };
         raw.extend_from_slice(&self.buffer[self.pos..]);
         (self.stream, raw)
     }
 
     /// Next decoded piece; `None` once the body is complete.
     pub async fn read(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
-        if !self.pending.is_empty() {
-            return Ok(Some(std::mem::take(&mut self.pending)));
+        if self.pending_pos < self.pending.len() {
+            let out = if self.pending_pos == 0 {
+                std::mem::take(&mut self.pending)
+            } else {
+                let rest = self.pending[self.pending_pos..].to_vec();
+                self.pending.clear();
+                self.pending_pos = 0;
+                rest
+            };
+            return Ok(Some(out));
         }
+        self.pending.clear();
+        self.pending_pos = 0;
         loop {
             match self.framing {
                 Framing::Empty => return Ok(None),
@@ -1167,19 +1207,39 @@ impl Body {
     pub async fn read_line(&mut self, limit: usize) -> Result<Option<Vec<u8>>, ClientError> {
         let mut line = Vec::new();
         loop {
-            if let Some(index) = self.pending.iter().position(|byte| *byte == b'\n') {
-                line.extend(self.pending.drain(..=index));
-                if line.len() > limit {
+            if self.pending_pos < self.pending.len() {
+                let remaining = &self.pending[self.pending_pos..];
+                if let Some(rel) = memchr::memchr(b'\n', remaining) {
+                    if line.len() + rel + 1 > limit {
+                        self.pending_pos += rel + 1;
+                        if self.pending_pos == self.pending.len() {
+                            self.pending.clear();
+                            self.pending_pos = 0;
+                        }
+                        return Err(ClientError::Invalid("节点响应过大"));
+                    }
+                    line.extend_from_slice(&remaining[..=rel]);
+                    self.pending_pos += rel + 1;
+                    if self.pending_pos == self.pending.len() {
+                        self.pending.clear();
+                        self.pending_pos = 0;
+                    }
+                    return Ok(Some(line));
+                }
+                if line.len() + remaining.len() > limit {
+                    self.pending.clear();
+                    self.pending_pos = 0;
                     return Err(ClientError::Invalid("节点响应过大"));
                 }
-                return Ok(Some(line));
-            }
-            line.append(&mut self.pending);
-            if line.len() > limit {
-                return Err(ClientError::Invalid("节点响应过大"));
+                line.extend_from_slice(remaining);
+                self.pending.clear();
+                self.pending_pos = 0;
             }
             match self.read().await? {
-                Some(piece) => self.pending = piece,
+                Some(piece) => {
+                    self.pending = piece;
+                    self.pending_pos = 0;
+                }
                 None => return Ok((!line.is_empty()).then_some(line)),
             }
         }
@@ -1206,7 +1266,7 @@ impl Body {
             }
         }
         let clean = !self.closed
-            && self.pending.is_empty()
+            && self.pending_pos == self.pending.len()
             && self.available() == 0
             && matches!(
                 self.framing,

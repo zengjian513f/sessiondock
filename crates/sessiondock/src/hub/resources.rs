@@ -237,7 +237,7 @@ async fn fetch_compact(
         .transpose()
         .map_err(|_| ClientError::Invalid("invalid resource request"))?;
     let response = client
-        .open(
+        .request_idempotent(
             target,
             super::client::Request {
                 method: if body.is_some() { "POST" } else { "GET" },
@@ -247,13 +247,14 @@ async fn fetch_compact(
                 connect: Duration::from_secs(3),
                 idle: Duration::from_secs(3),
             },
+            super::JSON_LIMIT,
         )
         .await?;
     let status = response.status;
     if status != 200 {
         return Ok((status, Value::Null));
     }
-    let raw = response.into_body().read_to_end(super::JSON_LIMIT).await?;
+    let raw = response.body;
     let value = client
         .work(move || {
             serde_json::from_slice(&raw).map_err(|_| ClientError::Invalid("body is not JSON"))

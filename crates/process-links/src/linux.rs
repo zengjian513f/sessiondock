@@ -3,9 +3,10 @@
 use super::{Connection, Process};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fs::{self, File},
+    io::Read,
     net::{Ipv4Addr, Ipv6Addr},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub const IDENTITIES: [(&str, &str); 6] = [
@@ -80,19 +81,37 @@ pub fn launcher_identities(
     &[]
 }
 
-pub fn identity(root: &Path, pid: u32) -> Option<(Process, u32)> {
-    let stat = fs::read_to_string(root.join(pid.to_string()).join("stat")).ok()?;
-    let fields: Vec<_> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
-    if fields.first().is_some_and(|s| *s == "Z") {
-        return None;
+fn with_small_text<T>(path: &Path, f: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = [0u8; 512];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => return f(std::str::from_utf8(&buf[..filled]).ok()?),
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
     }
-    Some((
-        Process {
-            pid,
-            start: fields.get(19)?.parse().ok()?,
-        },
-        fields.get(1)?.parse().ok()?,
-    ))
+    let mut extra = buf.to_vec();
+    file.read_to_end(&mut extra).ok()?;
+    f(std::str::from_utf8(&extra).ok()?)
+}
+
+fn identity_at(dir: &Path, pid: u32) -> Option<(Process, u32)> {
+    with_small_text(&dir.join("stat"), |stat| {
+        let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_ascii_whitespace();
+        if fields.next()? == "Z" {
+            return None;
+        }
+        let parent = fields.next()?.parse().ok()?;
+        let start = fields.nth(17)?.parse().ok()?;
+        Some((Process { pid, start }, parent))
+    })
+}
+
+pub fn identity(root: &Path, pid: u32) -> Option<(Process, u32)> {
+    identity_at(&root.join(pid.to_string()), pid)
 }
 
 fn endpoint(raw: &str) -> Option<(String, u16)> {
@@ -130,12 +149,17 @@ fn observed_socket_table(root: &Path) -> (BTreeMap<u64, Connection>, bool) {
             continue;
         };
         for line in raw.lines().skip(1) {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            if fields.len() < 10 || fields[3] != "01" {
+            let mut fields = line.split_ascii_whitespace();
+            let (Some(_), Some(local), Some(remote), Some("01")) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
                 continue;
-            }
-            let (Some((client_ip, client_port)), Some((server_ip, server_port)), Ok(inode)) =
-                (endpoint(fields[1]), endpoint(fields[2]), fields[9].parse())
+            };
+            let Some(inode) = fields.nth(5).and_then(|v| v.parse().ok()) else {
+                continue;
+            };
+            let (Some((client_ip, client_port)), Some((server_ip, server_port))) =
+                (endpoint(local), endpoint(remote))
             else {
                 continue;
             };
@@ -159,9 +183,9 @@ fn unix_listeners(root: &Path) -> BTreeSet<u64> {
         .lines()
         .skip(1)
         .filter_map(|line| {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            (fields.get(3) == Some(&"00010000"))
-                .then(|| fields.get(6)?.parse().ok())
+            let mut fields = line.split_ascii_whitespace();
+            (fields.nth(3) == Some("00010000"))
+                .then(|| fields.nth(2)?.parse().ok())
                 .flatten()
         })
         .collect()
@@ -181,8 +205,8 @@ pub fn collect_uid(root: &Path, uid: u32) -> Snapshot {
     let _ = uid;
     let mut entries = BTreeMap::new();
     let (sockets, sockets_complete) = observed_socket_table(root);
-    let namespace = fs::read_link(root.join("self/ns/net")).ok();
-    let listeners = unix_listeners(root);
+    let mut namespace: Option<Option<PathBuf>> = None;
+    let mut listeners: Option<BTreeSet<u64>> = None;
     let boot_id = fs::read_to_string(root.join("sys/kernel/random/boot_id"))
         .unwrap_or_default()
         .trim()
@@ -203,7 +227,7 @@ pub fn collect_uid(root: &Path, uid: u32) -> Snapshot {
         return Snapshot { boot_id, entries };
     };
     for dir in dirs.flatten() {
-        let Ok(pid) = dir.file_name().to_string_lossy().parse() else {
+        let Ok(pid) = dir.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
         #[cfg(unix)]
@@ -213,7 +237,8 @@ pub fn collect_uid(root: &Path, uid: u32) -> Snapshot {
                 continue;
             }
         }
-        let Some((process, parent)) = identity(root, pid) else {
+        let proc_dir = root.join(pid.to_string());
+        let Some((process, parent)) = identity_at(&proc_dir, pid) else {
             continue;
         };
         let path = dir.path();
@@ -267,10 +292,13 @@ pub fn collect_uid(root: &Path, uid: u32) -> Snapshot {
         if name == "ssh"
             && let Ok(fds) = fs::read_dir(path.join("fd"))
         {
+            let namespace =
+                namespace.get_or_insert_with(|| fs::read_link(root.join("self/ns/net")).ok());
+            let listeners = listeners.get_or_insert_with(|| unix_listeners(root));
             let mut inodes = BTreeSet::new();
             entry.socket_scan_complete = sockets_complete
                 && namespace.is_some()
-                && fs::read_link(path.join("ns/net")).ok() == namespace;
+                && fs::read_link(path.join("ns/net")).ok().as_ref() == namespace.as_ref();
             for fd in fds {
                 let Ok(fd) = fd else {
                     entry.socket_scan_complete = false;
@@ -297,7 +325,7 @@ pub fn collect_uid(root: &Path, uid: u32) -> Snapshot {
         }
         // /proc is not an atomic snapshot. Discard a process that exited or
         // changed identity while its environment and descriptors were read.
-        if identity(root, pid).is_some_and(|(current, _)| current == entry.process) {
+        if identity_at(&proc_dir, pid).is_some_and(|(current, _)| current == entry.process) {
             entries.insert(pid, entry);
         }
     }

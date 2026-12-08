@@ -29,7 +29,8 @@ const AgySwarmBoard = {
           <div class="agy-swarm-posts" id="agy-swarm-post-list" tabindex="0"></div>
         </section>
       </div>`;
-    const board = {dialog, read: new AbortController(), data: null, member: null, visiblePosts: null, timer: null};
+    const board = {dialog, read: new AbortController(), data: null, member: null, visiblePosts: null,
+      renderedPosts: null, postNodes: null, timer: null};
     view.agyBoard = board;
     dialog.querySelector('.modal-close').onclick = () => this.close(view);
     dialog.querySelector('.agy-swarm-all').onclick = () => this.selectMember(board, null);
@@ -66,6 +67,8 @@ const AgySwarmBoard = {
     view.agyBoard = null;
     clearTimeout(board.timer);
     board.read.abort();
+    board.renderedPosts = null;
+    board.postNodes = null;
     board.dialog.close();
     board.dialog.remove();
   },
@@ -133,50 +136,73 @@ const AgySwarmBoard = {
       ? '远程 Swarm 看板需在 Agy 中打开。' : '当前会话还没有 Swarm 看板。');
     board.data = next;
     if (!next) {
+      board.renderedPosts = null;
+      board.postNodes = null;
       dialog.querySelector('.agy-swarm-select').hidden = true;
       this.setMember(board, null);
       return;
     }
+    let wasAtEnd = false;
     if (!this.sameMembers(previous?.members, next.members)) {
       if (board.member !== null && !next.members.some(member => member.name === board.member)) {
         this.setMember(board, null);
       }
       const feed = dialog.querySelector('.agy-swarm-posts');
-      const atEnd = feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 1;
+      wasAtEnd = feed.scrollHeight - feed.clientHeight - feed.scrollTop <= 1;
       this.renderMembers(board, next.members);
       this.paintFilter(board);
-      if (atEnd) feed.scrollTop = feed.scrollHeight;
     }
-    this.renderPosts(board);
+    this.renderPosts(board, wasAtEnd);
   },
 
-  renderPosts(board) {
+  postNode(post) {
+    const item = el('article', 'msg message-with-header agy-swarm-post');
+    const header = el('div', 'message-header');
+    if (post.agent) header.append(el('strong', '', '@' + post.agent));
+    if (post.time) header.append(el('time', 'message-time', fmtTime(post.time)));
+    const bubble = el('div', 'message-bubble');
+    const message = el('div', 'mb');
+    message.innerHTML = md(post.text, true);
+    bubble.append(message);
+    item.append(header, bubble);
+    return item;
+  },
+
+  renderPosts(board, wasAtEnd = false) {
     const {dialog, data, member, visiblePosts} = board;
     const feed = dialog.querySelector('.agy-swarm-posts');
     const allPosts = data.posts || [];
+    if (board.renderedPosts !== allPosts) {
+      const oldAll = board.renderedPosts || [];
+      const oldNodes = board.postNodes || [];
+      board.postNodes = allPosts.map((post, index) =>
+        index < oldAll.length && this.samePost(oldAll[index], post) ? oldNodes[index] : null);
+      board.renderedPosts = allPosts;
+    }
     const oldPosts = visiblePosts || [];
-    const nextPosts = member === null ? allPosts : allPosts.filter(post => post.agent === member);
+    const nextEntries = [];
+    for (let index = 0; index < allPosts.length; index++) {
+      const post = allPosts[index];
+      if (member === null || post.agent === member) nextEntries.push({post, index});
+    }
+    const nextPosts = nextEntries.map(entry => entry.post);
     const appended = oldPosts.length <= nextPosts.length
       && (!oldPosts.length || (this.samePost(oldPosts[oldPosts.length - 1], nextPosts[oldPosts.length - 1])
         && oldPosts.every((post, index) => this.samePost(post, nextPosts[index]))));
-    if (visiblePosts && appended && oldPosts.length === nextPosts.length) return;
-    const follow = !visiblePosts || feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
+    if (visiblePosts && appended && oldPosts.length === nextPosts.length) {
+      if (wasAtEnd) feed.scrollTop = feed.scrollHeight;
+      return;
+    }
+    const follow = wasAtEnd || !visiblePosts || feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
     board.visiblePosts = nextPosts;
     if (!appended || !oldPosts.length) feed.replaceChildren();
-    const slice = nextPosts.slice(appended ? oldPosts.length : 0);
+    const slice = nextEntries.slice(appended ? oldPosts.length : 0);
     if (slice.length) {
       const fragment = document.createDocumentFragment();
-      for (const post of slice) {
-        const item = el('article', 'msg message-with-header agy-swarm-post');
-        const header = el('div', 'message-header');
-        if (post.agent) header.append(el('strong', '', '@' + post.agent));
-        if (post.time) header.append(el('time', 'message-time', fmtTime(post.time)));
-        const bubble = el('div', 'message-bubble');
-        const message = el('div', 'mb');
-        message.innerHTML = md(post.text, true);
-        bubble.append(message);
-        item.append(header, bubble);
-        fragment.append(item);
+      for (const {post, index} of slice) {
+        let node = board.postNodes[index];
+        if (!node) node = board.postNodes[index] = this.postNode(post);
+        fragment.append(node);
       }
       feed.append(fragment);
     }
@@ -196,30 +222,50 @@ const AgySwarmBoard = {
       STARTING:'启动中', PARKED:'等待中', KILLED:'已结束'};
     const roles = {coordinator:'协调者', worker:'成员', verifier:'验证者',
       monitor:'监控员', narrator:'进度记录'};
+    const existing = new Map();
+    for (const item of list.children) {
+      const button = item.firstElementChild;
+      if (button?.dataset?.member) existing.set(button.dataset.member, item);
+    }
     const rows = members.map(member => {
-      const item = el('li');
-      const button = el('button', 'agy-swarm-member');
-      button.type = 'button';
-      button.dataset.member = member.name;
-      button.setAttribute('aria-controls', 'agy-swarm-post-list');
-      button.onclick = () => this.selectMember(board, member.name);
+      let item = existing.get(member.name);
+      let button = item?.firstElementChild;
+      if (!item || !button) {
+        item = el('li');
+        button = el('button', 'agy-swarm-member');
+        button.type = 'button';
+        button.dataset.member = member.name;
+        button.setAttribute('aria-controls', 'agy-swarm-post-list');
+        button.onclick = () => this.selectMember(board, member.name);
+        item.append(button);
+      }
       const state = member.killed ? states.KILLED : states[member.phase] || member.phase;
-      button.append(el('strong', '', '@' + member.name),
-        el('span', 'agy-swarm-member-detail',
-          [roles[member.role] || member.role, state].filter(Boolean).join(' · ')));
-      if (member.model) button.append(el('span', 'agy-swarm-member-detail', member.model));
+      const detail = [roles[member.role] || member.role, state].filter(Boolean).join(' · ');
+      const model = member.model || '';
+      if (button._detailText !== detail || button._modelText !== model) {
+        button._detailText = detail;
+        button._modelText = model;
+        button.replaceChildren(
+          el('strong', '', '@' + member.name),
+          el('span', 'agy-swarm-member-detail', detail),
+          ...(model ? [el('span', 'agy-swarm-member-detail', model)] : []),
+        );
+      }
       if (member.name === focused) focusTarget = button;
-      item.append(button);
       return item;
     });
     roster.hidden = select.hidden = !members.length;
     if (select.length !== members.length + 1 || members.some(({name}, index) => select.options[index + 1].value !== name)) {
       select.replaceChildren(select.options[0], ...members.map(({name}) => new Option(`@${name}`, name)));
     }
-    list.replaceChildren(...rows);
+    while (list.children.length > rows.length) list.lastElementChild.remove();
+    rows.forEach((row, index) => {
+      if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+    });
     if (restoreFocus && (focused !== null || roster.hidden)) {
       const fallback = dialog.querySelector(roster.hidden ? '.modal-close' : '.agy-swarm-all');
-      (focusTarget || fallback).focus({preventScroll: true});
+      const target = focusTarget || fallback;
+      if (document.activeElement !== target) target.focus({preventScroll: true});
     }
   },
 };

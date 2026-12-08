@@ -3,7 +3,7 @@ use process_links::Process;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::{Seek, SeekFrom},
     os::fd::AsRawFd,
     path::Path,
     time::{Duration, Instant},
@@ -97,10 +97,10 @@ impl ThreadWrites {
 }
 fn read_writes(file: &mut File) -> Option<u64> {
     file.seek(SeekFrom::Start(0)).ok()?;
-    let mut raw = String::with_capacity(512);
-    file.read_to_string(&mut raw).ok()?;
-    raw.lines()
-        .find_map(|line| line.strip_prefix("write_bytes:")?.trim().parse().ok())
+    crate::memory::with_file_text(file, |raw| {
+        raw.lines()
+            .find_map(|line| line.strip_prefix("write_bytes:")?.trim().parse().ok())
+    })
 }
 fn open_thread(path: &Path) -> Option<Thread> {
     let start = start_time(&path.join("stat"))?;
@@ -120,11 +120,11 @@ fn open_thread(path: &Path) -> Option<Thread> {
     })
 }
 fn start_time(path: &Path) -> Option<u64> {
-    let mut raw = String::with_capacity(1024);
-    File::open(path).ok()?.read_to_string(&mut raw).ok()?;
-    raw[raw.rfind(')')? + 1..]
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    crate::memory::with_small_text(path, |raw| {
+        raw.get(raw.rfind(')')? + 1..)?
+            .split_ascii_whitespace()
+            .nth(19)?
+            .parse()
+            .ok()
+    })
 }

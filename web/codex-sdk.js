@@ -111,6 +111,7 @@ const CodexSdkView = {
     this.pane = this.box = this.history = this.live = this.notice = this.input = null;
     this.uid = ''; this.agent = null; this.historyData = null; this.historyEntry = null;
     this.historyReady = null; this.historyFailed = false;
+    this._questionHistoryData = null; this._questionHistoryMessages = null; this._questionHistoryBase = null;
   },
 
   layoutToolbar(width = this.toolbarWidth) {
@@ -356,6 +357,7 @@ const CodexSdkView = {
     this.paintResetCards(raw?.rateLimitResetCredits);
     UsageUI.rememberCodexLimits(this.uid,raw,this.limitsObservedAt);
     this.paintGauges();
+    this.layoutToolbar();
     return true;
   },
 
@@ -388,12 +390,21 @@ const CodexSdkView = {
 
   paintGauges() {
     if (!this.pane) return;
+    const gauges=this.pane.querySelector('.sdk-gauges');
+    if (!gauges) return;
     const bucket = this.limits || {};
     const quota=UsageUI.quota(this.uid);
     const model=sdkSettingValue(this,'model',this.summary?.settings?.model || this.recordedModel || '');
+    const usage = this.summary && Object.hasOwn(this.summary,'usage') ? this.summary.usage : this.cachedUsage;
+    const usageState = JSON.stringify([
+      this.uid, this.agent, model, this.limits || null, this.limitsRecordedAt ?? null,
+      this.connected, this.recordedAt ?? null, quota || null,
+      usage?.modelContextWindow ?? null, usage?.last?.totalTokens ?? null,
+    ]);
+    if (gauges.dataset.usageState === usageState) return;
+    gauges.dataset.usageState = usageState;
     const selection=UsageUI.quotaSelection(quota,'codex',model);
     UsageUI.paintQuotaMenu(this.pane.querySelector('#sdk-more-menu'),quota,selection.other);
-    const gauges=this.pane.querySelector('.sdk-gauges');
     for(const group of gauges.querySelectorAll(':scope > .sdk-quota-group'))group.remove();
     const multipleGroups=selection.inline.length>1;
     if(multipleGroups) {
@@ -425,7 +436,6 @@ const CodexSdkView = {
       this.gauge(slot, label, window.usedPercent,
         () => `${label} 窗口已用 ${UsageUI.percent(window.usedPercent)}%，剩余 ${UsageUI.percent(Math.max(0,100-window.usedPercent))}%${reset()}${recorded}`);
     }
-    const usage = this.summary && Object.hasOwn(this.summary,'usage') ? this.summary.usage : this.cachedUsage;
     const detail=this.pane.querySelector('#sdk-token-detail');
     if(detail){detail.replaceChildren();detail.hidden=true;}
     const size = usage?.modelContextWindow;
@@ -543,6 +553,7 @@ const CodexSdkView = {
     CodexSdkControls.paintTier(this);
     sdkSyncSettings(this);
     this.paintGauges();
+    this.layoutToolbar();
   },
 
   // ---------------------------------------------------------------- 历史
@@ -888,9 +899,7 @@ const CodexSdkView = {
         }
         if (preview?.role === 'user' || (!old && preview?.role === 'assistant')) SdkUI.syncAssistantBubbles(this);
         if (preview?.role === 'user') SdkUI.scheduleOperationLog(this);
-        CodexSdkQuestions.paint(this);
-        CodexSdkActions.paint(this);
-        CodexSdkControls.paint(this);
+        if (item?.type === 'userMessage' || item?.questions?.length) CodexSdkQuestions.paint(this);
         this.paintStatus();
         if (stick) this.scrollBottom();
         return;
@@ -1568,16 +1577,34 @@ const CodexSdkQuestions = {
 
   paint(view) {
     if (!view.live) return;
-    const pending = new Map();
-    let lastUser = '';
-    for (const message of view.historyData?.messages || []) {
-      if (message.role === 'user') { pending.clear(); lastUser = String(message.text || '').trim(); }
-      if (message.role !== 'tool' || !/(^|[._])request_user_input_async$/.test(message.name || '')) continue;
-      try {
-        const questions = JSON.parse(message.text).questions;
-        if (questions?.length) pending.set(message.call_id, questions);
-      } catch (_) { /* A malformed historical tool call is still shown as a tool. */ }
+    const historyData = view.historyData || null;
+    const messages = historyData?.messages || null;
+    const length = messages?.length || 0;
+    if (view._questionHistoryData !== historyData
+        || view._questionHistoryMessages !== messages
+        || view._questionHistoryLength !== length
+        || view._questionHistoryEnd !== historyData?.end
+        || view._questionHistoryPartial !== historyData?.partial
+        || !view._questionHistoryBase) {
+      const basePending = new Map();
+      let baseLastUser = '';
+      for (const message of messages || []) {
+        if (message.role === 'user') { basePending.clear(); baseLastUser = String(message.text || '').trim(); }
+        if (message.role !== 'tool' || !/(^|[._])request_user_input_async$/.test(message.name || '')) continue;
+        try {
+          const questions = JSON.parse(message.text).questions;
+          if (questions?.length) basePending.set(message.call_id, questions);
+        } catch (_) { /* A malformed historical tool call is still shown as a tool. */ }
+      }
+      view._questionHistoryData = historyData;
+      view._questionHistoryMessages = messages;
+      view._questionHistoryLength = length;
+      view._questionHistoryEnd = historyData?.end;
+      view._questionHistoryPartial = historyData?.partial;
+      view._questionHistoryBase = {pending: basePending, lastUser: baseLastUser};
     }
+    const pending = new Map(view._questionHistoryBase.pending);
+    let lastUser = view._questionHistoryBase.lastUser;
     for (const item of view.items.values()) {
       if (item.type === 'userMessage') {
         const text = userMessageText(item).trim();

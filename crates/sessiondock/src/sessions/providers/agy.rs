@@ -345,28 +345,40 @@ impl Parser<'_> {
                         media,
                     )?;
                 }
-                for call in calls {
-                    let fields = tool_fields(call);
-                    let mut raw = call.clone();
-                    if let Some(raw) = raw.as_object_mut() {
-                        raw.remove("sessiondock_call_id");
+                if self.unretained {
+                    for _ in calls {
+                        self.emit(end, "tool", String::new(), &ts, Value::Null);
                     }
-                    self.emit(end, "tool", string(&raw), &ts, fields);
+                } else {
+                    for call in calls {
+                        let fields = tool_fields(call);
+                        let mut raw = call.clone();
+                        if let Some(raw) = raw.as_object_mut() {
+                            raw.remove("sessiondock_call_id");
+                        }
+                        self.emit(end, "tool", string(&raw), &ts, fields);
+                    }
                 }
             }
             "CHECKPOINT" => {
-                let content = string(&record["content"]);
-                if !content.is_empty() {
-                    self.emit(
-                        end,
-                        "event",
-                        "已压缩",
-                        &ts,
-                        json!({
-                            "native_type":"CHECKPOINT", "counted":false, "event_kind":"compact",
-                            "details":content,
-                        }),
-                    );
+                if self.unretained {
+                    if !record["content"].is_null() && record["content"].as_str() != Some("") {
+                        self.emit(end, "event", String::new(), &ts, Value::Null);
+                    }
+                } else {
+                    let content = string(&record["content"]);
+                    if !content.is_empty() {
+                        self.emit(
+                            end,
+                            "event",
+                            "已压缩",
+                            &ts,
+                            json!({
+                                "native_type":"CHECKPOINT", "counted":false, "event_kind":"compact",
+                                "details":content,
+                            }),
+                        );
+                    }
                 }
             }
             "ERROR_MESSAGE" => {
@@ -387,38 +399,58 @@ impl Parser<'_> {
                 }
             }
             other => {
-                if let Some(log) =
-                    summary.and_then(|meta| crate::sessions::agy::record_command_log(record, meta))
-                {
-                    files.push(log);
-                }
-                let mut content = string(&record["content"]);
-                if content.trim().is_empty()
-                    && let Some(error) = record["error"].as_str()
-                {
-                    content = error.to_owned();
-                }
-                if !content.is_empty() || !media.is_empty() || !files.is_empty() {
-                    // Generic/unknown steps publish their own content. The
-                    // transcript has no documented cross-step call ID, so do
-                    // not attach a result to an unrelated call by position.
-                    let exit_code = (other == "GENERIC")
-                        .then(|| command_exit_code(&content))
-                        .flatten();
-                    self.emit_media(end, "tool_result", content, &ts,
-                        json!({"native_type":other,"native_files":files,"name":if other == "GENERIC" { "工具结果" } else { other },
-                            "call_id":record["sessiondock_call_id"],
-                            "exit_code":exit_code,
-                            "error":exit_code.is_some_and(|code| code != 0) || record["status"]=="ERROR" || record["error"].as_str().is_some_and(|error| !error.trim().is_empty())}), media)?;
+                if self.unretained {
+                    let has_content = match &record["content"] {
+                        Value::Null => false,
+                        Value::String(s) => !s.is_empty(),
+                        _ => true,
+                    } || record["error"].as_str().is_some_and(|s| !s.is_empty())
+                        || !media.is_empty()
+                        || !files.is_empty()
+                        || summary
+                            .and_then(|meta| crate::sessions::agy::record_command_log(record, meta))
+                            .is_some();
+                    if has_content {
+                        self.emit(end, "tool_result", String::new(), &ts, Value::Null);
+                    } else {
+                        self.skipped.note("Agy 记录类型", other);
+                    }
                 } else {
-                    self.skipped.note("Agy 记录类型", other);
+                    if let Some(log) = summary
+                        .and_then(|meta| crate::sessions::agy::record_command_log(record, meta))
+                    {
+                        files.push(log);
+                    }
+                    let mut content = string(&record["content"]);
+                    if content.trim().is_empty()
+                        && let Some(error) = record["error"].as_str()
+                    {
+                        content = error.to_owned();
+                    }
+                    if !content.is_empty() || !media.is_empty() || !files.is_empty() {
+                        // Generic/unknown steps publish their own content. The
+                        // transcript has no documented cross-step call ID, so do
+                        // not attach a result to an unrelated call by position.
+                        let exit_code = (other == "GENERIC")
+                            .then(|| command_exit_code(&content))
+                            .flatten();
+                        self.emit_media(end, "tool_result", content, &ts,
+                            json!({"native_type":other,"native_files":files,"name":if other == "GENERIC" { "工具结果" } else { other },
+                                "call_id":record["sessiondock_call_id"],
+                                "exit_code":exit_code,
+                                "error":exit_code.is_some_and(|code| code != 0) || record["status"]=="ERROR" || record["error"].as_str().is_some_and(|error| !error.trim().is_empty())}), media)?;
+                    } else {
+                        self.skipped.note("Agy 记录类型", other);
+                    }
                 }
             }
         }
         // A turn ID identifies its USER_INPUT, not the individual native step.
         // Keep the step on every projection (including tool calls and metadata)
         // so SDK replay can join the persisted transcript without replacing it.
-        if let Some(index) = record["step_index"].as_u64() {
+        if !self.unretained
+            && let Some(index) = record["step_index"].as_u64()
+        {
             for event in &mut self.events[first_event..] {
                 event.message["native_step_index"] = json!(index);
                 event.message["native_step_status"] = record["status"].clone();

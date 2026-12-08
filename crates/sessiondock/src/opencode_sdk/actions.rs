@@ -236,7 +236,11 @@ impl Bridge {
             // Delivered items are native messages and cancellation is a no-op.
             // Only remove an optimistic bubble still owned by the inbox.
             if !state.records.contains_key(id) {
+                let before_len = state.items.len();
                 state.items.retain(|item| item["native_id"] != id);
+                if state.items.len() != before_len {
+                    state.dirty_items = true;
+                }
             }
         }
         if ["revert", "unrevert", "revert_commit"].contains(&method) {
@@ -252,6 +256,8 @@ impl Bridge {
                 .filter_map(|v| Some((v["id"].as_str()?.to_owned(), v)))
                 .collect();
             state.items.clear();
+            state.dirty_items = true;
+            state.project_background_commands();
             state.publish();
         }
         // Record successful native admission before a fallible observation: a

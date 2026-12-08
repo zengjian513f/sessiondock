@@ -41,7 +41,8 @@ struct Live {
     seq: u64,
     raw: Value,
     records: HashMap<String, Value>,
-    items: Vec<Value>,
+    items: crate::sdk_frames::Rows,
+    dirty_items: bool,
     requests: Vec<Value>,
     turns: HashMap<String, String>,
     sending: usize,
@@ -50,7 +51,7 @@ struct Live {
     background_checked: Option<Instant>,
     background_reading: bool,
     background_jobs: Vec<Value>,
-    tx: broadcast::Sender<Arc<str>>,
+    events: crate::sdk_frames::Frames,
 }
 
 impl Live {
@@ -61,21 +62,30 @@ impl Live {
         ));
     }
 
+    fn snapshot_header(&self) -> Value {
+        let mut meta = self.raw.clone();
+        meta["requests"] = json!(self.requests);
+        json!({"seq":self.seq,"type":"snapshot","raw":meta})
+    }
+
     fn snapshot(&self) -> Value {
-        crate::presentation::native_snapshot(
-            "opencode",
-            json!({"seq":self.seq,"type":"snapshot","raw":self.raw}),
-        )
+        let mut snapshot = self.snapshot_header();
+        snapshot["raw"]["items"] = json!(&*self.items);
+        crate::presentation::native_snapshot("opencode", snapshot)
     }
+
     fn publish(&mut self) {
-        self.raw["items"] = json!(self.items);
-        self.raw["requests"] = json!(self.requests);
-        self.publish_raw();
-    }
-    fn publish_raw(&mut self) {
+        self.dirty_items = false;
         self.seq += 1;
-        let _ = self.tx.send(Arc::from(self.snapshot().to_string()));
+        let edits = self.items.take_edits();
+        self.events.publish("opencode", edits, || {
+            (
+                self.snapshot_header(),
+                self.items.iter().enumerate().collect(),
+            )
+        });
     }
+
     fn error(&mut self, error: &str) {
         self.raw["error"] = json!(error);
         self.publish();
@@ -164,7 +174,7 @@ impl Bridge {
             .map_err(|_| "OpenCode SDK state poisoned")?;
         state.raw["stopped"] = json!(true);
         let _ = state
-            .tx
+            .events
             .send(Arc::from(json!({"method":"bridge/stopped"}).to_string()));
         session.wake.notify_one();
         Ok(true)
@@ -190,7 +200,10 @@ impl Bridge {
             .unwrap_or_default()
     }
 
-    pub fn subscribe(&self, key: &str) -> Result<(Value, broadcast::Receiver<Arc<str>>), String> {
+    pub fn subscribe(
+        &self,
+        key: &str,
+    ) -> Result<(Value, broadcast::Receiver<crate::sdk_frames::Frame>), String> {
         let session = self
             .sessions
             .lock()
@@ -204,7 +217,7 @@ impl Bridge {
             .map_err(|_| "OpenCode SDK state poisoned")?;
         // One lock covers both operations: an update cannot land between them.
         session.wake.notify_one();
-        Ok((state.snapshot(), state.tx.subscribe()))
+        Ok((state.snapshot(), state.events.subscribe()))
     }
 
     pub async fn call(
@@ -385,7 +398,7 @@ impl Bridge {
             format!("{uid}:{agent}")
         };
         let records = self.read_messages(&sid, &cwd, None).await?;
-        let items = records
+        let initial_items: Vec<Value> = records
             .iter()
             .filter(|record| {
                 record["type"] == "assistant"
@@ -394,6 +407,10 @@ impl Bridge {
             })
             .flat_map(project::messages)
             .collect();
+        let dirty_items = !initial_items.is_empty();
+        let mut items = crate::sdk_frames::Rows::default();
+        items.replace(initial_items);
+        let _ = items.take_edits();
         // Model catalog is credential-free and supplies the native context limit.
         // A failed catalog request must not make an otherwise usable session fail.
         let catalog = self
@@ -402,30 +419,32 @@ impl Bridge {
             .ok()
             .and_then(|v| v["models"].as_array().cloned())
             .unwrap_or_default();
-        let (tx, _) = broadcast::channel(128);
+        let mut live = Live {
+            seq: 0,
+            raw: json!({"session_id":sid,"running":false,"model":info["model"],
+            "effort":info["model"]["variant"],"background_commands":[],"background_timers":[]}),
+            records: records
+                .into_iter()
+                .filter_map(|v| Some((v["id"].as_str()?.to_owned(), v)))
+                .collect(),
+            items,
+            dirty_items,
+            requests: Vec::new(),
+            turns: HashMap::new(),
+            sending: 0,
+            catalog,
+            controls: HashMap::new(),
+            background_checked: None,
+            background_reading: false,
+            background_jobs: Vec::new(),
+            events: crate::sdk_frames::Frames::new(128),
+        };
+        live.project_background_commands();
         let session = Arc::new(Session {
             uid,
-            sid: sid.clone(),
+            sid,
             cwd,
-            state: Mutex::new(Live {
-                seq: 0,
-                raw: json!({"session_id":sid,"running":false,"items":[],"requests":[],"model":info["model"],
-                "effort":info["model"]["variant"],"background_commands":[],"background_timers":[]}),
-                records: records
-                    .into_iter()
-                    .filter_map(|v| Some((v["id"].as_str()?.to_owned(), v)))
-                    .collect(),
-                items,
-                requests: Vec::new(),
-                turns: HashMap::new(),
-                sending: 0,
-                catalog,
-                controls: HashMap::new(),
-                background_checked: None,
-                background_reading: false,
-                background_jobs: Vec::new(),
-                tx,
-            }),
+            state: Mutex::new(live),
             operation: Arc::new(tokio::sync::Mutex::new(())),
             wake: tokio::sync::Notify::new(),
         });
@@ -494,6 +513,7 @@ impl Bridge {
             state.raw["running"] = json!(true);
             state.raw["error"] = Value::Null;
             state.items.push(json!({"id":native_id,"native_id":native_id,"role":"user","content":text,"text":text,"request_id":request,"delivery_state":"admitting","received_at":crate::sdk_message_time::now()}));
+            state.dirty_items = true;
             state.publish();
         }
         session.wake.notify_one();
@@ -538,12 +558,14 @@ impl Bridge {
                         // This is the native POST response, distinct from the
                         // local asynchronous admission returned by turn(). A
                         // concurrent poll can still contain pre-submit history.
-                        if let Some(item) = state
+                        if let Some(idx) = state
                             .items
-                            .iter_mut()
-                            .find(|item| item["native_id"] == task_id)
+                            .iter()
+                            .position(|item| item["native_id"] == task_id)
+                            && state.items[idx]["native_admitted"] != true
                         {
-                            item["native_admitted"] = json!(true);
+                            state.items.edit_metadata(idx)["native_admitted"] = json!(true);
+                            state.dirty_items = true;
                         }
                         state.publish();
                     }
@@ -695,7 +717,7 @@ impl Bridge {
             let active = session
                 .state
                 .lock()
-                .map(|s| s.raw["running"] == true || s.tx.receiver_count() > 0)
+                .map(|s| s.raw["running"] == true || s.events.receiver_count() > 0)
                 .unwrap_or(false);
             if !active {
                 tokio::select! { _ = self.transport.shutdown.cancelled()=>break, _ = session.wake.notified()=>{} }
@@ -712,7 +734,7 @@ impl Bridge {
             let active = session
                 .state
                 .lock()
-                .map(|s| s.raw["running"] == true || s.tx.receiver_count() > 0)
+                .map(|s| s.raw["running"] == true || s.events.receiver_count() > 0)
                 .unwrap_or(false);
             tokio::select! {_ = self.transport.shutdown.cancelled()=>break,
             _ = tokio::time::sleep(Duration::from_millis(if active {350}else{2000}))=>{}}
@@ -759,7 +781,7 @@ impl Bridge {
                 state.raw["background_timers"] = timers;
             }
             if changed {
-                state.publish_raw();
+                state.publish();
             }
         });
     }
@@ -817,29 +839,84 @@ impl Bridge {
             .lock()
             .map_err(|_| "OpenCode SDK state poisoned")?;
         let before = state.raw.clone();
+        let mut records_changed = false;
         for record in messages {
             let Some(id) = record["id"].as_str() else {
                 continue;
             };
             if state.records.get(id) == Some(&record) {
                 continue;
-            }
+            };
+            records_changed = true;
             let projected = project::messages(&record);
             for mut item in projected {
-                crate::sdk_message_time::MessageTime::new(
-                    &Value::Null,
-                    Some(crate::sdk_message_time::now()),
-                )
-                .stamp(&mut item);
-                if let Some(old) = state.items.iter_mut().find(|m| m["id"] == item["id"]) {
-                    let native_admitted = old["native_admitted"] == true;
-                    crate::sdk_message_time::preserve(&mut item, old);
-                    *old = item;
-                    if native_admitted {
-                        old["native_admitted"] = json!(true);
+                if let Some(idx) = state.items.iter().position(|m| m["id"] == item["id"]) {
+                    let streamed =
+                        if matches!(item["role"].as_str(), Some("assistant" | "thinking"))
+                            && state.items[idx]["role"] == item["role"]
+                        {
+                            match (
+                                state.items[idx]["text"].as_str(),
+                                state.items[idx]["content"].as_str(),
+                                item["text"].as_str(),
+                            ) {
+                                (Some(old_text), Some(old_content), Some(new_text))
+                                    if old_content == old_text =>
+                                {
+                                    new_text.strip_prefix(old_text).map(str::to_owned)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                    if let Some(tail) = streamed {
+                        if !tail.is_empty() {
+                            state.items.append_mirrored(idx, &tail);
+                            state.dirty_items = true;
+                        }
+                        if state.items[idx]["received_at"].is_null() {
+                            state.items.edit_metadata(idx)["received_at"] =
+                                Value::String(crate::sdk_message_time::now());
+                            state.dirty_items = true;
+                        }
+                        for key in ["timestamp", "ts"] {
+                            if !item[key].is_null() && state.items[idx][key] != item[key] {
+                                state.items.edit_metadata(idx)[key] = item[key].take();
+                                state.dirty_items = true;
+                            }
+                        }
+                        for key in ["phase", "sdk_streaming", "interrupted"] {
+                            if state.items[idx][key] != item[key] {
+                                state.items.edit_metadata(idx)[key] = item[key].take();
+                                state.dirty_items = true;
+                            }
+                        }
+                    } else {
+                        crate::sdk_message_time::MessageTime::new(
+                            &Value::Null,
+                            Some(crate::sdk_message_time::now()),
+                        )
+                        .stamp(&mut item);
+                        let existing = &state.items[idx];
+                        let native_admitted = existing["native_admitted"] == true;
+                        crate::sdk_message_time::preserve(&mut item, existing);
+                        if native_admitted {
+                            item["native_admitted"] = json!(true);
+                        }
+                        if state.items[idx] != item {
+                            *state.items.get_mut(idx).expect("existing item") = item;
+                            state.dirty_items = true;
+                        }
                     }
                 } else {
+                    crate::sdk_message_time::MessageTime::new(
+                        &Value::Null,
+                        Some(crate::sdk_message_time::now()),
+                    )
+                    .stamp(&mut item);
                     state.items.push(item);
+                    state.dirty_items = true;
                 }
             }
             if record["type"] == "assistant" && !record["model"].is_null() {
@@ -848,17 +925,25 @@ impl Bridge {
             }
             state.records.insert(id.to_owned(), record);
         }
-        state.requests = project::requests(&permissions, &forms);
+        let next_requests = project::requests(&permissions, &forms);
+        let requests_changed = state.requests != next_requests;
+        state.requests = next_requests;
         state.raw["queue"] = project::queue(&inbox);
-        state.project_background_commands();
+        if records_changed {
+            state.project_background_commands();
+        }
         for entry in inbox["data"].as_array().into_iter().flatten() {
-            if let Some(item) = state
+            if let Some(idx) = state
                 .items
-                .iter_mut()
-                .find(|item| item["native_id"] == entry["id"])
+                .iter()
+                .position(|item| item["native_id"] == entry["id"])
+                && (state.items[idx]["delivery_state"] != "queued"
+                    || state.items[idx]["delivery"] != entry["delivery"])
             {
-                item["delivery_state"] = json!("queued");
-                item["delivery"] = entry["delivery"].clone();
+                let slot = state.items.edit_metadata(idx);
+                slot["delivery_state"] = json!("queued");
+                slot["delivery"] = entry["delivery"].clone();
+                state.dirty_items = true;
             }
         }
         if info["data"]["model"].is_object() {
@@ -880,37 +965,37 @@ impl Bridge {
         } else {
             Value::Null
         };
-        let latest = state
-            .records
-            .values()
-            .max_by(|a, b| {
+        let running = state.raw["running"] == true;
+        let (retry, compact) = {
+            let latest = state.records.values().max_by(|a, b| {
                 a["time"]["created"]
                     .as_f64()
                     .unwrap_or_default()
                     .total_cmp(&b["time"]["created"].as_f64().unwrap_or_default())
                     .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
-            })
-            .cloned();
-        state.raw["retry"] = latest
-            .as_ref()
-            .filter(|record| {
-                record["type"] == "assistant"
-                    && record["time"]["completed"].is_null()
-                    && state.raw["running"] == true
-            })
-            .map(|record| record["retry"].clone())
-            .unwrap_or(Value::Null);
-        state.raw["compact"] = latest
-            .as_ref()
-            .filter(|record| record["type"] == "compaction")
-            .map(|record| {
-                json!({"state":match record["status"].as_str() {
-                Some("running") => "compacting",
-                Some("completed") => "success",
-                _ => "failed",
-            },"error":record["error"],"id":record["id"]})
-            })
-            .unwrap_or(Value::Null);
+            });
+            let retry = latest
+                .filter(|record| {
+                    record["type"] == "assistant"
+                        && record["time"]["completed"].is_null()
+                        && running
+                })
+                .map(|record| record["retry"].clone())
+                .unwrap_or(Value::Null);
+            let compact = latest
+                .filter(|record| record["type"] == "compaction")
+                .map(|record| {
+                    json!({"state":match record["status"].as_str() {
+                    Some("running") => "compacting",
+                    Some("completed") => "success",
+                    _ => "failed",
+                },"error":record["error"],"id":record["id"]})
+                })
+                .unwrap_or(Value::Null);
+            (retry, compact)
+        };
+        state.raw["retry"] = retry;
+        state.raw["compact"] = compact;
         state.raw["last_turn"] = match info["data"]["outcome"].as_str() {
             Some(outcome) => json!({"status":match outcome {
                 "succeeded" => "completed",
@@ -920,15 +1005,8 @@ impl Bridge {
             },"at":info["data"]["time"]["idle"]}),
             None => Value::Null,
         };
-        let next_items = json!(state.items);
-        let next_requests = json!(state.requests);
-        if state.raw["items"] != next_items
-            || state.raw["requests"] != next_requests
-            || state.raw != before
-        {
-            state.raw["items"] = next_items;
-            state.raw["requests"] = next_requests;
-            state.publish_raw();
+        if state.dirty_items || requests_changed || state.raw != before {
+            state.publish();
         }
         Ok(())
     }

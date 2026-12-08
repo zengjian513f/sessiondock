@@ -262,8 +262,9 @@ fn parse_context<'a>(
     let lineage = (source == "claude").then(|| claude::lineage(records, options));
     if let Some(lineage) = &lineage {
         meta["_timeline_tip"] = json!(lineage.tip);
-        if let Value::Object(tasks) =
-            claude::background_metadata(path, records, options.agent, lineage)
+        if !options.unretained
+            && let Value::Object(tasks) =
+                claude::background_metadata(path, records, options.agent, lineage)
         {
             meta.as_object_mut().expect("Claude metadata").extend(tasks);
         }
@@ -1143,6 +1144,65 @@ impl Parser<'_> {
         Ok(())
     }
 
+    pub(super) fn validate_unretained_tool_items(&mut self, items: &[Value]) -> Result<(), String> {
+        for item in items {
+            match item {
+                Value::String(_) => {}
+                Value::Array(nested) => self.validate_unretained_tool_items(nested)?,
+                Value::Object(_) => {
+                    if matches!(
+                        item["type"].as_str(),
+                        Some("text" | "input_text" | "output_text" | "summary_text")
+                    ) {
+                        if !matches!(item["text"], Value::Null | Value::String(_)) {
+                            return Err("原生文本块的 text 必须是字符串".into());
+                        }
+                    } else if !image_content::image_shape(item)
+                        && image_content::native_image(item, self.media.as_ref()).is_none()
+                    {
+                        self.skipped
+                            .note("内容块类型", item["type"].as_str().unwrap_or(""));
+                    }
+                }
+                _ => self.skipped.note("内容块类型", "(非对象元素)"),
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_unretained_tool_output(&mut self, output: &Value) -> Result<(), String> {
+        match output {
+            Value::Null | Value::String(_) => Ok(()),
+            Value::Array(items) => self.validate_unretained_tool_items(items),
+            Value::Object(_) => {
+                if image_content::tool_wrapper_with_media(output, self.media.as_ref()) {
+                    if let Some(items) = output["content"].as_array() {
+                        self.validate_unretained_tool_items(items)?;
+                    }
+                    Ok(())
+                } else if matches!(
+                    output["type"].as_str(),
+                    Some("text" | "input_text" | "output_text" | "summary_text")
+                ) {
+                    if matches!(output["text"], Value::Null | Value::String(_)) {
+                        Ok(())
+                    } else {
+                        Err("原生文本块的 text 必须是字符串".into())
+                    }
+                } else if image_content::image_shape(output)
+                    || image_content::native_image(output, self.media.as_ref()).is_some()
+                {
+                    Ok(())
+                } else {
+                    self.skipped
+                        .note("内容块类型", output["type"].as_str().unwrap_or(""));
+                    Ok(())
+                }
+            }
+            _ => Err("原生 content 类型无效".to_owned()),
+        }
+    }
+
     fn output(
         &mut self,
         end: u64,
@@ -1153,6 +1213,24 @@ impl Parser<'_> {
     ) -> Result<(), String> {
         let name = self.calls.get(call_id).cloned();
         let answer = self.source != "grok" && name.as_deref().is_some_and(is_question);
+        if self.unretained && !answer {
+            if self.source == "codex" {
+                match output {
+                    Value::Null | Value::Bool(_) | Value::Number(_) => {}
+                    Value::String(s)
+                        if !(s.contains("\"wall_time_seconds\"") && s.contains("\"output\"")) => {}
+                    _ => {
+                        let (cleaned, _) =
+                            tools::sanitize_output_with_media(output, self.media.as_ref())?;
+                        tools::output(&cleaned)?;
+                    }
+                }
+            } else {
+                self.validate_unretained_tool_output(output)?;
+            }
+            self.emit(end, "tool_result", String::new(), ts, Value::Null);
+            return Ok(());
+        }
         let error = error
             || self
                 .media

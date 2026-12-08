@@ -65,17 +65,29 @@ impl Parser<'_> {
                 return Ok(());
             }
             let role = message_role(message);
-            let mut content = message["content"].clone();
-            for block in content.as_array_mut().into_iter().flatten() {
-                if block["type"] == "tool_result" {
-                    if let Some(id) = block.get("toolUseId").cloned() {
-                        block["tool_use_id"] = id;
-                    }
-                    if let Some(error) = block.get("isError").cloned() {
-                        block["is_error"] = error;
+            let raw_content = &message["content"];
+            let needs_patch = raw_content.as_array().is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block["type"] == "tool_result"
+                        && (block.get("toolUseId").is_some() || block.get("isError").is_some())
+                })
+            });
+            let content = if needs_patch {
+                let mut cloned = raw_content.clone();
+                for block in cloned.as_array_mut().into_iter().flatten() {
+                    if block["type"] == "tool_result" {
+                        if let Some(id) = block.get("toolUseId").cloned() {
+                            block["tool_use_id"] = id;
+                        }
+                        if let Some(error) = block.get("isError").cloned() {
+                            block["is_error"] = error;
+                        }
                     }
                 }
-            }
+                std::borrow::Cow::Owned(cloned)
+            } else {
+                std::borrow::Cow::Borrowed(raw_content)
+            };
             let role = if matches!(role, "user" | "assistant" | "system") {
                 role
             } else {

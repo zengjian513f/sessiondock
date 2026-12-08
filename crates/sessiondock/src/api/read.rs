@@ -50,7 +50,7 @@ fn query_error(error: QueryRejection) -> ApiError {
 pub async fn list(
     State(state): State<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
-) -> Result<JsonBytes, ApiError> {
+) -> Result<Response, ApiError> {
     let Query(query) = query.map_err(query_error)?;
     let expanded: Vec<crate::sessions::sidebar::ExpandedParent> = if query.expanded.is_empty() {
         Vec::new()
@@ -71,10 +71,10 @@ pub async fn list(
     let native_sdks = state.native_sdks.clone();
     let handle = tokio::runtime::Handle::current();
     let project = crate::project_scope::ProjectScope::parse(&query.project);
-    state
+    let (body, prepared) = state
         .reader
         .run(move |store| {
-            let bytes = store.list_view_bytes_prepared(
+            let (bytes, prepared) = store.list_view_bytes_prepared(
                 query.force == "1",
                 &query.sig,
                 (query.children == "hidden").then_some((expanded.as_slice(), node_id.as_str())),
@@ -112,13 +112,19 @@ pub async fn list(
                     public_node.as_deref().unwrap_or(&node_id),
                     &host,
                 );
-                return Ok(JsonBytes(
-                    serde_json::to_vec(&value).expect("inventory JSON").into(),
+                return Ok((
+                    JsonBytes(serde_json::to_vec(&value).expect("inventory JSON").into()),
+                    None,
                 ));
             }
-            Ok(JsonBytes(bytes))
+            Ok((JsonBytes(bytes), prepared))
         })
-        .await
+        .await?;
+    let mut response = body.into_response();
+    if let Some(prepared) = prepared {
+        response.extensions_mut().insert(prepared);
+    }
+    Ok(response)
 }
 
 #[derive(Deserialize)]

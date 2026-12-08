@@ -1070,6 +1070,34 @@ impl ResourceSampler {
             sampled,
             snapshot.entries.values().map(|entry| entry.process.clone()),
         );
+        let not_sampled_pss_30 = {
+            let mut m = metric(
+                Value::Null,
+                "not_sampled",
+                "未收到此会话的查看需求，PSS 未采样；旧节点需升级以发送需求",
+            );
+            m["refresh_interval_seconds"] = json!(30u64);
+            m
+        };
+        let decorate_gpu = |mut m: Value| {
+            if observation.result.is_some() {
+                m["sampled_at"] = json!(observation.sampled_at);
+            }
+            m["refresh_interval_seconds"] = json!(10);
+            m
+        };
+        let fixed_gpu_metric = gpu_reason
+            .as_deref()
+            .map(|reason| decorate_gpu(metric(Value::Null, gpu_status, reason)));
+        let warming_gpu_metric = fixed_gpu_metric.is_none().then(|| {
+            decorate_gpu(metric(
+                Value::Null,
+                "warming_up",
+                "Process has not yet been included in a GPU observation",
+            ))
+        });
+        let non_partial_io_metric = (io.status != "partial")
+            .then(|| io.metric(io_events::IoKind::TcpSend, "", None, 0.0, io_lost, false));
         let mut samples = Vec::new();
         for entry in snapshot.entries.values() {
             let Some(mut sample) = basic_sample(root, &entry.process, ticks, page_size) else {
@@ -1114,76 +1142,80 @@ impl ResourceSampler {
                 }
                 sample.metrics.insert(name.into(), value);
             }
-            let pss = slow_cache.pss.get(&sample.process).copied();
-            let (mut pss_metric, pss_interval) = match pss {
-                Some((value, at, interval_secs)) => {
-                    let interval_secs = slow_cache
-                        .pss_active
-                        .get(&sample.process)
-                        .copied()
-                        .unwrap_or(interval_secs);
-                    let max_age = interval_secs.saturating_add(30);
-                    let result = if sampled_at - at <= max_age as f64 {
-                        let reason = if interval_secs > 30 {
-                            format!(
-                                "Proportional resident memory from smaps_rollup; on-demand refresh approximately every {interval_secs} seconds for expensive page-table walks; never substitutes RSS"
-                            )
-                        } else {
-                            "Proportional resident memory from smaps_rollup; on-demand refresh approximately every 30 seconds; never substitutes RSS".to_owned()
-                        };
-                        let mut result = metric(
-                            json!(value),
-                            if value.is_some() { "ok" } else { "unavailable" },
-                            if value.is_some() {
-                                &reason
+            let pss_metric = if let Some(&active_interval) =
+                slow_cache.pss_active.get(&sample.process)
+            {
+                let (mut result, pss_interval) = match slow_cache.pss.get(&sample.process).copied()
+                {
+                    Some((value, at, _)) => {
+                        let interval_secs = active_interval;
+                        let max_age = interval_secs.saturating_add(30);
+                        let result = if sampled_at - at <= max_age as f64 {
+                            let reason = if interval_secs > 30 {
+                                format!(
+                                    "Proportional resident memory from smaps_rollup; on-demand refresh approximately every {interval_secs} seconds for expensive page-table walks; never substitutes RSS"
+                                )
                             } else {
-                                "PSS 读取失败；进程可能已退出或读取权限不足"
-                            },
-                        );
-                        result["sampled_at"] = json!(at);
-                        result
-                    } else {
-                        metric(
-                            Value::Null,
-                            "queued",
-                            &format!(
-                                "PSS queued for a fresh observation (target {interval_secs} seconds)"
-                            ),
-                        )
-                    };
-                    (result, interval_secs)
+                                "Proportional resident memory from smaps_rollup; on-demand refresh approximately every 30 seconds; never substitutes RSS".to_owned()
+                            };
+                            let mut result = metric(
+                                json!(value),
+                                if value.is_some() { "ok" } else { "unavailable" },
+                                if value.is_some() {
+                                    &reason
+                                } else {
+                                    "PSS 读取失败；进程可能已退出或读取权限不足"
+                                },
+                            );
+                            result["sampled_at"] = json!(at);
+                            result
+                        } else {
+                            metric(
+                                Value::Null,
+                                "queued",
+                                &format!(
+                                    "PSS queued for a fresh observation (target {interval_secs} seconds)"
+                                ),
+                            )
+                        };
+                        (result, interval_secs)
+                    }
+                    None => (
+                        metric(Value::Null, "warming_up", "等待按需 PSS 首次观测"),
+                        30,
+                    ),
+                };
+                result["refresh_interval_seconds"] = json!(pss_interval);
+                result
+            } else {
+                let pss_interval = slow_cache
+                    .pss
+                    .get(&sample.process)
+                    .map_or(30, |&(_, _, interval_secs)| interval_secs);
+                if pss_interval == 30 {
+                    not_sampled_pss_30.clone()
+                } else {
+                    let mut m = not_sampled_pss_30.clone();
+                    m["refresh_interval_seconds"] = json!(pss_interval);
+                    m
                 }
-                None => (
-                    metric(Value::Null, "warming_up", "等待按需 PSS 首次观测"),
-                    30,
-                ),
             };
-            if !slow_cache.pss_active.contains_key(&sample.process) {
-                pss_metric = metric(
-                    Value::Null,
-                    "not_sampled",
-                    "未收到此会话的查看需求，PSS 未采样；旧节点需升级以发送需求",
-                );
-            }
-            pss_metric["refresh_interval_seconds"] = json!(pss_interval);
             sample.metrics.insert("memory_pss_bytes".into(), pss_metric);
-            if let Some(reason) = gpu_reason.as_ref() {
-                for name in ["gpu_devices", "gpu_memory_bytes"] {
-                    sample
-                        .metrics
-                        .insert(name.into(), metric(Value::Null, gpu_status, reason));
-                }
+            if let Some(gpu_metric) = fixed_gpu_metric.as_ref() {
+                sample
+                    .metrics
+                    .insert("gpu_devices".into(), gpu_metric.clone());
+                sample
+                    .metrics
+                    .insert("gpu_memory_bytes".into(), gpu_metric.clone());
             } else if !observation.processes.contains(&sample.process) {
-                for name in ["gpu_devices", "gpu_memory_bytes"] {
-                    sample.metrics.insert(
-                        name.into(),
-                        metric(
-                            Value::Null,
-                            "warming_up",
-                            "Process has not yet been included in a GPU observation",
-                        ),
-                    );
-                }
+                let gpu_metric = warming_gpu_metric.as_ref().unwrap();
+                sample
+                    .metrics
+                    .insert("gpu_devices".into(), gpu_metric.clone());
+                sample
+                    .metrics
+                    .insert("gpu_memory_bytes".into(), gpu_metric.clone());
             } else {
                 let gpu_samples = gpu_by_process.get(&sample.process);
                 let devices: Vec<_> = gpu_samples
@@ -1195,8 +1227,26 @@ impl ResourceSampler {
                     .into_iter()
                     .flatten()
                     .try_fold(0u64, |sum, s| sum.checked_add(s.memory_bytes?));
-                sample.metrics.insert("gpu_devices".into(), metric(json!(devices), "partial", "NVIDIA compute-app residency by GPU UUID; excludes pure graphics; MPS may expose only its server; residency is not compute utilization"));
-                sample.metrics.insert("gpu_memory_bytes".into(), metric(json!(memory), if memory.is_some() {"partial"} else {"unavailable"}, "NVIDIA compute-app framebuffer residency; unsupported/conflicting memory reports remain unknown"));
+                sample.metrics.insert(
+                    "gpu_devices".into(),
+                    decorate_gpu(metric(
+                        json!(devices),
+                        "partial",
+                        "NVIDIA compute-app residency by GPU UUID; excludes pure graphics; MPS may expose only its server; residency is not compute utilization",
+                    )),
+                );
+                sample.metrics.insert(
+                    "gpu_memory_bytes".into(),
+                    decorate_gpu(metric(
+                        json!(memory),
+                        if memory.is_some() {
+                            "partial"
+                        } else {
+                            "unavailable"
+                        },
+                        "NVIDIA compute-app framebuffer residency; unsupported/conflicting memory reports remain unknown",
+                    )),
+                );
                 let utilization: BTreeMap<_, _> = gpu_samples
                     .into_iter()
                     .flatten()
@@ -1210,17 +1260,10 @@ impl ResourceSampler {
                 sample.metrics.insert("gpu_utilization_by_device".into(), json!({"value":utilization,"sampled_at":observation.sampled_at,"status":"partial"}));
                 sample.metrics.insert("gpu_models".into(), json!(models));
             }
-            for name in ["gpu_devices", "gpu_memory_bytes"] {
-                if observation.result.is_some() {
-                    sample.metrics.get_mut(name).unwrap()["sampled_at"] =
-                        json!(observation.sampled_at);
-                }
-                sample.metrics.get_mut(name).unwrap()["refresh_interval_seconds"] = json!(10);
-            }
             for (name, kind, reason, operations) in IO_METRICS {
-                sample.metrics.insert(
-                    name.into(),
-                    io.metric(
+                let value = match non_partial_io_metric.as_ref() {
+                    Some(template) => template.clone(),
+                    None => io.metric(
                         kind,
                         reason,
                         Some(&sample.process),
@@ -1228,10 +1271,12 @@ impl ResourceSampler {
                         io_lost,
                         operations,
                     ),
-                );
+                };
+                sample.metrics.insert(name.into(), value);
             }
             // Reject exit/reuse during CPU, memory and GPU reads as one incarnation.
-            if memory::matches(root, &sample.process) {
+            // When ThreadWrites::sample succeeded above, it just verified stat start.
+            if sample.write_bytes.is_some() || memory::matches(root, &sample.process) {
                 samples.push(sample);
             }
         }
@@ -1278,10 +1323,11 @@ impl ResourceSampler {
                 }));
         }
         for (name, kind, reason, operations) in IO_METRICS {
-            metric_availability.insert(
-                name.into(),
-                io.metric(kind, reason, None, 0.0, io_lost, operations),
-            );
+            let value = match non_partial_io_metric.as_ref() {
+                Some(template) => template.clone(),
+                None => io.metric(kind, reason, None, 0.0, io_lost, operations),
+            };
+            metric_availability.insert(name.into(), value);
         }
         let mut result = Resources {
             version: 1,
@@ -1366,24 +1412,32 @@ impl ResourceSampler {
 }
 fn basic_sample(root: &Path, process: &Process, ticks: f64, page_size: u64) -> Option<Sample> {
     let dir = root.join(process.pid.to_string());
-    let raw = fs::read_to_string(dir.join("stat")).ok()?;
-    let fields: Vec<_> = raw[raw.rfind(')')? + 1..].split_whitespace().collect();
-    let value = |i: usize| fields.get(i)?.parse::<u64>().ok();
-    if value(19)? != process.start {
-        return None;
-    }
-    let io = fs::read_to_string(dir.join("io")).ok();
-    let counter = |name: &str| {
-        io.as_ref()?
-            .lines()
-            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
-    };
+    let (cpu_seconds, rss_bytes, threads) = memory::with_small_text(&dir.join("stat"), |raw| {
+        let mut fields = raw.get(raw.rfind(')')? + 1..)?.split_ascii_whitespace();
+        let utime: u64 = fields.nth(11)?.parse().ok()?;
+        let stime: u64 = fields.next()?.parse().ok()?;
+        let threads: u64 = fields.nth(4)?.parse().ok()?;
+        let start: u64 = fields.nth(1)?.parse().ok()?;
+        let rss: u64 = fields.nth(1)?.parse().ok()?;
+        if start != process.start {
+            return None;
+        }
+        Some((
+            (utime as f64 + stime as f64) / ticks,
+            rss.saturating_mul(page_size),
+            threads,
+        ))
+    })?;
+    let read_bytes = memory::with_small_text(&dir.join("io"), |io| {
+        io.lines()
+            .find_map(|line| line.strip_prefix("read_bytes:")?.trim().parse::<u64>().ok())
+    });
     Some(Sample {
         process: process.clone(),
-        cpu_seconds: (value(11)? as f64 + value(12)? as f64) / ticks,
-        rss_bytes: value(21)?.saturating_mul(page_size),
-        threads: value(17)?,
-        read_bytes: counter("read_bytes:"),
+        cpu_seconds,
+        rss_bytes,
+        threads,
+        read_bytes,
         write_bytes: None, // Filled from continuous task-local observations by ResourceSampler.
         metrics: BTreeMap::new(),
     })

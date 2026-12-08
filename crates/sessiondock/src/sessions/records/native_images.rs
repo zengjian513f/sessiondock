@@ -63,30 +63,44 @@ impl<'a> MediaContext<'a> {
     ) -> Result<Self, String> {
         let mut images = HashMap::new();
         let mut tool_errors = HashMap::new();
-        for (record, end) in records {
-            for sidecar in sidecars.get(end).into_iter().flatten() {
-                let mut value = record;
-                for part in &sidecar.path {
-                    value = match part {
-                        PathPart::Key(key) => value.get(key),
-                        PathPart::Index(index) => value.get(*index),
-                    }
-                    .ok_or_else(invalid)?;
+        if sidecars.is_empty() || records.is_empty() {
+            return Ok(Self {
+                images,
+                tool_errors,
+                _records: PhantomData,
+            });
+        }
+        for (&end, list) in sidecars {
+            let mut idx = records.partition_point(|(_, rec_end)| *rec_end < end);
+            while let Some((record, rec_end)) = records.get(idx) {
+                if *rec_end != end {
+                    break;
                 }
-                let pointer = value as *const Value as usize;
-                match (&sidecar.image, sidecar.tool_error) {
-                    (Some(image), None) => {
-                        if images.insert(pointer, image.clone()).is_some() {
-                            return Err(invalid());
+                for sidecar in list {
+                    let mut value = record;
+                    for part in &sidecar.path {
+                        value = match part {
+                            PathPart::Key(key) => value.get(key),
+                            PathPart::Index(index) => value.get(*index),
                         }
+                        .ok_or_else(invalid)?;
                     }
-                    (None, Some(error)) => {
-                        if tool_errors.insert(pointer, error).is_some() {
-                            return Err(invalid());
+                    let pointer = value as *const Value as usize;
+                    match (&sidecar.image, sidecar.tool_error) {
+                        (Some(image), None) => {
+                            if images.insert(pointer, image.clone()).is_some() {
+                                return Err(invalid());
+                            }
                         }
+                        (None, Some(error)) => {
+                            if tool_errors.insert(pointer, error).is_some() {
+                                return Err(invalid());
+                            }
+                        }
+                        _ => return Err(invalid()),
                     }
-                    _ => return Err(invalid()),
                 }
+                idx += 1;
             }
         }
         Ok(Self {

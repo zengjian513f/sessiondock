@@ -12,6 +12,7 @@
 //! is answered locally and what reaches `resolve`/`proxy`.
 
 use std::{
+    borrow::Cow,
     fmt,
     net::IpAddr,
     sync::{Arc, Mutex},
@@ -25,7 +26,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use indexmap::IndexMap;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -83,6 +84,37 @@ const SSE_LINE_LIMIT: usize = JSON_LIMIT;
 /// SSE reads wait this long (`conn.sock.settimeout(45)`), whatever the path.
 const SSE_IDLE: Duration = Duration::from_secs(45);
 const UPLOAD_CHUNK: usize = 64 * 1024;
+/// Offload JSON/SSE `Value` decoding + namespace rewriting onto `client.work`
+/// at or above this threshold (scheduling boundary only; body limits stay 64 MiB).
+const WORK_OFFLOAD_BYTES: usize = 16 * 1024;
+const SSE_OPAQUE_KEYS: [&str; 8] = [
+    "data",
+    "content",
+    "input",
+    "arguments",
+    "raw",
+    "resolved",
+    "legacy",
+    "legacy_delivery",
+];
+const SSE_REWRITE_KEYS: [&str; 16] = [
+    "uid",
+    "from_uid",
+    "to_uid",
+    "continued_in",
+    "current_uid",
+    "target_uid",
+    "parent_uid",
+    "required_uids",
+    "src",
+    "epoch",
+    "child_counts",
+    "nest_parent",
+    "sessions",
+    "results",
+    "session",
+    "meta",
+];
 
 pub const ONE_MACHINE: &str = "操作必须明确指定同一台机器";
 pub const FOREIGN_ATTACHMENT: &str = "附件来自另一台机器";
@@ -633,6 +665,143 @@ pub fn upstream_headers(
     headers
 }
 
+fn has_path_decoration(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/sessions"
+            | "/api/search"
+            | "/api/live"
+            | "/api/term/list"
+            | "/api/codex-sdk/create"
+            | "/api/codex-sdk/fork"
+            | "/api/native-sdk/create"
+            | "/api/native-sdk/fork"
+            | "/api/term/create"
+            | "/api/term/takeover"
+            | "/api/session/conversation/restart"
+            | "/api/bug-report"
+            | "/api/trash"
+            | "/api/watch"
+    ) || path.starts_with("/api/session/conversation")
+        || path.starts_with("/api/messages/")
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct KeyCow<'a>(Cow<'a, str>);
+
+impl serde::Serialize for KeyCow<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for KeyCow<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = KeyCow<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object key")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(KeyCow(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(KeyCow(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(KeyCow(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+struct RawTopObject<'a>(IndexMap<KeyCow<'a>, &'a RawValue>);
+
+impl serde::Serialize for RawTopObject<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for RawTopObject<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MapVisitor;
+        impl<'de> serde::de::Visitor<'de> for MapVisitor {
+            type Value = RawTopObject<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut map = IndexMap::with_capacity(access.size_hint().unwrap_or(4));
+                while let Some((k, v)) = access.next_entry::<KeyCow<'de>, &'de RawValue>()? {
+                    map.insert(k, v);
+                }
+                Ok(RawTopObject(map))
+            }
+        }
+        deserializer.deserialize_map(MapVisitor)
+    }
+}
+
+fn try_passthrough_sse_data(payload: &[u8], path: &str) -> Result<Option<Vec<u8>>, ProxyError> {
+    let trimmed = payload.trim_ascii();
+    if trimmed == b"{}" {
+        return Ok(Some(b"data: {}\n".to_vec()));
+    }
+    if !has_path_decoration(path) && trimmed.starts_with(b"{") {
+        let top: RawTopObject<'_> = serde_json::from_slice(payload)
+            .map_err(|error| ProxyError::invalid(error.to_string()))?;
+        let passthrough = top.0.iter().all(|(key, raw_val)| {
+            let k = key.0.as_ref();
+            if SSE_OPAQUE_KEYS.contains(&k) {
+                return true;
+            }
+            if SSE_REWRITE_KEYS.contains(&k) {
+                return false;
+            }
+            let bytes = raw_val.get().trim_ascii_start().as_bytes();
+            !matches!(bytes.first(), Some(b'{' | b'['))
+        });
+        if passthrough {
+            let mut out = Vec::with_capacity(payload.len() + 7);
+            out.extend_from_slice(b"data: ");
+            serde_json::to_writer(&mut out, &top).expect("JSON serializes");
+            out.push(b'\n');
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
+}
+
+fn rewrite_sse_payload(
+    payload: &[u8],
+    node: &Node,
+    path: &str,
+    registry: &super::Registry,
+) -> Result<Vec<u8>, ProxyError> {
+    let value: Value =
+        serde_json::from_slice(payload).map_err(|error| ProxyError::invalid(error.to_string()))?;
+    let mut out = b"data: ".to_vec();
+    let mut value = public_payload(value, node, path);
+    registry.relocate_nesting(&mut value, &node.id);
+    out.extend(serde_json::to_vec(&value).expect("JSON serializes"));
+    out.push(b'\n');
+    Ok(out)
+}
+
 /// One SSE line as the browser sees it: `data:` payloads pass through the
 /// wire namespace, everything else (comments, blank lines, ids) is verbatim.
 pub fn rewrite_sse_line(
@@ -644,19 +813,13 @@ pub fn rewrite_sse_line(
     let Some(payload) = line.strip_prefix(b"data: ") else {
         return Ok(line);
     };
-    let value: Value =
-        serde_json::from_slice(payload).map_err(|error| ProxyError::invalid(error.to_string()))?;
-    let mut out = b"data: ".to_vec();
-    let mut value = public_payload(value, node, path);
-    registry.relocate_nesting(&mut value, &node.id);
-    out.extend(serde_json::to_vec(&value).expect("JSON serializes"));
-    out.push(b'\n');
-    Ok(out)
+    if let Some(out) = try_passthrough_sse_data(payload, path)? {
+        return Ok(out);
+    }
+    rewrite_sse_payload(payload, node, path, registry)
 }
 
-/// A JSON answer with the decoded length the page's progress bar reads.
-pub fn json_response(status: StatusCode, value: &Value) -> Response {
-    let bytes = serde_json::to_vec(value).expect("JSON serializes");
+fn json_bytes_response(status: StatusCode, bytes: Vec<u8>) -> Response {
     let length = bytes.len();
     let mut response = (status, Body::from(bytes)).into_response();
     let headers = response.headers_mut();
@@ -666,6 +829,11 @@ pub fn json_response(status: StatusCode, value: &Value) -> Response {
     );
     headers.insert("x-sessiondock-decoded-length", HeaderValue::from(length));
     response
+}
+
+/// A JSON answer with the decoded length the page's progress bar reads.
+pub fn json_response(status: StatusCode, value: &Value) -> Response {
+    json_bytes_response(status, serde_json::to_vec(value).expect("JSON serializes"))
 }
 
 /// A raw-body upload the hub streams to the node.
@@ -849,6 +1017,21 @@ pub async fn proxy(
         crate::log::phase("upstream_response_body");
         let raw = response.into_body().read_to_end(JSON_LIMIT).await?;
         crate::log::phase("rewrite_response");
+        if raw.len() >= WORK_OFFLOAD_BYTES {
+            let node = node.clone();
+            let path = forward.path.to_owned();
+            let nest_registry = forward.nest_registry;
+            let bytes = client
+                .work(move || -> Result<Vec<u8>, ProxyError> {
+                    let value: Value = serde_json::from_slice(&raw)
+                        .map_err(|error| ProxyError::invalid(error.to_string()))?;
+                    let mut value = public_payload(value, &node, &path);
+                    nest_registry.relocate_nesting(&mut value, &node.id);
+                    Ok(serde_json::to_vec(&value).expect("JSON serializes"))
+                })
+                .await??;
+            return Ok(json_bytes_response(status, bytes));
+        }
         let value: Value =
             serde_json::from_slice(&raw).map_err(|error| ProxyError::invalid(error.to_string()))?;
         let mut value = public_payload(value, node, forward.path);
@@ -871,6 +1054,8 @@ pub async fn proxy(
         body.set_idle(SSE_IDLE);
         let node = node.clone();
         let path = forward.path.to_string();
+        let sse_client = client.clone();
+        let nest_registry = forward.nest_registry;
         let stream = async_stream::stream! {
             // A read error or an unrewritable data line ends the stream; the
             // loop condition handles Ok(None)/Err, the body handles the rewrite.
@@ -880,8 +1065,34 @@ pub async fn proxy(
                     line = body.read_line(SSE_LINE_LIMIT) => line,
                 };
                 let Ok(Some(line)) = line else { break };
-                match rewrite_sse_line(line, &node, &path, &forward.nest_registry) {
-                    Ok(line) => yield Ok::<Bytes, std::io::Error>(Bytes::from(line)),
+                if !line.starts_with(b"data: ") {
+                    yield Ok::<Bytes, std::io::Error>(Bytes::from(line));
+                    continue;
+                }
+                match try_passthrough_sse_data(&line[6..], &path) {
+                    Ok(Some(out)) => yield Ok::<Bytes, std::io::Error>(Bytes::from(out)),
+                    Ok(None) => {
+                        let rewritten = if line.len() >= WORK_OFFLOAD_BYTES {
+                            let node = node.clone();
+                            let path = path.clone();
+                            let nest_registry = nest_registry.clone();
+                            match sse_client
+                                .work(move || {
+                                    rewrite_sse_payload(&line[6..], &node, &path, &nest_registry)
+                                })
+                                .await
+                            {
+                                Ok(result) => result,
+                                Err(_) => break,
+                            }
+                        } else {
+                            rewrite_sse_payload(&line[6..], &node, &path, &nest_registry)
+                        };
+                        match rewritten {
+                            Ok(out) => yield Ok::<Bytes, std::io::Error>(Bytes::from(out)),
+                            Err(_) => break,
+                        }
+                    }
                     Err(_) => break,
                 }
             }

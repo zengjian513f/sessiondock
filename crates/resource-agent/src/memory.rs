@@ -20,17 +20,39 @@ pub fn sampling_pause(cpu_used: Duration, spacing: Duration) -> Duration {
     spacing.max(cpu_used.saturating_mul(4))
 }
 
+pub(crate) fn with_file_text<T>(
+    file: &mut fs::File,
+    f: impl FnOnce(&str) -> Option<T>,
+) -> Option<T> {
+    use std::io::Read;
+    let mut buf = [0u8; 512];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => return f(std::str::from_utf8(&buf[..filled]).ok()?),
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let mut extra = buf.to_vec();
+    file.read_to_end(&mut extra).ok()?;
+    f(std::str::from_utf8(&extra).ok()?)
+}
+
+pub(crate) fn with_small_text<T>(path: &Path, f: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    let mut file = fs::File::open(path).ok()?;
+    with_file_text(&mut file, f)
+}
+
 pub(crate) fn matches(root: &Path, process: &Process) -> bool {
-    fs::read_to_string(root.join(process.pid.to_string()).join("stat"))
-        .ok()
-        .and_then(|raw| {
-            raw.get(raw.rfind(')')? + 1..)?
-                .split_whitespace()
-                .nth(19)?
-                .parse::<u64>()
-                .ok()
-        })
-        == Some(process.start)
+    with_small_text(&root.join(process.pid.to_string()).join("stat"), |raw| {
+        raw.get(raw.rfind(')')? + 1..)?
+            .split_ascii_whitespace()
+            .nth(19)?
+            .parse::<u64>()
+            .ok()
+    }) == Some(process.start)
 }
 
 pub fn pss_bytes(root: &Path, process: &Process) -> Option<u64> {

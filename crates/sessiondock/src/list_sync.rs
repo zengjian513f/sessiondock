@@ -40,6 +40,8 @@ impl PartialEq for Rows {
 
 pub(crate) type PreparedCollection = (&'static str, &'static str, Arc<Vec<Value>>);
 pub(crate) type PreparedCollections = Vec<PreparedCollection>;
+pub(crate) type PreparedArcCollection = (&'static str, &'static str, Arc<Vec<Arc<Value>>>);
+pub(crate) type PreparedArcCollections = Vec<PreparedArcCollection>;
 
 /// Optional row-collection identity and pre-parsed envelope attached by Hub
 /// list aggregation so `middleware` skips full JSON re-parsing and `Rows::new`
@@ -49,6 +51,37 @@ pub(crate) struct PreparedList {
     pub rows_token: Arc<()>,
     pub envelope: serde_json::Map<String, Value>,
     pub collections: Option<PreparedCollections>,
+}
+
+/// Pre-shared `Arc<Value>` row collections attached by node list reads so
+/// `middleware` skips JSON re-parsing and deep `Value` comparisons on
+/// unchanged rows.
+#[derive(Clone)]
+pub(crate) struct PreparedArcList {
+    pub rows_token: Arc<()>,
+    pub envelope: serde_json::Map<String, Value>,
+    pub collections: PreparedArcCollections,
+}
+
+enum PreparedPayload {
+    Owned(PreparedList),
+    Shared(PreparedArcList),
+}
+
+impl PreparedPayload {
+    fn rows_token(&self) -> &Arc<()> {
+        match self {
+            Self::Owned(prepared) => &prepared.rows_token,
+            Self::Shared(prepared) => &prepared.rows_token,
+        }
+    }
+
+    fn envelope(&self) -> &serde_json::Map<String, Value> {
+        match self {
+            Self::Owned(prepared) => &prepared.envelope,
+            Self::Shared(prepared) => &prepared.envelope,
+        }
+    }
 }
 
 fn key(row: &Value, field: &str) -> Option<String> {
@@ -85,6 +118,31 @@ impl Rows {
                 .filter(|v| v.as_ref() == row)
                 .cloned()
                 .unwrap_or_else(|| Arc::new(row.clone()));
+            if rows.values.insert(id.clone(), shared).is_some() {
+                return None;
+            }
+            rows.order.push(id);
+        }
+        Some(rows)
+    }
+
+    fn from_arc_slice(
+        items: &[Arc<Value>],
+        field: &'static str,
+        old: Option<&Rows>,
+    ) -> Option<Self> {
+        let mut rows = Self {
+            field,
+            order: Vec::with_capacity(items.len()),
+            values: BTreeMap::new(),
+        };
+        for row in items {
+            let id = key(row, field)?;
+            let shared = old
+                .and_then(|old| old.values.get(&id))
+                .filter(|v| Arc::ptr_eq(v, row) || v.as_ref() == row.as_ref())
+                .cloned()
+                .unwrap_or_else(|| Arc::clone(row));
             if rows.values.insert(id.clone(), shared).is_some() {
                 return None;
             }
@@ -349,7 +407,7 @@ impl Store {
         scope: &str,
         known: &str,
         bytes: &axum::body::Bytes,
-        prepared: Option<&PreparedList>,
+        prepared: Option<&PreparedPayload>,
     ) -> Option<axum::body::Bytes> {
         let wire = {
             let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
@@ -368,15 +426,15 @@ impl Store {
                 }
                 wire
             } else if let Some(prepared) = prepared
-                && !prepared.envelope.contains_key("list_version")
+                && !prepared.envelope().contains_key("list_version")
                 && cache[prev_idx]
                     .rows_token
                     .as_ref()
-                    .is_some_and(|tok| Arc::ptr_eq(tok, &prepared.rows_token))
+                    .is_some_and(|tok| Arc::ptr_eq(tok, prepared.rows_token()))
             {
                 let new_wire = CachedWire::from_envelope(
                     bytes.clone(),
-                    prepared.envelope.clone(),
+                    prepared.envelope().clone(),
                     &cache[prev_idx].rows,
                     &cache[prev_idx].version,
                 );
@@ -395,12 +453,12 @@ impl Store {
         Some(wire.complete())
     }
 
-    pub(crate) fn reply_bytes_prepared(
+    fn reply_bytes_prepared(
         &self,
         scope: &str,
         known: &str,
         input: axum::body::Bytes,
-        prepared: Option<PreparedList>,
+        prepared: Option<PreparedPayload>,
     ) -> Option<axum::body::Bytes> {
         let hit = {
             let cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
@@ -439,18 +497,48 @@ impl Store {
         if let Some(wire) = hit {
             return Some(wire.complete());
         }
-        if let Some(prepared) = prepared
-            && !prepared.envelope.contains_key("list_version")
-            && let Some(collections) = prepared.collections
-        {
-            return self.reply_from_collections(
-                scope,
-                known,
-                input,
-                prepared.rows_token,
-                prepared.envelope,
-                &collections,
-            );
+        match prepared {
+            Some(PreparedPayload::Owned(prepared))
+                if !prepared.envelope.contains_key("list_version") =>
+            {
+                if let Some(collections) = prepared.collections {
+                    return self.reply_from_prepared(
+                        scope,
+                        known,
+                        input,
+                        (prepared.rows_token, prepared.envelope),
+                        |prev| {
+                            let mut rows = BTreeMap::new();
+                            for (name, field, items) in &collections {
+                                let prev_rows = prev.and_then(|s| s.rows.get(*name));
+                                let list = Rows::from_slice(items, field, prev_rows)?;
+                                rows.insert((*name).to_owned(), list);
+                            }
+                            Some(rows)
+                        },
+                    );
+                }
+            }
+            Some(PreparedPayload::Shared(prepared))
+                if !prepared.envelope.contains_key("list_version") =>
+            {
+                return self.reply_from_prepared(
+                    scope,
+                    known,
+                    input,
+                    (prepared.rows_token, prepared.envelope),
+                    |prev| {
+                        let mut rows = BTreeMap::new();
+                        for (name, field, items) in &prepared.collections {
+                            let prev_rows = prev.and_then(|s| s.rows.get(*name));
+                            let list = Rows::from_arc_slice(items, field, prev_rows)?;
+                            rows.insert((*name).to_owned(), list);
+                        }
+                        Some(rows)
+                    },
+                );
+            }
+            _ => {}
         }
         let mut data = serde_json::from_slice::<Value>(&input).ok()?;
         let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
@@ -551,25 +639,19 @@ impl Store {
         Some(out.unwrap_or_else(|| deferred_complete.expect("complete wire set").complete()))
     }
 
-    fn reply_from_collections(
+    fn reply_from_prepared(
         &self,
         scope: &str,
         known: &str,
         input: axum::body::Bytes,
-        rows_token: Arc<()>,
-        mut envelope: serde_json::Map<String, Value>,
-        collections: &[PreparedCollection],
+        (rows_token, mut envelope): (Arc<()>, serde_json::Map<String, Value>),
+        build_rows: impl FnOnce(Option<&Snapshot>) -> Option<BTreeMap<String, Rows>>,
     ) -> Option<axum::body::Bytes> {
         let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
         let prev_idx = cache.iter().rposition(|entry| entry.scope == scope);
-        let mut rows = BTreeMap::new();
-        for (name, field, items) in collections {
-            let prev_rows = prev_idx.and_then(|i| cache[i].rows.get(*name));
-            let Some(list) = Rows::from_slice(items, field, prev_rows) else {
-                return Some(input);
-            };
-            rows.insert((*name).to_owned(), list);
-        }
+        let Some(rows) = build_rows(prev_idx.map(|i| &cache[i])) else {
+            return Some(input);
+        };
         let same = prev_idx.is_some_and(|i| cache[i].rows == rows);
         let version = if same {
             cache[prev_idx.unwrap()].version.clone()
@@ -1010,7 +1092,16 @@ pub async fn middleware(State(store): State<Arc<Store>>, request: Request, next:
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    let prepared = parts.extensions.remove::<PreparedList>();
+    let prepared = parts
+        .extensions
+        .remove::<PreparedList>()
+        .map(PreparedPayload::Owned)
+        .or_else(|| {
+            parts
+                .extensions
+                .remove::<PreparedArcList>()
+                .map(PreparedPayload::Shared)
+        });
     let bytes = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
         Err(error) => {

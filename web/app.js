@@ -6292,21 +6292,32 @@ function literalSource(term) {
 
 // Individual message previews and highlighting match any term, even when
 // the session-level AND is satisfied by terms in different messages.
+let reTermCache = {term: null, cased: null, word: null, regex: null, single: null, global: null};
 function reTerm(global) {
-  let src;
-  if (S.opts.regex) {
-    src = S.term;
-    if (S.opts.word) src = `(?<!\\w)(?:${src})(?!\\w)`;
-  } else {
-    const terms = searchTerms(S.term).sort((a, b) => b.length - a.length);
-    if (!terms.length) return null;
-    src = terms.map(literalSource).join('|');
+  const c = reTermCache, cased = !!S.opts.case, word = !!S.opts.word, regex = !!S.opts.regex;
+  if (c.term !== S.term || c.cased !== cased || c.word !== word || c.regex !== regex) {
+    let src = null, single = null, glob = null;
+    if (regex) {
+      src = S.term;
+      if (word) src = `(?<!\\w)(?:${src})(?!\\w)`;
+    } else {
+      const terms = searchTerms(S.term).sort((a, b) => b.length - a.length);
+      if (terms.length) src = terms.map(literalSource).join('|');
+    }
+    if (src !== null) {
+      const base = (cased ? '' : 'i') + (regex ? '' : 'u');
+      try {
+        single = new RegExp(src, base);
+        glob = new RegExp(src, base + 'g');
+      } catch {
+        single = glob = null;   // 正则写到一半是常态, 不该炸掉整个界面
+      }
+    }
+    reTermCache = {term: S.term, cased, word, regex, single, global: glob};
   }
-  try {
-    return new RegExp(src, (S.opts.case ? '' : 'i') + (global ? 'g' : '') + (S.opts.regex ? '' : 'u'));
-  } catch {
-    return null;   // 正则写到一半是常态, 不该炸掉整个界面
-  }
+  const re = global ? reTermCache.global : reTermCache.single;
+  if (re) re.lastIndex = 0;
+  return re;
 }
 
 let regexWorker = null, regexGeneration = '', regexRequest = 0, regexPaintTimer = null;
@@ -7344,14 +7355,66 @@ function observeMessageLayout(box, onLayout = () => {}) {
 // 补上变矮的高度，后续增长先吃掉留白；回合结束、离开底部或上方结构变化时释放。
 const FOLLOW_SPACE_MAX = .6;          // 留白最多占视口高度的比例
 
+function firstVisibleChildBelow(children, targetBottom) {
+  let lo = 0, hi = children.length - 1, found = null;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    let probe = mid, el = children[probe], rect = el.getBoundingClientRect();
+    if (el.hidden || (rect.height === 0 && rect.width === 0)) {
+      let r = mid + 1;
+      while (r <= hi) {
+        const cand = children[r], cr = cand.getBoundingClientRect();
+        if (!cand.hidden && (cr.height !== 0 || cr.width !== 0)) {
+          probe = r; el = cand; rect = cr;
+          break;
+        }
+        r++;
+      }
+      if (r > hi) { hi = mid - 1; continue; }
+    }
+    if (rect.bottom <= targetBottom) lo = probe + 1;
+    else { found = el; hi = mid - 1; }
+  }
+  return found;
+}
+
 function followAnchorAt(box) {
   const r = box.getBoundingClientRect();
-  for (const y of [8, 40, 80]) for (const x of [40, r.width / 2, r.width - 40]) {
-    const hit = document.elementFromPoint(r.left + x, r.top + y);
-    if (!hit || hit === box || !box.contains(hit) || hit.matches('.sdk-history, .sdk-live, .sdk-queue')) continue;
-    return hit.closest('.msg, [data-sdk-item], .turn-process') || hit;
+  if (r.height === 0 && r.width === 0) return null;
+  const targetBottom = r.top + 8, maxTop = r.top + 80;
+  const prev = box._messageScroll?.anchor;
+  if (prev?.isConnected && box.contains(prev) && !prev.hidden
+      && (!prev.classList.contains('turn-process') || prev.classList.contains('folded'))) {
+    const pr = prev.getBoundingClientRect();
+    if ((pr.height !== 0 || pr.width !== 0) && pr.top <= targetBottom && pr.bottom > targetBottom) return prev;
   }
-  return null;
+  let hit = null;
+  if (box.classList.contains('sdk-msgs') || box.firstElementChild?.matches('.sdk-history, .sdk-live, .sdk-queue')) {
+    for (const child of box.children) {
+      if (child.hidden) continue;
+      if (child.matches('.sdk-history, .sdk-live, .sdk-queue')) {
+        if (!child.children.length) continue;
+        const sr = child.getBoundingClientRect();
+        if ((sr.height === 0 && sr.width === 0) || sr.bottom <= targetBottom) continue;
+        hit = firstVisibleChildBelow(child.children, targetBottom);
+        if (hit) break;
+      } else {
+        const cr = child.getBoundingClientRect();
+        if ((cr.height !== 0 || cr.width !== 0) && cr.bottom > targetBottom) { hit = child; break; }
+      }
+    }
+  } else {
+    hit = firstVisibleChildBelow(box.children, targetBottom);
+  }
+  if (!hit || hit.getBoundingClientRect().top > maxTop) return null;
+  if (hit.classList.contains('turn-process') && !hit.classList.contains('folded')) {
+    const body = hit.querySelector(':scope > .turn-process-body');
+    if (body && !body.hidden) {
+      const inner = firstVisibleChildBelow(body.children, targetBottom);
+      if (inner && inner.getBoundingClientRect().top <= maxTop) hit = inner;
+    }
+  }
+  return hit.closest('.msg, [data-sdk-item], .turn-process') || hit;
 }
 
 function followAnchorOffset(box, node) {
@@ -7407,7 +7470,7 @@ function settle(box) {
   stickBottom(box);
   recordFollowAnchor(box);
   if (scroll.settleTick) return;                   // 已经有补偿在跑, 别叠加
-  let n = 0, last = -1;
+  let n = 0, last = box.scrollHeight;
   const tick = () => {
     scroll.settleTick = 0;
     // 布局稳定(高度不再变)就收手 —— 一直空转的话 scroll.selfScroll 长期为真,
@@ -11508,7 +11571,7 @@ function messageBodyNode(m) {
     thinkingAction.append(el('span', 'thinking-label', thinkingTitle), thinkingPreview);
     n.prepend(thinkingAction);
   }
-  let expanded = false, needsMore = long;
+  let expanded = false, needsMore = long, bodyPainted = false;
   const paintThinking = () => {
     const label = `${expanded ? '收起' : '展开'}${thinkingTitle}`;
     thinkingAction.hidden = false;
@@ -11523,7 +11586,7 @@ function messageBodyNode(m) {
   const full = (mark = true) => {
     expanded = true;
     n.classList.remove('hashit');
-    body.classList.remove('clip'); paint(true);
+    body.classList.remove('clip'); paint(true); bodyPainted = true;
     if (thinkingAction) paintThinking();
     else setAction(needsMore ? '收起' : '', needsMore ? collapse : null, needsMore ? true : null);
     if (mark) n._searchManuallyCollapsed = false;
@@ -11532,10 +11595,10 @@ function messageBodyNode(m) {
   const clipped = () => {
     expanded = false;
     if (thinkingAction) {
-      paint(true);
+      if (!bodyPainted) body.textContent = m.text;
       paintThinking();
     } else {
-      body.classList.add('clip'); paint(true);
+      body.classList.add('clip'); paint(true); bodyPainted = true;
       queuePreviewTail(body);
       setAction(`展开全文 (${m.text.length.toLocaleString()} 字符)`, full, false);
     }
@@ -11589,7 +11652,7 @@ function messageBodyNode(m) {
       return;
     }
     const previousText = m.text;
-    const plainAppend = plainTextNode && !S.term && !next.media?.length && !next.media_more
+    const plainAppend = plainTextNode && (!thinkingAction || expanded) && !S.term && !next.media?.length && !next.media_more
       && !next.native_files?.length && next.text.startsWith(previousText)
       && plainProse.test(next.text.slice(previousText.length));
     m = next;
@@ -11605,8 +11668,22 @@ function messageBodyNode(m) {
         if (follow) queuePreviewTail(body);
       }
     } else if (expanded) full();
-    else if (thinkingAction) clipped();
-    else {
+    else if (thinkingAction) {
+      if (!bodyPainted && body.firstChild?.nodeType === Node.TEXT_NODE
+          && body.firstChild === body.lastChild && m.text.startsWith(previousText)) {
+        body.firstChild.appendData(m.text.slice(previousText.length));
+      } else {
+        if (bodyPainted) {
+          bodyPainted = false;
+          mdCache.prefix = '';
+          mdCache.html = '';
+          plainTextNode = null;
+          stableBoundary.remove();
+        }
+        body.textContent = m.text;
+      }
+      paintThinking();
+    } else {
       const follow = body.scrollHeight - body.clientHeight - body.scrollTop < 2;
       const top = body.scrollTop;
       paint(true); body._refreshClip();

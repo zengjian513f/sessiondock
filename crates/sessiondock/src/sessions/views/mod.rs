@@ -60,21 +60,10 @@ pub(crate) struct Selected<'a> {
 /// Media URLs are granted after selection; the planner only needs to know that
 /// an otherwise empty result carries an image and must remain visible.
 pub(crate) fn presentation_plan(selected: &[Selected<'_>], split: Option<usize>) -> Value {
-    use std::borrow::Cow;
-    let messages: Vec<_> = selected
-        .iter()
-        .map(|s| {
-            if s.event.media.is_empty() {
-                Cow::Borrowed(&s.event.message)
-            } else {
-                let mut message = s.event.message.clone();
-                message["media"] = json!([true]);
-                Cow::Owned(message)
-            }
-        })
-        .collect();
     crate::presentation::plans(
-        &messages.iter().map(|m| m.as_ref()).collect::<Vec<_>>(),
+        selected
+            .iter()
+            .map(|s| (&s.event.message, !s.event.media.is_empty())),
         split,
         false,
     )
@@ -1024,11 +1013,14 @@ pub(crate) fn parse_candidate_retaining(
     meta["path"] = json!(super::path_text(&candidate.path));
     meta["size"] = json!(raw_index.length());
     if candidate.source == "grok" {
-        // The whole session directory, like the row.
-        meta["size"] = json!(
-            super::index::directory_size(&candidate.root, &candidate.path)
-                .unwrap_or_else(|| candidate.stamps.iter().map(|stamp| stamp.size).sum::<u64>())
-        );
+        if retain {
+            // The whole session directory, like the row.
+            meta["size"] = json!(
+                super::index::directory_size(&candidate.root, &candidate.path).unwrap_or_else(
+                    || candidate.stamps.iter().map(|stamp| stamp.size).sum::<u64>()
+                )
+            );
+        }
         meta["chat_exists"] = json!(candidate.data_stamp().is_some());
     }
     meta["supported"] = json!(unsupported.is_none());
@@ -1061,7 +1053,12 @@ pub(crate) fn parse_candidate_retaining(
     } else {
         EncodedEvents::default()
     };
-    let (native_id, _declared) = if candidate.source == "grok" {
+    let (native_id, _declared) = if !retain {
+        (
+            Err(SessionError::new(501, "搜索投影不提供原生操作范围")),
+            Vec::new(),
+        )
+    } else if candidate.source == "grok" {
         scope::grok_native_identity(summary.as_ref())
     } else if candidate.source == "kiro" {
         scope::kiro_native_identity(summary.as_ref())
@@ -2152,7 +2149,7 @@ impl FileSource for ColdFiles {
         // Nothing will extend this parse: free the decoded records now, not
         // when the whole transient open ends (search cold paths run several
         // of these at once; the AST is the bulk of a projection's memory).
-        self.records = records::RecordCache::default();
+        self.records = records::RecordCache::with_budget(0, 0);
         let encoded = parsed.encoded_bytes();
         Ok((parsed, encoded))
     }
@@ -2176,7 +2173,7 @@ pub(crate) fn search_text(
     let leaf = selected.clone().unwrap_or_else(|| owner.clone());
     let pin = leaf_pin(request, &leaf);
     let mut files = ColdFiles {
-        records: records::RecordCache::default(),
+        records: records::RecordCache::with_budget(0, 0),
     };
     let built = build(
         request, deps, &mut files, prefixes, owner, selected, pin, None, None, false,
@@ -2407,7 +2404,19 @@ fn build(
         .collect::<Vec<_>>();
     let identity =
         history::inherited_identity(history::native_identity(&parsed, &request.agent), digests);
-    let meta = view_meta(request, &parsed)?;
+    let meta = if files.retains() {
+        view_meta(request, &parsed)?
+    } else if !request.row.is_object() {
+        return Err(SessionError::new(500, "会话行不是对象"));
+    } else if !request.agent.is_empty()
+        && !request.row["agent_items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == request.agent))
+    {
+        return Err(SessionError::new(404, "子代理不存在或不属于此主会话"));
+    } else {
+        Value::Null
+    };
     let mut sources = vec![parsed.candidate.clone()];
     sources.extend(prefixes.iter().map(|prefix| prefix.candidate.clone()));
     let mut dependencies = BTreeSet::from([request.uid.clone()]);

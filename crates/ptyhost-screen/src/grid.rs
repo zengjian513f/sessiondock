@@ -13,9 +13,8 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::Color;
+use std::io::Write;
 use std::time::{Duration, Instant};
-
-use serde_json::{Value, json};
 
 use crate::screen::{Responder, Screen, push_cell_text};
 
@@ -109,27 +108,42 @@ impl Span {
             && self.text.bytes().all(|b| b == b' ')
     }
 
-    fn same_attrs(&self, other: &Self) -> bool {
-        self.fg == other.fg
-            && self.bg == other.bg
-            && self.flags == other.flags
-            && self.link == other.link
-            && self.ul == other.ul
+    fn matches_attrs(
+        &self,
+        fg: i64,
+        bg: i64,
+        flags: u32,
+        link: Option<&str>,
+        ul: Option<i64>,
+    ) -> bool {
+        self.fg == fg
+            && self.bg == bg
+            && self.flags == flags
+            && self.link.as_deref() == link
+            && self.ul == ul
     }
 
-    fn json(self) -> Value {
-        let mut value = json!([self.text, self.fg, self.bg, self.flags]);
+    fn write_json(&self, out: &mut Vec<u8>) {
+        out.push(b'[');
+        serde_json::to_writer(&mut *out, &self.text).expect("infallible string json");
+        let _ = write!(out, ",{},{},{}", self.fg, self.bg, self.flags);
         if self.link.is_some() || self.ul.is_some() {
-            let mut extra = json!({});
-            if let Some(link) = self.link {
-                extra["link"] = json!(link);
+            out.extend_from_slice(b",{");
+            let mut sep = false;
+            if let Some(link) = &self.link {
+                out.extend_from_slice(b"\"link\":");
+                serde_json::to_writer(&mut *out, link).expect("infallible string json");
+                sep = true;
             }
             if let Some(ul) = self.ul {
-                extra["ul"] = json!(ul);
+                if sep {
+                    out.push(b',');
+                }
+                let _ = write!(out, "\"ul\":{ul}");
             }
-            value.as_array_mut().unwrap().push(extra);
+            out.push(b'}');
         }
-        value
+        out.push(b']');
     }
 }
 
@@ -144,19 +158,28 @@ pub fn row_json(term: &Term<Responder>, line: Line) -> String {
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
-        let mut text = String::new();
-        push_cell_text(&mut text, cell);
-        let span = Span {
-            text,
-            fg: color(cell.fg),
-            bg: color(cell.bg),
-            flags: cell_flags(cell),
-            link: cell.hyperlink().map(|link| link.uri().to_string()),
-            ul: cell.underline_color().map(color),
-        };
-        match spans.last_mut() {
-            Some(last) if last.same_attrs(&span) => last.text.push_str(&span.text),
-            _ => spans.push(span),
+        let fg = color(cell.fg);
+        let bg = color(cell.bg);
+        let flags = cell_flags(cell);
+        let hyperlink = cell.hyperlink();
+        let link = hyperlink.as_ref().map(|h| h.uri());
+        let ul = cell.underline_color().map(color);
+        if let Some(last) = spans
+            .last_mut()
+            .filter(|last| last.matches_attrs(fg, bg, flags, link, ul))
+        {
+            push_cell_text(&mut last.text, cell);
+        } else {
+            let mut text = String::new();
+            push_cell_text(&mut text, cell);
+            spans.push(Span {
+                text,
+                fg,
+                bg,
+                flags,
+                link: link.map(str::to_owned),
+                ul,
+            });
         }
     }
     while spans.last().is_some_and(Span::is_blank) {
@@ -176,8 +199,20 @@ pub fn row_json(term: &Term<Responder>, line: Line) -> String {
     let wrapped = row[Column(cols.saturating_sub(1))]
         .flags
         .contains(Flags::WRAPLINE);
-    let spans: Vec<Value> = spans.into_iter().map(Span::json).collect();
-    json!({"s": spans, "w": wrapped}).to_string()
+    let mut out = Vec::with_capacity(cols.saturating_add(32));
+    out.extend_from_slice(b"{\"s\":[");
+    for (i, span) in spans.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        span.write_json(&mut out);
+    }
+    out.extend_from_slice(if wrapped {
+        b"],\"w\":true}"
+    } else {
+        b"],\"w\":false}"
+    });
+    String::from_utf8(out).expect("valid utf-8 json")
 }
 
 fn modes_json(term: &Term<Responder>) -> String {
@@ -198,16 +233,14 @@ fn modes_json(term: &Term<Responder>) -> String {
     } else {
         "default"
     };
-    json!({
-        "alt": mode.contains(TermMode::ALT_SCREEN),
-        "app_cursor": mode.contains(TermMode::APP_CURSOR),
-        "app_keypad": mode.contains(TermMode::APP_KEYPAD),
-        "bracketed_paste": mode.contains(TermMode::BRACKETED_PASTE),
-        "focus_events": mode.contains(TermMode::FOCUS_IN_OUT),
-        "mouse": mouse,
-        "mouse_encoding": encoding,
-    })
-    .to_string()
+    format!(
+        "{{\"alt\":{},\"app_cursor\":{},\"app_keypad\":{},\"bracketed_paste\":{},\"focus_events\":{},\"mouse\":\"{mouse}\",\"mouse_encoding\":\"{encoding}\"}}",
+        mode.contains(TermMode::ALT_SCREEN),
+        mode.contains(TermMode::APP_CURSOR),
+        mode.contains(TermMode::APP_KEYPAD),
+        mode.contains(TermMode::BRACKETED_PASTE),
+        mode.contains(TermMode::FOCUS_IN_OUT),
+    )
 }
 
 /// 捕获当前画面。
@@ -253,14 +286,26 @@ pub fn take_scrolled_rows(screen: &mut Screen) -> Vec<String> {
     history_rows(screen, total - count, total)
 }
 
-fn cursor_json(cursor: (u16, u16, bool)) -> Value {
-    json!({"x": cursor.0, "y": cursor.1, "visible": cursor.2})
+fn write_raw_object(out: &mut Vec<u8>, raw: &str) {
+    if raw.starts_with('{') && raw.ends_with('}') {
+        out.extend_from_slice(raw.as_bytes());
+    } else {
+        match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(value) => serde_json::to_writer(&mut *out, &value).expect("infallible json"),
+            Err(_) => out.extend_from_slice(b"null"),
+        }
+    }
 }
 
-fn raw_rows(rows: &[String]) -> Vec<Value> {
-    rows.iter()
-        .map(|row| serde_json::from_str(row).unwrap_or(Value::Null))
-        .collect()
+fn write_raw_array(out: &mut Vec<u8>, rows: &[String]) {
+    out.push(b'[');
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_raw_object(out, row);
+    }
+    out.push(b']');
 }
 
 /// 完整快照：可见行、光标、模式，以及最近的历史行。`reset` 为真表示新模型
@@ -285,22 +330,30 @@ pub fn snapshot_json_moved(
     reset: bool,
     history_moved: Option<i64>,
 ) -> String {
-    let mut value = json!({
-        "t": "snapshot",
-        "seq": seq,
-        "reset": reset,
-        "cols": state.cols,
-        "rows": state.rows,
-        "grid": raw_rows(&state.rows_json),
-        "history": raw_rows(history),
-        "history_total": history_total,
-        "cursor": cursor_json(state.cursor),
-    });
-    value["modes"] = serde_json::from_str(&state.modes).unwrap_or(Value::Null);
+    let est = 192
+        + state.rows_json.iter().map(|r| r.len() + 1).sum::<usize>()
+        + history.iter().map(|r| r.len() + 1).sum::<usize>()
+        + state.modes.len();
+    let mut out = Vec::with_capacity(est);
+    let _ = write!(
+        out,
+        "{{\"t\":\"snapshot\",\"seq\":{seq},\"reset\":{reset},\"cols\":{},\"rows\":{},\"grid\":",
+        state.cols, state.rows
+    );
+    write_raw_array(&mut out, &state.rows_json);
+    out.extend_from_slice(b",\"history\":");
+    write_raw_array(&mut out, history);
+    let _ = write!(
+        out,
+        ",\"history_total\":{history_total},\"cursor\":{{\"x\":{},\"y\":{},\"visible\":{}}},\"modes\":",
+        state.cursor.0, state.cursor.1, state.cursor.2
+    );
+    write_raw_object(&mut out, &state.modes);
     if let Some(moved) = history_moved {
-        value["history_moved"] = json!(moved);
+        let _ = write!(out, ",\"history_moved\":{moved}");
     }
-    value.to_string()
+    out.push(b'}');
+    String::from_utf8(out).expect("valid utf-8 json")
 }
 
 /// 两帧之间的增量；`scrolled` 是这期间从主屏滚出的历史行。没有任何变化时返回 None。
@@ -313,18 +366,15 @@ pub fn diff_json(
     title: Option<&str>,
     seq: u64,
 ) -> Option<String> {
-    let mut rows: Vec<Value> = Vec::new();
+    let mut changed_rows: Vec<(usize, &str)> = Vec::new();
     for (y, row) in next.rows_json.iter().enumerate() {
         if prev.rows_json.get(y) != Some(row) {
-            rows.push(json!([
-                y,
-                serde_json::from_str::<Value>(row).unwrap_or(Value::Null)
-            ]));
+            changed_rows.push((y, row));
         }
     }
     let cursor_changed = prev.cursor != next.cursor;
     let modes_changed = prev.modes != next.modes;
-    if rows.is_empty()
+    if changed_rows.is_empty()
         && scrolled.is_empty()
         && !cursor_changed
         && !modes_changed
@@ -332,24 +382,50 @@ pub fn diff_json(
     {
         return None;
     }
-    let mut value = json!({"t": "diff", "seq": seq});
+    let est = 128
+        + scrolled.iter().map(|r| r.len() + 1).sum::<usize>()
+        + changed_rows
+            .iter()
+            .map(|(_, r)| r.len() + 10)
+            .sum::<usize>()
+        + if modes_changed { next.modes.len() } else { 0 }
+        + title.map_or(0, |t| t.len() + 16);
+    let mut out = Vec::with_capacity(est);
+    let _ = write!(out, "{{\"t\":\"diff\",\"seq\":{seq}");
     if !scrolled.is_empty() {
-        value["scrolled"] = Value::Array(raw_rows(scrolled));
-        value["history_total"] = json!(next.history);
+        out.extend_from_slice(b",\"scrolled\":");
+        write_raw_array(&mut out, scrolled);
+        let _ = write!(out, ",\"history_total\":{}", next.history);
     }
-    if !rows.is_empty() {
-        value["rows"] = Value::Array(rows);
+    if !changed_rows.is_empty() {
+        out.extend_from_slice(b",\"rows\":[");
+        for (i, (y, row)) in changed_rows.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            let _ = write!(out, "[{y},");
+            write_raw_object(&mut out, row);
+            out.push(b']');
+        }
+        out.push(b']');
     }
     if cursor_changed {
-        value["cursor"] = cursor_json(next.cursor);
+        let _ = write!(
+            out,
+            ",\"cursor\":{{\"x\":{},\"y\":{},\"visible\":{}}}",
+            next.cursor.0, next.cursor.1, next.cursor.2
+        );
     }
     if modes_changed {
-        value["modes"] = serde_json::from_str(&next.modes).unwrap_or(Value::Null);
+        out.extend_from_slice(b",\"modes\":");
+        write_raw_object(&mut out, &next.modes);
     }
     if let Some(title) = title {
-        value["title"] = json!(title);
+        out.extend_from_slice(b",\"title\":");
+        serde_json::to_writer(&mut out, title).expect("infallible string json");
     }
-    Some(value.to_string())
+    out.push(b'}');
+    Some(String::from_utf8(out).expect("valid utf-8 json"))
 }
 
 /// 静默阈值：最后一个字节之后这么久没有新输出就发。
