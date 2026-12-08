@@ -158,14 +158,22 @@ pub async fn get(
     let source = registry
         .get(&node_id)
         .ok_or_else(|| "会话所属机器未注册或已停用".to_owned())?;
-    let inventory = tokio::time::timeout(
-        Duration::from_secs(3),
-        registry.fetch(client, &source, "/api/sessions", &Vec::new(), None),
-    )
-    .await
-    .map_err(|_| "暂时无法解析会话身份，请稍后重试".to_owned())?;
-    let session = session_from_list(&inventory.data, uid, &node_id)
-        .ok_or_else(|| "会话不存在或尚无缓存的会话身份".to_owned())?;
+    let cached_session = registry
+        .cached_sessions(&node_id)
+        .and_then(|data| session_from_list(&data, uid, &node_id));
+    let session = match cached_session {
+        Some(session) => session,
+        None => {
+            let inventory = tokio::time::timeout(
+                Duration::from_secs(3),
+                registry.fetch(client, &source, "/api/sessions", &Vec::new(), None),
+            )
+            .await
+            .map_err(|_| "暂时无法解析会话身份，请稍后重试".to_owned())?;
+            session_from_list(&inventory.data, uid, &node_id)
+                .ok_or_else(|| "会话不存在或尚无缓存的会话身份".to_owned())?
+        }
+    };
     let mut rows: Vec<(usize, Value)> = stream::iter(registry.all().into_iter().enumerate())
         .map(|(index, node)| {
             let session = &session;

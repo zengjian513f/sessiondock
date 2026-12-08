@@ -209,6 +209,7 @@ impl Bridge {
                 // failure. The next explicit turn clears its own error state.
                 live.background_tasks.clear();
                 live.streaming_blocks.clear();
+                live.streaming_rows.clear();
                 live.control_requests.clear();
                 live.save_checkpoint().map_err(error)?;
             }
@@ -440,6 +441,7 @@ impl Projection for SessionProjection<'_> {
     fn stdout(&mut self, batch: Stdout<'_>) -> Result<(), String> {
         let session = self.session;
         let mut offset_dirty = false;
+        let mut milestone = false;
         for (next, line) in batch.lines() {
             if line.iter().all(u8::is_ascii_whitespace) {
                 lock(&session.live).stdout_offset = next;
@@ -450,13 +452,40 @@ impl Projection for SessionProjection<'_> {
                 .map_err(|_| "droid_sdk: invalid native JSON-RPC output")?;
             let observation =
                 protocol::observe_at(session, frame, Some(next), batch.received_at(next));
-            offset_dirty = !matches!(observation, Observation::Published);
-            self.deltas.record(observation);
-            if let Some(error) = lock(&session.live).last_checkpoint_error.clone() {
+            match observation {
+                protocol::Observation::OffsetOnly => {
+                    offset_dirty = true;
+                    self.deltas.record(Observation::OffsetOnly);
+                }
+                protocol::Observation::Delta => {
+                    offset_dirty = true;
+                    self.deltas.record(Observation::Delta);
+                }
+                protocol::Observation::Milestone => {
+                    milestone = true;
+                    offset_dirty = true;
+                    self.deltas.record(Observation::Delta);
+                }
+                protocol::Observation::Published => {
+                    milestone = false;
+                    offset_dirty = false;
+                    self.deltas.record(Observation::Published);
+                }
+            }
+            if matches!(observation, protocol::Observation::Published)
+                && let Some(error) = lock(&session.live).last_checkpoint_error.clone()
+            {
                 return Err(error);
             }
         }
-        if self.deltas.due(&batch) {
+        if milestone {
+            let mut live = lock(&session.live);
+            session.publish(&mut live);
+            if let Some(error) = &live.last_checkpoint_error {
+                return Err(error.clone());
+            }
+            self.deltas.record(Observation::Published);
+        } else if self.deltas.due(&batch) {
             let mut live = lock(&session.live);
             if batch.eof {
                 session.publish(&mut live);

@@ -104,6 +104,83 @@ pub fn try_public_payload(data: Value, node: &Node, path: &str) -> Result<Value,
     rewrite(data, node, path, true)
 }
 
+/// Incremental lenient `public_payload` for `"/api/sessions"` and `"/api/term/list"`
+/// when `base` was expanded from a `list_delta` whose baseline already produced
+/// `prev_public` for the exact same `node`. Retained rows are cloned directly
+/// from `prev_public`, while changed rows and envelope fields run the exact
+/// `public_payload` rules. Returns `None` if preconditions are not met so the
+/// caller falls back to full `public_payload`.
+pub(super) fn public_payload_incremental(
+    base: &Value,
+    prev_public: &Value,
+    origins: &crate::list_sync::CollectionOrigins,
+    node: &Node,
+    path: &str,
+) -> Option<Value> {
+    if !matches!(path, "/api/sessions" | "/api/term/list") {
+        return None;
+    }
+    let (Value::Object(base_map), Value::Object(prev_map)) = (base, prev_public) else {
+        return None;
+    };
+    if path == "/api/sessions" && !base_map.contains_key("sessions") {
+        return None;
+    }
+    for (name, coll_origins) in origins {
+        let base_rows = base_map.get(name).and_then(Value::as_array)?;
+        let prev_rows = prev_map.get(name).and_then(Value::as_array)?;
+        if base_rows.len() != coll_origins.len() {
+            return None;
+        }
+        let prev_len = prev_rows.len();
+        if !coll_origins.iter().all(|origin| match origin {
+            crate::list_sync::RowOrigin::Retained(old_idx) => *old_idx < prev_len,
+            crate::list_sync::RowOrigin::Changed => true,
+        }) {
+            return None;
+        }
+    }
+    let nid = node.id.as_str();
+    let mut out_map = Map::with_capacity(base_map.len());
+    for (key, value) in base_map {
+        if let Some(coll_origins) = origins.get(key) {
+            let base_rows = value.as_array()?;
+            let prev_rows = prev_map.get(key).and_then(Value::as_array)?;
+            let terminal =
+                path == "/api/term/list" && matches!(key.as_str(), "sessions" | "pending");
+            let decorate = (path == "/api/sessions" && key == "sessions") || terminal;
+            let mut rows = Vec::with_capacity(coll_origins.len());
+            for (idx, origin) in coll_origins.iter().enumerate() {
+                match origin {
+                    crate::list_sync::RowOrigin::Retained(old_idx) => {
+                        rows.push(prev_rows[*old_idx].clone());
+                    }
+                    crate::list_sync::RowOrigin::Changed => {
+                        let mut row = base_rows[idx].clone();
+                        walk_in_place(&mut row, nid, false).ok()?;
+                        if decorate && let Some(obj) = row.as_object_mut() {
+                            decorate_row(obj, node, terminal, false).ok()?;
+                        }
+                        rows.push(row);
+                    }
+                }
+            }
+            out_map.insert(key.clone(), Value::Array(rows));
+        } else {
+            let mut val = value.clone();
+            walk_entry_in_place(key.as_str(), &mut val, nid, false).ok()?;
+            if path == "/api/term/list"
+                && key == "sdk_sessions"
+                && let Some(rows) = val.as_array_mut()
+            {
+                decorate_rows(rows, node, false, false).ok()?;
+            }
+            out_map.insert(key.clone(), val);
+        }
+    }
+    Some(Value::Object(out_map))
+}
+
 fn rewrite(
     mut data: Value,
     node: &Node,
@@ -271,38 +348,46 @@ fn walk_in_place(value: &mut Value, nid: &str, strict: bool) -> Result<(), Names
         }
         Value::Object(map) => {
             for (key, value) in map.iter_mut() {
-                match (key.as_str(), value) {
-                    ("required_uids", Value::Array(items)) => {
-                        for item in items {
-                            if let Value::String(uid) = item
-                                && !uid.is_empty()
-                                && let Ok(scoped) = qualify(nid, uid, true)
-                            {
-                                *uid = scoped;
-                            }
-                        }
-                    }
-                    (key, Value::String(text))
-                        if REFERENCE_KEYS.contains(&key) && !text.is_empty() =>
-                    {
-                        if let Some(scoped) = lenient_opt(qualify(nid, text, true), strict)? {
-                            *text = scoped;
-                        }
-                    }
-                    ("src", Value::String(text)) if text.starts_with(MEDIA_PREFIX) => {
-                        *text = format!("/api/nodes/{nid}{text}");
-                    }
-                    ("epoch", Value::String(text)) => {
-                        *text = qualify(nid, text, false)?;
-                    }
-                    (key, _) if OPAQUE_KEYS.contains(&key) => {}
-                    (_, other) => walk_in_place(other, nid, strict)?,
-                }
+                walk_entry_in_place(key.as_str(), value, nid, strict)?;
             }
             Ok(())
         }
         _ => Ok(()),
     }
+}
+
+fn walk_entry_in_place(
+    key: &str,
+    value: &mut Value,
+    nid: &str,
+    strict: bool,
+) -> Result<(), NamespaceError> {
+    match (key, value) {
+        ("required_uids", Value::Array(items)) => {
+            for item in items {
+                if let Value::String(uid) = item
+                    && !uid.is_empty()
+                    && let Ok(scoped) = qualify(nid, uid, true)
+                {
+                    *uid = scoped;
+                }
+            }
+        }
+        (key, Value::String(text)) if REFERENCE_KEYS.contains(&key) && !text.is_empty() => {
+            if let Some(scoped) = lenient_opt(qualify(nid, text, true), strict)? {
+                *text = scoped;
+            }
+        }
+        ("src", Value::String(text)) if text.starts_with(MEDIA_PREFIX) => {
+            *text = format!("/api/nodes/{nid}{text}");
+        }
+        ("epoch", Value::String(text)) => {
+            *text = qualify(nid, text, false)?;
+        }
+        (key, _) if OPAQUE_KEYS.contains(&key) => {}
+        (_, other) => walk_in_place(other, nid, strict)?,
+    }
+    Ok(())
 }
 
 /// In lenient mode an unscopable reference stays as the node sent it.

@@ -141,6 +141,9 @@ pub(super) struct ParseOptions<'a> {
     /// Search-only transient parse: non-question `"tool"` events keep call-map
     /// registration and role/timestamp placeholders without diff or summary work.
     pub unretained: bool,
+    /// Verified committed event prefix from the previous parse of the same file:
+    /// lets pure tool-argument summaries/diffs reuse unchanged work on append.
+    pub previous_events: Option<(&'a [Event], u64)>,
 }
 
 pub(super) fn parse_with_media(
@@ -213,14 +216,14 @@ pub(super) fn claude_pin_target(
 
 /// Production parse with explicit timeline options; the session layer owns
 /// the persisted pin and passes only the derived pure options here.
-pub(super) fn parse_options_with_media(
+pub(super) fn parse_options_with_media<'a>(
     source: &str,
     path: &Path,
-    records: &[(Value, u64)],
+    records: &'a [(Value, u64)],
     summary: Option<&Value>,
     fallback: &str,
-    options: ParseOptions<'_>,
-    sidecars: &BTreeMap<u64, Vec<Sidecar>>,
+    options: ParseOptions<'a>,
+    sidecars: &'a BTreeMap<u64, Vec<Sidecar>>,
 ) -> (Value, Vec<Event>, Option<String>) {
     let context = match MediaContext::new(records, sidecars) {
         Ok(context) => context,
@@ -249,7 +252,7 @@ fn parse_context<'a>(
     records: &'a [(Value, u64)],
     summary: Option<&Value>,
     fallback: &str,
-    options: ParseOptions<'_>,
+    options: ParseOptions<'a>,
     media: Option<MediaContext<'a>>,
 ) -> (Value, Vec<Event>, Option<String>) {
     let mut meta = metadata(source, path, records, summary, fallback);
@@ -286,10 +289,13 @@ fn parse_context<'a>(
         );
         meta["title"] = meta["_agent_title"].clone();
     }
+    let (previous_events, previous_committed) = options.previous_events.unwrap_or((&[], 0));
     let mut parser = Parser {
         source: source.to_owned(),
         media,
         unretained: options.unretained,
+        previous_events,
+        previous_committed,
         ..Default::default()
     };
     parser.skipped.invalid_lines(options.invalid_lines);
@@ -609,6 +615,9 @@ struct Parser<'a> {
     codex_local_turns: HashSet<String>,
     codex_user_turns: HashSet<String>,
     unretained: bool,
+    previous_events: &'a [Event],
+    previous_committed: u64,
+    prev_tool_cursor: usize,
     source: String,
     media: Option<MediaContext<'a>>,
     skipped: Skipped,
@@ -1056,6 +1065,36 @@ impl Parser<'_> {
         Ok(())
     }
 
+    fn reused_tool(&mut self, end: u64, name: &str, call_id: &str) -> Option<&Value> {
+        if self.previous_events.is_empty()
+            || self.unretained
+            || is_question(name)
+            || call_id.is_empty()
+            || end > self.previous_committed
+        {
+            return None;
+        }
+        let mut idx = self.prev_tool_cursor;
+        while let Some(old) = self.previous_events.get(idx) {
+            if old.end < end {
+                idx += 1;
+                continue;
+            }
+            if old.end > end {
+                return None;
+            }
+            if old.message["role"] == "tool"
+                && old.message["name"].as_str() == Some(name)
+                && old.message["call_id"].as_str() == Some(call_id)
+            {
+                self.prev_tool_cursor = idx + 1;
+                return Some(&old.message);
+            }
+            idx += 1;
+        }
+        None
+    }
+
     fn tool(
         &mut self,
         end: u64,
@@ -1067,6 +1106,20 @@ impl Parser<'_> {
         self.calls.insert(call_id.to_owned(), name.to_owned());
         if self.unretained && !is_question(name) {
             self.emit(end, "tool", String::new(), ts, Value::Null);
+            return Ok(());
+        }
+        if let Some(old) = self.reused_tool(end, name, call_id) {
+            let text = old["text"].as_str().unwrap_or("").to_owned();
+            let mut fields = json!({
+                "name": name,
+                "call_id": call_id,
+                "summary": old.get("summary").cloned().unwrap_or(Value::Null),
+                "changes": old.get("changes").cloned().unwrap_or(Value::Null),
+            });
+            if let Some(reason) = old.get("changes_unavailable_reason") {
+                fields["changes_unavailable_reason"] = reason.clone();
+            }
+            self.emit(end, "tool", text, ts, fields);
             return Ok(());
         }
         let decoded = tools::decoded(input);

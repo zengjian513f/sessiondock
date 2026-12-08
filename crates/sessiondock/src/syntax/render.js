@@ -46,12 +46,18 @@ function catFile(command = '') {
 }
 
 function detectionSource(source) {
-  let text = String(source || '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  let text = typeof source === 'string' ? source : String(source || '');
+  if (text.includes('\x1b[')) text = text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
   // Codex 工具回执常在真正内容前包一层 Script completed / Output
   // 信封；Read 输出又可能带行号和箭头。检测时去掉它们，显示仍保留原文。
-  const envelope = text.match(/(?:^|\n)(?:Output|stdout|content):\s*\n([\s\S]*)$/i);
-  if (envelope) text = envelope[1];
-  return text.replace(/^\s*(?:\d+\s*[\u2192│|]\s?|\d+:\s+)/gm, '');
+  if (/(?:^|\n)(?:Output|stdout|content):\s*\n/i.test(text)) {
+    const envelope = text.match(/(?:^|\n)(?:Output|stdout|content):\s*\n([\s\S]*)$/i);
+    if (envelope) text = envelope[1];
+  }
+  if (/^\s*(?:\d+\s*[\u2192│|]\s?|\d+:\s+)/m.test(text)) {
+    text = text.replace(/^\s*(?:\d+\s*[\u2192│|]\s?|\d+:\s+)/gm, '');
+  }
+  return text;
 }
 
 function escapeHtml(value) {
@@ -157,8 +163,10 @@ function highlight(source, rawLanguage = '', rawPath = '') {
     const sameFamily = related.has('javascript') && related.has('typescript');
     if (result.relevance < 2 || (!sameFamily && result.relevance - runnerUp < .75)) return null;
     const detected = result.language || '';
-    return {html: hljs.highlight(source, {language: detected, ignoreIllegals: true}).value,
-            language: detected, detected: true};
+    const html = !result.illegal && !result.errorRaised && sample === source
+      ? result.value
+      : hljs.highlight(source, {language: detected, ignoreIllegals: true}).value;
+    return {html, language: detected, detected: true};
   } catch {
     return null;
   }

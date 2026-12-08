@@ -17,11 +17,38 @@ use serde_json::{Value, json};
 pub const HEADER: &str = "x-sessiondock-list";
 const REVISIONS: usize = 32;
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 struct Rows {
     field: &'static str,
     order: Vec<String>,
     values: BTreeMap<String, Arc<Value>>,
+}
+
+impl PartialEq for Rows {
+    fn eq(&self, other: &Self) -> bool {
+        self.field == other.field
+            && self.order == other.order
+            && self.values.len() == other.values.len()
+            && self.values.iter().all(|(k, v)| {
+                other
+                    .values
+                    .get(k)
+                    .is_some_and(|ov| Arc::ptr_eq(v, ov) || v == ov)
+            })
+    }
+}
+
+pub(crate) type PreparedCollection = (&'static str, &'static str, Arc<Vec<Value>>);
+pub(crate) type PreparedCollections = Vec<PreparedCollection>;
+
+/// Optional row-collection identity and pre-parsed envelope attached by Hub
+/// list aggregation so `middleware` skips full JSON re-parsing and `Rows::new`
+/// when only envelope health timestamps changed.
+#[derive(Clone)]
+pub(crate) struct PreparedList {
+    pub rows_token: Arc<()>,
+    pub envelope: serde_json::Map<String, Value>,
+    pub collections: Option<PreparedCollections>,
 }
 
 fn key(row: &Value, field: &str) -> Option<String> {
@@ -42,7 +69,10 @@ fn key(row: &Value, field: &str) -> Option<String> {
 
 impl Rows {
     fn new(value: &Value, field: &'static str, old: Option<&Rows>) -> Option<Self> {
-        let items = value.as_array()?;
+        Self::from_slice(value.as_array()?, field, old)
+    }
+
+    fn from_slice(items: &[Value], field: &'static str, old: Option<&Rows>) -> Option<Self> {
         let mut rows = Self {
             field,
             order: Vec::with_capacity(items.len()),
@@ -67,7 +97,11 @@ impl Rows {
         let changed: BTreeSet<_> = self
             .values
             .iter()
-            .filter(|(id, row)| old.values.get(*id) != Some(row))
+            .filter(|(id, row)| {
+                !old.values
+                    .get(*id)
+                    .is_some_and(|old_row| Arc::ptr_eq(old_row, row) || old_row == *row)
+            })
             .map(|(id, _)| id)
             .collect();
         let removed: Vec<_> = old
@@ -181,6 +215,26 @@ impl CachedWire {
                 serde_json::to_vec(&Value::Object(full)).expect("JSON serializes"),
             ));
         }
+        Some(Self::with_parts(raw, envelope, complete, rows, version))
+    }
+
+    fn from_envelope(
+        raw: axum::body::Bytes,
+        envelope: serde_json::Map<String, Value>,
+        rows: &BTreeMap<String, Rows>,
+        version: &str,
+    ) -> Arc<Self> {
+        debug_assert!(!envelope.contains_key("list_version"));
+        Self::with_parts(raw, envelope, OnceLock::new(), rows, version)
+    }
+
+    fn with_parts(
+        raw: axum::body::Bytes,
+        envelope: serde_json::Map<String, Value>,
+        complete: OnceLock<axum::body::Bytes>,
+        rows: &BTreeMap<String, Rows>,
+        version: &str,
+    ) -> Arc<Self> {
         let empty_delta: BTreeMap<_, _> = rows
             .iter()
             .map(|(name, list)| {
@@ -200,13 +254,13 @@ impl CachedWire {
         let unchanged = axum::body::Bytes::from(
             serde_json::to_vec(&Value::Object(unch)).expect("JSON serializes"),
         );
-        Some(Arc::new(Self {
+        Arc::new(Self {
             raw,
             version: version.to_owned(),
             envelope,
             complete,
             unchanged,
-        }))
+        })
     }
 
     fn complete(&self) -> axum::body::Bytes {
@@ -226,6 +280,7 @@ struct Snapshot {
     scope: String,
     version: String,
     rows: BTreeMap<String, Rows>,
+    rows_token: Option<Arc<()>>,
     wire: Option<Arc<CachedWire>>,
 }
 
@@ -289,32 +344,63 @@ impl RemoteCache {
 }
 
 impl Store {
-    fn fast_reply(
+    fn fast_reply_prepared(
         &self,
         scope: &str,
         known: &str,
         bytes: &axum::body::Bytes,
+        prepared: Option<&PreparedList>,
     ) -> Option<axum::body::Bytes> {
         let wire = {
-            let cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-            let previous = cache.iter().rev().find(|entry| entry.scope == scope)?;
-            let wire = previous.wire.as_ref().filter(|w| w.matches(bytes))?;
-            if known == previous.version {
-                return Some(wire.unchanged.clone());
-            }
-            if cache.iter().any(|s| s.scope == scope && s.version == known) {
+            let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_idx = cache.iter().rposition(|entry| entry.scope == scope)?;
+            if let Some(wire) = cache[prev_idx]
+                .wire
+                .as_ref()
+                .filter(|w| w.matches(bytes))
+                .cloned()
+            {
+                if known == cache[prev_idx].version {
+                    return Some(wire.unchanged.clone());
+                }
+                if cache.iter().any(|s| s.scope == scope && s.version == known) {
+                    return None;
+                }
+                wire
+            } else if let Some(prepared) = prepared
+                && !prepared.envelope.contains_key("list_version")
+                && cache[prev_idx]
+                    .rows_token
+                    .as_ref()
+                    .is_some_and(|tok| Arc::ptr_eq(tok, &prepared.rows_token))
+            {
+                let new_wire = CachedWire::from_envelope(
+                    bytes.clone(),
+                    prepared.envelope.clone(),
+                    &cache[prev_idx].rows,
+                    &cache[prev_idx].version,
+                );
+                cache[prev_idx].wire = Some(new_wire.clone());
+                if known == cache[prev_idx].version {
+                    return Some(new_wire.unchanged.clone());
+                }
+                if cache.iter().any(|s| s.scope == scope && s.version == known) {
+                    return None;
+                }
+                new_wire
+            } else {
                 return None;
             }
-            wire.clone()
         };
         Some(wire.complete())
     }
 
-    pub fn reply_bytes(
+    pub(crate) fn reply_bytes_prepared(
         &self,
         scope: &str,
         known: &str,
         input: axum::body::Bytes,
+        prepared: Option<PreparedList>,
     ) -> Option<axum::body::Bytes> {
         let hit = {
             let cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
@@ -352,6 +438,19 @@ impl Store {
         };
         if let Some(wire) = hit {
             return Some(wire.complete());
+        }
+        if let Some(prepared) = prepared
+            && !prepared.envelope.contains_key("list_version")
+            && let Some(collections) = prepared.collections
+        {
+            return self.reply_from_collections(
+                scope,
+                known,
+                input,
+                prepared.rows_token,
+                prepared.envelope,
+                &collections,
+            );
         }
         let mut data = serde_json::from_slice::<Value>(&input).ok()?;
         let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
@@ -441,6 +540,7 @@ impl Store {
                 scope: scope.to_owned(),
                 version,
                 rows,
+                rows_token: None,
                 wire: new_wire,
             });
             while cache.len() > REVISIONS {
@@ -450,6 +550,105 @@ impl Store {
         drop(cache);
         Some(out.unwrap_or_else(|| deferred_complete.expect("complete wire set").complete()))
     }
+
+    fn reply_from_collections(
+        &self,
+        scope: &str,
+        known: &str,
+        input: axum::body::Bytes,
+        rows_token: Arc<()>,
+        mut envelope: serde_json::Map<String, Value>,
+        collections: &[PreparedCollection],
+    ) -> Option<axum::body::Bytes> {
+        let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_idx = cache.iter().rposition(|entry| entry.scope == scope);
+        let mut rows = BTreeMap::new();
+        for (name, field, items) in collections {
+            let prev_rows = prev_idx.and_then(|i| cache[i].rows.get(*name));
+            let Some(list) = Rows::from_slice(items, field, prev_rows) else {
+                return Some(input);
+            };
+            rows.insert((*name).to_owned(), list);
+        }
+        let same = prev_idx.is_some_and(|i| cache[i].rows == rows);
+        let version = if same {
+            cache[prev_idx.unwrap()].version.clone()
+        } else {
+            let mut bytes = [0_u8; 16];
+            if getrandom::fill(&mut bytes).is_err() {
+                return Some(input);
+            }
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let new_wire = CachedWire::from_envelope(input, envelope.clone(), &rows, &version);
+        let mut deferred_complete = None;
+        let out = if same && known == version {
+            Some(new_wire.unchanged.clone())
+        } else if let Some(base) = cache
+            .iter()
+            .find(|s| s.scope == scope && s.version == known)
+        {
+            let delta: BTreeMap<_, _> = rows
+                .iter()
+                .map(|(name, list)| (name.clone(), list.delta(&base.rows[name])))
+                .collect();
+            let unchanged = base.rows == rows;
+            envelope.insert(
+                "list_delta".to_owned(),
+                json!({"base": known, "collections": delta}),
+            );
+            envelope.insert("list_unchanged".to_owned(), json!(unchanged));
+            envelope.insert("list_version".to_owned(), json!(&version));
+            Some(axum::body::Bytes::from(
+                serde_json::to_vec(&Value::Object(envelope)).expect("JSON serializes"),
+            ))
+        } else {
+            deferred_complete = Some(new_wire.clone());
+            None
+        };
+        if same {
+            let slot = &mut cache[prev_idx.unwrap()];
+            slot.rows_token = Some(rows_token);
+            slot.wire = Some(new_wire);
+        } else {
+            for entry in cache.iter_mut() {
+                if entry.scope == scope {
+                    entry.wire = None;
+                }
+            }
+            cache.push_back(Snapshot {
+                scope: scope.to_owned(),
+                version,
+                rows,
+                rows_token: Some(rows_token),
+                wire: Some(new_wire),
+            });
+            while cache.len() > REVISIONS {
+                cache.pop_front();
+            }
+        }
+        drop(cache);
+        Some(out.unwrap_or_else(|| deferred_complete.expect("complete wire set").complete()))
+    }
+}
+
+/// Provenance of an expanded row relative to the `baseline` collection array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowOrigin {
+    /// Exact unmodified copy of `baseline[old_idx]`.
+    Retained(usize),
+    /// Newly inserted or field-patched row.
+    Changed,
+}
+
+pub(crate) type CollectionOrigins = BTreeMap<String, Vec<RowOrigin>>;
+
+pub(crate) enum ExpandedWithOrigins {
+    Complete {
+        data: Value,
+        origins: Option<CollectionOrigins>,
+    },
+    Baseline,
 }
 
 /// A reconstructed hub→node list response.
@@ -464,26 +663,45 @@ pub enum Expanded {
 
 /// Reconstruct a complete response, also used by hub→node reads. Apply against
 /// the baseline captured when the request began, never a concurrent newer one.
-pub fn expand(mut data: Value, baseline: Option<&Value>) -> Option<Expanded> {
+pub fn expand(data: Value, baseline: Option<&Value>) -> Option<Expanded> {
+    match expand_with_origins(data, baseline)? {
+        ExpandedWithOrigins::Complete { data, .. } => Some(Expanded::Complete(data)),
+        ExpandedWithOrigins::Baseline => Some(Expanded::Baseline),
+    }
+}
+
+pub(crate) fn expand_with_origins(
+    mut data: Value,
+    baseline: Option<&Value>,
+) -> Option<ExpandedWithOrigins> {
     let Some(delta) = data.get("list_delta") else {
-        return Some(Expanded::Complete(data));
+        return Some(ExpandedWithOrigins::Complete {
+            data,
+            origins: None,
+        });
     };
     let baseline = baseline?;
     if delta["base"] != baseline["list_version"] {
         return None;
     }
     if is_baseline(&data, baseline)? {
-        return Some(Expanded::Baseline);
+        return Some(ExpandedWithOrigins::Baseline);
     }
     let mut arrays = BTreeMap::new();
+    let mut origins = BTreeMap::new();
     for (name, patch) in delta["collections"].as_object()? {
-        arrays.insert(name.clone(), expand_rows(&baseline[name], patch)?);
+        let (rows, row_origins) = expand_rows_with_origins(&baseline[name], patch)?;
+        arrays.insert(name.clone(), rows);
+        origins.insert(name.clone(), row_origins);
     }
     let object = data.as_object_mut()?;
     object.remove("list_delta");
     object.remove("list_unchanged");
     object.extend(arrays);
-    Some(Expanded::Complete(data))
+    Some(ExpandedWithOrigins::Complete {
+        data,
+        origins: Some(origins),
+    })
 }
 
 /// Whether the complete response equals `baseline` without rebuilding it.
@@ -522,15 +740,142 @@ fn is_baseline(data: &Value, baseline: &Value) -> Option<bool> {
     Some(same)
 }
 
-fn expand_rows(baseline: &Value, patch: &Value) -> Option<Value> {
+fn pair_key<'a>(row: &'a Value, field: &str) -> Option<(&'a str, &'a str)> {
+    let node_id = row.get("node_id").and_then(Value::as_str).unwrap_or("");
+    let id = row.get(field).and_then(Value::as_str)?;
+    Some((node_id, id))
+}
+
+fn expand_rows_with_origins(baseline: &Value, patch: &Value) -> Option<(Value, Vec<RowOrigin>)> {
     let field = patch["key"].as_str()?;
     let baseline = baseline.as_array()?;
+    let upsert = patch["upsert"].as_array()?;
+    let borrow_pairs = field != "sid"
+        && baseline.iter().all(|row| {
+            !row.get("node_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .contains('\n')
+        })
+        && upsert.iter().all(|item| {
+            item["id"].is_string()
+                || !item["row"]
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .contains('\n')
+        });
+    if borrow_pairs {
+        expand_rows_borrowed(baseline, patch, field, upsert)
+    } else {
+        expand_rows_owned(baseline, patch, field, upsert)
+    }
+}
+
+fn expand_rows_borrowed(
+    baseline: &[Value],
+    patch: &Value,
+    field: &str,
+    upsert: &[Value],
+) -> Option<(Value, Vec<RowOrigin>)> {
+    let mut removed: HashSet<(&str, &str)> = HashSet::new();
+    for entry in patch["remove"].as_array()? {
+        let raw = entry.as_str()?;
+        if let Some(pair) = raw.split_once('\n') {
+            removed.insert(pair);
+        }
+    }
+    let mut replaced: HashSet<(&str, &str)> = HashSet::with_capacity(upsert.len());
+    for item in upsert {
+        let pair = match item["id"].as_str() {
+            Some(raw) => raw.split_once('\n')?,
+            None => pair_key(&item["row"], field)?,
+        };
+        replaced.insert(pair);
+    }
+    let mut old: HashMap<(&str, &str), &Value> = HashMap::with_capacity(replaced.len());
+    let mut retained: Vec<(usize, &Value)> = Vec::with_capacity(baseline.len());
+    for (old_idx, row) in baseline.iter().enumerate() {
+        let id = pair_key(row, field)?;
+        if replaced.contains(&id) {
+            old.insert(id, row);
+        } else if !removed.contains(&id) {
+            retained.push((old_idx, row));
+        }
+    }
+    let mut resolved = Vec::with_capacity(upsert.len());
+    let mut monotonic = true;
+    let mut prev_index = None;
+    for (step, item) in upsert.iter().enumerate() {
+        let index = usize::try_from(item["index"].as_u64()?).ok()?;
+        if index > retained.len() + step {
+            return None;
+        }
+        if prev_index.is_some_and(|prev| index <= prev) {
+            monotonic = false;
+        }
+        prev_index = Some(index);
+        let row = if let Some(id) = item["id"].as_str() {
+            let pair = id.split_once('\n')?;
+            let mut row = (*old.get(&pair)?).clone();
+            let object = row.as_object_mut()?;
+            for field_name in item["unset"].as_array()? {
+                object.remove(field_name.as_str()?);
+            }
+            object.extend(item["set"].as_object()?.clone());
+            if let Some(agents) = item.get("agents") {
+                row["agent_items"] = expand_rows_with_origins(&row["agent_items"], agents)?.0;
+            }
+            row
+        } else {
+            item["row"].clone()
+        };
+        resolved.push((index, row));
+    }
+    let (mut rows, mut origins) = merge_retained_and_resolved(retained, resolved, monotonic)?;
+    if let Some(order) = patch.get("order") {
+        let order = order.as_array()?;
+        let indices = {
+            let mut by_id: HashMap<(&str, &str), usize> = HashMap::with_capacity(rows.len());
+            for (idx, v) in rows.iter().enumerate() {
+                by_id.insert(pair_key(v, field)?, idx);
+            }
+            let mut indices = Vec::with_capacity(order.len());
+            for id in order {
+                let pair = id.as_str()?.split_once('\n')?;
+                indices.push(by_id.remove(&pair)?);
+            }
+            if !by_id.is_empty() {
+                return None;
+            }
+            indices
+        };
+        let mut slots: Vec<Option<(Value, RowOrigin)>> =
+            rows.into_iter().zip(origins).map(Some).collect();
+        let mut reordered_rows = Vec::with_capacity(indices.len());
+        let mut reordered_origins = Vec::with_capacity(indices.len());
+        for idx in indices {
+            let (v, orig) = slots[idx].take()?;
+            reordered_rows.push(v);
+            reordered_origins.push(orig);
+        }
+        rows = reordered_rows;
+        origins = reordered_origins;
+    }
+    Some((Value::Array(rows), origins))
+}
+
+fn expand_rows_owned(
+    baseline: &[Value],
+    patch: &Value,
+    field: &str,
+    upsert: &[Value],
+) -> Option<(Value, Vec<RowOrigin>)> {
     let removed: HashSet<&str> = patch["remove"]
         .as_array()?
         .iter()
         .map(Value::as_str)
         .collect::<Option<_>>()?;
-    let upsert = patch["upsert"].as_array()?;
     let mut replaced: HashSet<String> = HashSet::with_capacity(upsert.len());
     for item in upsert {
         let id = item["id"]
@@ -540,13 +885,13 @@ fn expand_rows(baseline: &Value, patch: &Value) -> Option<Value> {
         replaced.insert(id);
     }
     let mut old: HashMap<String, &Value> = HashMap::with_capacity(replaced.len());
-    let mut retained: Vec<&Value> = Vec::with_capacity(baseline.len());
-    for row in baseline {
+    let mut retained: Vec<(usize, &Value)> = Vec::with_capacity(baseline.len());
+    for (old_idx, row) in baseline.iter().enumerate() {
         let id = key(row, field)?;
         if replaced.contains(&id) {
             old.insert(id, row);
         } else if !removed.contains(id.as_str()) {
-            retained.push(row);
+            retained.push((old_idx, row));
         }
     }
     let mut resolved = Vec::with_capacity(upsert.len());
@@ -564,12 +909,12 @@ fn expand_rows(baseline: &Value, patch: &Value) -> Option<Value> {
         let row = if let Some(id) = item["id"].as_str() {
             let mut row = (*old.get(id)?).clone();
             let object = row.as_object_mut()?;
-            for field in item["unset"].as_array()? {
-                object.remove(field.as_str()?);
+            for field_name in item["unset"].as_array()? {
+                object.remove(field_name.as_str()?);
             }
             object.extend(item["set"].as_object()?.clone());
             if let Some(agents) = item.get("agents") {
-                row["agent_items"] = expand_rows(&row["agent_items"], agents)?;
+                row["agent_items"] = expand_rows_with_origins(&row["agent_items"], agents)?.0;
             }
             row
         } else {
@@ -577,29 +922,13 @@ fn expand_rows(baseline: &Value, patch: &Value) -> Option<Value> {
         };
         resolved.push((index, row));
     }
-    // Only retained rows are copied; replaced rows are cloned from `old` once.
-    let mut rows = Vec::with_capacity(retained.len() + resolved.len());
-    if monotonic {
-        let mut retained_iter = retained.into_iter();
-        for (index, row) in resolved {
-            while rows.len() < index {
-                rows.push(retained_iter.next()?.clone());
-            }
-            rows.push(row);
-        }
-        rows.extend(retained_iter.cloned());
-    } else {
-        rows.extend(retained.into_iter().cloned());
-        for (index, row) in resolved {
-            rows.insert(index, row);
-        }
-    }
+    let (mut rows, mut origins) = merge_retained_and_resolved(retained, resolved, monotonic)?;
     if let Some(order) = patch.get("order") {
-        let mut by_id: HashMap<String, Value> = HashMap::with_capacity(rows.len());
-        for v in rows {
-            by_id.insert(key(&v, field)?, v);
+        let mut by_id: HashMap<String, (Value, RowOrigin)> = HashMap::with_capacity(rows.len());
+        for (v, orig) in rows.into_iter().zip(origins) {
+            by_id.insert(key(&v, field)?, (v, orig));
         }
-        rows = order
+        let pairs: Vec<(Value, RowOrigin)> = order
             .as_array()?
             .iter()
             .map(|id| by_id.remove(id.as_str()?))
@@ -607,8 +936,53 @@ fn expand_rows(baseline: &Value, patch: &Value) -> Option<Value> {
         if !by_id.is_empty() {
             return None;
         }
+        let mut reordered_rows = Vec::with_capacity(pairs.len());
+        let mut reordered_origins = Vec::with_capacity(pairs.len());
+        for (v, orig) in pairs {
+            reordered_rows.push(v);
+            reordered_origins.push(orig);
+        }
+        rows = reordered_rows;
+        origins = reordered_origins;
     }
-    Some(Value::Array(rows))
+    Some((Value::Array(rows), origins))
+}
+
+fn merge_retained_and_resolved(
+    retained: Vec<(usize, &Value)>,
+    resolved: Vec<(usize, Value)>,
+    monotonic: bool,
+) -> Option<(Vec<Value>, Vec<RowOrigin>)> {
+    // Only retained rows are copied; replaced rows are cloned from `old` once.
+    let total = retained.len() + resolved.len();
+    let mut rows = Vec::with_capacity(total);
+    let mut origins = Vec::with_capacity(total);
+    if monotonic {
+        let mut retained_iter = retained.into_iter();
+        for (index, row) in resolved {
+            while rows.len() < index {
+                let (old_idx, kept) = retained_iter.next()?;
+                rows.push(kept.clone());
+                origins.push(RowOrigin::Retained(old_idx));
+            }
+            rows.push(row);
+            origins.push(RowOrigin::Changed);
+        }
+        for (old_idx, kept) in retained_iter {
+            rows.push(kept.clone());
+            origins.push(RowOrigin::Retained(old_idx));
+        }
+    } else {
+        for (old_idx, kept) in retained {
+            rows.push(kept.clone());
+            origins.push(RowOrigin::Retained(old_idx));
+        }
+        for (index, row) in resolved {
+            rows.insert(index, row);
+            origins.insert(index, RowOrigin::Changed);
+        }
+    }
+    Some((rows, origins))
 }
 
 pub async fn middleware(State(store): State<Arc<Store>>, request: Request, next: Next) -> Response {
@@ -636,6 +1010,7 @@ pub async fn middleware(State(store): State<Arc<Store>>, request: Request, next:
         return response;
     }
     let (mut parts, body) = response.into_parts();
+    let prepared = parts.extensions.remove::<PreparedList>();
     let bytes = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -645,7 +1020,7 @@ pub async fn middleware(State(store): State<Arc<Store>>, request: Request, next:
                 .unwrap();
         }
     };
-    if let Some(fast) = store.fast_reply(&scope, &known, &bytes) {
+    if let Some(fast) = store.fast_reply_prepared(&scope, &known, &bytes, prepared.as_ref()) {
         parts.headers.remove(header::CONTENT_LENGTH);
         parts
             .headers
@@ -665,7 +1040,7 @@ pub async fn middleware(State(store): State<Arc<Store>>, request: Request, next:
     let input = bytes.clone();
     let transformed = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        store.reply_bytes(&scope, &known, input)
+        store.reply_bytes_prepared(&scope, &known, input, prepared)
     })
     .await;
     let bytes = match transformed {

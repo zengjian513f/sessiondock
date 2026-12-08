@@ -4,7 +4,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -78,6 +78,7 @@ fn private_options() -> OpenOptions {
 pub(super) struct Disk {
     directory: PathBuf,
     directory_identity: Identity,
+    last_version: Option<crate::file_version::FileVersion>,
     #[cfg(unix)]
     directory_handle: File,
 }
@@ -109,20 +110,49 @@ impl Disk {
                 .map_err(|error| io_error("open directory handle", error))?,
             directory,
             directory_identity,
+            last_version: None,
         };
         Ok(disk)
     }
 
-    pub(super) fn read(&self) -> Result<Option<Vec<u8>>, Error> {
+    pub(super) fn unchanged(&self) -> Result<bool, Error> {
         let path = self.directory.join(LEDGER_FILENAME);
-        match fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(io_error("inspect lifecycle ledger", error)),
-        }
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(Error::MissingLedger);
+            }
+            Err(error) => return Err(io_error("inspect lifecycle ledger", error)),
+        };
+        let current = crate::file_version::FileVersion::from_metadata(&metadata);
+        Ok(self.last_version.is_some() && current == self.last_version)
     }
 
-    pub(super) fn persist(&self, bytes: &[u8], expected: Option<&str>) -> Result<String, Error> {
+    pub(super) fn read(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        let path = self.directory.join(LEDGER_FILENAME);
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.last_version = None;
+                return Ok(None);
+            }
+            Err(error) => return Err(io_error("inspect lifecycle ledger", error)),
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|error| io_error("inspect lifecycle ledger", error))?;
+        let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+        file.read_to_end(&mut bytes)
+            .map_err(|error| io_error("inspect lifecycle ledger", error))?;
+        self.last_version = crate::file_version::FileVersion::from_metadata(&metadata);
+        Ok(Some(bytes))
+    }
+
+    pub(super) fn persist(
+        &mut self,
+        bytes: &[u8],
+        expected: Option<&str>,
+    ) -> Result<String, Error> {
         let _ = expected;
         let mut temporary = self.create_temp()?;
         let file = temporary.file.as_mut().expect("owned temp handle");
@@ -138,12 +168,14 @@ impl Disk {
             return Err(Error::Changed);
         }
         temporary.file.take();
-        fs::rename(&temporary.path, self.directory.join(LEDGER_FILENAME))
+        let ledger_path = self.directory.join(LEDGER_FILENAME);
+        fs::rename(&temporary.path, &ledger_path)
             .map_err(|error| io_error("replace lifecycle ledger", error))?;
         #[cfg(unix)]
         self.directory_handle
             .sync_all()
             .map_err(|_| Error::Uncertain)?;
+        self.last_version = crate::file_version::FileVersion::read(&ledger_path);
         // Verify the actual installed bytes before acknowledging memory. Any
         // post-rename failure is uncertain, never a safe-before-write error.
         let fingerprint = hash(bytes);

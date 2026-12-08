@@ -964,6 +964,289 @@ impl MetadataSnapshot {
         super::relations::decorate(rows);
     }
 
+    /// Compute all cross-row enrichment inputs over borrowed `Arc<Value>` rows
+    /// without cloning any `Value`:
+    /// `(is_fork_parent, in_self_parents, raw_nest_parent, rewind_sid_override, successors)`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn plan_enrich_arcs<'a>(
+        &self,
+        rows: &'a [Arc<Value>],
+        native_created: impl Fn(&str) -> Option<&'a str>,
+    ) -> Vec<(
+        bool,
+        bool,
+        Option<NestParent>,
+        Option<String>,
+        Vec<Predecessor>,
+    )> {
+        let edges: HashSet<(&str, &str, &str)> = rows
+            .iter()
+            .filter(|row| row["supported"] != false && row["agent_id"].is_null())
+            .filter_map(|row| {
+                row["forked_from_id"]
+                    .as_str()
+                    .filter(|sid| !sid.is_empty())
+                    .map(|sid| {
+                        (
+                            row["source"].as_str().unwrap_or(""),
+                            row["node_id"].as_str().unwrap_or(""),
+                            sid,
+                        )
+                    })
+            })
+            .collect();
+        let fork_parents: HashSet<&str> = if edges.is_empty() {
+            HashSet::new()
+        } else {
+            rows.iter()
+                .filter(|row| {
+                    edges.contains(&(
+                        row["source"].as_str().unwrap_or(""),
+                        row["node_id"].as_str().unwrap_or(""),
+                        row["sid"].as_str().unwrap_or(""),
+                    ))
+                })
+                .filter_map(|row| row["uid"].as_str().filter(|uid| !uid.is_empty()))
+                .collect()
+        };
+
+        let mut previous_decisions: HashMap<&str, (&str, &Row)> = HashMap::new();
+        for row in rows {
+            let uid = row["uid"].as_str().unwrap_or_default();
+            let current = nest_uid(row);
+            if current != uid
+                && let Some(saved) = self.nest_decision(uid)
+                && let Some(created) = native_created(uid)
+            {
+                let decision = previous_decisions
+                    .entry(current)
+                    .or_insert((created, saved));
+                if created > decision.0 {
+                    *decision = (created, saved);
+                }
+            }
+        }
+
+        let raw_parents: Vec<Option<&NestParent>> = rows
+            .iter()
+            .map(|row| {
+                if !row.is_object() {
+                    return None;
+                }
+                let current = nest_uid(row);
+                self.nest_decision(current)
+                    .or_else(|| previous_decisions.get(current).map(|(_, saved)| *saved))
+                    .and_then(|saved| saved.nest_parent.as_ref())
+            })
+            .collect();
+
+        let has_nested = raw_parents.iter().any(Option::is_some);
+        let has_continued = rows
+            .iter()
+            .any(|row| row["continued_in"].as_str().is_some());
+        let self_parents: HashSet<&str> = if has_nested && has_continued {
+            fn identity(row: &Value) -> (&str, &str, &str) {
+                (
+                    row["node_id"].as_str().unwrap_or_default(),
+                    row["source"].as_str().unwrap_or_default(),
+                    row["sid"].as_str().unwrap_or_default(),
+                )
+            }
+            let by_identity: HashMap<_, &Value> = rows
+                .iter()
+                .map(|row| (identity(row), row.as_ref()))
+                .collect();
+            let by_uid: HashMap<&str, &Value> = rows
+                .iter()
+                .filter_map(|row| row["uid"].as_str().map(|uid| (uid, row.as_ref())))
+                .collect();
+            rows.iter()
+                .zip(&raw_parents)
+                .filter_map(|(row, parent)| {
+                    let parent = (*parent)?;
+                    let uid = row["uid"].as_str()?;
+                    let (node, source, _) = identity(row);
+                    let parent_node = parent
+                        .node_id
+                        .as_deref()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or(node);
+                    let mut current = *by_identity.get(&(
+                        parent_node,
+                        parent.source.as_str(),
+                        parent.sid.as_str(),
+                    ))?;
+                    let mut seen = HashSet::new();
+                    while current["source"] == source
+                        && current["node_id"].as_str().unwrap_or_default() == node
+                    {
+                        let next = current["continued_in"].as_str()?;
+                        if next == uid {
+                            return Some(uid);
+                        }
+                        if !seen.insert(next) {
+                            break;
+                        }
+                        current = *by_uid.get(next)?;
+                    }
+                    None
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        type RewindTargets<'r> = HashMap<&'r str, Option<&'r str>>;
+        type SourceRewinds<'r> = HashMap<&'r str, RewindTargets<'r>>;
+        let mut rewind_current: HashMap<&str, SourceRewinds<'_>> = HashMap::new();
+        for row in rows
+            .iter()
+            .filter(|r| r.is_object() && r["agent_id"].is_null())
+        {
+            let uid = row["uid"].as_str().unwrap_or("");
+            let Some(saved) = self.document.sessions.get(uid) else {
+                continue;
+            };
+            if saved.rewind_sid.is_some() || saved.rewind_origins.is_empty() {
+                continue;
+            }
+            let node = row["node_id"].as_str().unwrap_or("");
+            let source = row["source"].as_str().unwrap_or("");
+            let row_sid = row["sid"].as_str();
+            for origin in &saved.rewind_origins {
+                rewind_current
+                    .entry(node)
+                    .or_default()
+                    .entry(source)
+                    .or_default()
+                    .entry(origin.sid.as_str())
+                    .and_modify(|v| *v = None)
+                    .or_insert(row_sid);
+            }
+        }
+
+        let top_level_after = |row: &Value, has_nest_parent: bool| -> bool {
+            row["pending"] != true
+                && row["source"] != "shell"
+                && !row["agent_id"].as_str().is_some_and(|s| !s.is_empty())
+                && !has_nest_parent
+        };
+
+        let has_edges = rows.iter().enumerate().any(|(idx, row)| {
+            let uid = row["uid"].as_str().unwrap_or("");
+            let has_parent = raw_parents[idx].is_some() && !self_parents.contains(uid);
+            row.is_object()
+                && top_level_after(row, has_parent)
+                && self
+                    .document
+                    .sessions
+                    .get(uid)
+                    .is_some_and(|saved| !saved.predecessors.is_empty())
+        });
+        let mut reverse: HashMap<String, Vec<Predecessor>> = HashMap::new();
+        if has_edges {
+            let known: HashMap<&str, (&Value, bool)> = rows
+                .iter()
+                .enumerate()
+                .map(|(idx, row)| {
+                    let uid = row["uid"].as_str().unwrap_or("");
+                    let has_parent = raw_parents[idx].is_some() && !self_parents.contains(uid);
+                    (uid, (row.as_ref(), top_level_after(row, has_parent)))
+                })
+                .collect();
+            for (idx, owner) in rows.iter().enumerate() {
+                let owner_uid = owner["uid"].as_str().unwrap_or("");
+                let has_parent = raw_parents[idx].is_some() && !self_parents.contains(owner_uid);
+                if !owner.is_object() || !top_level_after(owner, has_parent) {
+                    continue;
+                }
+                let Some(saved) = self.document.sessions.get(owner_uid) else {
+                    continue;
+                };
+                for edge in &saved.predecessors {
+                    let uid = super::relations::resolve(owner, edge);
+                    if let Some(&(source, true)) = known.get(uid.as_str()) {
+                        let mut back = super::relations::descriptor(owner, source);
+                        back.kind.clone_from(&edge.kind);
+                        back.status.clone_from(&edge.status);
+                        back.artifact.clone_from(&edge.artifact);
+                        back.evidence.clone_from(&edge.evidence);
+                        reverse.entry(uid).or_default().push(back);
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (idx, row) in rows.iter().enumerate() {
+            let uid = row["uid"].as_str().unwrap_or("");
+            let is_fork_parent = !fork_parents.is_empty() && fork_parents.contains(uid);
+            let in_self_parents = !self_parents.is_empty() && self_parents.contains(uid);
+            let raw_parent = raw_parents[idx];
+            let rewind_override = raw_parent
+                .filter(|_| !in_self_parents && !rewind_current.is_empty())
+                .and_then(|parent| {
+                    let node = parent
+                        .node_id
+                        .as_deref()
+                        .or_else(|| row["node_id"].as_str())
+                        .unwrap_or("");
+                    rewind_current
+                        .get(node)
+                        .and_then(|by_src| by_src.get(parent.source.as_str()))
+                        .and_then(|by_sid| by_sid.get(parent.sid.as_str()))
+                        .and_then(|opt| *opt)
+                        .map(str::to_owned)
+                });
+            let successors = if reverse.is_empty() {
+                Vec::new()
+            } else {
+                reverse.remove(uid).unwrap_or_default()
+            };
+            out.push((
+                is_fork_parent,
+                in_self_parents,
+                raw_parent.cloned(),
+                rewind_override,
+                successors,
+            ));
+        }
+        out
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn apply_row_enrich(
+        &self,
+        row: &mut Value,
+        plan: &(
+            bool,
+            bool,
+            Option<NestParent>,
+            Option<String>,
+            Vec<Predecessor>,
+        ),
+    ) {
+        let (is_fork_parent, in_self_parents, raw_parent, rewind_override, successors) = plan;
+        self.decorate_flag(row, *is_fork_parent, raw_parent.as_ref());
+        if *in_self_parents && let Some(object) = row.as_object_mut() {
+            object.remove("nest_parent");
+        }
+        if let Some(next_sid) = rewind_override
+            && row["nest_parent"].is_object()
+        {
+            row["nest_parent"]["sid"] = json!(next_sid);
+        }
+        row["successors"] = if successors.is_empty() {
+            Value::Array(Vec::new())
+        } else {
+            json!(successors)
+        };
+        if !row["predecessors"].is_array() {
+            row["predecessors"] = Value::Array(Vec::new());
+        }
+        row["relations_top_level"] = Value::Bool(super::relations::top_level(row));
+    }
+
     fn nest_decision(&self, uid: &str) -> Option<&Row> {
         self.document
             .sessions
@@ -978,12 +1261,22 @@ impl MetadataSnapshot {
         parents: &BTreeSet<String>,
         nest_parent: Option<&NestParent>,
     ) {
-        let (saved, is_fork_parent) = {
+        let is_fork_parent = {
             let uid = row["uid"].as_str().unwrap_or("");
-            (
-                self.document.sessions.get(uid),
-                !parents.is_empty() && parents.contains(uid),
-            )
+            !parents.is_empty() && parents.contains(uid)
+        };
+        self.decorate_flag(row, is_fork_parent, nest_parent);
+    }
+
+    fn decorate_flag(
+        &self,
+        row: &mut Value,
+        is_fork_parent: bool,
+        nest_parent: Option<&NestParent>,
+    ) {
+        let saved = {
+            let uid = row["uid"].as_str().unwrap_or("");
+            self.document.sessions.get(uid)
         };
         let Some(object) = row.as_object_mut() else {
             return;

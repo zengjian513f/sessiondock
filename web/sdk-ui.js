@@ -411,7 +411,9 @@ const SdkUI = {
     for (const type of ['keydown', 'keyup']) document.addEventListener(type, event => {
       if (!current()) return;
       if (type === 'keydown' && !pointer) consumed = false;
-      state.ctrl = event.ctrlKey; this.paintSend(view);
+      const ctrl = Boolean(event.ctrlKey);
+      if (state.ctrl === ctrl) return;
+      state.ctrl = ctrl; this.paintSend(view);
     }, {signal});
     window.addEventListener('blur', reset, {signal});
     document.addEventListener('visibilitychange', () => { if (document.hidden) reset(); }, {signal});
@@ -966,7 +968,10 @@ const SdkUI = {
     current(generation) { return generation === this.generation && !!this.pane; },
     fitInput() {
       if (!this.input) return;
-      this.input.classList.toggle('shell-mode', /^\s*(?:!|\/shell(?:\s|$))/.test(this.input.value));
+      const shell = /^\s*(?:!|\/shell(?:\s|$))/.test(this.input.value);
+      if (this.input.classList.contains('shell-mode') !== shell) {
+        this.input.classList.toggle('shell-mode', shell);
+      }
       ConversationUI.resizeInput(this.input);
     },
     placeMenu(menu, button, width) { ConversationUI.placePopover(menu, button, width); },

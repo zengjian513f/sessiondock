@@ -17,7 +17,9 @@
 //! bypasses both caches and re-populates them.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
+    io::Read,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -27,11 +29,13 @@ use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::{
+    file_version::FileVersion,
     lifecycle::model::Record,
     runtime::{
         Generation, RuntimeSnapshot,
         procscan::{Scan, SessionRow, parse_created},
     },
+    terminal::final_screen,
 };
 
 /// How long an assembled `/api/term/list` is served: the receipt list and
@@ -134,6 +138,11 @@ struct CatalogWireEntry {
     bindings_bytes: Arc<[u8]>,
 }
 
+struct FinalScreensCache {
+    root: PathBuf,
+    by_id: HashMap<String, (FileVersion, final_screen::Entry)>,
+}
+
 type TopologyCache = (Arc<Value>, Arc<[SessionRow]>);
 type AttributionCache = (
     Arc<Scan>,
@@ -151,6 +160,8 @@ pub struct PollCache {
     catalog_wire: Mutex<Option<CatalogWireEntry>>,
     term_list: Mutex<Option<TermEntry>>,
     receipts: Mutex<Option<ReceiptsEntry>>,
+    final_screens: Mutex<Option<FinalScreensCache>>,
+    settled_continuations: Mutex<Option<(u64, HashSet<String>)>>,
     /// Single flight for the receipt list refresh: a second poll arriving
     /// during one waits for it instead of asking the coordinator again.
     pub receipts_flight: tokio::sync::Mutex<()>,
@@ -374,6 +385,163 @@ impl PollCache {
             bindings_bytes: bindings_bytes.clone(),
         });
         Ok((full_bytes, bindings_bytes))
+    }
+
+    /// Newest final screen per host name under `root`, caching each
+    /// `screens/<id>/meta.json` by `(id, FileVersion)` and pruning removed directories.
+    pub fn final_screens(&self, root: &Path) -> BTreeMap<String, final_screen::Entry> {
+        let has_root_cache = {
+            let cache = lock(&self.final_screens);
+            cache.as_ref().is_some_and(|cached| cached.root == root)
+        };
+        if !has_root_cache {
+            let listed = final_screen::list(root).unwrap_or_default();
+            let screens_dir = root.join(final_screen::SCREENS_SUBDIR);
+            let mut by_id = HashMap::with_capacity(listed.len());
+            let mut newest = BTreeMap::new();
+            for entry in listed {
+                if let Some(version) =
+                    FileVersion::read(&screens_dir.join(&entry.id).join("meta.json"))
+                {
+                    by_id.insert(entry.id.clone(), (version, entry.clone()));
+                }
+                newest.entry(entry.name.clone()).or_insert(entry);
+            }
+            *lock(&self.final_screens) = Some(FinalScreensCache {
+                root: root.to_path_buf(),
+                by_id,
+            });
+            return newest;
+        }
+        let entries = match std::fs::read_dir(root.join(final_screen::SCREENS_SUBDIR)) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    let mut cache = lock(&self.final_screens);
+                    if let Some(cached) = cache.as_mut().filter(|cached| cached.root == root) {
+                        cached.by_id.clear();
+                    }
+                }
+                return BTreeMap::new();
+            }
+        };
+        let mut found = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(id) = name.to_str() else { continue };
+            let path = entry.path();
+            if !final_screen::valid_id(id) || !path.is_dir() {
+                continue;
+            }
+            let meta_path = path.join("meta.json");
+            let Some(version) = FileVersion::read(&meta_path) else {
+                continue;
+            };
+            found.push((id.to_owned(), meta_path, version));
+        }
+        let mut resolved = Vec::with_capacity(found.len());
+        let mut misses = Vec::new();
+        let mut seen_ids = HashSet::with_capacity(found.len());
+        {
+            let cache = lock(&self.final_screens);
+            let same_root = cache.as_ref().filter(|cached| cached.root == root);
+            for (id, meta_path, version) in found {
+                seen_ids.insert(id.clone());
+                if let Some((cached_ver, cached_entry)) =
+                    same_root.and_then(|cached| cached.by_id.get(&id))
+                    && cached_ver == &version
+                {
+                    resolved.push(cached_entry.clone());
+                } else {
+                    misses.push((id, meta_path));
+                }
+            }
+        }
+        let mut loaded = Vec::with_capacity(misses.len());
+        for (id, meta_path) in misses {
+            let Ok(mut file) = std::fs::File::open(&meta_path) else {
+                continue;
+            };
+            let Ok(metadata) = file.metadata() else {
+                continue;
+            };
+            let Some(actual_version) = FileVersion::from_metadata(&metadata) else {
+                continue;
+            };
+            let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+            if file.read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            let Ok(meta) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let entry = parse_final_screen_entry(id.clone(), &meta);
+            resolved.push(entry.clone());
+            loaded.push((id, actual_version, entry));
+        }
+        {
+            let mut cache = lock(&self.final_screens);
+            let target = match cache.as_mut() {
+                Some(existing) if existing.root == root => existing,
+                _ => {
+                    *cache = Some(FinalScreensCache {
+                        root: root.to_path_buf(),
+                        by_id: HashMap::with_capacity(seen_ids.len()),
+                    });
+                    cache.as_mut().expect("initialized cache")
+                }
+            };
+            target.by_id.retain(|id, _| seen_ids.contains(id));
+            for (id, version, entry) in loaded {
+                target.by_id.insert(id, (version, entry));
+            }
+        }
+        resolved.sort_by(|a, b| {
+            b.created_ms
+                .cmp(&a.created_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let mut newest = BTreeMap::new();
+        for entry in resolved {
+            newest.entry(entry.name.clone()).or_insert(entry);
+        }
+        newest
+    }
+
+    pub fn continuation_settled(&self, metadata_revision: u64, record_id: &str) -> bool {
+        let cache = lock(&self.settled_continuations);
+        cache
+            .as_ref()
+            .is_some_and(|(rev, ids)| *rev == metadata_revision && ids.contains(record_id))
+    }
+
+    pub fn mark_continuation_settled(&self, metadata_revision: u64, record_id: String) {
+        let mut cache = lock(&self.settled_continuations);
+        match cache.as_mut() {
+            Some((rev, ids)) if *rev == metadata_revision => {
+                ids.insert(record_id);
+            }
+            _ => {
+                let mut ids = HashSet::new();
+                ids.insert(record_id);
+                *cache = Some((metadata_revision, ids));
+            }
+        }
+    }
+}
+
+fn parse_final_screen_entry(id: String, meta: &Value) -> final_screen::Entry {
+    let num = |key: &str| meta.get(key).and_then(Value::as_u64).unwrap_or(0);
+    final_screen::Entry {
+        id,
+        name: meta
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        created_ms: num("created_ms"),
+        ended_ms: num("ended_ms"),
+        exit: meta.get("exit").cloned().unwrap_or(Value::Null),
     }
 }
 

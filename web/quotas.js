@@ -71,9 +71,17 @@ async function initQuotas(container) {
     if(!response.ok) throw new Error([502,503,504].includes(response.status)?'节点暂不可达':`读取失败（HTTP ${response.status}）`);
     return response.json();
   }
+  const timeFmt = new Intl.DateTimeFormat(undefined,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
+  const fullTimeFmt = new Intl.DateTimeFormat();
+  const percentFmt = new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
+  const enIntFmt = new Intl.NumberFormat('en-US');
+  function formatLocalTime(value) {
+    const d=new Date(value);
+    return Number.isFinite(d.getTime()) ? fullTimeFmt.format(d) : d.toLocaleString();
+  }
   function time(value) {
     if(!value) return 'N/A';
-    const d=new Date(value);return Number.isFinite(d.getTime()) ? d.toLocaleString(undefined,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) : 'N/A';
+    const d=new Date(value);return Number.isFinite(d.getTime()) ? timeFmt.format(d) : 'N/A';
   }
   function windowName(value) {
     return value == null || value === '' ? 'N/A' : UsageUI.window(value);
@@ -82,19 +90,25 @@ async function initQuotas(container) {
     return UsageUI.countdown(value);
   }
   function deadline(value, expiry=false) {
-    const cell=el('td','quota-time',countdown(value));
+    const label=countdown(value);
+    const cell=el('td','quota-time',label);
     if (value) {
+      const localTime=formatLocalTime(value);
       cell.dataset.deadline=value;
       cell.dataset.expiry=String(expiry);
-      cell.title=(expiry ? '已返回卡片的最近到期：' : `重置剩余 ${countdown(value)}；`)+new Date(value).toLocaleString();
+      cell.dataset.localTime=localTime;
+      cell.title=(expiry ? '已返回卡片的最近到期：' : `重置剩余 ${label}；`)+localTime;
     }
     return cell;
   }
   function tick() {
+    if (document.hidden || globalThis.SessionDockSleep?.sleeping) return;
     for (const cell of root.querySelectorAll('[data-deadline]')) {
       const value=cell.dataset.deadline,label=countdown(value);
-      if(cell.textContent!==label)cell.textContent=label;
-      cell.title=(cell.dataset.expiry==='true'?'已返回卡片的最近到期：':`重置剩余 ${label}；`)+new Date(value).toLocaleString();
+      if(cell.textContent===label)continue;
+      cell.textContent=label;
+      const localTime=cell.dataset.localTime || (cell.dataset.localTime=formatLocalTime(value));
+      cell.title=(cell.dataset.expiry==='true'?'已返回卡片的最近到期：':`重置剩余 ${label}；`)+localTime;
     }
   }
   function render() {
@@ -156,7 +170,7 @@ async function initQuotas(container) {
             bar.setAttribute('aria-valuemin','0');bar.setAttribute('aria-valuemax','100');
             bar.setAttribute('aria-valuenow',String(value));
             const fill=el('u');fill.style.width=`${value}%`;bar.append(fill);
-            gauge.append(bar,el('b','',`${used.toLocaleString(undefined,{maximumFractionDigits:1})}%`));
+            gauge.append(bar,el('b','',`${percentFmt.format(used)}%`));
             remaining.append(gauge);
           } else remaining.append(el('b','',bucket?.remaining_text ?? 'N/A'));
           if (source==='kiro') {
@@ -174,14 +188,14 @@ async function initQuotas(container) {
               for (const credit of (credits.length ? credits : [null])) {
                 const value=credit?.remaining_text;
                 const number=(typeof value==='number' || (typeof value==='string' && value.trim())) ? Number(value) : NaN;
-                balance.append(el('div','',Number.isFinite(number) ? Math.trunc(number).toLocaleString('en-US') : (value ?? 'N/A')));
+                balance.append(el('div','',Number.isFinite(number) ? enIntFmt.format(Math.trunc(number)) : (value ?? 'N/A')));
                 if (credits.length>1) balance.lastChild.title=credit.group || '';
               }
               const card=el('td','quota-cards',cards?.remaining_text ?? 'N/A');card.rowSpan=rows.length;
               if (cards?.expires_at) {
                 const expiry=deadline(cards.expires_at,true);
                 const detail=el('div','quota-card-expiry');
-                detail.textContent=expiry.textContent;detail.dataset.deadline=cards.expires_at;detail.dataset.expiry='true';detail.title=expiry.title;
+                detail.textContent=expiry.textContent;detail.dataset.deadline=cards.expires_at;detail.dataset.expiry='true';detail.dataset.localTime=expiry.dataset.localTime || '';detail.title=expiry.title;
                 card.append(detail);
               }
               row.append(balance,card);
@@ -193,7 +207,7 @@ async function initQuotas(container) {
               row.append(balance);
             }
             const captured=el('td','quota-time',time(agent?.captured_at));
-            if (agent?.captured_at) captured.title=new Date(agent.captured_at).toLocaleString();
+            if (agent?.captured_at) captured.title=formatLocalTime(agent.captured_at);
             captured.rowSpan=rows.length;
             const error=node.error || agent?.error;
             if (error) { const warning=el('div','quota-error',node.error || (agent.error_code==='cli_missing'?'CLI 文件缺失':agent.error_code==='timeout'?'查询超时':'额度查询失败'));warning.title=error;captured.append(warning); }
@@ -251,7 +265,9 @@ async function initQuotas(container) {
   refresh.addEventListener('click',async()=>{await load(true);await cycles.refresh();});
   // Only update the local clock; opening and the refresh button collect quotas.
   const timer=setInterval(tick,1000);
-  const stopClock=()=>{stopped=true;cycles.stop();UsageUI.watchers.delete(root);clearInterval(timer);window.removeEventListener('pagehide',stopClock);};
+  const onVisibility=()=>{if(!document.hidden && !stopped)tick();};
+  document.addEventListener('visibilitychange',onVisibility);
+  const stopClock=()=>{stopped=true;cycles.stop();UsageUI.watchers.delete(root);clearInterval(timer);document.removeEventListener('visibilitychange',onVisibility);window.removeEventListener('pagehide',stopClock);};
   container.addEventListener('close',stopClock,{once:true});
   window.addEventListener('pagehide',stopClock,{once:true});
   await load();

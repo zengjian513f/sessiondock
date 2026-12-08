@@ -302,13 +302,16 @@ pub fn hub_router(state: HubState) -> Router {
         )
         .fallback(any(dispatch))
         .with_state(state.clone());
-    super::session_address::wrap(routes, super::session_address::Owner::Hub(std::sync::Arc::new(state.clone())))
-        .layer(middleware::from_fn(crate::log::hub_requests))
-        .layer(middleware::from_fn_with_state(
-            Arc::new(crate::list_sync::Store::default()),
-            crate::list_sync::middleware,
-        ))
-        .layer(middleware::from_fn_with_state(state, hub_gate))
+    super::session_address::wrap(
+        routes,
+        super::session_address::Owner::Hub(std::sync::Arc::new(state.clone())),
+    )
+    .layer(middleware::from_fn(crate::log::hub_requests))
+    .layer(middleware::from_fn_with_state(
+        Arc::new(crate::list_sync::Store::default()),
+        crate::list_sync::middleware,
+    ))
+    .layer(middleware::from_fn_with_state(state, hub_gate))
 }
 
 /// The registry as the binary's subcommands see it (no monitor, no page).
@@ -320,7 +323,7 @@ pub fn open_registry(config: &HubConfig) -> std::io::Result<Registry> {
         &config.cache_dir,
     )?
     .with_snapshot_interval(config.snapshot_interval)
-    .with_public_payload(namespace::public_payload))
+    .with_standard_public_payload())
 }
 
 /// Everything the `sessiondock-hub` binary serves and drives.
@@ -1361,10 +1364,14 @@ async fn handle(
     }
     if matches!(
         path.as_str(),
-        "/api/term/create" | "/api/codex-sdk/create" | "/api/native-sdk/create" | "/api/exec/create"
+        "/api/term/create"
+            | "/api/codex-sdk/create"
+            | "/api/native-sdk/create"
+            | "/api/exec/create"
     ) && let Some(body) = body.as_mut()
     {
-        crate::hub::relations::prepare_launch_parent(registry, client, body, explicit.as_deref()).await?;
+        crate::hub::relations::prepare_launch_parent(registry, client, body, explicit.as_deref())
+            .await?;
         crate::hub::relations::prepare_continuation(registry, client, body).await?;
     }
     if path == "/api/session/predecessor"
@@ -1665,9 +1672,22 @@ async fn aggregated(
         return ok(&aggregate::sid_live(registry, client, query).await?);
     }
     if path == "/api/sessions" {
-        let bytes =
-            aggregate::observed_sessions_bytes(registry, client, query, observation).await?;
-        return Ok(json_bytes_response(StatusCode::OK, bytes));
+        let (bytes, prepared) =
+            aggregate::observed_sessions_prepared(registry, client, query, observation).await?;
+        let mut response = json_bytes_response(StatusCode::OK, bytes);
+        if let Some(prepared) = prepared {
+            response.extensions_mut().insert(prepared);
+        }
+        return Ok(response);
+    }
+    if path == "/api/term/list" {
+        let (bytes, prepared) =
+            aggregate::observed_term_list_prepared(registry, client, query, observation).await?;
+        let mut response = json_bytes_response(StatusCode::OK, bytes);
+        if let Some(prepared) = prepared {
+            response.extensions_mut().insert(prepared);
+        }
+        return Ok(response);
     }
     let bytes = match path {
         "/api/search" if aggregate::progress_requested(query) => {
@@ -1704,9 +1724,6 @@ async fn aggregated(
         }
         "/api/search" => aggregate::search_bytes(registry, client, query).await?,
         "/api/live" => aggregate::observed_live_bytes(registry, client, query, observation).await?,
-        "/api/term/list" => {
-            aggregate::observed_term_list_bytes(registry, client, query, observation).await?
-        }
         _ => aggregate::trash_bytes(registry, client, query).await?,
     };
     Ok(json_bytes_response(StatusCode::OK, bytes))

@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use axum::body::Bytes;
@@ -349,6 +349,26 @@ impl Candidate {
     }
 }
 
+type CrossRowInputs = (
+    bool,
+    bool,
+    Option<crate::metadata::NestParent>,
+    Option<String>,
+    Vec<crate::metadata::Predecessor>,
+);
+
+#[derive(Clone)]
+struct PublishedRow {
+    uid: Arc<str>,
+    index_row: Arc<Value>,
+    enrich_inputs: CrossRowInputs,
+    enriched: Arc<Value>,
+    enriched_bytes: Arc<[u8]>,
+    wire_row: Arc<Value>,
+    wire_bytes: Arc<[u8]>,
+    ui: crate::ui_events::NormalizedRowUi,
+}
+
 /// The list as published by the facade: the index snapshot it came from,
 /// the metadata revision applied and the signed rows. `built_at` and `sig`
 /// are kept while the rows are unchanged, so a forced rescan that finds
@@ -357,22 +377,36 @@ struct Published {
     index: Arc<IndexSnapshot>,
     metadata: Option<Arc<MetadataSnapshot>>,
     pending_deletions: Arc<BTreeSet<(String, String)>>,
-    document: Arc<Value>,
-    /// uid → position in `document["sessions"]`.
-    positions: BTreeMap<String, usize>,
+    rows: Vec<PublishedRow>,
+    total_wire_bytes: usize,
+    sig: String,
+    built_at: f64,
+    doc_token: Arc<()>,
+    document: OnceLock<Arc<Value>>,
+    /// uid → position in `rows`.
+    positions: Arc<HashMap<Arc<str>, usize>>,
 }
 
 impl Published {
-    fn rows(&self) -> &[Value] {
-        self.document["sessions"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+    fn document(&self) -> &Arc<Value> {
+        self.document.get_or_init(|| {
+            let sessions = self
+                .rows
+                .iter()
+                .map(|row| (*row.enriched).clone())
+                .collect();
+            Arc::new(index::list_document_at(
+                sessions,
+                self.sig.clone(),
+                self.built_at,
+            ))
+        })
     }
     fn row(&self, uid: &str) -> Option<&Value> {
         self.positions
             .get(uid)
-            .and_then(|position| self.rows().get(*position))
+            .and_then(|position| self.rows.get(*position))
+            .map(|row| row.enriched.as_ref())
     }
     fn metadata_revision(&self) -> Option<u64> {
         self.metadata.as_ref().map(|snapshot| snapshot.revision())
@@ -483,9 +517,8 @@ struct ListState {
 /// document (`sig`, `built_at`, rows) and the cached-view set it borrowed
 /// decorations from are the ones it was rendered for.
 struct SerializedList {
-    /// The view document the bytes were rendered from (pointer identity:
-    /// `publish` republishes the same `Arc` while `sig` is unchanged).
-    document: Arc<Value>,
+    /// Logical published-document token (`Arc::ptr_eq` across identical publications).
+    doc_token: Arc<()>,
     /// `Views::revision` when the decorations were borrowed.
     revision: u64,
     bytes: Bytes,
@@ -493,7 +526,7 @@ struct SerializedList {
 }
 
 struct UiSessionsCache {
-    document: Arc<Value>,
+    doc_token: Arc<()>,
     revision: u64,
     snapshot: Arc<crate::ui_events::SessionsSnapshot>,
 }
@@ -646,7 +679,7 @@ impl SessionStore {
         if let Some(prepare) = prepare
             && state.prepared_signature.as_deref() != Some(index.sig())
         {
-            let rows = index.sessions();
+            let rows = index.row_arcs();
             let same_inventory = if rows.len() == state.prepared_identities.len() {
                 state.prepared_epoch = state.prepared_epoch.wrapping_add(1);
                 if state.prepared_epoch == 0 {
@@ -698,7 +731,7 @@ impl SessionStore {
                     // Prepare this exact inventory before taking the metadata snapshot.
                     // Internal readers/background ticks and incomplete birth metadata
                     // must not consume the first-list gate for a completed native header.
-                    prepare(rows)?;
+                    prepare(index.sessions())?;
                 }
                 let mut identities: HashMap<String, PreparedIdentity> =
                     HashMap::with_capacity(rows.len());
@@ -752,12 +785,21 @@ impl SessionStore {
                 .published
                 .as_ref()
                 .is_none_or(|p| p.index.sig() != index.sig())
-            && let Err(error) = metadata.observe_continued_records(index.sessions())
         {
-            crate::log::warn(
-                "sessions.continued_index.write",
-                json!({"error":error.message}),
-            );
+            let continued: Vec<Value> = index
+                .row_arcs()
+                .iter()
+                .filter(|r| r["source"] == "codex" && r["continued_in"].is_string())
+                .map(|r| (**r).clone())
+                .collect();
+            if !continued.is_empty()
+                && let Err(error) = metadata.observe_continued_records(&continued)
+            {
+                crate::log::warn(
+                    "sessions.continued_index.write",
+                    json!({"error":error.message}),
+                );
+            }
         }
         let metadata = self.metadata_snapshot();
         let revision = metadata.as_ref().map(|snapshot| snapshot.revision());
@@ -774,70 +816,134 @@ impl SessionStore {
             {
                 // Same rows from a fresh walk: keep the document (and its
                 // built_at), adopt the newest stamps.
+                let gone = if previous.index.keys_generation() != index.keys_generation() {
+                    previous
+                        .index
+                        .candidates()
+                        .filter(|entry| {
+                            entry.owner.is_none() && index.candidate(&entry.uid).is_none()
+                        })
+                        .map(|entry| entry.uid.clone())
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
                 let published = Arc::new(Published {
                     index,
                     metadata,
                     pending_deletions,
+                    rows: previous.rows.clone(),
+                    total_wire_bytes: previous.total_wire_bytes,
+                    sig: previous.sig.clone(),
+                    built_at: previous.built_at,
+                    doc_token: Arc::clone(&previous.doc_token),
                     document: previous.document.clone(),
-                    positions: previous.positions.clone(),
+                    positions: Arc::clone(&previous.positions),
                 });
+                state.evictions.extend(gone);
                 state.published = Some(published.clone());
                 return Ok(published);
             }
         }
-        let mut rows = index.sessions().to_vec();
-        for row in &mut rows {
-            index_cursors(row, &index);
-        }
-        if let Some(metadata) = &metadata {
-            metadata.enrich_catalog(&mut rows, |uid| {
+        let row_arcs = index.row_arcs();
+        let plans = metadata.as_ref().map(|meta| {
+            meta.plan_enrich_arcs(row_arcs, |uid| {
                 index
                     .candidate(uid)
                     .map(|entry| entry.summary.created.as_str())
+            })
+        });
+        let can_reuse_rows = state.published.as_ref().is_some_and(|prev| {
+            prev.metadata_revision() == revision && prev.pending_deletions == pending_deletions
+        });
+        let mut published_rows = Vec::with_capacity(row_arcs.len());
+        let mut positions = HashMap::with_capacity(row_arcs.len());
+        let mut total_wire_bytes = 0usize;
+        let mut hasher = Sha1::new();
+        hasher.update(b"[");
+        let mut plans_iter = plans.into_iter().flatten();
+        for (position, curr_arc) in row_arcs.iter().enumerate() {
+            let plan: CrossRowInputs =
+                plans_iter
+                    .next()
+                    .unwrap_or((false, false, None, None, Vec::new()));
+            let uid_opt = curr_arc["uid"].as_str();
+            let uid_str = uid_opt.unwrap_or_default();
+            let reused = if can_reuse_rows {
+                state.published.as_ref().and_then(|prev| {
+                    let &prev_pos = prev.positions.get(uid_str)?;
+                    let prev_row = prev.rows.get(prev_pos)?;
+                    (prev_row.uid.as_ref() == uid_str
+                        && Arc::ptr_eq(&prev_row.index_row, curr_arc)
+                        && !plan.1
+                        && !prev_row.enrich_inputs.1
+                        && prev_row.enrich_inputs == plan)
+                        .then(|| prev_row.clone())
+                })
+            } else {
+                None
+            };
+            let pub_row = reused.unwrap_or_else(|| {
+                build_published_row(
+                    Arc::clone(curr_arc),
+                    plan,
+                    &index,
+                    metadata.as_deref(),
+                    &pending_deletions,
+                )
             });
-            for row in &mut rows {
-                timeline_pin_row(row, &index, metadata);
+            if position > 0 {
+                hasher.update(b",");
             }
-        }
-        if !pending_deletions.is_empty() {
-            for row in &mut rows {
-                let identity = (
-                    row["source"].as_str().unwrap_or_default().to_owned(),
-                    row["sid"].as_str().unwrap_or_default().to_owned(),
-                );
-                if pending_deletions.contains(&identity) {
-                    row["pending_delete"] = json!(true);
-                }
+            hasher.update(&pub_row.enriched_bytes);
+            total_wire_bytes = total_wire_bytes.saturating_add(pub_row.wire_bytes.len());
+            if uid_opt.is_some() {
+                positions.insert(Arc::clone(&pub_row.uid), position);
             }
+            published_rows.push(pub_row);
         }
-        let mut document = index::signed_document(rows);
+        hasher.update(b"]");
+        let sig = format!("{:x}", hasher.finalize());
+        let mut built_at = index::epoch_now();
+        let mut doc_token = Arc::new(());
+        let mut document = OnceLock::new();
         if let Some(previous) = &state.published {
-            if previous.document["sig"] == document["sig"] {
-                document["built_at"] = previous.document["built_at"].clone();
+            if previous.sig == sig {
+                built_at = previous.built_at;
+                if previous.rows.len() == published_rows.len()
+                    && previous
+                        .rows
+                        .iter()
+                        .zip(&published_rows)
+                        .all(|(a, b)| Arc::ptr_eq(&a.enriched, &b.enriched))
+                {
+                    doc_token = Arc::clone(&previous.doc_token);
+                    document = previous.document.clone();
+                }
             }
             // Views of sessions that vanished from the roots are dropped on
             // the next view-cache use; changed files invalidate themselves.
-            let gone = previous
-                .index
-                .candidates()
-                .filter(|entry| entry.owner.is_none() && index.candidate(&entry.uid).is_none())
-                .map(|entry| entry.uid.clone())
-                .collect::<Vec<_>>();
-            state.evictions.extend(gone);
+            if previous.index.keys_generation() != index.keys_generation() {
+                let gone = previous
+                    .index
+                    .candidates()
+                    .filter(|entry| entry.owner.is_none() && index.candidate(&entry.uid).is_none())
+                    .map(|entry| entry.uid.clone())
+                    .collect::<Vec<_>>();
+                state.evictions.extend(gone);
+            }
         }
-        let positions = document["sessions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-            .filter_map(|(position, row)| row["uid"].as_str().map(|uid| (uid.to_owned(), position)))
-            .collect();
         let published = Arc::new(Published {
             index,
             metadata,
             pending_deletions,
-            document: Arc::new(document),
-            positions,
+            rows: published_rows,
+            total_wire_bytes,
+            sig,
+            built_at,
+            doc_token,
+            document,
+            positions: Arc::new(positions),
         });
         state.published = Some(published.clone());
         Ok(published)
@@ -856,7 +962,7 @@ impl SessionStore {
 
     pub fn list(&self, force: bool) -> Result<Value, SessionError> {
         let published = self.publish(force)?;
-        let mut document = (*published.document).clone();
+        let mut document = (**published.document()).clone();
         // Never wait for an open in progress: a list is independent of the
         // sessions being parsed; their anchors simply stay absent.
         let decorations = self.views.try_lock().ok().map(|views| views.decorations());
@@ -890,7 +996,7 @@ impl SessionStore {
     /// forcing its own every time the roots changed.
     pub fn list_recent(&self) -> Result<Value, SessionError> {
         let published = self.publish_within(false, OPEN_TTL)?;
-        let mut document = (*published.document).clone();
+        let mut document = (**published.document()).clone();
         let decorations = self.views.try_lock().ok().map(|views| views.decorations());
         if let Some(views) = decorations {
             view_decorations(&mut document, &views, &published);
@@ -904,7 +1010,7 @@ impl SessionStore {
     /// caches on its identity. The same `Arc` comes back while the rows
     /// and metadata are unchanged.
     pub fn recent_document(&self) -> Result<Arc<Value>, SessionError> {
-        Ok(self.publish_within(false, OPEN_TTL)?.document.clone())
+        Ok(self.publish_within(false, OPEN_TTL)?.document().clone())
     }
 
     /// The published list with cached cursor decorations and wire warnings.
@@ -919,22 +1025,40 @@ impl SessionStore {
         &self,
     ) -> Result<Arc<crate::ui_events::SessionsSnapshot>, SessionError> {
         let published = self.publish(false)?;
-        let document = published.document.clone();
         let mut cache = self
             .ui_sessions
             .lock()
             .map_err(|_| SessionError::new(500, "会话事件缓存锁不可用"))?;
         if let Some(entry) = cache.as_ref()
-            && Arc::ptr_eq(&entry.document, &document)
+            && Arc::ptr_eq(&entry.doc_token, &published.doc_token)
             && entry.revision == self.views_revision.load(Ordering::Acquire)
         {
             return Ok(entry.snapshot.clone());
         }
-        let (value, revision) = self.render_view(&published, &document);
-        let snapshot = Arc::new(crate::ui_events::SessionsSnapshot::new(value));
+        let cached = self
+            .views
+            .try_lock()
+            .ok()
+            .map(|views| (views.decorations(), views.revision()));
+        let (mut patched, revision) = match cached {
+            Some((views, revision)) => (decorated_wire_rows(&published, &views), Some(revision)),
+            None => (HashMap::new(), None),
+        };
+        let mut items = Vec::with_capacity(published.rows.len());
+        for (pos, row) in published.rows.iter().enumerate() {
+            if let Some(decorated) = patched.remove(&pos) {
+                items.push(crate::ui_events::normalize_row_ui(
+                    decorated,
+                    Some(&row.uid),
+                ));
+            } else {
+                items.push(row.ui.clone());
+            }
+        }
+        let snapshot = Arc::new(crate::ui_events::SessionsSnapshot::from_node_rows(items));
         if let Some(revision) = revision {
             *cache = Some(UiSessionsCache {
-                document,
+                doc_token: Arc::clone(&published.doc_token),
                 revision,
                 snapshot: snapshot.clone(),
             });
@@ -949,11 +1073,10 @@ impl SessionStore {
     /// rows and metadata only, never view decorations).
     pub fn list_view_unless(&self, force: bool, sig: &str) -> Result<Value, SessionError> {
         let published = self.publish(force)?;
-        let document = published.document.clone();
-        if !force && !sig.is_empty() && document["sig"].as_str() == Some(sig) {
+        if !force && !sig.is_empty() && published.sig == sig {
             return Ok(json!({"unchanged": true, "sig": sig}));
         }
-        Ok(self.render_view(&published, &document).0)
+        Ok(self.render_wire_value(&published).0)
     }
 
     /// Run topology preparation once per newly listed native identity, before
@@ -979,7 +1102,6 @@ impl SessionStore {
         projection: Option<(&[sidebar::ExpandedParent], &str)>,
         project: Option<&crate::project_scope::ProjectScope>,
     ) -> Result<Bytes, SessionError> {
-        let document = published.document.clone();
         let mut projection_key = projection.map_or_else(String::new, |(expanded, _)| {
             format!(
                 ":main:{}",
@@ -990,11 +1112,11 @@ impl SessionStore {
             projection_key.push_str(":project:");
             projection_key.push_str(project.path());
         }
-        let view_sig = format!(
-            "{}{}",
-            document["sig"].as_str().unwrap_or_default(),
-            projection_key
-        );
+        let view_sig = if projection_key.is_empty() {
+            published.sig.clone()
+        } else {
+            format!("{}{}", published.sig, projection_key)
+        };
         if !force && !sig.is_empty() && view_sig == sig {
             let unchanged = json!({"unchanged": true, "sig": sig});
             return Ok(Bytes::from(
@@ -1010,25 +1132,70 @@ impl SessionStore {
         if !force
             && let Some(entry) = cache.as_ref()
             && entry.projection == projection_key
-            && Arc::ptr_eq(&entry.document, &document)
+            && Arc::ptr_eq(&entry.doc_token, &published.doc_token)
             && entry.revision == self.views_revision.load(Ordering::Acquire)
         {
             return Ok(entry.bytes.clone());
         }
-        let (mut value, revision) = self.render_view(&published, &document);
+        if projection.is_none() && project.is_none() {
+            let cached = self
+                .views
+                .try_lock()
+                .ok()
+                .map(|views| (views.decorations(), views.revision()));
+            let (patched, revision) = match cached {
+                Some((views, revision)) => {
+                    (decorated_wire_rows(&published, &views), Some(revision))
+                }
+                None => (HashMap::new(), None),
+            };
+            let mut out = Vec::with_capacity(
+                published
+                    .total_wire_bytes
+                    .saturating_add(published.rows.len())
+                    .saturating_add(128),
+            );
+            out.extend_from_slice(b"{\"sessions\":[");
+            for (pos, row) in published.rows.iter().enumerate() {
+                if pos > 0 {
+                    out.push(b',');
+                }
+                if let Some(decorated) = patched.get(&pos) {
+                    serde_json::to_writer(&mut out, decorated)
+                        .expect("serde_json::Value serializes");
+                } else {
+                    out.extend_from_slice(&row.wire_bytes);
+                }
+            }
+            out.extend_from_slice(b"],\"sig\":");
+            serde_json::to_writer(&mut out, &published.sig).expect("serde_json::Value serializes");
+            out.extend_from_slice(b",\"built_at\":");
+            serde_json::to_writer(&mut out, &Value::from(published.built_at))
+                .expect("serde_json::Value serializes");
+            out.push(b'}');
+            let bytes = Bytes::from(out);
+            if let Some(revision) = revision {
+                *cache = Some(SerializedList {
+                    doc_token: Arc::clone(&published.doc_token),
+                    revision,
+                    bytes: bytes.clone(),
+                    projection: projection_key,
+                });
+            }
+            return Ok(bytes);
+        }
+        let (mut value, revision) = self.render_wire_value(&published);
         if let Some(project) = project {
             project.retain_rows(&mut value, &["sessions"]);
         }
         if let Some((expanded, node_id)) = projection {
             sidebar::project(&mut value, expanded, node_id);
         }
-        if projection.is_some() || project.is_some() {
-            value["sig"] = Value::String(view_sig);
-        }
+        value["sig"] = Value::String(view_sig);
         let bytes = Bytes::from(serde_json::to_vec(&value).expect("serde_json::Value serializes"));
         if let Some(revision) = revision {
             *cache = Some(SerializedList {
-                document,
+                doc_token: Arc::clone(&published.doc_token),
                 revision,
                 bytes: bytes.clone(),
                 projection: projection_key,
@@ -1037,23 +1204,32 @@ impl SessionStore {
         Ok(bytes)
     }
 
-    /// The published list rendered for the wire: cloned, decorated from the
-    /// view cache when its lock is free (an open in progress is never
-    /// waited for; anchors then stay absent and `None` says so) and with
-    /// the non-fatal row warnings stripped.
-    fn render_view(&self, published: &Published, document: &Value) -> (Value, Option<u64>) {
-        let mut value = document.clone();
+    /// The published list rendered for the wire: assembled from pre-stripped
+    /// `wire_row`s, decorated from the view cache when its lock is free (an
+    /// open in progress is never waited for; anchors then stay absent and
+    /// `None` says so).
+    fn render_wire_value(&self, published: &Published) -> (Value, Option<u64>) {
         let cached = self
             .views
             .try_lock()
             .ok()
             .map(|views| (views.decorations(), views.revision()));
-        let revision = cached.map(|(views, revision)| {
-            view_decorations(&mut value, &views, published);
-            revision
-        });
-        strip_row_warnings(&mut value);
-        (value, revision)
+        let (mut patched, revision) = match cached {
+            Some((views, revision)) => (decorated_wire_rows(published, &views), Some(revision)),
+            None => (HashMap::new(), None),
+        };
+        let mut sessions = Vec::with_capacity(published.rows.len());
+        for (pos, row) in published.rows.iter().enumerate() {
+            if let Some(decorated) = patched.remove(&pos) {
+                sessions.push(decorated);
+            } else {
+                sessions.push((*row.wire_row).clone());
+            }
+        }
+        (
+            index::list_document_at(sessions, published.sig.clone(), published.built_at),
+            revision,
+        )
     }
 
     pub fn messages(&self, uid: &str, query: &MessageQuery) -> Result<Value, SessionError> {
@@ -1066,7 +1242,7 @@ impl SessionStore {
     pub fn search_snapshot(&self) -> Result<SessionSnapshot, SessionError> {
         let published = self.publish(true)?;
         Ok(SessionSnapshot {
-            list: (*published.document).clone(),
+            list: (**published.document()).clone(),
             index: published.index.clone(),
         })
     }
@@ -1082,13 +1258,13 @@ impl SessionStore {
                 published,
             });
         }
-        let rows = published.rows().to_vec();
-        let mut document = json!({"sessions": rows});
-        strip_row_warnings(&mut document);
-        let Value::Array(rows) = document["sessions"].take() else {
-            unreachable!("array above");
-        };
-        let rows = Arc::new(rows);
+        let rows: Arc<Vec<Value>> = Arc::new(
+            published
+                .rows
+                .iter()
+                .map(|row| (*row.wire_row).clone())
+                .collect(),
+        );
         self.list_state()?.search_rows = Some(SearchRows {
             published: published.clone(),
             rows: rows.clone(),
@@ -1445,6 +1621,66 @@ fn published_entry(prepared: &Prepared) -> Option<&CandidateRef> {
     }
 }
 
+fn build_published_row(
+    index_row: Arc<Value>,
+    enrich_inputs: CrossRowInputs,
+    index: &IndexSnapshot,
+    metadata: Option<&MetadataSnapshot>,
+    pending_deletions: &BTreeSet<(String, String)>,
+) -> PublishedRow {
+    let mut row = (*index_row).clone();
+    index_cursors(&mut row, index);
+    if let Some(metadata) = metadata {
+        metadata.apply_row_enrich(&mut row, &enrich_inputs);
+        timeline_pin_row(&mut row, index, metadata);
+    }
+    if !pending_deletions.is_empty() {
+        let source = row["source"].as_str().unwrap_or_default();
+        let sid = row["sid"].as_str().unwrap_or_default();
+        if pending_deletions
+            .iter()
+            .any(|(del_src, del_sid)| del_src == source && del_sid == sid)
+        {
+            row["pending_delete"] = json!(true);
+        }
+    }
+    let enriched_bytes: Arc<[u8]> = serde_json::to_vec(&row).expect("row serialize").into();
+    let uid: Arc<str> = Arc::from(row["uid"].as_str().unwrap_or_default());
+    let has_removable_warnings = (row["supported"] != false
+        && row.get("migration_warnings").is_some())
+        || row
+            .get("agent_items")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item["supported"] != false && item.get("migration_warnings").is_some()
+                })
+            });
+    let (enriched, wire_row, wire_bytes, ui) = if has_removable_warnings {
+        let mut stripped = row.clone();
+        strip_single_row_warnings(&mut stripped);
+        let wire_bytes: Arc<[u8]> = serde_json::to_vec(&stripped).expect("row serialize").into();
+        let ui = crate::ui_events::normalize_row_ui(stripped.clone(), Some(&uid));
+        (Arc::new(row), Arc::new(stripped), wire_bytes, ui)
+    } else {
+        let ui = crate::ui_events::normalize_row_ui(row.clone(), Some(&uid));
+        let enriched = Arc::new(row);
+        let wire_row = Arc::clone(&enriched);
+        let wire_bytes = Arc::clone(&enriched_bytes);
+        (enriched, wire_row, wire_bytes, ui)
+    };
+    PublishedRow {
+        uid,
+        index_row,
+        enrich_inputs,
+        enriched,
+        enriched_bytes,
+        wire_row,
+        wire_bytes,
+        ui,
+    }
+}
+
 /// The physical part of the message cursor from the index: `{end, head}`
 /// of the committed prefix, for supported rows and their agent items. The
 /// semantic `anchor` needs the projection and is added from a cached view.
@@ -1520,7 +1756,7 @@ fn timeline_pin_row(row: &mut Value, index: &IndexSnapshot, metadata: &MetadataS
 /// fatal reason, like the batch-35 contract); the non-fatal notes of a
 /// supported row (and of its `agent_items`) stay in the detail `meta` only.
 /// Nothing in the frontend reads it.
-pub(crate) fn strip_row_warnings(document: &mut Value) {
+fn strip_single_row_warnings(row: &mut Value) {
     fn strip(row: &mut Value) {
         if row["supported"] != false
             && let Some(object) = row.as_object_mut()
@@ -1528,23 +1764,78 @@ pub(crate) fn strip_row_warnings(document: &mut Value) {
             object.remove("migration_warnings");
         }
     }
+    strip(row);
     // `get_mut`, never `row["agent_items"]`: IndexMut would insert a null.
-    for row in document
-        .get_mut("sessions")
+    for item in row
+        .get_mut("agent_items")
         .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
     {
-        strip(row);
-        for item in row
-            .get_mut("agent_items")
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
+        strip(item);
+    }
+}
+
+fn decorated_wire_rows(
+    published: &Published,
+    views: &BTreeMap<(String, String), Arc<ViewSnapshot>>,
+) -> HashMap<usize, Value> {
+    let mut patched = HashMap::new();
+    if views.is_empty() {
+        return patched;
+    }
+    let index = &published.index;
+    for ((uid, agent), view) in views {
+        let Some(&pos) = published.positions.get(uid.as_str()) else {
+            continue;
+        };
+        let Some(base) = published
+            .rows
+            .get(pos)
+            .filter(|row| row.uid.as_ref() == uid.as_str())
+        else {
+            continue;
+        };
+        if agent.is_empty() {
+            if let Some(entry) = index.candidate(uid)
+                && view.view.parsed.candidate.is_version_of(entry)
+                && view.view.parsed.pin
+                    == pin_for(
+                        published.metadata.as_ref(),
+                        &view.view.parsed.candidate,
+                        uid,
+                    )
+            {
+                let row = patched
+                    .entry(pos)
+                    .or_insert_with(|| (*base.wire_row).clone());
+                if row["cursor"].is_object() {
+                    row["cursor"]["anchor"] = json!(view.anchor);
+                }
+                if row["timeline_pin"].is_object() && view.view.meta["timeline_pin"].is_object() {
+                    row["timeline_pin"] = view.view.meta["timeline_pin"].clone();
+                }
+            }
+        } else if let Some(entry) = index.agent(uid, agent)
+            && view.view.parsed.candidate.is_version_of(entry)
+            && base
+                .wire_row
+                .get("agent_items")
+                .is_some_and(Value::is_array)
         {
-            strip(item);
+            let row = patched
+                .entry(pos)
+                .or_insert_with(|| (*base.wire_row).clone());
+            if let Some(items) = row.get_mut("agent_items").and_then(Value::as_array_mut) {
+                for item in items {
+                    if item["id"].as_str() == Some(agent.as_str()) && item["cursor"].is_object() {
+                        item["cursor"]["anchor"] = json!(view.anchor);
+                    }
+                }
+            }
         }
     }
+    patched
 }
 
 /// Borrow from the view cache what the list cannot derive itself, for every

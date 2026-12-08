@@ -4,7 +4,7 @@ use crate::project_scope::ProjectScope;
 use axum::response::{IntoResponse, Response, Sse, sse::Event};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     convert::Infallible,
     future::Future,
     sync::{
@@ -15,10 +15,22 @@ use std::{
 };
 use tokio::sync::broadcast;
 
+#[derive(Clone)]
+pub(crate) struct NormalizedRowUi {
+    pub uid: Arc<str>,
+    pub cwd: Option<Arc<str>>,
+    pub normalized: Arc<Value>,
+    pub main_cursor: Option<Arc<Value>>,
+    pub agent_cursors: Box<[(Arc<str>, Arc<Value>)]>,
+}
+
 pub struct SessionsSnapshot {
-    sessions: Value,
-    cursors: BTreeMap<(String, String), Value>,
-    directories: BTreeMap<String, String>,
+    envelope: Value,
+    has_sessions_array: bool,
+    unique_string_uids: bool,
+    rows: Vec<(Arc<str>, Arc<Value>)>,
+    cursors: BTreeMap<(Arc<str>, Arc<str>), Arc<Value>>,
+    directories: HashMap<Arc<str>, Arc<str>>,
 }
 
 pub struct Snapshot {
@@ -96,56 +108,110 @@ fn row_metadata(row: &mut Value) {
     }
 }
 
+pub(crate) fn normalize_row_ui(mut row: Value, uid_hint: Option<&Arc<str>>) -> NormalizedRowUi {
+    let uid: Arc<str> = match uid_hint {
+        Some(uid) if row["uid"].as_str() == Some(uid.as_ref()) => Arc::clone(uid),
+        _ => Arc::from(row["uid"].as_str().unwrap_or_default()),
+    };
+    let cwd: Option<Arc<str>> = row["cwd"].as_str().map(Arc::from);
+    let main_cursor = row["cursor"].is_object().then(|| {
+        Arc::new(json!({
+            "uid": uid.as_ref(),
+            "agent": null,
+            "cursor": row["cursor"],
+            "_cwd": row["cwd"],
+            "updated": row["updated"],
+            "size": row["size"],
+        }))
+    });
+    let mut agent_cursors = Vec::new();
+    for item in row["agent_items"].as_array().into_iter().flatten() {
+        if item["cursor"].is_object() {
+            let agent: Arc<str> = Arc::from(item["id"].as_str().unwrap_or_default());
+            let cursor = Arc::new(json!({
+                "uid": uid.as_ref(),
+                "agent": agent.as_ref(),
+                "cursor": item["cursor"],
+                "_cwd": row["cwd"],
+                "updated": item["updated"],
+                "size": item["size"],
+            }));
+            agent_cursors.push((agent, cursor));
+        }
+    }
+    row_metadata(&mut row);
+    NormalizedRowUi {
+        uid,
+        cwd,
+        normalized: Arc::new(row),
+        main_cursor,
+        agent_cursors: agent_cursors.into_boxed_slice(),
+    }
+}
+
 impl SessionsSnapshot {
     pub fn new(mut sessions: Value) -> Self {
-        let mut cursors = BTreeMap::new();
-        let mut directories = BTreeMap::new();
-        if let Some(rows) = sessions["sessions"].as_array_mut() {
-            for row in rows.iter_mut() {
-                let uid = row["uid"].as_str().unwrap_or_default().to_owned();
-                if let Some(cwd) = row["cwd"].as_str() {
-                    directories.insert(uid.clone(), cwd.to_owned());
-                }
-                if row["cursor"].is_object() {
-                    cursors.insert(
-                        (uid.clone(), String::new()),
-                        json!({"uid":uid,"agent":null,"cursor":row["cursor"],"_cwd":row["cwd"],
-                               "updated":row["updated"],"size":row["size"]}),
-                    );
-                }
-                for item in row["agent_items"].as_array().into_iter().flatten() {
-                    if item["cursor"].is_object() {
-                        let agent = item["id"].as_str().unwrap_or_default().to_owned();
-                        cursors.insert(
-                            (uid.clone(), agent.clone()),
-                            json!({"uid":uid,"agent":agent,"cursor":item["cursor"],"_cwd":row["cwd"],
-                                   "updated":item["updated"],"size":item["size"]}),
-                        );
-                    }
-                }
-                row_metadata(row);
+        let raw_rows = sessions.as_object_mut().and_then(|object| {
+            if object.get("sessions").is_some_and(Value::is_array) {
+                object.remove("sessions")
+            } else {
+                None
             }
-            rows.sort_by(|a, b| {
-                a["uid"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .cmp(b["uid"].as_str().unwrap_or_default())
-            });
-        }
+        });
+        let has_sessions_array = raw_rows.is_some();
+        let items = match raw_rows {
+            Some(Value::Array(rows)) => rows
+                .into_iter()
+                .map(|row| normalize_row_ui(row, None))
+                .collect(),
+            _ => Vec::new(),
+        };
         if let Some(object) = sessions.as_object_mut() {
             for key in DIAGNOSTIC_KEYS {
                 object.remove(key);
             }
-            for (key, value) in object {
-                if key != "sessions" {
-                    stable(value);
-                }
+            for value in object.values_mut() {
+                stable(value);
             }
         } else {
             stable(&mut sessions);
         }
+        Self::assemble(sessions, has_sessions_array, items)
+    }
+
+    pub(crate) fn from_node_rows(items: Vec<NormalizedRowUi>) -> Self {
+        Self::assemble(Value::Object(serde_json::Map::new()), true, items)
+    }
+
+    fn assemble(envelope: Value, has_sessions_array: bool, items: Vec<NormalizedRowUi>) -> Self {
+        let empty_agent: Arc<str> = Arc::from("");
+        let mut cursors = BTreeMap::new();
+        let mut directories = HashMap::with_capacity(items.len());
+        let mut rows = Vec::with_capacity(items.len());
+        let mut all_string_uids = true;
+        for item in items {
+            if !item.normalized["uid"].is_string() {
+                all_string_uids = false;
+            }
+            if let Some(cwd) = item.cwd {
+                directories.insert(Arc::clone(&item.uid), cwd);
+            }
+            if let Some(cursor) = item.main_cursor {
+                cursors.insert((Arc::clone(&item.uid), Arc::clone(&empty_agent)), cursor);
+            }
+            for (agent, cursor) in item.agent_cursors.into_vec() {
+                cursors.insert((Arc::clone(&item.uid), agent), cursor);
+            }
+            rows.push((item.uid, item.normalized));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let unique_string_uids =
+            all_string_uids && rows.windows(2).all(|pair| pair[0].0 < pair[1].0);
         Self {
-            sessions,
+            envelope,
+            has_sessions_array,
+            unique_string_uids,
+            rows,
             cursors,
             directories,
         }
@@ -160,11 +226,11 @@ impl SessionsSnapshot {
     }
 
     pub fn nodes(&self) -> &Value {
-        &self.sessions["nodes"]
+        &self.envelope["nodes"]
     }
 
     pub fn errors(&self) -> &Value {
-        &self.sessions["errors"]
+        &self.envelope["errors"]
     }
 }
 
@@ -214,14 +280,9 @@ impl Snapshot {
         let cursors: Vec<_> = if same_sessions {
             Vec::new()
         } else {
-            self.sessions
-                .cursors
-                .iter()
-                .filter(|(key, value)| previous.sessions.cursors.get(*key) != Some(*value))
-                .map(|(_, value)| value.clone())
-                .collect()
+            diff_cursors(&previous.sessions.cursors, &self.sessions.cursors)
         };
-        let sessions = !same_sessions && self.sessions.sessions != previous.sessions.sessions;
+        let sessions = !same_sessions && !same_sessions_state(&self.sessions, &previous.sessions);
         let live = self.live != previous.live;
         let term = self.term != previous.term;
         // A node reporting a new draft epoch, or newly reachable, may hold a
@@ -233,11 +294,8 @@ impl Snapshot {
         (sessions || live || term || drafts || !cursors.is_empty()).then(|| {
             let mut change = json!({"sessions":sessions,"live":live,"term":term,"cursors":cursors});
             if scoped && sessions {
-                change["_session_paths"] = json!(changed_paths(
-                    &previous.sessions.sessions,
-                    &self.sessions.sessions,
-                    &[("sessions", "uid")],
-                ));
+                change["_session_paths"] =
+                    json!(changed_session_paths(&previous.sessions, &self.sessions));
             }
             if scoped && term {
                 change["_term_paths"] = json!(changed_paths(
@@ -259,6 +317,115 @@ impl Snapshot {
             change
         })
     }
+}
+
+fn diff_cursors(
+    previous: &BTreeMap<(Arc<str>, Arc<str>), Arc<Value>>,
+    current: &BTreeMap<(Arc<str>, Arc<str>), Arc<Value>>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut prev_iter = previous.iter().peekable();
+    for (key, value) in current {
+        while let Some(&(prev_key, _)) = prev_iter.peek() {
+            if prev_key < key {
+                prev_iter.next();
+            } else {
+                break;
+            }
+        }
+        let unchanged = match prev_iter.peek() {
+            Some(&(prev_key, prev_val)) if prev_key == key => {
+                prev_iter.next();
+                Arc::ptr_eq(prev_val, value) || prev_val == value
+            }
+            _ => false,
+        };
+        if !unchanged {
+            out.push((**value).clone());
+        }
+    }
+    out
+}
+
+fn same_sessions_state(a: &SessionsSnapshot, b: &SessionsSnapshot) -> bool {
+    a.has_sessions_array == b.has_sessions_array
+        && a.rows.len() == b.rows.len()
+        && a.envelope == b.envelope
+        && a.rows
+            .iter()
+            .zip(&b.rows)
+            .all(|((ka, va), (kb, vb))| ka == kb && (Arc::ptr_eq(va, vb) || va == vb))
+}
+
+fn changed_session_paths<'a>(
+    before: &'a SessionsSnapshot,
+    after: &'a SessionsSnapshot,
+) -> Option<BTreeSet<&'a str>> {
+    let old_env = before.envelope.as_object()?;
+    let new_env = after.envelope.as_object()?;
+    if old_env != new_env || before.has_sessions_array != after.has_sessions_array {
+        return None;
+    }
+    let mut paths = BTreeSet::new();
+    if before.unique_string_uids && after.unique_string_uids {
+        let (mut i, mut j) = (0, 0);
+        while i < before.rows.len() && j < after.rows.len() {
+            let (ka, va) = &before.rows[i];
+            let (kb, vb) = &after.rows[j];
+            match ka.cmp(kb) {
+                std::cmp::Ordering::Less => {
+                    paths.insert(va["cwd"].as_str()?);
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    paths.insert(vb["cwd"].as_str()?);
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    if !Arc::ptr_eq(va, vb) && va != vb {
+                        paths.insert(va["cwd"].as_str()?);
+                        paths.insert(vb["cwd"].as_str()?);
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        for (_, va) in &before.rows[i..] {
+            paths.insert(va["cwd"].as_str()?);
+        }
+        for (_, vb) in &after.rows[j..] {
+            paths.insert(vb["cwd"].as_str()?);
+        }
+        return Some(paths);
+    }
+    let old: BTreeMap<_, _> = before
+        .rows
+        .iter()
+        .map(|(_, row)| (row["uid"].as_str(), row))
+        .collect();
+    let new: BTreeMap<_, _> = after
+        .rows
+        .iter()
+        .map(|(_, row)| (row["uid"].as_str(), row))
+        .collect();
+    for (key, row) in &old {
+        if !new
+            .get(key)
+            .is_some_and(|other| Arc::ptr_eq(row, other) || row == other)
+        {
+            paths.insert(row["cwd"].as_str()?);
+        }
+    }
+    for (key, row) in &new {
+        if !old
+            .get(key)
+            .is_some_and(|other| Arc::ptr_eq(row, other) || row == other)
+        {
+            paths.insert(row["cwd"].as_str()?);
+        }
+    }
+    Some(paths)
 }
 
 fn changed_live_paths<'a>(before: &'a Snapshot, after: &'a Snapshot) -> Option<BTreeSet<&'a str>> {
@@ -323,7 +490,7 @@ fn changed_live_paths<'a>(before: &'a Snapshot, after: &'a Snapshot) -> Option<B
                     .and_then(|(parent, _)| dirs.get(parent))
             }) {
                 found = true;
-                paths.insert(path.as_str());
+                paths.insert(path.as_ref());
             }
         }
         if !found {

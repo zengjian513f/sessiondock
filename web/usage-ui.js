@@ -102,9 +102,14 @@ const UsageUI = {
       .replace(/^(\d+(?:\.\d+)?)天$/, '$1d').replace(/^(\d+(?:\.\d+)?)分钟$/, '$1min');
   },
   effort(value) { return {none:'无',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'极高',max:'最高'}[value] || value; },
-  percent(value) { return value.toLocaleString(undefined,{maximumFractionDigits:1}); },
+  numberFormat0: new Intl.NumberFormat(undefined, {maximumFractionDigits: 0}),
+  numberFormat1: new Intl.NumberFormat(undefined, {maximumFractionDigits: 1}),
+  numberFormat2: new Intl.NumberFormat(undefined, {maximumFractionDigits: 2}),
+  timeFormatter: new Intl.DateTimeFormat(undefined, {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}),
+  timeCache: new Map(),
+  percent(value) { return this.numberFormat1.format(value); },
   creditSourceLines(bucket) {
-    const count=value=>Number.isFinite(value) ? value.toLocaleString(undefined,{maximumFractionDigits:2}) : 'N/A';
+    const count=value=>Number.isFinite(value) ? this.numberFormat2.format(value) : 'N/A';
     const lines=(bucket.credit_sources || []).map(part=>{
       const kind={plan:'套餐',bonus:'赠送',addon:'加购'}[part.kind] || 'Credits';
       const name=part.name ? `${kind} · ${part.name}` : kind;
@@ -121,7 +126,7 @@ const UsageUI = {
     return lines;
   },
   creditTitle(bucket, quota) {
-    const raw=bucket.remaining_text,amount=raw==='不限量' ? '无限' : Number(raw).toLocaleString(undefined,{maximumFractionDigits:2});
+    const raw=bucket.remaining_text,amount=raw==='不限量' ? '无限' : this.numberFormat2.format(Number(raw));
     return [`金币余额：${amount} Credits`,...this.creditSourceLines(bucket),
       ...(quota?.captured_at ? [`记录于 ${this.time(quota.captured_at)}`] : []),
       ...(quota?.error ? [`查询未完成：${quota.error}`] : [])].join('\n');
@@ -132,20 +137,32 @@ const UsageUI = {
       const raw=bucket.remaining_text,number=Number(raw);
       if(raw!=='不限量' && (String(raw).trim()==='' || !Number.isFinite(number)))continue;
       const node=document.createElement('span');node.className='sdk-credits';node.dataset.balance=bucket.id;
-      node.textContent=`🪙 ${raw==='不限量' ? '无限' : number.toLocaleString(undefined,{maximumFractionDigits:0})}`;
-      node.setAttribute('aria-label',`金币余额 ${raw==='不限量' ? '无限' : number.toLocaleString(undefined,{maximumFractionDigits:2})} Credits`);
+      node.textContent=`🪙 ${raw==='不限量' ? '无限' : this.numberFormat0.format(number)}`;
+      node.setAttribute('aria-label',`金币余额 ${raw==='不限量' ? '无限' : this.numberFormat2.format(number)} Credits`);
       node.title=this.creditTitle(bucket,quota);node.setAttribute('aria-description',node.title);
       holder.append(node);
     }
   },
   quotaAmount(bucket, source) {
     if (!Number.isFinite(bucket?.used) && !Number.isFinite(bucket?.limit)) return '';
-    const count = value => Number.isFinite(value) ? value.toLocaleString(undefined,{maximumFractionDigits:2}) : 'N/A';
+    const count = value => Number.isFinite(value) ? this.numberFormat2.format(value) : 'N/A';
     const amount = bucket.remaining_text === '不限量' ? count(bucket.used) : `${count(bucket.used)} / ${count(bucket.limit)}`;
     const unit = bucket.unit || (source === 'kiro' ? 'Credits' : '');
     return unit ? `${amount} ${unit}` : amount;
   },
-  time(value) { return new Date(value).toLocaleString(undefined,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}); },
+  time(value) {
+    const cacheable = typeof value === 'string' || typeof value === 'number';
+    if (cacheable && this.timeCache.has(value)) return this.timeCache.get(value);
+    const date = new Date(value);
+    const text = Number.isFinite(date.getTime())
+      ? this.timeFormatter.format(date)
+      : date.toLocaleString(undefined, {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
+    if (cacheable && text !== 'Invalid Date') {
+      if (this.timeCache.size >= 128) this.timeCache.delete(this.timeCache.keys().next().value);
+      this.timeCache.set(value, text);
+    }
+    return text;
+  },
   countdown(value) {
     const end = typeof value === 'number' ? (value < 1e11 ? value * 1000 : value) : Date.parse(value);
     if (!Number.isFinite(end)) return 'N/A';
@@ -159,6 +176,18 @@ const UsageUI = {
   reset(value) { return value == null || value === '' ? '' : `；重置剩余 ${this.countdown(value)}`; },
   clocks: new Map(),
   clock: null,
+  clockVisibilityBound: false,
+  flushClocks() {
+    const paused = document.hidden || Boolean(globalThis.SessionDockSleep?.sleeping);
+    for (const [element, refresh] of this.clocks) {
+      if (!element.isConnected) this.clocks.delete(element);
+      else if (!paused) refresh();
+    }
+    if (!this.clocks.size && this.clock != null) {
+      clearInterval(this.clock);
+      this.clock = null;
+    }
+  },
   title(node, value, description=false) {
     this.clocks.delete(node);
     const update = () => {
@@ -169,12 +198,13 @@ const UsageUI = {
     update();
     if (typeof value !== 'function') return;
     this.clocks.set(node,update);
-    if (this.clock == null) this.clock = setInterval(() => {
-      for (const [element,refresh] of this.clocks) {
-        if (element.isConnected) refresh(); else this.clocks.delete(element);
-      }
-      if (!this.clocks.size) { clearInterval(this.clock); this.clock = null; }
-    },1000);
+    if (!this.clockVisibilityBound) {
+      this.clockVisibilityBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && !globalThis.SessionDockSleep?.sleeping && this.clocks.size) this.flushClocks();
+      });
+    }
+    if (this.clock == null) this.clock = setInterval(() => this.flushClocks(),1000);
   },
   groups(buckets) {
     const groups = new Map();
@@ -229,9 +259,14 @@ const UsageUI = {
       for(const bucket of buckets) {
         const label=this.window(bucket.window);
         const title=()=>`${name} · ${label}${this.reset(bucket.resets_at)}${quota?.captured_at ? `；更新于 ${this.time(quota.captured_at)}` : ''}`;
-        const node=Number.isFinite(bucket.remaining_percent) ? this.gauge(label,100-bucket.remaining_percent,title)
-          : el('span','sdk-gauge',`${this.shortLabel(label)} ${bucket.remaining_text || 'N/A'}`);
-        this.title(node,title);windows.append(node);
+        let node;
+        if (Number.isFinite(bucket.remaining_percent)) {
+          node = this.gauge(label, 100 - bucket.remaining_percent, title);
+        } else {
+          node = el('span', 'sdk-gauge', `${this.shortLabel(label)} ${bucket.remaining_text || 'N/A'}`);
+          this.title(node, title);
+        }
+        windows.append(node);
       }
       section.append(group);
     }

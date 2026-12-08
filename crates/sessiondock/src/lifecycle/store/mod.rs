@@ -188,7 +188,7 @@ impl LifecycleStore {
             legacy: false,
         };
         let bytes = json::encode(&document)?;
-        let disk = disk::Disk::open(directory, true)?;
+        let mut disk = disk::Disk::open(directory, true)?;
         let fingerprint = disk.persist(&bytes, None)?;
         Ok(Self {
             disk,
@@ -202,7 +202,7 @@ impl LifecycleStore {
     /// live control authority, so current-schema confirmations survive restart.
     /// Prepared remains a receipt only; this method never reissues spawn authority.
     pub fn open(directory: &Path) -> Result<Self, Error> {
-        let disk = disk::Disk::open(directory, false)?;
+        let mut disk = disk::Disk::open(directory, false)?;
         let bytes = disk.read()?.ok_or(Error::MissingLedger)?;
         let document = json::decode(&bytes)?;
         let mut store = Self {
@@ -729,6 +729,9 @@ impl LifecycleStore {
         Ok(result)
     }
     fn check(&mut self) -> Result<(), Error> {
+        if self.disk.unchanged()? {
+            return Ok(());
+        }
         let bytes = self.disk.read()?.ok_or(Error::MissingLedger)?;
         self.document = json::decode(&bytes)?;
         self.fingerprint = disk::hash(&bytes);

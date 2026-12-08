@@ -32,7 +32,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use super::{
-    model::{Launch, Record, State},
+    model::Record,
     service::{Error as ServiceError, VerifiedNativeBinding},
 };
 use crate::{
@@ -127,17 +127,7 @@ pub async fn tick(state: &AppState) -> Result<Option<usize>, ServiceError> {
     if state.runtime.is_none() {
         return Ok(None);
     }
-    let candidates: Vec<Record> = service
-        .list(0, usize::MAX)
-        .await?
-        .into_iter()
-        .filter(|record| {
-            record.state() == State::Running
-                && !record.cancel_requested()
-                && record.spec().launch() == &Launch::NewPending
-                && record.binding().is_none()
-        })
-        .collect();
+    let candidates = service.pending_autobind_candidates().await?;
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -158,7 +148,7 @@ pub async fn tick(state: &AppState) -> Result<Option<usize>, ServiceError> {
         .await
         .map_err(|_| ServiceError::WorkerFailed)?
         .scan;
-    let (document, catalog, report_ids) = state
+    let (sessions, catalog, report_ids) = state
         .reader
         .run_wait(&state.shutdown, {
             let records = candidates.clone();
@@ -221,13 +211,12 @@ pub async fn tick(state: &AppState) -> Result<Option<usize>, ServiceError> {
                         }
                     }
                 }
-                Ok((document, store.native_catalog()?, report_ids))
+                Ok((sessions, store.native_catalog()?, report_ids))
             }
         })
         .await
         .map_err(|_| ServiceError::Busy)?;
     let pairings = tokio::task::spawn_blocking(move || {
-        let sessions = SessionRow::from_list(&document);
         let active = scan.active_processes(&sessions);
         let mut pairings = Vec::new();
         for record in candidates {

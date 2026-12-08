@@ -1,8 +1,15 @@
 //! Projection of observed native messages, not persisted history or an oracle.
 use super::*;
-use crate::sdk_common::hosted::Observation;
 
 use crate::sdk_common::projection::{self, block_row, streaming_block_row, text};
+
+#[derive(Clone, Copy)]
+pub(super) enum Observation {
+    OffsetOnly,
+    Delta,
+    Milestone,
+    Published,
+}
 
 fn upsert(live: &mut Live, mut row: Value) -> Option<usize> {
     live.message_time.stamp(&mut row);
@@ -102,6 +109,7 @@ pub(super) fn observe_at(
     }
     let is_delta =
         frame["type"] == "stream_event" && frame["event"]["type"] == "content_block_delta";
+    let mut milestone = false;
     let mut live = lock(&session.live);
     live.message_time = crate::sdk_message_time::MessageTime::new(&frame, received);
     if let Some(offset) = offset {
@@ -220,6 +228,7 @@ pub(super) fn observe_at(
             let Some(key) = frame["request_id"].as_str() else {
                 return Observation::OffsetOnly;
             };
+            milestone = true;
             let native = &frame["request"];
             if native["subtype"] == "can_use_tool" {
                 let question = native["tool_name"] == "AskUserQuestion";
@@ -277,6 +286,7 @@ pub(super) fn observe_at(
             }
         }
         "control_cancel_request" => {
+            milestone = true;
             if let Some(key) = frame["request_id"].as_str()
                 && let Some(card) = live.requests.remove(key)
             {
@@ -451,6 +461,7 @@ pub(super) fn observe_at(
             }
         }
         "result" => {
+            milestone = true;
             // modelUsage/cost are native running totals, while usage is the
             // main-loop-only value for this turn. Neither is added to itself.
             usage::result(&mut live, &frame);
@@ -486,7 +497,7 @@ pub(super) fn observe_at(
                 let id = frame["uuid"]
                     .as_str()
                     .map(str::to_owned)
-                    .unwrap_or_else(|| format!("result:{}", live.seq));
+                    .unwrap_or_else(|| format!("result:{}", offset.unwrap_or(live.seq)));
                 upsert(
                     &mut live,
                     json!({"id":id,"role":"system","text":error,"content":error,"error":true}),
@@ -498,6 +509,7 @@ pub(super) fn observe_at(
                 if let Some(cwd) = frame["cwd"].as_str()
                     && Path::new(cwd) != session.cwd
                 {
+                    milestone = true;
                     live.error = Some(
                         "claude_sdk: native working directory differs from selected session".into(),
                     );
@@ -523,6 +535,7 @@ pub(super) fn observe_at(
                     live.compact = json!({"state":"compacting"});
                 }
                 if let Some(result) = frame.get("compact_result") {
+                    milestone = true;
                     live.compact = json!({"state":result,"error":frame["compact_error"]});
                     if result == "failed" {
                         live.error = frame["compact_error"].as_str().map(str::to_owned);
@@ -530,6 +543,7 @@ pub(super) fn observe_at(
                     }
                 }
             } else if frame["subtype"] == "compact_boundary" {
+                milestone = true;
                 live.compact = json!({"state":"success","native":frame});
                 live.context_usage = Value::Null;
                 live.usage.as_object_mut().unwrap().remove("context");
@@ -566,7 +580,7 @@ pub(super) fn observe_at(
                 let id = frame["uuid"]
                     .as_str()
                     .map(str::to_owned)
-                    .unwrap_or_else(|| format!("system:{}", live.seq));
+                    .unwrap_or_else(|| format!("system:{}", offset.unwrap_or(live.seq)));
                 let content = text(content);
                 upsert(
                     &mut live,
@@ -585,10 +599,14 @@ pub(super) fn observe_at(
         }
         _ => {}
     }
+    if offset.is_some() {
+        return if milestone {
+            Observation::Milestone
+        } else {
+            Observation::Delta
+        };
+    }
     if is_delta {
-        if offset.is_some() {
-            return Observation::Delta;
-        }
         session.publish_throttled(&mut live);
     } else {
         session.publish(&mut live);

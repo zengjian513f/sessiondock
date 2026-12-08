@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     launcher::{self, Launcher},
     model::{
-        BindingMethod, BindingSpec, BindingState, Failure, LaunchSpec, Record, Source,
+        BindingMethod, BindingSpec, BindingState, Failure, Launch, LaunchSpec, Record, Source,
         State,
     },
     store::{
@@ -251,6 +251,7 @@ enum Command {
     Create(String, LaunchSpec),
     Get(String),
     List(usize, usize),
+    ListAutobindCandidates,
     Target(String),
     Cancel(String, String),
     Bind(VerifiedNativeBinding),
@@ -273,7 +274,10 @@ impl Command {
     /// after them whatever their outcome — a failed cancel may still have
     /// recorded its intent.
     fn mutates(&self) -> bool {
-        !matches!(self, Self::Get(_) | Self::List(..) | Self::Target(_))
+        !matches!(
+            self,
+            Self::Get(_) | Self::List(..) | Self::ListAutobindCandidates | Self::Target(_)
+        )
     }
 }
 enum Answer {
@@ -537,7 +541,11 @@ impl LifecycleService {
     }
     /// Model catalog for the new-session picker: reads CLI caches or runs
     /// the CLI's own list command, bounded, under the same admission.
-    pub async fn models(&self, source: Source, refresh: bool) -> Result<super::models::Catalog, Error> {
+    pub async fn models(
+        &self,
+        source: Source,
+        refresh: bool,
+    ) -> Result<super::models::Catalog, Error> {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
@@ -567,6 +575,28 @@ impl LifecycleService {
     }
     pub async fn list(&self, offset: usize, limit: usize) -> Result<Vec<Record>, Error> {
         match self.ask(Command::List(offset, limit)).await? {
+            Answer::Records(records) => Ok(records),
+            _ => Err(Error::WorkerFailed),
+        }
+    }
+    /// Refresh only unbound `new_pending` launch receipts that are not yet
+    /// settled. Returns immediately with zero host probes when none exist.
+    pub async fn pending_autobind_candidates(&self) -> Result<Vec<Record>, Error> {
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let store = self.store.clone();
+        let has_candidates = tokio::task::spawn_blocking(move || {
+            let mut store = store.lock().map_err(|_| Error::WorkerFailed)?;
+            let records = store.list(0, usize::MAX).map_err(Error::Store)?;
+            Ok(records.iter().any(is_autobind_candidate))
+        })
+        .await
+        .map_err(|_| Error::WorkerFailed)??;
+        if !has_candidates {
+            return Ok(Vec::new());
+        }
+        match self.ask(Command::ListAutobindCandidates).await? {
             Answer::Records(records) => Ok(records),
             _ => Err(Error::WorkerFailed),
         }
@@ -803,6 +833,16 @@ async fn coordinate(
     }));
 }
 
+fn is_autobind_candidate(record: &Record) -> bool {
+    record.spec().launch() == &Launch::NewPending
+        && !record.cancel_requested()
+        && !matches!(
+            record.state(),
+            State::Prepared | State::Failed | State::Exited
+        )
+        && record.binding().is_none()
+}
+
 /// Host round trips a list refresh runs concurrently for live receipts.
 const LIST_PARALLEL_PROBES: usize = 8;
 
@@ -876,6 +916,34 @@ impl Core {
                 self.refresh_all(records, deadline)
                     .await
                     .map(Answer::Records)
+            }
+            Command::ListAutobindCandidates => {
+                let records = self
+                    .work(|store| {
+                        Ok(store
+                            .list(0, usize::MAX)
+                            .map_err(Error::Store)?
+                            .into_iter()
+                            .filter(is_autobind_candidate)
+                            .collect::<Vec<_>>())
+                    })
+                    .await?;
+                if records.is_empty() {
+                    return Ok(Answer::Records(Vec::new()));
+                }
+                let deadline = Instant::now() + self.limits.readiness_timeout;
+                let refreshed = self.refresh_all(records, deadline).await?;
+                Ok(Answer::Records(
+                    refreshed
+                        .into_iter()
+                        .filter(|record| {
+                            record.state() == State::Running
+                                && !record.cancel_requested()
+                                && record.spec().launch() == &Launch::NewPending
+                                && record.binding().is_none()
+                        })
+                        .collect(),
+                ))
             }
             Command::Target(id) => {
                 let record = self.get(id.clone()).await?;
@@ -1235,6 +1303,9 @@ impl Core {
         for (slot, record, outcome) in outcomes {
             let observation = self.apply_remote(&record, outcome);
             observed.push((slot, record, observation));
+        }
+        if observed.is_empty() {
+            return Ok(slots.into_iter().flatten().collect());
         }
         let items: Vec<(usize, ObservationEvidence, BindingObservation)> = observed
             .into_iter()

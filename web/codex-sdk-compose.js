@@ -123,18 +123,35 @@ const CodexSdkCompose = {
     bindFileDrop(composer, files => this.add(view, state, files));
   },
 
+  observeSave(view, state, saving, full = false) {
+    const upgrade = Boolean(full || state.draft?.attachments?.some(
+      item => item.uploaded?.upload_id && item.status === 'failed'));
+    if (state.observedSave?.promise === saving) {
+      if (upgrade) state.observedSave.full = true;
+      return saving;
+    }
+    const entry = {promise: saving, full: upgrade};
+    state.observedSave = entry;
+    saving.then(() => {
+      if (state.observedSave === entry) state.observedSave = null;
+      if (this.states.get(view) !== state) return;
+      if (entry.full) this.paint(view, state);
+      else if (state.cards && state.draft) renderSavedComposerInputs(state.cards, state.draft);
+    });
+    return saving;
+  },
+
   input(view) {
     const state = this.states.get(view);
     if (!state?.draft) return;
     state.draft.text = state.input.value;
-    this.save(view, state);
+    this.observeSave(view, state, persistComposerDraft(state.uid), false);
   },
 
   save(view, state) {
     const saving = persistComposerDraft(state.uid);
     this.paint(view, state);
-    saving.then(() => this.paint(view, state));
-    return saving;
+    return this.observeSave(view, state, saving, true);
   },
 
   add(view, state, files) {

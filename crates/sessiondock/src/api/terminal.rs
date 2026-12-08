@@ -986,17 +986,11 @@ async fn build_list_value(
         match state
             .terminal
             .as_ref()
-            .map(|service| service.directory().to_path_buf())
+            .map(|service| (service.directory().to_path_buf(), state.polls.clone()))
         {
-            Some(root) => tokio::task::spawn_blocking(move || {
-                let mut map = std::collections::BTreeMap::new();
-                for entry in crate::terminal::final_screen::list(&root).unwrap_or_default() {
-                    map.entry(entry.name.clone()).or_insert(entry);
-                }
-                map
-            })
-            .await
-            .unwrap_or_default(),
+            Some((root, polls)) => tokio::task::spawn_blocking(move || polls.final_screens(&root))
+                .await
+                .unwrap_or_default(),
             None => Default::default(),
         };
     let mut frozen_instances = std::collections::BTreeMap::new();
@@ -1017,24 +1011,47 @@ async fn build_list_value(
         "bug_report": state.capabilities["bug_report"],
         "bug_report_worker": state.capabilities["bug_report_worker"]});
     if let Some(service) = &state.terminal {
-        // From the host records themselves, not the (up to 500 ms old) shared
-        // observation: a session created a moment ago must not be reported as an
-        // old host for one poll, or its console would start in the wrong renderer.
-        let hosts = service.hosts().await?;
+        let observed = match &state.runtime {
+            Some(runtime) => Some(super::runtime::shared(state, runtime, force).await?),
+            None => None,
+        };
+        // Reuse summaries from a freshly discovered observation; when the
+        // shared observation came from its short cache (or runtime is absent),
+        // read the host records directly so a just-created host is never
+        // reported as an old host for one poll.
+        let hosts = match observed.as_ref().filter(|obs| !obs.cached) {
+            Some(obs) => obs
+                .snapshot
+                .hosts
+                .iter()
+                .filter(|host| {
+                    crate::terminal::ownership::validate_name(&host.summary.name).is_ok()
+                })
+                .map(|host| host.summary.clone())
+                .collect(),
+            None => service.hosts().await?,
+        };
         grid_hosts.extend(hosts.iter().filter(|h| h.grid).map(|h| h.name.clone()));
         response["hosts"] = json!(hosts);
-        if let Some(runtime) = &state.runtime {
-            let observed = super::runtime::shared(state, runtime, force).await?;
+        if let Some(observed) = observed {
             if cfg!(target_os = "linux") && state.lifecycle.is_some() {
                 for host in &observed.snapshot.hosts {
                     if let Some(instance) = &host.instance_id
                         && let crate::runtime::ProcessEvidence::Verified { child, .. } =
                             host.process
                     {
-                        frozen_instances.insert(
-                            (host.summary.name.clone(), instance.clone()),
-                            crate::runtime::freeze::frozen(child),
-                        );
+                        let is_frozen = if observed.cached {
+                            match crate::runtime::process::observe_with_frozen(child.pid, false)
+                                .await
+                            {
+                                Ok((now, frozen)) if child.verify(&now).is_ok() => frozen,
+                                _ => false,
+                            }
+                        } else {
+                            host.frozen
+                        };
+                        frozen_instances
+                            .insert((host.summary.name.clone(), instance.clone()), is_frozen);
                     }
                 }
             }

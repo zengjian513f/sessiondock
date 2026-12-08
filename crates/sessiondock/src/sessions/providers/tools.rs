@@ -667,6 +667,9 @@ fn quoted_patch(text: &str) -> Option<String> {
     if text.trim_start().starts_with("*** Begin Patch") {
         return Some(text.trim_start().to_owned());
     }
+    if !text.contains("Begin Patch") && !text.contains("\\u") {
+        return None;
+    }
     STRING_LITERAL
         .find_iter(text)
         .filter_map(|matched| serde_json::from_str::<String>(matched.as_str()).ok())

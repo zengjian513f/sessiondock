@@ -2416,7 +2416,7 @@ body.dragging-v { cursor: row-resize; user-select: none; }
     max-width: none; max-height: none; border-top: 0;
   }
   #right:not(.terminal-first):has(> #termpane:not(.hidden)) > #composer,
-  #right:not(.terminal-first):has(> #termpane:not(.hidden)) #conversation-status { display: none !important; }
+  #right:not(.terminal-first):has(> #termpane:not(.hidden)) > #detail > #conversation-status { display: none !important; }
   #right.terminal-first:not(.term-full) > #termpane {
     position: relative; z-index: 0; top: auto; right: auto; bottom: auto; left: auto;
     height: auto !important; border-top: 1px solid var(--border);
@@ -2909,7 +2909,7 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 .task-output-console [role="status"] { margin: auto; padding: 10px 12px; overflow-wrap: anywhere; color: var(--muted); font-size: 12px; }
 .task-output-console [data-error] { color: var(--diff-del-fg); }
 .task-output-console [role="status"]:empty { display: none; }
-.task-output-console:has(pre:not([hidden])) [role="status"]:not(:empty) { margin: 0; padding-block: 6px;
+.task-output-console > [role="status"]:not(:empty):has(+ .task-output-text:not([hidden])) { margin: 0; padding-block: 6px;
   border-bottom: 1px solid var(--border); background: var(--panel-2); }
 .task-output-text { margin: 0; padding: 12px; min-height: 0; max-height: min(400px, 48dvh); overflow: auto;
   overscroll-behavior: contain; scrollbar-width: thin; white-space: pre-wrap; overflow-wrap: anywhere;
@@ -3043,9 +3043,9 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 :is(.sdk-queued, .sdk-accepted) .queued-send-dismiss { color: var(--text); }
 
 /* Conversation mode uses the SDK status/usage strip without SDK controls. */
-#right:has(#conversation-status:not(.hidden)) > #composer .composer-status-slot { position: static; }
-#right:has(#conversation-status:not(.hidden)) > #composer .composer-status-slot:has(> .hidden) { display: none; }
-#right:has(#conversation-status:not(.hidden)) > #composer {
+#detail:has(> #conversation-status:not(.hidden)) + #composer .composer-status-slot { position: static; }
+#detail:has(> #conversation-status:not(.hidden)) + #composer .composer-status-slot:has(> .hidden) { display: none; }
+#detail:has(> #conversation-status:not(.hidden)) + #composer {
   border-top: 0; padding-top: var(--composer-status-gap); gap: var(--composer-status-gap);
 }
 /* The separate conversation strip keeps the same 24px content row as SDK. */

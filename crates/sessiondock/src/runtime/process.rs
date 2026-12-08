@@ -64,6 +64,14 @@ impl ProcessIdentity {
     /// Parse one `/proc/<pid>/stat` line. `comm` may contain spaces and
     /// parentheses, so fields are located after the last `)`.
     pub fn parse_stat(expected_pid: u32, stat: &str) -> Result<Self, IdentityFailure> {
+        Self::parse_stat_with_state(expected_pid, stat).map(|(identity, _)| identity)
+    }
+
+    /// Parse one `/proc/<pid>/stat` line alongside field 3 (process state).
+    pub fn parse_stat_with_state(
+        expected_pid: u32,
+        stat: &str,
+    ) -> Result<(Self, char), IdentityFailure> {
         let open = stat.find(" (").ok_or(IdentityFailure::Malformed)?;
         let pid: u32 = stat[..open]
             .trim()
@@ -77,16 +85,23 @@ impl ProcessIdentity {
             return Err(IdentityFailure::Malformed);
         }
         // Field 3 (state) is the first token after `)`; field 22 is starttime.
-        let start = stat[close + 1..]
-            .split_ascii_whitespace()
-            .nth(19)
+        let mut fields = stat[close + 1..].split_ascii_whitespace();
+        let state = fields
+            .next()
+            .and_then(|token| token.chars().next())
+            .ok_or(IdentityFailure::Malformed)?;
+        let start = fields
+            .nth(18)
             .ok_or(IdentityFailure::Malformed)?
             .parse::<u64>()
             .map_err(|_| IdentityFailure::Malformed)?;
-        Ok(Self {
-            pid,
-            start_time: StartTime(start),
-        })
+        Ok((
+            Self {
+                pid,
+                start_time: StartTime(start),
+            },
+            state,
+        ))
     }
 
     /// Exact comparison against a previously captured incarnation.
@@ -209,29 +224,75 @@ pub async fn load_clock() -> Option<ProcClock> {
 /// `/proc/<pid>` directory is owned by a different user than this service.
 #[cfg(target_os = "linux")]
 pub async fn observe(pid: u32, check_owner: bool) -> Result<ProcessIdentity, IdentityFailure> {
+    observe_linux(pid, check_owner).map(|(identity, _)| identity)
+}
+
+/// Read one named process and whether its kernel state is stopped (`T`/`t`).
+#[cfg(target_os = "linux")]
+pub async fn observe_with_frozen(
+    pid: u32,
+    check_owner: bool,
+) -> Result<(ProcessIdentity, bool), IdentityFailure> {
+    observe_linux(pid, check_owner)
+}
+
+#[cfg(target_os = "linux")]
+fn observe_linux(pid: u32, check_owner: bool) -> Result<(ProcessIdentity, bool), IdentityFailure> {
+    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
 
     if pid == 0 {
         return Err(IdentityFailure::Malformed);
     }
-    let directory = format!("/proc/{pid}");
     if check_owner {
-        let own = tokio::fs::metadata("/proc/self")
-            .await
-            .map_err(|_| IdentityFailure::Unreadable)?
-            .uid();
-        let owner = tokio::fs::metadata(&directory)
-            .await
+        let owner = std::fs::metadata(format!("/proc/{pid}"))
             .map_err(io_failure)?
             .uid();
+        // SAFETY: plain libc query without side effects.
+        let own = unsafe { libc::geteuid() };
         if owner != own {
             return Err(IdentityFailure::NotOwned);
         }
     }
-    let stat = tokio::fs::read_to_string(format!("{directory}/stat"))
+    let mut file = std::fs::File::open(format!("/proc/{pid}/stat")).map_err(io_failure)?;
+    let mut stack = [0u8; 512];
+    let mut used = 0;
+    while used < stack.len() {
+        match file.read(&mut stack[used..]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io_failure(error)),
+        }
+    }
+    let overflow = if used == stack.len() {
+        let mut extra = Vec::new();
+        file.read_to_end(&mut extra).map_err(io_failure)?;
+        if extra.is_empty() {
+            None
+        } else {
+            let mut full = Vec::with_capacity(stack.len() + extra.len());
+            full.extend_from_slice(&stack);
+            full.extend_from_slice(&extra);
+            Some(full)
+        }
+    } else {
+        None
+    };
+    let bytes = overflow.as_deref().unwrap_or(&stack[..used]);
+    let stat = std::str::from_utf8(bytes).map_err(|_| IdentityFailure::Malformed)?;
+    let (identity, state) = ProcessIdentity::parse_stat_with_state(pid, stat)?;
+    Ok((identity, matches!(state, 'T' | 't')))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn observe_with_frozen(
+    pid: u32,
+    check_owner: bool,
+) -> Result<(ProcessIdentity, bool), IdentityFailure> {
+    observe(pid, check_owner)
         .await
-        .map_err(io_failure)?;
-    ProcessIdentity::parse_stat(pid, &stat)
+        .map(|identity| (identity, false))
 }
 
 #[cfg(target_os = "linux")]

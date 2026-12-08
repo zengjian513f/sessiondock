@@ -370,6 +370,8 @@ impl View {
     }
 }
 
+type NativeSpans = BTreeMap<(u64, u64), Vec<(usize, usize)>>;
+
 /// Immutable logical view. It owns no open files, and producing a client batch
 /// never re-enters the inventory or reparses native history. Heavy serialization
 /// must still run on the bounded reader worker.
@@ -378,9 +380,31 @@ pub struct ViewSnapshot {
     pub(crate) head: String,
     pub(crate) anchor: String,
     revision: String,
+    media_revision: String,
     validation: Arc<ViewValidation>,
-    file_references: OnceLock<crate::files::ReferenceIndex>,
-    native_spans: OnceLock<BTreeMap<(u64, u64), Vec<(usize, usize)>>>,
+    file_references: Arc<OnceLock<crate::files::ReferenceIndex>>,
+    native_spans: Arc<OnceLock<NativeSpans>>,
+}
+
+fn view_media_revision(view: &View, head: &str, anchor: &str) -> String {
+    let rename = view.rename.as_ref().map(|event| {
+        (
+            event.message["event_id"].as_str().unwrap_or(""),
+            event.message["text"].as_str().unwrap_or(""),
+            view.rename_at,
+        )
+    });
+    crate::files::FileService::media_content_key(
+        view.meta["uid"].as_str().unwrap_or(""),
+        view.meta["agent_id"].as_str().filter(|id| !id.is_empty()),
+        &view.identity,
+        view.inherited_encoded.digest(),
+        view.parsed.committed,
+        head,
+        view.parsed.semantic_digest(),
+        anchor,
+        rename,
+    )
 }
 
 impl std::fmt::Debug for ViewSnapshot {
@@ -397,8 +421,23 @@ impl std::fmt::Debug for ViewSnapshot {
 
 impl ViewSnapshot {
     fn new(view: Arc<View>, validation: Arc<ViewValidation>) -> Self {
+        Self::with_caches(
+            view,
+            validation,
+            Arc::new(OnceLock::new()),
+            Arc::new(OnceLock::new()),
+        )
+    }
+
+    fn with_caches(
+        view: Arc<View>,
+        validation: Arc<ViewValidation>,
+        file_references: Arc<OnceLock<crate::files::ReferenceIndex>>,
+        native_spans: Arc<OnceLock<NativeSpans>>,
+    ) -> Self {
         let head = view.parsed.head(view.parsed.committed);
         let anchor = anchor(&view, view.parsed.committed);
+        let media_revision = view_media_revision(&view, &head, &anchor);
         let revision = hash(
             &serde_json::to_vec(&json!([
                 view.meta,
@@ -417,9 +456,10 @@ impl ViewSnapshot {
             head,
             anchor,
             revision,
+            media_revision,
             validation,
-            file_references: OnceLock::new(),
-            native_spans: OnceLock::new(),
+            file_references,
+            native_spans,
         }
     }
 
@@ -635,7 +675,7 @@ impl ViewSnapshot {
             meta["cwd"].as_str().unwrap_or(""),
             self.view.events().map(|event| &event.message),
             refs,
-            Some(self.revision()),
+            Some(&self.media_revision),
         )
     }
 
@@ -900,7 +940,7 @@ pub(crate) fn parse_candidate_retaining(
     let outcome = pin
         .as_ref()
         .map(|pin| providers::claude_pin(records, &pin.tip, pin.stale_end));
-    let options = providers::ParseOptions {
+    let mut options = providers::ParseOptions {
         agent: &agent,
         declared_tip: outcome
             .as_ref()
@@ -912,25 +952,28 @@ pub(crate) fn parse_candidate_retaining(
         // projection cannot see in `records`.
         invalid_lines: record_batch.invalid,
         unretained: !retain,
+        previous_events: None,
     };
+    // A probe survives decode_input only if an exact published AST entry
+    // was reused and the entire committed prefix matched. A failed probe
+    // is discarded by RecordCache's cold restart; no new fingerprint or
+    // sampled-header evidence is needed here.
+    let verified_previous = previous.filter(|previous| {
+        previous.unsupported.is_none()
+            && previous.raw_error.is_none()
+            && raw_index.probe_digest() == Some(previous.raw_index.committed_digest())
+    });
     let (mut meta, events, provider_error, append_projection) = if candidate.source == "agy"
         && record_batch.sidecars.is_empty()
         && options.agent.is_empty()
         && options.declared_tip.is_none()
         && options.abandoned_after == 0
     {
-        // A probe survives decode_input only if an exact published AST entry
-        // was reused and the entire committed prefix matched. A failed probe
-        // is discarded by RecordCache's cold restart; no new fingerprint or
-        // sampled-header evidence is needed here. Metadata/options changes
-        // conservatively rebuild even when the native bytes did not change.
-        let prefix = previous
+        // Metadata/options changes conservatively rebuild even when the native bytes did not change.
+        let prefix = verified_previous
             .filter(|previous| {
-                previous.unsupported.is_none()
-                    && previous.raw_error.is_none()
-                    && previous.pin == pin
+                previous.pin == pin
                     && previous.candidate.summary_stamp() == candidate.summary_stamp()
-                    && raw_index.probe_digest() == Some(previous.raw_index.committed_digest())
             })
             .and_then(|previous| {
                 previous
@@ -944,6 +987,9 @@ pub(crate) fn parse_candidate_retaining(
             });
         providers::parse_agy_append(records, summary.as_ref(), &fallback, options, prefix)
     } else {
+        options.previous_events = verified_previous
+            .filter(|previous| previous.encoded.ordered())
+            .map(|previous| (previous.events.as_slice(), previous.committed as u64));
         let (meta, events, error) = providers::parse_options_with_media(
             candidate.source,
             &candidate.path,
@@ -1503,18 +1549,29 @@ fn recompose(
     if old.meta == meta {
         return Ok(snapshot.clone());
     }
-    Ok(Arc::new(ViewSnapshot::new(
-        Arc::new(View::new(ViewParts {
-            parsed: old.parsed.clone(),
-            meta,
-            inherited: old.inherited.clone(),
-            inherited_encoded: old.inherited_encoded.clone(),
-            identity: old.identity.clone(),
-            native_scope: old.native_scope.clone(),
-            sources: old.sources.clone(),
-            dependencies: old.dependencies.clone(),
-        })),
+    let next_view = Arc::new(View::new(ViewParts {
+        parsed: old.parsed.clone(),
+        meta,
+        inherited: old.inherited.clone(),
+        inherited_encoded: old.inherited_encoded.clone(),
+        identity: old.identity.clone(),
+        native_scope: old.native_scope.clone(),
+        sources: old.sources.clone(),
+        dependencies: old.dependencies.clone(),
+    }));
+    let same_rename = old.rename_at == next_view.rename_at
+        && old.rename.as_ref().map(|event| &event.message)
+            == next_view.rename.as_ref().map(|event| &event.message);
+    let file_references = if same_rename {
+        snapshot.file_references.clone()
+    } else {
+        Arc::new(OnceLock::new())
+    };
+    Ok(Arc::new(ViewSnapshot::with_caches(
+        next_view,
         snapshot.validation.clone(),
+        file_references,
+        snapshot.native_spans.clone(),
     )))
 }
 

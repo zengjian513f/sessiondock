@@ -419,6 +419,8 @@ pub struct ManagedHost {
     pub instance_guard_v1: bool,
     #[serde(skip)]
     control: Option<ControlTarget>,
+    #[serde(skip)]
+    pub frozen: bool,
     pub probe_error: Option<ProbeFailure>,
     pub process: ProcessEvidence,
     /// Child process start as legacy Unix seconds, only with verified identity.
@@ -466,6 +468,7 @@ impl ManagedHost {
             identity_unverified: true,
             instance_guard_v1: false,
             control: None,
+            frozen: false,
             probe_error: Some(error),
             process: ProcessEvidence::Unchecked,
             started_at: None,
@@ -1060,8 +1063,8 @@ impl ManagedRuntime {
             created: observed.summary.created,
             instance_id: observed.instance_id.clone(),
         };
-        let process = if observed.exited {
-            ProcessEvidence::Reaped
+        let (process, frozen) = if observed.exited {
+            (ProcessEvidence::Reaped, false)
         } else {
             self.identify(key, uid, clock).await
         };
@@ -1090,6 +1093,7 @@ impl ManagedRuntime {
             identity_unverified: observed.instance_id.is_none(),
             instance_guard_v1: observed.instance_guard_v1,
             control,
+            frozen,
             instance_id: observed.instance_id,
             probe_error: None,
             process,
@@ -1105,23 +1109,24 @@ impl ManagedRuntime {
         key: InstanceKey,
         uid: Option<String>,
         clock: Option<&ProcClock>,
-    ) -> ProcessEvidence {
+    ) -> (ProcessEvidence, bool) {
         let expected = lock(&self.memory)
             .entries
             .get(&key)
             .map(|entry| (entry.child, entry.host));
         match expected {
             Some((child, host)) => {
-                let observed_child = process::observe(key.pid, false).await;
+                let observed_child = process::observe_with_frozen(key.pid, false).await;
                 let observed_host = process::observe(key.host_pid, false).await;
                 let result = match (observed_child, observed_host) {
-                    (Ok(now_child), Ok(now_host)) => child
+                    (Ok((now_child, frozen)), Ok(now_host)) => child
                         .verify(&now_child)
-                        .and_then(|()| host.verify(&now_host)),
+                        .and_then(|()| host.verify(&now_host))
+                        .map(|()| frozen),
                     (Err(reason), _) | (_, Err(reason)) => Err(reason),
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(frozen) => {
                         let mut memory = lock(&self.memory);
                         if let Some(entry) = memory.entries.get_mut(&key) {
                             entry.gone = false;
@@ -1129,28 +1134,31 @@ impl ManagedRuntime {
                                 entry.uid = uid;
                             }
                         }
-                        ProcessEvidence::Verified { child, host }
+                        (ProcessEvidence::Verified { child, host }, frozen)
                     }
-                    Err(reason) => ProcessEvidence::Unverifiable { reason },
+                    Err(reason) => (ProcessEvidence::Unverifiable { reason }, false),
                 }
             }
             None => {
-                let child = match process::observe(key.pid, true).await {
-                    Ok(child) => child,
-                    Err(reason) => return ProcessEvidence::Unverifiable { reason },
+                let (child, frozen) = match process::observe_with_frozen(key.pid, true).await {
+                    Ok(pair) => pair,
+                    Err(reason) => return (ProcessEvidence::Unverifiable { reason }, false),
                 };
                 let host = match process::observe(key.host_pid, true).await {
                     Ok(host) => host,
-                    Err(reason) => return ProcessEvidence::Unverifiable { reason },
+                    Err(reason) => return (ProcessEvidence::Unverifiable { reason }, false),
                 };
                 if let Some(clock) = clock
                     && key.created > 0
                     && child.start_time
                         > clock.latest_start_for(key.created, self.limits.record_slack)
                 {
-                    return ProcessEvidence::Unverifiable {
-                        reason: IdentityFailure::StartedAfterRecord,
-                    };
+                    return (
+                        ProcessEvidence::Unverifiable {
+                            reason: IdentityFailure::StartedAfterRecord,
+                        },
+                        false,
+                    );
                 }
                 lock(&self.memory).remember(
                     key,
@@ -1161,7 +1169,7 @@ impl ManagedRuntime {
                         gone: false,
                     },
                 );
-                ProcessEvidence::Verified { child, host }
+                (ProcessEvidence::Verified { child, host }, frozen)
             }
         }
     }

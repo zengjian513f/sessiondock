@@ -128,6 +128,8 @@ struct Live {
     stderr: VecDeque<String>,
     streaming_message: String,
     streaming_blocks: BTreeMap<u64, Value>,
+    #[serde(skip)]
+    streaming_rows: BTreeMap<String, usize>,
     #[serde(skip, default = "live_events")]
     events: crate::sdk_frames::Frames,
 }
@@ -285,6 +287,7 @@ impl Session {
                 stderr: VecDeque::new(),
                 streaming_message: String::new(),
                 streaming_blocks: BTreeMap::new(),
+                streaming_rows: BTreeMap::new(),
                 events,
             }),
         }

@@ -171,25 +171,33 @@ pub(super) async fn record_continuations(
     state: &AppState,
     records: std::sync::Arc<Vec<crate::lifecycle::model::Record>>,
 ) -> Result<(), ApiError> {
-    if !records.iter().any(|record| {
-        record.spec().continuation().is_some() || record.spec().launch_parent().is_some()
-    }) {
-        return Ok(());
-    }
     let Some(metadata) = state.metadata.clone() else {
         return Ok(());
     };
+    let current_revision = metadata.snapshot().revision();
+    if !records.iter().any(|record| {
+        (record.spec().continuation().is_some() || record.spec().launch_parent().is_some())
+            && !state
+                .polls
+                .continuation_settled(current_revision, record.record_id())
+    }) {
+        return Ok(());
+    }
     let events = state.ui_events.clone();
+    let polls = state.polls.clone();
     state
         .reader
         .run(move |sessions| {
-            let inventory = sessions.list_recent()?;
+            let inventory = sessions.recent_document()?;
             let rows = inventory["sessions"].as_array().expect("session rows");
             for record in records.iter() {
                 if record.spec().continuation().is_none() && record.spec().launch_parent().is_none()
                 {
                     continue;
-                };
+                }
+                if polls.continuation_settled(metadata.snapshot().revision(), record.record_id()) {
+                    continue;
+                }
                 let owner = if let Some(binding) = record
                     .binding()
                     .filter(|b| b.state() == crate::lifecycle::model::BindingState::Confirmed)
@@ -212,7 +220,7 @@ pub(super) async fn record_continuations(
                     continue;
                 };
                 let uid = owner["uid"].as_str().expect("session uid");
-                metadata::update(&metadata, &events, |store| {
+                let snapshot = metadata::update(&metadata, &events, |store| {
                     if let Some(edge) = record
                         .spec()
                         .continuation()
@@ -229,6 +237,7 @@ pub(super) async fn record_continuations(
                     status: error.status.as_u16(),
                     message: error.message,
                 })?;
+                polls.mark_continuation_settled(snapshot.revision(), record.record_id().to_owned());
             }
             Ok(())
         })

@@ -1,6 +1,13 @@
 //! Factory Droid 1.6 JSON-RPC projection. Native history remains read-only.
 use super::*;
-use crate::sdk_common::hosted::Observation;
+
+#[derive(Clone, Copy)]
+pub(super) enum Observation {
+    OffsetOnly,
+    Delta,
+    Milestone,
+    Published,
+}
 
 pub(super) fn request(id: &str, request: &Value) -> Value {
     json!({"jsonrpc":"2.0","type":"request","factoryApiVersion":"1.0.0",
@@ -74,9 +81,19 @@ where
     Ok(items)
 }
 
-pub(super) fn upsert(live: &mut Live, mut row: Value) {
+pub(super) fn upsert(live: &mut Live, row: Value) {
+    upsert_index(live, row);
+}
+
+fn upsert_index(live: &mut Live, mut row: Value) -> usize {
     live.message_time.stamp(&mut row);
-    if let Some(old) = live.items.find_mut(|r| r["id"] == row["id"]) {
+    let index = row["id"]
+        .as_str()
+        .and_then(|id| live.streaming_rows.get(id).copied())
+        .filter(|&i| live.items.get(i).is_some_and(|r| r["id"] == row["id"]))
+        .or_else(|| live.items.iter().position(|r| r["id"] == row["id"]));
+    if let Some(index) = index {
+        let old = live.items.get_mut(index).expect("verified row index");
         crate::sdk_message_time::preserve(&mut row, old);
         for key in ["request_id", "result"] {
             if let Some(v) = old.get(key) {
@@ -84,18 +101,40 @@ pub(super) fn upsert(live: &mut Live, mut row: Value) {
             }
         }
         *old = row;
+        index
     } else {
+        let index = live.items.len();
         live.items.push(row);
+        index
     }
 }
 fn stream_delta(live: &mut Live, id: &str, n: &Value, thinking: bool) {
     let part = n["textDelta"].as_str().unwrap_or("");
-    let mut row = json!({"id":id,"native_id":n["messageId"],
-        "role":if thinking {"thinking"} else {"assistant"},
-        "phase":"progress","sdk_streaming":true});
-    let index = live.items.iter().position(|r| r["id"] == id);
+    let role = if thinking { "thinking" } else { "assistant" };
+    let cached = live
+        .streaming_rows
+        .get(id)
+        .copied()
+        .filter(|&i| live.items.get(i).is_some_and(|r| r["id"] == id));
+    let index = cached.or_else(|| live.items.iter().position(|r| r["id"] == id));
     if let Some(index) = index.filter(|i| live.items[*i]["text"].is_string() && !part.is_empty()) {
+        if cached.is_none() {
+            live.streaming_rows.insert(id.to_owned(), index);
+        }
+        let already_streaming = {
+            let existing = &live.items[index];
+            existing["sdk_streaming"] == true
+                && existing["phase"] == "progress"
+                && existing["role"] == role
+                && existing["content"].is_string()
+                && (!existing["received_at"].is_null() || live.message_time.received.is_none())
+        };
         live.items.append_mirrored(index, part);
+        if already_streaming {
+            return;
+        }
+        let mut row = json!({"id":id,"native_id":n["messageId"],
+            "role":role,"phase":"progress","sdk_streaming":true});
         live.message_time.stamp(&mut row);
         let old = live.items.edit_metadata(index);
         crate::sdk_message_time::preserve(&mut row, old);
@@ -106,13 +145,16 @@ fn stream_delta(live: &mut Live, id: &str, n: &Value, thinking: bool) {
         }
         *old = row;
     } else {
+        let mut row = json!({"id":id,"native_id":n["messageId"],
+            "role":role,"phase":"progress","sdk_streaming":true});
         let mut content = index
             .map(|i| text(&live.items[i]["text"]))
             .unwrap_or_default();
         content.push_str(part);
         row["content"] = json!(content);
         row["text"] = row["content"].clone();
-        upsert(live, row);
+        let index = upsert_index(live, row);
+        live.streaming_rows.insert(id.to_owned(), index);
     }
 }
 
@@ -182,6 +224,7 @@ fn message(live: &mut Live, n: &Value) {
                 // Droid can supply a signature without any visible thinking.
                 let Some(content) = thinking_text(&b["thinking"]) else {
                     live.items.retain(|row| row["id"] != row_id);
+                    live.streaming_rows.clear();
                     continue;
                 };
                 (row_id, "thinking", content.to_owned())
@@ -260,6 +303,7 @@ pub(super) fn observe_at(
                     let message = live.accepted[id]["message_id"].clone();
                     live.items
                         .retain(|row| row["id"] != message || row["native_echo"] == true);
+                    live.streaming_rows.clear();
                 } else {
                     live.native_running = false;
                     live.error = Some(text(&frame["error"]["message"]));
@@ -299,7 +343,12 @@ pub(super) fn observe_at(
             }
             live.requests.insert(id.into(), card);
         }
-    } else if frame["method"] == "droid.session_notification" {
+        session.publish(&mut live);
+        return Observation::Published;
+    }
+    if frame["method"] == "droid.session_notification" {
+        let mut milestone = false;
+        let mut is_delta = false;
         let n = &frame["params"]["notification"];
         let activity_sid = frame["params"]["sessionId"]
             .as_str()
@@ -333,6 +382,7 @@ pub(super) fn observe_at(
                 );
             }
             "assistant_text_delta" | "thinking_text_delta" => {
+                is_delta = true;
                 let thinking = n["type"] == "thinking_text_delta";
                 let id = format!(
                     "{}:{}:{}",
@@ -341,7 +391,6 @@ pub(super) fn observe_at(
                     n["blockIndex"].as_u64().unwrap_or(0)
                 );
                 stream_delta(&mut live, &id, n, thinking);
-                return Observation::Delta;
             }
             "settings_updated" => settings(&mut live, &n["settings"]),
             "permission_resolved" => {
@@ -349,28 +398,33 @@ pub(super) fn observe_at(
                     live.requests.remove(id);
                 }
             }
-            "agent_turn_completed" if view_sid.is_some() => {
-                live.retry = Value::Null;
-                live.turns.clear();
-                live.native_running = false;
-                live.status = json!("idle");
-                let reason = n["reason"].as_str().unwrap_or("unknown");
-                let status = match reason {
-                    "completed" => "completed",
-                    "cancelled" | "interrupted" => "interrupted",
-                    "spec_handoff" => "incomplete",
-                    _ => "failed",
-                };
-                live.last_turn = json!({"status":status,"reason":reason,"error":live.error});
-                if let Some(index) = live.items.iter().rposition(|r| r["role"] == "assistant") {
-                    live.items[index]["phase"] = json!("final");
-                }
-                if let Some(total) = n.get("cumulativeTokenUsage").filter(|v| v.is_object()) {
-                    live.usage = usage(total);
+            "agent_turn_completed" => {
+                milestone = true;
+                live.streaming_rows.clear();
+                if view_sid.is_some() {
+                    live.retry = Value::Null;
+                    live.turns.clear();
+                    live.native_running = false;
+                    live.status = json!("idle");
+                    let reason = n["reason"].as_str().unwrap_or("unknown");
+                    let status = match reason {
+                        "completed" => "completed",
+                        "cancelled" | "interrupted" => "interrupted",
+                        "spec_handoff" => "incomplete",
+                        _ => "failed",
+                    };
+                    live.last_turn = json!({"status":status,"reason":reason,"error":live.error});
+                    if let Some(index) = live.items.iter().rposition(|r| r["role"] == "assistant") {
+                        live.items[index]["phase"] = json!("final");
+                    }
+                    if let Some(total) = n.get("cumulativeTokenUsage").filter(|v| v.is_object()) {
+                        live.usage = usage(total);
+                    }
                 }
             }
             "session_token_usage_changed" => live.usage = usage(&n["tokenUsage"]),
             "error" => {
+                milestone = true;
                 live.error = Some(text(&n["message"]));
                 live.error_kind = Some("turn");
             }
@@ -378,9 +432,12 @@ pub(super) fn observe_at(
                 working_state(&mut live, &n["newState"]);
             }
             "assistant_message_retracted" => {
-                live.items.retain(|r| r["native_id"] != n["messageId"])
+                live.items.retain(|r| r["native_id"] != n["messageId"]);
+                live.streaming_rows.clear();
             }
             "session_compacted" => {
+                milestone = true;
+                live.streaming_rows.clear();
                 live.compact = json!({"state":"success","native":n});
                 live.context_usage = Value::Null;
             }
@@ -399,6 +456,22 @@ pub(super) fn observe_at(
             }
             _ => {}
         }
+        if offset.is_some() {
+            return if milestone {
+                Observation::Milestone
+            } else {
+                Observation::Delta
+            };
+        }
+        if is_delta {
+            session.publish_throttled(&mut live);
+        } else {
+            session.publish(&mut live);
+        }
+        return Observation::Published;
+    }
+    if offset.is_some() {
+        return Observation::OffsetOnly;
     }
     session.publish(&mut live);
     Observation::Published

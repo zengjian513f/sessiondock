@@ -9,16 +9,15 @@
 //! ```text
 //! let index = Index::new(roots, codex_index);        // roots canonicalized once
 //! let snapshot = index.refresh(force)?;              // Arc<IndexSnapshot>
-//! snapshot.rows()          -> &Value   {"sessions": [...], "sig", "built_at"}
-//! snapshot.sessions()      -> &[Value] the sorted rows (updated desc, uid asc)
+//! snapshot.row_arcs()      -> &[Arc<Value>] sorted row arcs (updated desc, uid asc)
+//! snapshot.sessions()      -> &[Value] the sorted rows (materialized on demand)
 //! snapshot.sig()           -> &str     sha1 of the serialized rows
-//! snapshot.built_at()      -> f64      epoch seconds of publication
 //! snapshot.candidate(uid)  -> Option<&CandidateRef>  path/source/stamp/native id/owner
 //! snapshot.candidates()    -> iterator over every physical entry (agents included)
 //! snapshot.agent(owner, id)-> Option<&CandidateRef>  a healthy agent of `owner`
 //! snapshot.thread(src, id) -> Result<&CandidateRef>  Codex fixed-prefix parent (501/409)
 //! snapshot.catalog()       -> crate::runtime::NativeCatalog (verified, from summaries)
-//! signed_document(rows)    -> Value    re-sign rows after metadata enrichment
+//! list_document_at(rows, sig, built_at) -> Value     assemble signed list envelope
 //! ```
 //!
 //! `refresh(false)` returns the previous snapshot within [`CHECK_TTL`] unless
@@ -38,7 +37,8 @@
 //! exposes `committed` and `cursor_head` so the facade seeds the physical
 //! `cursor: {end, head}` of every supported row (docs/history-pages.md).
 //! Persisted metadata enrichment (stars, fork visibility, pins) is applied by
-//! the facade on top of `sessions()`; it uses [`signed_document`] to re-sign.
+//! the facade per row on top of `row_arcs()`, streaming SHA-1 over row bytes
+//! and assembling envelopes on demand via [`list_document_at`].
 //!
 //! One more bounded read serves `agent_items[].active`: for each
 //! Claude main transcript that owns a sidecar whose last turn is open, the
@@ -82,7 +82,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cap_fs_ext::{DirExt, MetadataExt};
@@ -210,7 +210,10 @@ type Candidates = im::OrdMap<String, Arc<CandidateRef>>;
 /// Immutable published list state.
 #[derive(Debug)]
 pub struct IndexSnapshot {
-    document: Value,
+    sessions: Vec<Arc<Value>>,
+    flat_sessions: OnceLock<Vec<Value>>,
+    sig: String,
+    keys_generation: u64,
     candidates: Candidates,
     aliases: Arc<BTreeMap<String, String>>,
     codex_parents: Arc<BTreeSet<String>>,
@@ -225,13 +228,18 @@ pub struct IndexSnapshot {
 
 impl IndexSnapshot {
     pub fn sessions(&self) -> &[Value] {
-        self.document["sessions"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.flat_sessions
+            .get_or_init(|| self.sessions.iter().map(|row| (**row).clone()).collect())
+            .as_slice()
+    }
+    pub(super) fn row_arcs(&self) -> &[Arc<Value>] {
+        &self.sessions
+    }
+    pub(super) fn keys_generation(&self) -> u64 {
+        self.keys_generation
     }
     pub fn sig(&self) -> &str {
-        self.document["sig"].as_str().unwrap_or("")
+        &self.sig
     }
     pub fn candidate(&self, uid: &str) -> Option<&CandidateRef> {
         self.candidates
@@ -383,25 +391,15 @@ impl IndexSnapshot {
     }
 }
 
-/// Re-sign the index's already sorted rows after decoration. Decoration
-/// leaves the ordering keys (updated and uid) untouched.
-pub(super) fn signed_document(rows: Vec<Value>) -> Value {
-    let mut bytes = std::io::BufWriter::with_capacity(16 * 1024, Sha1::new());
-    serde_json::to_writer(&mut bytes, &rows).expect("rows serialize");
-    let digest = bytes.into_inner().expect("digest writer is infallible");
-    let sig = format!("{:x}", digest.finalize());
-    list_document(rows, sig)
-}
-
-fn list_document(rows: Vec<Value>, sig: String) -> Value {
+pub(super) fn list_document_at(rows: Vec<Value>, sig: String, built_at: f64) -> Value {
     Value::Object(serde_json::Map::from_iter([
         ("sessions".into(), Value::Array(rows)),
         ("sig".into(), Value::String(sig)),
-        ("built_at".into(), Value::from(epoch_now())),
+        ("built_at".into(), Value::from(built_at)),
     ]))
 }
 
-fn epoch_now() -> f64 {
+pub(super) fn epoch_now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -517,13 +515,14 @@ struct Cached {
 struct CachedRow {
     index: usize,
     standalone: bool,
+    row: Arc<Value>,
     bytes: Arc<[u8]>,
 }
 
 struct AssembledRow {
     uid: String,
     standalone: bool,
-    row: Value,
+    row: Arc<Value>,
     bytes: Arc<[u8]>,
 }
 
@@ -539,6 +538,7 @@ struct State {
     discovery: watch::DiscoveryCache,
     discovery_generation: Option<u64>,
     discovered_len: usize,
+    keys_generation: u64,
     cache: HashMap<PathBuf, Cached>,
     rows: HashMap<String, CachedRow>,
     title_names: Option<Arc<names::NameIndex>>,
@@ -610,11 +610,14 @@ impl State {
             names.enrich_independent(&mut row, &updated);
         }
         let exact: Arc<[u8]> = serde_json::to_vec(&row).expect("row serialize").into();
-        let mut rows = previous.sessions().to_vec();
+        let row = Arc::new(row);
+        let mut rows = previous.sessions.clone();
         rows.remove(at.index);
         let insertion = rows.partition_point(|other| row_order(other, &row).is_lt());
-        rows.insert(insertion, row);
-        self.rows.get_mut(&updated.uid)?.bytes = exact;
+        rows.insert(insertion, Arc::clone(&row));
+        let slot = self.rows.get_mut(&updated.uid)?;
+        slot.row = row;
+        slot.bytes = exact;
         let mut hasher = Sha1::new();
         hasher.update(b"[");
         for (index, row) in rows.iter().enumerate() {
@@ -635,7 +638,10 @@ impl State {
         catalog.insert(updated.uid.clone(), Arc::new(seed));
         candidates.insert(updated.uid.clone(), updated);
         let snapshot = Arc::new(IndexSnapshot {
-            document: list_document(rows, sig),
+            sessions: rows,
+            flat_sessions: OnceLock::new(),
+            sig,
+            keys_generation: previous.keys_generation,
             candidates,
             catalog,
             aliases: previous.aliases.clone(),
@@ -894,11 +900,12 @@ impl Index {
                             snap.candidates.get(uid).is_some_and(|prev_entry| {
                                 prev_entry.source == entry.source
                                     && prev_entry.path == entry.path
+                                    && prev_entry.stamp.is_none() == entry.stamp.is_none()
                                     && Arc::ptr_eq(&prev_entry.summary, &entry.summary)
                             }) && prev_rows.get(uid).is_some_and(|cached| {
                                 cached.standalone
                                     && snap
-                                        .sessions()
+                                        .row_arcs()
                                         .get(cached.index)
                                         .is_some_and(|row| row["uid"].as_str() == Some(uid))
                             })
@@ -963,15 +970,15 @@ impl Index {
         let total_rows = built.reused_uids.len() + fresh_values.len();
         let mut reused = Vec::new();
         if let Some(snap) = &state.snapshot {
-            let prev_sessions = snap.sessions();
+            let prev_sessions = snap.row_arcs();
             reused.resize_with(prev_sessions.len(), || None);
             for uid in built.reused_uids {
                 let cached = &state.rows[&uid];
                 reused[cached.index] = Some(AssembledRow {
                     uid,
                     standalone: true,
-                    row: prev_sessions[cached.index].clone(),
-                    bytes: cached.bytes.clone(),
+                    row: Arc::clone(&prev_sessions[cached.index]),
+                    bytes: Arc::clone(&cached.bytes),
                 });
             }
         }
@@ -982,7 +989,7 @@ impl Index {
                 uid,
                 standalone,
                 bytes: serde_json::to_vec(&row).expect("row serialize").into(),
-                row,
+                row: Arc::new(row),
             })
             .collect();
         fresh.sort_by(|left, right| row_order(&left.row, &right.row));
@@ -1002,21 +1009,25 @@ impl Index {
                 hasher.update(b",");
             }
             hasher.update(&item.bytes);
-            rows.push(item.row);
+            rows.push(Arc::clone(&item.row));
             next_rows.insert(
                 item.uid,
                 CachedRow {
                     index,
                     standalone: item.standalone,
+                    row: item.row,
                     bytes: item.bytes,
                 },
             );
         }
         hasher.update(b"]");
         let sig = format!("{:x}", hasher.finalize());
-        let document = list_document(rows, sig);
+        state.keys_generation = state.keys_generation.wrapping_add(1).max(1);
         let snapshot = Arc::new(IndexSnapshot {
-            document,
+            sessions: rows,
+            flat_sessions: OnceLock::new(),
+            sig,
+            keys_generation: state.keys_generation,
             rollouts: Arc::new(built.rollouts),
             candidates: entries,
             aliases: Arc::new(aliases),

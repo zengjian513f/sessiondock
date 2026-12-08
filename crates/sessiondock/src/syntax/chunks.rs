@@ -2,10 +2,10 @@
 //! pieces. End offsets use UTF-16 so the browser can slice its original string.
 use serde::Serialize;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct Chunk {
     end: usize,
-    html: String,
+    pub(super) html: String,
 }
 
 pub(super) fn split(html: &str) -> Option<Vec<Chunk>> {

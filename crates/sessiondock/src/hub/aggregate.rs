@@ -27,8 +27,8 @@ use super::{
     namespace::{self, NamespaceError, truthy},
     nest::relocate_payload,
     registry::{
-        Fetched, MergedSessions, Node, Registry, SearchEvent, SessionsAggLookup, SessionsSlotKey,
-        TermListAnswerKey,
+        Fetched, MergedSessions, MergedTermList, Node, Registry, SearchEvent, SessionsAggLookup,
+        SessionsSlotKey, TermListAggLookup, TermListAnswerKey,
     },
 };
 
@@ -514,6 +514,17 @@ pub async fn observed_sessions_bytes(
     query: &Params,
     observation: Option<&Observation>,
 ) -> Result<axum::body::Bytes, AggregateError> {
+    observed_sessions_prepared(registry, client, query, observation)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+pub(crate) async fn observed_sessions_prepared(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<(axum::body::Bytes, Option<crate::list_sync::PreparedList>), AggregateError> {
     let PreparedSessions {
         mut answers,
         upstream_query,
@@ -554,12 +565,13 @@ pub async fn observed_sessions_bytes(
                 full_bytes,
             } => {
                 if known == sig {
-                    return Ok(encode_unchanged_envelope(&sig, &nodes, &errors));
+                    return Ok((encode_unchanged_envelope(&sig, &nodes, &errors), None));
                 }
+                let prepared = sessions_prepared_list(&nodes, &errors, &merged, &sig);
                 if let Some((cached_nodes, cached_bytes)) = full_bytes
                     && cached_nodes == nodes
                 {
-                    return Ok(cached_bytes);
+                    return Ok((cached_bytes, Some(prepared)));
                 }
                 let bytes = encode_sessions_envelope(&nodes, &errors, &merged, &sig);
                 registry.store_sessions_agg_bytes(
@@ -571,20 +583,26 @@ pub async fn observed_sessions_bytes(
                     nodes,
                     bytes.clone(),
                 );
-                return Ok(bytes);
+                return Ok((bytes, Some(prepared)));
             }
             SessionsAggLookup::MergedOnly(merged) => {
                 let reduced_for_sig = reduced_nodes.clone();
                 let errors_for_cache = errors.clone();
-                let (bytes, sig, cached) = client
+                let (bytes, prepared, sig, cached) = client
                     .work(move || {
                         let sig = sessions_signature(&reduced_for_sig, &errors, &merged);
                         if known == sig {
-                            (encode_unchanged_envelope(&sig, &nodes, &errors), sig, None)
+                            (
+                                encode_unchanged_envelope(&sig, &nodes, &errors),
+                                None,
+                                sig,
+                                None,
+                            )
                         } else {
+                            let prepared = sessions_prepared_list(&nodes, &errors, &merged, &sig);
                             let bytes = encode_sessions_envelope(&nodes, &errors, &merged, &sig);
                             let cached = Some((nodes, bytes.clone()));
-                            (bytes, sig, cached)
+                            (bytes, Some(prepared), sig, cached)
                         }
                     })
                     .await
@@ -598,7 +616,7 @@ pub async fn observed_sessions_bytes(
                     sig,
                     cached,
                 );
-                return Ok(bytes);
+                return Ok((bytes, prepared));
             }
             SessionsAggLookup::Miss => {
                 for answer in &mut answers {
@@ -610,21 +628,23 @@ pub async fn observed_sessions_bytes(
                 }
                 let reduced_for_sig = reduced_nodes.clone();
                 let errors_for_cache = errors.clone();
-                let (bytes, merged, sig, cached) = client
+                let (bytes, prepared, merged, sig, cached) = client
                     .work(move || {
                         let merged = Arc::new(build_merged_sessions(&answers));
                         let sig = sessions_signature(&reduced_for_sig, &errors, &merged);
                         if known == sig {
                             (
                                 encode_unchanged_envelope(&sig, &nodes, &errors),
+                                None,
                                 merged,
                                 sig,
                                 None,
                             )
                         } else {
+                            let prepared = sessions_prepared_list(&nodes, &errors, &merged, &sig);
                             let bytes = encode_sessions_envelope(&nodes, &errors, &merged, &sig);
                             let cached = Some((nodes, bytes.clone()));
-                            (bytes, merged, sig, cached)
+                            (bytes, Some(prepared), merged, sig, cached)
                         }
                     })
                     .await
@@ -639,7 +659,7 @@ pub async fn observed_sessions_bytes(
                     sig,
                     cached,
                 );
-                return Ok(bytes);
+                return Ok((bytes, prepared));
             }
         }
     }
@@ -652,7 +672,7 @@ pub async fn observed_sessions_bytes(
         );
     }
     client
-        .work(move || sessions_bytes_body(&nodes, &answers, &known))
+        .work(move || sessions_bytes_body_prepared(&nodes, &answers, &known))
         .await
         .map_err(|_| invalid("Hub 聚合任务失败"))
 }
@@ -694,7 +714,8 @@ fn build_merged_sessions(answers: &[Answer]) -> MergedSessions {
         .expect("JSON serializes")
         .into_boxed_slice();
     MergedSessions {
-        sessions: rows,
+        rows_token: Arc::new(()),
+        sessions: Arc::new(rows),
         sessions_bytes,
         truncated: answers.iter().any(|answer| answer.flag("truncated")),
         truncated_nodes: answers
@@ -704,6 +725,31 @@ fn build_merged_sessions(answers: &[Answer]) -> MergedSessions {
             .collect(),
         total_pool: sum(answers.iter().map(|answer| answer.data.get("total_pool"))),
         built_at: now(),
+    }
+}
+
+fn sessions_prepared_list(
+    nodes: &[Value],
+    errors: &[Value],
+    merged: &MergedSessions,
+    sig: &str,
+) -> crate::list_sync::PreparedList {
+    let mut envelope = Map::with_capacity(8);
+    envelope.insert("errors".into(), Value::Array(errors.to_vec()));
+    envelope.insert("partial".into(), Value::Bool(!errors.is_empty()));
+    envelope.insert("nodes".into(), Value::Array(nodes.to_vec()));
+    envelope.insert("truncated".into(), Value::Bool(merged.truncated));
+    envelope.insert(
+        "truncated_nodes".into(),
+        Value::Array(merged.truncated_nodes.clone()),
+    );
+    envelope.insert("total_pool".into(), merged.total_pool.clone());
+    envelope.insert("sig".into(), Value::String(sig.to_owned()));
+    envelope.insert("built_at".into(), json!(merged.built_at));
+    crate::list_sync::PreparedList {
+        rows_token: merged.rows_token.clone(),
+        envelope,
+        collections: Some(vec![("sessions", "uid", merged.sessions.clone())]),
     }
 }
 
@@ -717,7 +763,7 @@ fn assemble_sessions_envelope(
     result.insert("errors".into(), Value::Array(errors));
     result.insert("partial".into(), Value::Bool(partial));
     result.insert("nodes".into(), Value::Array(nodes));
-    result.insert("sessions".into(), Value::Array(merged.sessions.clone()));
+    result.insert("sessions".into(), Value::Array((*merged.sessions).clone()));
     result.insert("truncated".into(), Value::Bool(merged.truncated));
     result.insert(
         "truncated_nodes".into(),
@@ -827,7 +873,11 @@ fn sessions_body(nodes: Vec<Value>, answers: &[Answer], known: &str) -> Value {
     full_sessions_value(nodes, errors, &merged, sig)
 }
 
-fn sessions_bytes_body(nodes: &[Value], answers: &[Answer], known: &str) -> axum::body::Bytes {
+fn sessions_bytes_body_prepared(
+    nodes: &[Value],
+    answers: &[Answer],
+    known: &str,
+) -> (axum::body::Bytes, Option<crate::list_sync::PreparedList>) {
     let errors: Vec<Value> = answers
         .iter()
         .filter_map(|answer| answer.failure.clone())
@@ -836,9 +886,13 @@ fn sessions_bytes_body(nodes: &[Value], answers: &[Answer], known: &str) -> axum
     let merged = build_merged_sessions(answers);
     let sig = sessions_signature(&reduced_nodes, &errors, &merged);
     if known == sig {
-        return encode_unchanged_envelope(&sig, nodes, &errors);
+        return (encode_unchanged_envelope(&sig, nodes, &errors), None);
     }
-    encode_sessions_envelope(nodes, &errors, &merged, &sig)
+    let prepared = sessions_prepared_list(nodes, &errors, &merged, &sig);
+    (
+        encode_sessions_envelope(nodes, &errors, &merged, &sig),
+        Some(prepared),
+    )
 }
 
 /// `GET /api/search` without `progress=1`: one JSON body like `sessions`
@@ -1124,6 +1178,17 @@ pub async fn observed_term_list_bytes(
     query: &Params,
     observation: Option<&Observation>,
 ) -> Result<axum::body::Bytes, AggregateError> {
+    observed_term_list_prepared(registry, client, query, observation)
+        .await
+        .map(|(bytes, _)| bytes)
+}
+
+pub(crate) async fn observed_term_list_prepared(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<(axum::body::Bytes, Option<crate::list_sync::PreparedList>), AggregateError> {
     let selected_nodes = selected(registry, query)?;
     let node_ids: Vec<String> = selected_nodes.iter().map(|node| node.id.clone()).collect();
     let upstream_query = upstream(query);
@@ -1152,12 +1217,26 @@ pub async fn observed_term_list_bytes(
             )
         })
         .collect();
-    if !force && let Some(bytes) = registry.lookup_term_list_agg(&slot_key, &answer_keys, &nodes) {
-        return Ok(bytes);
+    if !force {
+        match registry.lookup_term_list_agg(&slot_key, &answer_keys, &nodes) {
+            TermListAggLookup::Full { merged, bytes } => {
+                let prepared = term_list_prepared_list(&nodes, &merged);
+                return Ok((bytes, Some(prepared)));
+            }
+            TermListAggLookup::MergedOnly(merged) => {
+                let prepared = term_list_prepared_list(&nodes, &merged);
+                let body = assemble_term_list_value(nodes.clone(), &merged);
+                let bytes =
+                    axum::body::Bytes::from(serde_json::to_vec(&body).expect("JSON serializes"));
+                registry.store_term_list_agg_bytes(&slot_key, &answer_keys, nodes, bytes.clone());
+                return Ok((bytes, Some(prepared)));
+            }
+            TermListAggLookup::Miss => {}
+        }
     }
     let project = first(query, "project").and_then(crate::project_scope::ProjectScope::parse);
     let nodes_for_cache = nodes.clone();
-    let bytes = client
+    let (bytes, merged, prepared) = client
         .work(move || {
             let mut answers = answers;
             if let Some(project) = project {
@@ -1169,27 +1248,43 @@ pub async fn observed_term_list_bytes(
                     }
                 }
             }
-            let body = term_list_body(nodes, &answers);
-            axum::body::Bytes::from(serde_json::to_vec(&body).expect("JSON serializes"))
+            let merged = Arc::new(build_merged_term_list(&answers));
+            let prepared = term_list_prepared_list(&nodes, &merged);
+            let body = assemble_term_list_value(nodes, &merged);
+            let bytes =
+                axum::body::Bytes::from(serde_json::to_vec(&body).expect("JSON serializes"));
+            (bytes, merged, prepared)
         })
         .await
         .map_err(|_| invalid("Hub 聚合任务失败"))?;
-    registry.store_term_list_agg(slot_key, answer_keys, nodes_for_cache, bytes.clone());
-    Ok(bytes)
+    registry.store_term_list_agg(
+        slot_key,
+        answer_keys,
+        merged,
+        nodes_for_cache,
+        bytes.clone(),
+    );
+    Ok((bytes, Some(prepared)))
 }
 
-fn term_list_body(nodes: Vec<Value>, answers: &[Answer]) -> Value {
-    let mut result = envelope(nodes, answers);
-    result.insert(
-        "enabled".into(),
-        Value::Bool(answers.iter().any(|answer| answer.flag("enabled"))),
-    );
-    result.insert("home".into(), Value::String(String::new()));
-    result.insert("sources".into(), json!({}));
-    for key in ["sessions", "pending", "sdk_sessions"] {
-        let rows: Vec<Value> = answers.iter().flat_map(|answer| answer.rows(key)).collect();
-        result.insert(key.into(), Value::Array(rows));
-    }
+fn build_merged_term_list(answers: &[Answer]) -> MergedTermList {
+    let errors: Vec<Value> = answers
+        .iter()
+        .filter_map(|answer| answer.failure.clone())
+        .collect();
+    let enabled = answers.iter().any(|answer| answer.flag("enabled"));
+    let sessions: Vec<Value> = answers
+        .iter()
+        .flat_map(|answer| answer.rows("sessions"))
+        .collect();
+    let pending: Vec<Value> = answers
+        .iter()
+        .flat_map(|answer| answer.rows("pending"))
+        .collect();
+    let sdk_sessions: Vec<Value> = answers
+        .iter()
+        .flat_map(|answer| answer.rows("sdk_sessions"))
+        .collect();
     let mut sources = Map::new();
     let mut capabilities = Map::new();
     for answer in answers {
@@ -1227,9 +1322,71 @@ fn term_list_body(nodes: Vec<Value>, answers: &[Answer]) -> Value {
             }
         }
     }
-    result.insert("sources".into(), Value::Object(sources));
-    result.insert("capabilities".into(), Value::Object(capabilities));
+    MergedTermList {
+        rows_token: Arc::new(()),
+        errors,
+        enabled,
+        sources,
+        sessions: Arc::new(sessions),
+        pending: Arc::new(pending),
+        sdk_sessions,
+        capabilities,
+    }
+}
+
+fn term_list_prepared_list(
+    nodes: &[Value],
+    merged: &MergedTermList,
+) -> crate::list_sync::PreparedList {
+    let mut envelope = Map::with_capacity(8);
+    envelope.insert("errors".into(), Value::Array(merged.errors.clone()));
+    envelope.insert("partial".into(), Value::Bool(!merged.errors.is_empty()));
+    envelope.insert("nodes".into(), Value::Array(nodes.to_vec()));
+    envelope.insert("enabled".into(), Value::Bool(merged.enabled));
+    envelope.insert("home".into(), Value::String(String::new()));
+    envelope.insert("sources".into(), Value::Object(merged.sources.clone()));
+    envelope.insert(
+        "sdk_sessions".into(),
+        Value::Array(merged.sdk_sessions.clone()),
+    );
+    envelope.insert(
+        "capabilities".into(),
+        Value::Object(merged.capabilities.clone()),
+    );
+    crate::list_sync::PreparedList {
+        rows_token: merged.rows_token.clone(),
+        envelope,
+        collections: Some(vec![
+            ("sessions", "name", merged.sessions.clone()),
+            ("pending", "record_id", merged.pending.clone()),
+        ]),
+    }
+}
+
+fn assemble_term_list_value(nodes: Vec<Value>, merged: &MergedTermList) -> Value {
+    let mut result = Map::with_capacity(10);
+    result.insert("errors".into(), Value::Array(merged.errors.clone()));
+    result.insert("partial".into(), Value::Bool(!merged.errors.is_empty()));
+    result.insert("nodes".into(), Value::Array(nodes));
+    result.insert("enabled".into(), Value::Bool(merged.enabled));
+    result.insert("home".into(), Value::String(String::new()));
+    result.insert("sources".into(), Value::Object(merged.sources.clone()));
+    result.insert("sessions".into(), Value::Array((*merged.sessions).clone()));
+    result.insert("pending".into(), Value::Array((*merged.pending).clone()));
+    result.insert(
+        "sdk_sessions".into(),
+        Value::Array(merged.sdk_sessions.clone()),
+    );
+    result.insert(
+        "capabilities".into(),
+        Value::Object(merged.capabilities.clone()),
+    );
     Value::Object(result)
+}
+
+fn term_list_body(nodes: Vec<Value>, answers: &[Answer]) -> Value {
+    let merged = build_merged_term_list(answers);
+    assemble_term_list_value(nodes, &merged)
 }
 
 /// `GET /api/trash`: items of every node with their sizes summed.

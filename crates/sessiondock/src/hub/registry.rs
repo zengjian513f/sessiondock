@@ -337,7 +337,8 @@ pub(crate) struct SessionsSlotKey {
 }
 
 pub(crate) struct MergedSessions {
-    pub sessions: Vec<Value>,
+    pub rows_token: Arc<()>,
+    pub sessions: Arc<Vec<Value>>,
     pub sessions_bytes: Box<[u8]>,
     pub truncated: bool,
     pub truncated_nodes: Vec<Value>,
@@ -374,11 +375,31 @@ pub(crate) enum SessionsAggLookup {
 
 pub(crate) type TermListAnswerKey = (String, Arc<Value>, Option<Value>);
 
+pub(crate) struct MergedTermList {
+    pub rows_token: Arc<()>,
+    pub errors: Vec<Value>,
+    pub enabled: bool,
+    pub sources: Map<String, Value>,
+    pub sessions: Arc<Vec<Value>>,
+    pub pending: Arc<Vec<Value>>,
+    pub sdk_sessions: Vec<Value>,
+    pub capabilities: Map<String, Value>,
+}
+
+pub(crate) enum TermListAggLookup {
+    Full {
+        merged: Arc<MergedTermList>,
+        bytes: axum::body::Bytes,
+    },
+    MergedOnly(Arc<MergedTermList>),
+    Miss,
+}
+
 struct TermListAggSlot {
     key: SessionsSlotKey,
     answers: Vec<TermListAnswerKey>,
-    nodes: Vec<Value>,
-    bytes: axum::body::Bytes,
+    merged: Arc<MergedTermList>,
+    cached_bytes: Option<CachedSessionsBytes>,
 }
 
 /// One cached public payload.
@@ -440,6 +461,13 @@ enum Answer {
     Baseline(Arc<Value>),
 }
 
+struct RawListResponse {
+    scope: String,
+    baseline: Option<Arc<Value>>,
+    status: u16,
+    raw: Vec<u8>,
+}
+
 fn is_list(method: &str, path: &str) -> bool {
     method == "GET"
         && matches!(
@@ -465,6 +493,7 @@ pub struct Registry {
     inner: Mutex<Inner>,
     wake: Notify,
     public_payload: PublicPayload,
+    standard_public_payload: bool,
     list_responses: crate::list_sync::RemoteCache,
     nesting_state: Mutex<(u64, Arc<[crate::session_links::Record]>)>,
     sessions_agg_cache: Mutex<VecDeque<SessionsAggSlot>>,
@@ -501,6 +530,7 @@ impl Registry {
             }),
             wake: Notify::new(),
             public_payload: identity_payload,
+            standard_public_payload: false,
             list_responses: Default::default(),
             nesting_state: Mutex::new((1, Arc::from([]))),
             sessions_agg_cache: Mutex::new(VecDeque::new()),
@@ -533,6 +563,14 @@ impl Registry {
     /// Install the wire-namespace rewrite applied to every node payload.
     pub fn with_public_payload(mut self, public_payload: PublicPayload) -> Self {
         self.public_payload = public_payload;
+        self.standard_public_payload = false;
+        self
+    }
+
+    /// Install the standard Hub wire-namespace rewrite (`namespace::public_payload`).
+    pub fn with_standard_public_payload(mut self) -> Self {
+        self.public_payload = super::namespace::public_payload;
+        self.standard_public_payload = true;
         self
     }
 
@@ -936,16 +974,13 @@ impl Registry {
         client.json(&target, method, path, body, timeout).await
     }
 
-    /// A list `GET` over the list transport. The transport revision supersedes
-    /// the node's conditional `sig`, which is never forwarded. It also covers
-    /// terminal lists, which otherwise cross WG in full.
-    async fn list_request(
+    async fn fetch_raw_list(
         &self,
         client: &Client,
         node: &Node,
         path: &str,
         timeout: Duration,
-    ) -> Result<(u16, Answer), ClientError> {
+    ) -> Result<RawListResponse, ClientError> {
         let target = self
             .target(node)
             .map_err(|_| ClientError::Invalid("invalid node url"))?;
@@ -980,8 +1015,30 @@ impl Registry {
                 JSON_LIMIT,
             )
             .await?;
-        let status = response.status;
-        let raw = response.body;
+        Ok(RawListResponse {
+            scope,
+            baseline,
+            status: response.status,
+            raw: response.body,
+        })
+    }
+
+    /// A list `GET` over the list transport. The transport revision supersedes
+    /// the node's conditional `sig`, which is never forwarded. It also covers
+    /// terminal lists, which otherwise cross WG in full.
+    async fn list_request(
+        &self,
+        client: &Client,
+        node: &Node,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<(u16, Answer), ClientError> {
+        let RawListResponse {
+            scope,
+            baseline,
+            status,
+            raw,
+        } = self.fetch_raw_list(client, node, path, timeout).await?;
         let responses = self.list_responses.clone();
         client
             .work(move || {
@@ -1182,9 +1239,27 @@ impl Registry {
         let mut found: IndexMap<String, Value> = IndexMap::new();
         let search = path == "/api/search";
         let outcome = if search {
-            self.search_request(client, node, query, events, &mut found)
-                .await
-                .map(|(status, data)| (status, Answer::Value(data)))
+            let result = self
+                .search_request(client, node, query, events, &mut found)
+                .await;
+            match result {
+                Ok((status, data)) => {
+                    let node_owned = node.clone();
+                    let path_owned = path.to_owned();
+                    let public_payload = self.public_payload;
+                    client
+                        .work(move || {
+                            let data = if status == 200 && data.is_object() {
+                                public_payload(data, &node_owned, &path_owned)
+                            } else {
+                                data
+                            };
+                            (status, Arc::new(data), None, None)
+                        })
+                        .await
+                }
+                Err(error) => Err(error),
+            }
         } else {
             let target = if encoded.is_empty() {
                 format!("{path}?")
@@ -1192,46 +1267,126 @@ impl Registry {
                 format!("{path}?{encoded}")
             };
             if is_list("GET", &target) {
-                self.list_request(client, node, &target, timeout).await
+                match self.fetch_raw_list(client, node, &target, timeout).await {
+                    Ok(RawListResponse {
+                        scope,
+                        baseline,
+                        status,
+                        raw,
+                    }) => {
+                        let cached_public = baseline
+                            .as_ref()
+                            .and_then(|base| self.reusable(&key, node, base));
+                        let responses = self.list_responses.clone();
+                        let node_owned = node.clone();
+                        let path_owned = path.to_owned();
+                        let public_payload = self.public_payload;
+                        let standard_public_payload = self.standard_public_payload;
+                        client
+                            .work(move || {
+                                let data: Value = serde_json::from_slice(&raw)
+                                    .map_err(|_| ClientError::Invalid("body is not JSON"))?;
+                                if status != 200 {
+                                    return Ok((status, Arc::new(data), None, None));
+                                }
+                                let expanded = crate::list_sync::expand_with_origins(
+                                    data,
+                                    baseline.as_deref(),
+                                )
+                                .ok_or(ClientError::Invalid("invalid list delta"))?;
+                                match (expanded, baseline) {
+                                    (
+                                        crate::list_sync::ExpandedWithOrigins::Baseline,
+                                        Some(base),
+                                    ) => {
+                                        responses.refresh(&scope, &base);
+                                        if let Some((generation, reused_data)) = cached_public {
+                                            return Ok((
+                                                status,
+                                                reused_data,
+                                                None,
+                                                Some(generation),
+                                            ));
+                                        }
+                                        let rewritten = if base.is_object() {
+                                            public_payload(
+                                                (*base).clone(),
+                                                &node_owned,
+                                                &path_owned,
+                                            )
+                                        } else {
+                                            (*base).clone()
+                                        };
+                                        let origin = Some((Arc::downgrade(&base), node_owned));
+                                        Ok((status, Arc::new(rewritten), origin, None))
+                                    }
+                                    (
+                                        crate::list_sync::ExpandedWithOrigins::Complete {
+                                            data,
+                                            origins,
+                                        },
+                                        _,
+                                    ) => {
+                                        let base = Arc::new(data);
+                                        responses.put(scope, base.clone());
+                                        let rewritten = if !base.is_object() {
+                                            (*base).clone()
+                                        } else if standard_public_payload
+                                            && let (Some(origins), Some((_, prev_public))) =
+                                                (origins.as_ref(), cached_public.as_ref())
+                                            && let Some(inc) =
+                                                super::namespace::public_payload_incremental(
+                                                    &base,
+                                                    prev_public,
+                                                    origins,
+                                                    &node_owned,
+                                                    &path_owned,
+                                                )
+                                        {
+                                            inc
+                                        } else {
+                                            public_payload(
+                                                (*base).clone(),
+                                                &node_owned,
+                                                &path_owned,
+                                            )
+                                        };
+                                        let origin = Some((Arc::downgrade(&base), node_owned));
+                                        Ok((status, Arc::new(rewritten), origin, None))
+                                    }
+                                    (crate::list_sync::ExpandedWithOrigins::Baseline, None) => {
+                                        Err(ClientError::Invalid("invalid list delta"))
+                                    }
+                                }
+                            })
+                            .await
+                            .and_then(|inner| inner)
+                    }
+                    Err(error) => Err(error),
+                }
             } else {
-                self.request(client, node, &target, "GET", None, timeout)
+                match self
+                    .request(client, node, &target, "GET", None, timeout)
                     .await
-                    .map(|(status, data)| (status, Answer::Value(data)))
+                {
+                    Ok((status, data)) => {
+                        let node_owned = node.clone();
+                        let path_owned = path.to_owned();
+                        let public_payload = self.public_payload;
+                        client
+                            .work(move || {
+                                let data = if status == 200 && data.is_object() {
+                                    public_payload(data, &node_owned, &path_owned)
+                                } else {
+                                    data
+                                };
+                                (status, Arc::new(data), None, None)
+                            })
+                            .await
+                    }
+                    Err(error) => Err(error),
+                }
             }
-        };
-        let reused = match &outcome {
-            Ok((_, Answer::Baseline(base))) => self.reusable(&key, node, base),
-            _ => None,
-        };
-        let outcome = match (outcome, reused) {
-            (Ok((status, _)), Some((generation, data))) => {
-                Ok((status, data, None, Some(generation)))
-            }
-            (Ok((status, answer)), None) => {
-                let node = node.clone();
-                let path = path.to_owned();
-                let public_payload = self.public_payload;
-                client
-                    .work(move || {
-                        // The cache holds the upstream baseline too, so a
-                        // rewritten list needs its own copy.
-                        let (data, origin) = match answer {
-                            Answer::Value(data) => (data, None),
-                            Answer::List(base) | Answer::Baseline(base) => {
-                                ((*base).clone(), Some(base))
-                            }
-                        };
-                        let data = if status == 200 && data.is_object() {
-                            public_payload(data, &node, &path)
-                        } else {
-                            data
-                        };
-                        let origin = origin.map(|base| (Arc::downgrade(&base), node));
-                        (status, Arc::new(data), origin, None)
-                    })
-                    .await
-            }
-            (Err(error), _) => Err(error),
         };
         let (status, error) = match outcome {
             Ok((status, data, origin, reused_gen)) if status == 200 => {
@@ -1392,6 +1547,15 @@ impl Registry {
         cached
     }
 
+    /// Return the node's most recent cached `/api/sessions` payload if present,
+    /// without issuing an upstream network request.
+    pub fn cached_sessions(&self, nid: &str) -> Option<Arc<Value>> {
+        self.lock()
+            .cache
+            .get(&sessions_key(nid))
+            .map(|entry| entry.data.clone())
+    }
+
     /// Aggregate-side query: a node the monitor knows to be offline is never
     /// waited on. Its last failure and offline cache are returned instead.
     pub async fn fetch(
@@ -1532,32 +1696,70 @@ impl Registry {
         key: &SessionsSlotKey,
         answers: &[TermListAnswerKey],
         nodes: &[Value],
-    ) -> Option<axum::body::Bytes> {
+    ) -> TermListAggLookup {
         let mut cache = self
             .term_list_agg_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let index = cache.iter().position(|slot| &slot.key == key)?;
+        let Some(index) = cache.iter().position(|slot| &slot.key == key) else {
+            return TermListAggLookup::Miss;
+        };
         if index + 1 < cache.len()
             && let Some(slot) = cache.remove(index)
         {
             cache.push_back(slot);
         }
-        let slot = cache.back()?;
-        if slot.nodes != nodes || slot.answers.len() != answers.len() {
-            return None;
+        let Some(slot) = cache.back() else {
+            return TermListAggLookup::Miss;
+        };
+        if slot.answers.len() != answers.len() {
+            return TermListAggLookup::Miss;
         }
         let same_answers =
             slot.answers.iter().zip(answers.iter()).all(|(prev, cur)| {
                 prev.0 == cur.0 && Arc::ptr_eq(&prev.1, &cur.1) && prev.2 == cur.2
             });
-        same_answers.then(|| slot.bytes.clone())
+        if !same_answers {
+            return TermListAggLookup::Miss;
+        }
+        if let Some((cached_nodes, cached_bytes)) = &slot.cached_bytes
+            && cached_nodes == nodes
+        {
+            return TermListAggLookup::Full {
+                merged: slot.merged.clone(),
+                bytes: cached_bytes.clone(),
+            };
+        }
+        TermListAggLookup::MergedOnly(slot.merged.clone())
+    }
+
+    pub(crate) fn store_term_list_agg_bytes(
+        &self,
+        key: &SessionsSlotKey,
+        answers: &[TermListAnswerKey],
+        nodes: Vec<Value>,
+        bytes: axum::body::Bytes,
+    ) {
+        let mut cache = self
+            .term_list_agg_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = cache.iter_mut().find(|slot| {
+            &slot.key == key
+                && slot.answers.len() == answers.len()
+                && slot.answers.iter().zip(answers.iter()).all(|(prev, cur)| {
+                    prev.0 == cur.0 && Arc::ptr_eq(&prev.1, &cur.1) && prev.2 == cur.2
+                })
+        }) {
+            slot.cached_bytes = Some((nodes, bytes));
+        }
     }
 
     pub(crate) fn store_term_list_agg(
         &self,
         key: SessionsSlotKey,
         answers: Vec<TermListAnswerKey>,
+        merged: Arc<MergedTermList>,
         nodes: Vec<Value>,
         bytes: axum::body::Bytes,
     ) {
@@ -1571,8 +1773,8 @@ impl Registry {
         cache.push_back(TermListAggSlot {
             key,
             answers,
-            nodes,
-            bytes,
+            merged,
+            cached_bytes: Some((nodes, bytes)),
         });
         while cache.len() > SESSIONS_AGG_SLOTS {
             cache.pop_front();
