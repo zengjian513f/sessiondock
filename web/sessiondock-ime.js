@@ -294,26 +294,38 @@
       && typeof SdkView === 'object'
       && SdkView?.box?.isConnected;
     const box = sdkActive ? SdkView.box : document.querySelector('#msgs');
-    const rawMessages = [];
+    const reversedRaw = [];
     if (box && box.isConnected && !box.hidden && !box.classList.contains('hidden')) {
-      const nodes = box.querySelectorAll('.msg');
-      for (const node of nodes) {
-        const role = node.dataset.role || '';
-        if (role !== 'user' && role !== 'assistant' && role !== 'assistant·subagent') continue;
-        if (node.classList.contains('tool-msg') || node.classList.contains('user-shell-command')) continue;
-        if (node.closest('.turn-process, .turn-process-body, .grp, .tool-group, .sdk-tool-group, .silent-tool-result, [hidden], .hidden')) continue;
-        const raw = typeof node._messageData?.text === 'string'
-          ? node._messageData.text
-          : (node.querySelector('.mb')?.innerText || '');
-        const trimmed = String(raw || '').trim();
-        if (!trimmed) continue;
-        rawMessages.push({
-          role: role === 'user' ? 'user' : 'assistant',
-          rawText: trimmed,
-        });
+      const rawContainers = sdkActive
+        ? [SdkView.live, SdkView.history].filter(c => c && c.isConnected && !c.hidden && !c.classList.contains('hidden'))
+        : [box];
+      const containers = rawContainers.length ? rawContainers : [box];
+      for (const container of containers) {
+        for (let node = container.lastElementChild; node && reversedRaw.length < 8; node = node.previousElementSibling) {
+          if (!node.classList.contains('msg')) continue;
+          const role = node.dataset.role || '';
+          if (role !== 'user' && role !== 'assistant' && role !== 'assistant·subagent') continue;
+          if (node.hidden || node.hasAttribute('hidden') || node.classList.contains('hidden')
+              || node.classList.contains('tool-msg') || node.classList.contains('user-shell-command')
+              || node.classList.contains('silent-tool-result') || node.classList.contains('turn-process')
+              || node.classList.contains('turn-process-body') || node.classList.contains('grp')
+              || node.classList.contains('tool-group') || node.classList.contains('sdk-tool-group')) continue;
+          const raw = typeof node._messageData?.text === 'string'
+            ? node._messageData.text
+            : (typeof node._sdkMessage?.text === 'string'
+              ? node._sdkMessage.text
+              : (node.querySelector('.mb')?.textContent || ''));
+          const trimmed = String(raw || '').trim();
+          if (!trimmed) continue;
+          reversedRaw.push({
+            role: role === 'user' ? 'user' : 'assistant',
+            rawText: trimmed,
+          });
+        }
+        if (reversedRaw.length >= 8) break;
       }
     }
-    const recentRaw = rawMessages.slice(-8);
+    const recentRaw = reversedRaw.reverse();
     const cleanedMessages = [];
     for (const m of recentRaw) {
       const cleaned = cleanMessageForIme(m.rawText, 1000);
@@ -464,18 +476,32 @@
   customHwEl.value = prefs.customHotwords;
 
   function syncButtonsUi() {
+    const pressed = String(prefs.enabled);
+    const nextTitle = prefs.enabled
+      ? '双拼已开启（单击关闭，右键或长按打开设置与热词）'
+      : '双拼（单击开启，右键或长按打开设置与热词）';
+    const menuHidden = !prefs.enabled;
     for (const ctrl of [...mountedControls]) {
       if (!ctrl.group.isConnected) {
         mountedControls.delete(ctrl);
         continue;
       }
-      ctrl.group.classList.toggle('ime-on', prefs.enabled);
-      ctrl.toggleBtn.setAttribute('aria-pressed', String(prefs.enabled));
-      ctrl.toggleBtn.title = prefs.enabled
-        ? '双拼已开启（单击关闭，右键或长按打开设置与热词）'
-        : '双拼（单击开启，右键或长按打开设置与热词）';
-      ctrl.menuBtn.hidden = !prefs.enabled;
-      ctrl.menuBtn.setAttribute('aria-expanded', String(popoverOpen && popoverAnchor === ctrl.group));
+      if (ctrl.group.classList.contains('ime-on') !== prefs.enabled) {
+        ctrl.group.classList.toggle('ime-on', prefs.enabled);
+      }
+      if (ctrl.toggleBtn.getAttribute('aria-pressed') !== pressed) {
+        ctrl.toggleBtn.setAttribute('aria-pressed', pressed);
+      }
+      if (ctrl.toggleBtn.title !== nextTitle) {
+        ctrl.toggleBtn.title = nextTitle;
+      }
+      if (ctrl.menuBtn.hidden !== menuHidden) {
+        ctrl.menuBtn.hidden = menuHidden;
+      }
+      const expanded = String(popoverOpen && popoverAnchor === ctrl.group);
+      if (ctrl.menuBtn.getAttribute('aria-expanded') !== expanded) {
+        ctrl.menuBtn.setAttribute('aria-expanded', expanded);
+      }
     }
   }
 
@@ -780,11 +806,49 @@
     void refreshUserWords();
   });
 
-  // Watch dynamic SDK composer mounts and conversation switching inside #right
+  // Watch dynamic SDK composer mounts and top-level conversation switching via shallow childList observers
   const rightPane = document.getElementById('right');
   if (rightPane) {
-    const obs = new MutationObserver(() => {
-      mountAllComposers();
+    const observedTargets = new WeakSet();
+    let obs = null;
+    const syncShallowTargets = () => {
+      let added = false;
+      const watch = el => {
+        if (!el || observedTargets.has(el)) return;
+        observedTargets.add(el);
+        obs.observe(el, { childList: true });
+        added = true;
+      };
+      watch(rightPane);
+      watch(document.getElementById('detail'));
+      watch(document.getElementById('msgs'));
+      const contentView = document.getElementById('session-content-view');
+      if (contentView) {
+        watch(contentView);
+        const sdkView = contentView.querySelector(':scope > .sdk-view');
+        if (sdkView) watch(sdkView);
+        const sdkHost = sdkView || contentView;
+        watch(sdkHost.querySelector(':scope > #sdk-composer'));
+        const sdkMsgs = sdkHost.querySelector(':scope > .sdk-msgs');
+        if (sdkMsgs) {
+          watch(sdkMsgs);
+          watch(sdkMsgs.querySelector(':scope > .sdk-history'));
+          watch(sdkMsgs.querySelector(':scope > .sdk-live'));
+        }
+      }
+      return added;
+    };
+    obs = new MutationObserver(records => {
+      const addedContainer = syncShallowTargets();
+      const layoutMutated = addedContainer || records.some(rec => {
+        const t = rec.target;
+        return t === rightPane
+          || t?.id === 'session-content-view'
+          || t?.id === 'sdk-composer'
+          || t?.id === 'detail'
+          || t?.classList?.contains?.('sdk-view');
+      });
+      if (layoutMutated) mountAllComposers();
       const uid = detectSessionUid();
       if (uid !== activeSessionUid) {
         activeSessionUid = uid;
@@ -794,7 +858,7 @@
         scheduleSync(600);
       }
     });
-    obs.observe(rightPane, { childList: true, subtree: true });
+    syncShallowTargets();
   }
 
   document.addEventListener('focusin', ev => {

@@ -528,32 +528,56 @@ impl NativeSdks {
     /// receipt for idempotency, but never resurrect it after native deletion.
     pub fn observe_inventory(&self, inventory: &[Value]) -> Result<(), String> {
         let mut rows = self.receipts.lock().expect("SDK receipts");
-        let mut next = rows.clone();
-        let mut changed = false;
-        for row in inventory {
-            if let Some(receipt) = row["uid"].as_str().and_then(|uid| next.get_mut(uid))
-                && receipt["sdk_persisted"] != true
-            {
-                receipt["sdk_persisted"] = json!(true);
-                changed = true;
-            }
-            if let (Some(source), Some(sid)) = (
-                row["source"].as_str(),
-                row["sid"].as_str().filter(|s| !s.is_empty()),
-            ) {
-                for receipt in next.values_mut() {
-                    if receipt["sdk_persisted"] != true
-                        && self.current_scope(receipt)
-                        && receipt["source"].as_str() == Some(source)
-                        && receipt["sid"].as_str() == Some(sid)
-                    {
+        if !rows
+            .values()
+            .any(|receipt| receipt["sdk_persisted"] != true)
+        {
+            return Ok(());
+        }
+        let mut next: Option<BTreeMap<String, Value>> = None;
+        {
+            let pending_by_sid: Vec<(&str, &str)> = rows
+                .values()
+                .filter(|receipt| receipt["sdk_persisted"] != true && self.current_scope(receipt))
+                .filter_map(|receipt| {
+                    Some((
+                        receipt["source"].as_str()?,
+                        receipt["sid"].as_str().filter(|s| !s.is_empty())?,
+                    ))
+                })
+                .collect();
+            for row in inventory {
+                if let Some(uid) = row["uid"].as_str()
+                    && rows
+                        .get(uid)
+                        .is_some_and(|receipt| receipt["sdk_persisted"] != true)
+                {
+                    let map = next.get_or_insert_with(|| rows.clone());
+                    if let Some(receipt) = map.get_mut(uid) {
                         receipt["sdk_persisted"] = json!(true);
-                        changed = true;
+                    }
+                }
+                if !pending_by_sid.is_empty()
+                    && let (Some(source), Some(sid)) = (
+                        row["source"].as_str(),
+                        row["sid"].as_str().filter(|s| !s.is_empty()),
+                    )
+                    && pending_by_sid.contains(&(source, sid))
+                {
+                    let map = next.get_or_insert_with(|| rows.clone());
+                    for receipt in map.values_mut() {
+                        if receipt["sdk_persisted"] != true
+                            && self.current_scope(receipt)
+                            && receipt["source"].as_str() == Some(source)
+                            && receipt["sid"].as_str() == Some(sid)
+                        {
+                            receipt["sdk_persisted"] = json!(true);
+                        }
                     }
                 }
             }
         }
-        if changed {
+        if let Some(next) = next {
             self.save(&next)?;
             *rows = next;
         }
@@ -1245,8 +1269,22 @@ impl NativeSdks {
         self.input_queue.visible(&input_queue::scope(target))
     }
 
-    pub(crate) fn input_events(&self, target: &Value) -> (Value, broadcast::Receiver<Arc<str>>) {
-        self.input_queue.subscribe(&input_queue::scope(target))
+    pub(crate) fn input_events(&self, scope: &str) -> (u64, Value, broadcast::Receiver<Arc<str>>) {
+        self.input_queue.subscribe(scope)
+    }
+
+    pub(crate) fn refresh_input_snapshot(
+        &self,
+        scope: &str,
+        revision: &mut u64,
+        cached: &mut Value,
+    ) -> Value {
+        if self.input_queue.revision() != *revision {
+            let (next_rev, next_value) = self.input_queue.visible_with_revision(scope);
+            *revision = next_rev;
+            *cached = next_value;
+        }
+        cached.clone()
     }
 
     pub(crate) fn add_input_capabilities(source: &str, capabilities: &mut Value) {
@@ -1479,7 +1517,7 @@ impl NativeSdks {
         requested: bool,
     ) -> Result<(), String> {
         let key = input_queue::scope(target);
-        if let Some(current) = self.input_queue.first(&key)
+        if let Some(current) = self.input_queue.first_head(&key)
             && (current.state == "sending" || !current.runtime_state.is_empty())
         {
             self.input_queue.change(&key, &current.id, |row| {
@@ -1574,7 +1612,7 @@ impl NativeSdks {
                         bridge.cancel_model_retry(&uid);
                         continue;
                     }
-                    if let Some(input) = self.input_queue.first(&scope) {
+                    if let Some(input) = self.input_queue.first_head(&scope) {
                         // A fast failure can precede the original send receipt.
                         // Wait for confirmation; pending new input owns the next turn.
                         if input.state == "sending" {
@@ -1633,17 +1671,20 @@ impl NativeSdks {
                 target["agent"].as_str().unwrap_or_default()
             )
         };
-        let Some(first) = self.input_queue.first(key) else {
+        let Some(first) = self.input_queue.first_head(key) else {
             return;
         };
         if first.runtime_state == "recovering" {
-            let mut input = first.input.clone().unwrap_or_else(|| json!({}));
-            input["request_id"] = json!(first.delivery_id);
+            let Some(full) = self.input_queue.first(key) else {
+                return;
+            };
+            let mut input = full.input.unwrap_or_else(|| json!({}));
+            input["request_id"] = json!(full.delivery_id);
             let recovered = self
                 .provider_call(source, "recover", target.clone(), input)
                 .await;
             let ready = recovered.is_ok();
-            let _ = self.input_queue.change(key, &first.id, |row| {
+            let _ = self.input_queue.change(key, &full.id, |row| {
                 match recovered {
                     Ok(result) => {
                         row.state = "completed".into();
@@ -1701,7 +1742,7 @@ impl NativeSdks {
             if self.shutdown.is_cancelled() {
                 return;
             }
-            let Some(mut row) = self.input_queue.first(key) else {
+            let Some(row) = self.input_queue.first_head(key) else {
                 return;
             };
             if row.state != "queued" && row.runtime_state != "observing" {
@@ -1712,7 +1753,7 @@ impl NativeSdks {
                 let agy_fifo = source == "agy"
                     && raw["running"] == true
                     && row
-                        .input
+                        .fifo_input
                         .as_ref()
                         .is_some_and(|input| crate::agy_sdk::fifo_ready(raw, input));
                 let ready = source == "opencode"
@@ -1729,21 +1770,20 @@ impl NativeSdks {
                         Ok(())
                     });
                     let Ok(sending) = sending else { continue };
-                    row = sending;
-                    let Some(mut input) = row.input.clone() else {
-                        let _ = self.input_queue.change(key, &row.id, |entry| {
+                    let Some(mut input) = sending.input else {
+                        let _ = self.input_queue.change(key, &sending.id, |entry| {
                             entry.state = "failed".into();
                             entry.error = Some("输入尚未完成准备，请明确重试。".into());
                             Ok(())
                         });
                         return;
                     };
-                    input["request_id"] = json!(row.delivery_id);
+                    input["request_id"] = json!(sending.delivery_id);
                     let method = if agy_fifo { "fifo_turn" } else { "turn" };
                     let result = self
                         .provider_call(source, method, target.clone(), input)
                         .await;
-                    let saved = self.input_queue.change(key, &row.id, |entry| {
+                    let saved = self.input_queue.change(key, &sending.id, |entry| {
                         if entry.state == "cancelled" {
                             return Ok(());
                         }
@@ -1781,33 +1821,38 @@ impl NativeSdks {
                     continue;
                 }
             } else {
-                let observed = observed_input(source, &row, raw);
-                if observed
-                    && row.consumption != "observed"
-                    && let Ok(current) = self.input_queue.change(key, &row.id, |entry| {
+                let observed = row.consumption == "observed" || observed_input(source, &row, raw);
+                if observed && row.consumption != "observed" {
+                    let _ = self.input_queue.change(key, &row.id, |entry| {
                         entry.consumption = "observed".into();
                         Ok(())
-                    })
-                {
-                    row = current;
+                    });
                 }
+                let expected_message_id = row.result_message_id.as_ref().unwrap_or(&Value::Null);
                 let native_queued = source == "opencode"
-                    && raw["queue"].as_array().into_iter().flatten().any(|entry| {
-                        entry["id"]
-                            == row
-                                .result
-                                .as_ref()
-                                .map(|r| r["message_id"].clone())
-                                .unwrap_or(Value::Null)
-                    });
+                    && !observed
+                    && raw["queue"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|entry| &entry["id"] == expected_message_id);
                 let native_admitted = source == "opencode"
-                    && raw["items"].as_array().into_iter().flatten().any(|item| {
-                        item["native_admitted"] == true
-                            && row.result.as_ref().is_some_and(|result| {
-                                result["message_id"].is_string()
-                                    && item["native_id"] == result["message_id"]
-                            })
-                    });
+                    && !observed
+                    && row
+                        .result_message_id
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .is_some_and(|message_id| {
+                            raw["items"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .rev()
+                                .any(|item| {
+                                    item["native_admitted"] == true
+                                        && item["native_id"] == message_id
+                                })
+                        });
                 let done = if source == "opencode" {
                     observed
                         || native_queued
@@ -1882,34 +1927,35 @@ fn uncertain(error: &str) -> bool {
     .any(|term| error.contains(term))
 }
 
-fn observed_input(source: &str, row: &QueuedInput, raw: &Value) -> bool {
-    raw["items"].as_array().into_iter().flatten().any(|item| {
-        if item["role"] != "user" {
-            return false;
-        }
-        match source {
-            "agy" => {
-                item["request_id"] == row.delivery_id
-                    && item["native"]["step_type"] == "user_input"
-                    && item["native_id"].is_string()
+fn observed_input(source: &str, row: &input_queue::InputHead, raw: &Value) -> bool {
+    let message_id = row.result_message_id.as_ref().and_then(Value::as_str);
+    raw["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .any(|item| {
+            if item["role"] != "user" {
+                return false;
             }
-            "claude" => {
-                item["native_echo"] == true
-                    && row.result.as_ref().is_some_and(|result| {
-                        result["message_id"].is_string()
-                            && item["native_id"] == result["message_id"]
-                    })
+            match source {
+                "agy" => {
+                    item["request_id"] == row.delivery_id
+                        && item["native"]["step_type"] == "user_input"
+                        && item["native_id"].is_string()
+                }
+                "claude" => {
+                    item["native_echo"] == true
+                        && message_id.is_some_and(|id| item["native_id"] == id)
+                }
+                "codebuddy" | "droid" => {
+                    item["native_echo"] == true && item["request_id"] == row.delivery_id
+                }
+                "opencode" => {
+                    item["delivery_state"] == "consumed"
+                        && message_id.is_some_and(|id| item["native_id"] == id)
+                }
+                _ => false,
             }
-            "codebuddy" => item["native_echo"] == true && item["request_id"] == row.delivery_id,
-            "droid" => item["native_echo"] == true && item["request_id"] == row.delivery_id,
-            "opencode" => {
-                item["delivery_state"] == "consumed"
-                    && row.result.as_ref().is_some_and(|result| {
-                        result["message_id"].is_string()
-                            && item["native_id"] == result["message_id"]
-                    })
-            }
-            _ => false,
-        }
-    })
+        })
 }

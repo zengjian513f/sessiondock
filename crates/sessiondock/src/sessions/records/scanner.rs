@@ -500,14 +500,15 @@ impl StringBuild {
             hash: None,
         }
     }
-    fn feed(
+    fn feed_str(
         &mut self,
-        bytes: &[u8],
+        text: &str,
         threshold: usize,
         key: bool,
         resident: &mut Resident,
         offset: u64,
     ) -> Result<(), ScanError> {
+        let bytes = text.as_bytes();
         self.decoded_len += bytes.len() as u64;
         if self.decoded_len > threshold as u64 {
             debug_assert!(
@@ -526,12 +527,6 @@ impl StringBuild {
             }
         }
         if let Some(inline) = &mut self.inline {
-            // Every feed is either a validated raw UTF-8 run or an encoded
-            // Unicode scalar decoded from a valid JSON escape.
-            let text = std::str::from_utf8(bytes).map_err(|_| ScanError {
-                kind: ErrorKind::Utf8,
-                offset,
-            })?;
             resident.append(inline, text, threshold, offset)?;
         }
         if let Some(hash) = &mut self.hash {
@@ -604,6 +599,17 @@ impl TextHash {
     }
 }
 
+struct FastKey {
+    child: Option<Projection>,
+    retained: Option<String>,
+}
+
+struct NumberBuf {
+    stack: [u8; 64],
+    len: usize,
+    heap: String,
+}
+
 struct Parser<R> {
     input: Input<R>,
     resident: Resident,
@@ -629,6 +635,47 @@ impl<R: Read> Parser<R> {
         }
         Ok(())
     }
+    /// Fast path for an unescaped object key contained within the current input
+    /// chunk: borrows the validated `&str`, consults `projection` first, and
+    /// allocates an owned `String` only when the member is retained. Any key
+    /// with escapes, control bytes, invalid UTF-8, or a buffer split leaves the
+    /// cursor untouched so `selected_string` preserves exact error offsets.
+    fn try_fast_key(
+        &mut self,
+        projection: Option<Projection>,
+    ) -> Result<Option<FastKey>, ScanError> {
+        if self.input.peek()?.is_none() {
+            return Ok(None);
+        }
+        let start = self.input.offset + 1;
+        let chunk = self.input.chunk();
+        if chunk.first() != Some(&b'"') {
+            return Ok(None);
+        }
+        let rest = &chunk[1..];
+        let Some(quote) = memchr::memchr2(b'"', b'\\', rest) else {
+            return Ok(None);
+        };
+        if rest[quote] != b'"' || rest[..quote].iter().any(|&byte| byte < 0x20) {
+            return Ok(None);
+        }
+        let Ok(raw_key) = std::str::from_utf8(&rest[..quote]) else {
+            return Ok(None);
+        };
+        let child = projection.and_then(|proj| proj.field(raw_key));
+        let retained = if child.is_some() {
+            let mut owned = String::new();
+            self.resident
+                .append(&mut owned, raw_key, usize::MAX, start)?;
+            Some(owned)
+        } else {
+            None
+        };
+        let advance = quote + 2;
+        self.input.advance(advance);
+        Ok(Some(FastKey { child, retained }))
+    }
+
     fn projected_key(
         &mut self,
         frame: &mut ProjectionFrame,
@@ -639,15 +686,21 @@ impl<R: Read> Parser<R> {
         else {
             unreachable!("object key on an array")
         };
-        *key = self
-            .selected_string(true, projection.is_some())?
-            .map(Text::into_string)
-            .transpose()?;
+        let child = if let Some(fast) = self.try_fast_key(*projection)? {
+            *key = fast.retained;
+            fast.child
+        } else {
+            *key = self
+                .selected_string(true, projection.is_some())?
+                .map(Text::into_string)
+                .transpose()?;
+            projection
+                .and_then(|projection| projection.field(key.as_deref().expect("selected key")))
+        };
         self.whitespace()?;
         self.expect(b':')?;
         self.whitespace()?;
-        Ok(projection
-            .and_then(|projection| projection.field(key.as_deref().expect("selected key"))))
+        Ok(child)
     }
 
     fn projected(&mut self, mut selected: Option<Projection>) -> Result<Option<Value>, ScanError> {
@@ -818,13 +871,19 @@ impl<R: Read> Parser<R> {
         loop {
             self.stats.keys += 1;
             self.resident.add(KEY_WEIGHT, self.input.offset)?;
-            let key = self.string(true)?.into_string()?;
+            let (child, key) = if let Some(fast) = self.try_fast_key(Some(projection))? {
+                (fast.child, fast.retained)
+            } else {
+                let key = self.string(true)?.into_string()?;
+                let child = projection.field(&key);
+                (child, child.is_some().then_some(key))
+            };
             self.whitespace()?;
             self.expect(b':')?;
             self.whitespace()?;
-            if let Some(child) = projection.field(&key) {
+            if let Some(child) = child {
                 let value = self.node::<T>(child)?;
-                T::insert(&mut values, key, value);
+                T::insert(&mut values, key.expect("selected object key"), value);
             } else {
                 self.projected(None)?;
             }
@@ -875,8 +934,8 @@ impl<R: Read> Parser<R> {
                     };
                     let mut bytes = [0; 4];
                     if let Some(build) = &mut build {
-                        build.feed(
-                            character.encode_utf8(&mut bytes).as_bytes(),
+                        build.feed_str(
+                            character.encode_utf8(&mut bytes),
                             threshold,
                             key,
                             &mut self.resident,
@@ -895,18 +954,22 @@ impl<R: Read> Parser<R> {
                         .iter()
                         .position(|&byte| byte < 0x20)
                         .unwrap_or(end);
-                    let count = match std::str::from_utf8(&chunk[..end]) {
-                        Ok(_) => end,
-                        Err(error) if error.valid_up_to() != 0 => error.valid_up_to(),
+                    let valid = match std::str::from_utf8(&chunk[..end]) {
+                        Ok(valid) => Some(valid),
+                        Err(error) if error.valid_up_to() != 0 => Some(
+                            std::str::from_utf8(&chunk[..error.valid_up_to()])
+                                .expect("valid UTF-8 prefix"),
+                        ),
                         Err(error) if error.error_len().is_some() => {
                             return Err(self.error(ErrorKind::Utf8));
                         }
-                        Err(_) => 0,
+                        Err(_) => None,
                     };
-                    if count > 0 {
+                    if let Some(valid) = valid {
+                        let count = valid.len();
                         if let Some(build) = &mut build {
-                            build.feed(
-                                &chunk[..count],
+                            build.feed_str(
+                                valid,
                                 threshold,
                                 key,
                                 &mut self.resident,
@@ -935,11 +998,11 @@ impl<R: Read> Parser<R> {
                                 .next()?
                                 .ok_or_else(|| self.error(ErrorKind::Utf8))?;
                         }
-                        std::str::from_utf8(&scalar[..width])
+                        let valid = std::str::from_utf8(&scalar[..width])
                             .map_err(|_| self.error(ErrorKind::Utf8))?;
                         if let Some(build) = &mut build {
-                            build.feed(
-                                &scalar[..width],
+                            build.feed_str(
+                                valid,
                                 threshold,
                                 key,
                                 &mut self.resident,
@@ -981,30 +1044,61 @@ impl<R: Read> Parser<R> {
         };
         char::from_u32(scalar).ok_or_else(|| self.error(ErrorKind::Syntax))
     }
-    fn number_byte(&mut self, token: &mut String) -> Result<(), ScanError> {
+    fn number_byte(&mut self, token: &mut NumberBuf) -> Result<(), ScanError> {
         let byte = self
             .input
             .next()?
             .ok_or_else(|| self.error(ErrorKind::Syntax))?;
+        if !byte.is_ascii() {
+            return Err(self.error(ErrorKind::Syntax));
+        }
+        if token.heap.is_empty() {
+            if token.len < token.stack.len() {
+                token.stack[token.len] = byte;
+                token.len += 1;
+                return Ok(());
+            }
+            let prefix = std::str::from_utf8(&token.stack[..token.len])
+                .map_err(|_| self.error(ErrorKind::Syntax))?;
+            self.resident
+                .append(&mut token.heap, prefix, usize::MAX, self.input.offset)?;
+        }
         let buffer = [byte];
         self.resident.append(
-            token,
+            &mut token.heap,
             std::str::from_utf8(&buffer).map_err(|_| self.error(ErrorKind::Syntax))?,
             usize::MAX,
             self.input.offset,
         )
     }
-    fn digits(&mut self, token: &mut String) -> Result<(), ScanError> {
+    fn digits(&mut self, token: &mut NumberBuf) -> Result<(), ScanError> {
         if !matches!(self.input.peek()?, Some(b'0'..=b'9')) {
             return Err(self.error(ErrorKind::Syntax));
         }
         while matches!(self.input.peek()?, Some(b'0'..=b'9')) {
-            self.number_byte(token)?;
+            let chunk = self.input.chunk();
+            let count = chunk
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if token.heap.is_empty() && token.len + count <= token.stack.len() {
+                token.stack[token.len..token.len + count].copy_from_slice(&chunk[..count]);
+                token.len += count;
+                self.input.advance(count);
+            } else {
+                for _ in 0..count {
+                    self.number_byte(token)?;
+                }
+            }
         }
         Ok(())
     }
     fn number(&mut self) -> Result<Number, ScanError> {
-        let mut token = String::new();
+        let mut token = NumberBuf {
+            stack: [0; 64],
+            len: 0,
+            heap: String::new(),
+        };
         if self.input.peek()? == Some(b'-') {
             self.number_byte(&mut token)?;
         }
@@ -1024,8 +1118,16 @@ impl<R: Read> Parser<R> {
             }
             self.digits(&mut token)?;
         }
-        let value = serde_json::from_str(&token).map_err(|_| self.error(ErrorKind::Syntax))?;
-        self.resident.release(token.capacity());
-        Ok(value)
+        let text = if token.heap.is_empty() {
+            std::str::from_utf8(&token.stack[..token.len])
+                .map_err(|_| self.error(ErrorKind::Syntax))?
+        } else {
+            token.heap.as_str()
+        };
+        let result = serde_json::from_str(text).map_err(|_| self.error(ErrorKind::Syntax));
+        if token.heap.capacity() > 0 {
+            self.resident.release(token.heap.capacity());
+        }
+        result
     }
 }

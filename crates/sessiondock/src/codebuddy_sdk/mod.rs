@@ -413,21 +413,13 @@ impl Bridge {
         let Some(state) = &self.state_dir else {
             return Vec::new();
         };
-        let mut owners = Vec::new();
-        for (uid, sid) in identities {
-            if let Some(key) =
-                crate::native_sdk::resources::checkpoint_host(state, "codebuddy", uid, sid)
-                && let Some(process) = crate::native_sdk::resources::hosted_process(
-                    &self.proc_root,
-                    &state.join("sdkhost"),
-                    &key,
-                )
-                .await
-            {
-                owners.push((uid.clone(), process));
-            }
-        }
-        owners
+        crate::native_sdk::resources::checkpoint_owners(
+            &self.proc_root,
+            state,
+            "codebuddy",
+            identities,
+        )
+        .await
     }
 
     pub async fn stop(&self, uid: &str) -> Result<bool, String> {

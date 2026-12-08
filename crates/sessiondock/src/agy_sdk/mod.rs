@@ -341,12 +341,21 @@ impl Bridge {
         &self,
         identities: &[(String, String)],
     ) -> Vec<(String, process_links::Process)> {
-        let Some(directory) = &self.process.host_dir else {
+        if identities.is_empty() {
+            return Vec::new();
+        }
+        let (Some(directory), Some(adapter_dir)) =
+            (&self.process.host_dir, &self.process.adapter_dir)
+        else {
             return Vec::new();
         };
+        let present = crate::native_sdk::resources::present_checkpoints(adapter_dir);
+        if present.is_empty() {
+            return Vec::new();
+        }
         let mut owners = Vec::new();
         for (uid, sid) in identities {
-            if transport::validate_sid(sid).is_err() {
+            if !present.contains(sid.as_str()) || transport::validate_sid(sid).is_err() {
                 continue;
             }
             let Ok(Some(binding)) = self.read_binding(sid) else {

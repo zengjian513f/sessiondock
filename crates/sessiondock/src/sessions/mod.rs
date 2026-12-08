@@ -40,7 +40,7 @@ pub(crate) mod sidebar;
 pub(crate) mod text;
 pub(crate) use scope::CatalogEntry as NativeCatalogEntry;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -462,11 +462,15 @@ impl SessionSnapshot {
 
 type ListPreparation<'a> = dyn Fn(&[Value]) -> Result<(), SessionError> + 'a;
 
+type PreparedIdentity = (usize, String, String, String);
+
 struct ListState {
     published: Option<Arc<Published>>,
     /// Identity and birth evidence prepared for an HTTP list. A partial native
     /// header can keep the same UID/SID while its creation time/cwd completes.
-    prepared_identities: BTreeSet<(String, String, String, String)>,
+    prepared_identities: HashMap<String, PreparedIdentity>,
+    prepared_seen: Vec<u64>,
+    prepared_epoch: u64,
     prepared_signature: Option<String>,
     /// Owner uids that vanished from the index since the views were last
     /// touched; applied before the next use of the view cache.
@@ -566,7 +570,9 @@ impl SessionStore {
             metadata,
             list: Mutex::new(ListState {
                 published: None,
-                prepared_identities: BTreeSet::new(),
+                prepared_identities: HashMap::new(),
+                prepared_seen: Vec::new(),
+                prepared_epoch: 0,
                 prepared_signature: None,
                 evictions: Vec::new(),
                 search_rows: None,
@@ -640,26 +646,99 @@ impl SessionStore {
         if let Some(prepare) = prepare
             && state.prepared_signature.as_deref() != Some(index.sig())
         {
-            let identities: BTreeSet<_> = index
-                .sessions()
-                .iter()
-                .map(|row| {
-                    (
-                        row["uid"].as_str().unwrap_or("").to_owned(),
-                        row["sid"].as_str().unwrap_or("").to_owned(),
-                        row["created"].as_str().unwrap_or("").to_owned(),
-                        row["cwd"].as_str().unwrap_or("").to_owned(),
-                    )
+            let rows = index.sessions();
+            let same_inventory = if rows.len() == state.prepared_identities.len() {
+                state.prepared_epoch = state.prepared_epoch.wrapping_add(1);
+                if state.prepared_epoch == 0 {
+                    state.prepared_seen.fill(0);
+                    state.prepared_epoch = 1;
+                }
+                let epoch = state.prepared_epoch;
+                let ListState {
+                    prepared_identities,
+                    prepared_seen,
+                    ..
+                } = &mut *state;
+                rows.iter().all(|row| {
+                    let uid = row["uid"].as_str().unwrap_or("");
+                    let sid = row["sid"].as_str().unwrap_or("");
+                    let created = row["created"].as_str().unwrap_or("");
+                    let cwd = row["cwd"].as_str().unwrap_or("");
+                    let Some((slot, k_sid, k_created, k_cwd)) = prepared_identities.get(uid) else {
+                        return false;
+                    };
+                    if k_sid != sid || k_created != created || k_cwd != cwd {
+                        return false;
+                    }
+                    let Some(mark) = prepared_seen.get_mut(*slot) else {
+                        return false;
+                    };
+                    if *mark == epoch {
+                        return false;
+                    }
+                    *mark = epoch;
+                    true
                 })
-                .collect();
-            if !identities.is_subset(&state.prepared_identities) {
-                // Prepare this exact inventory before taking the metadata snapshot.
-                // Internal readers/background ticks and incomplete birth metadata
-                // must not consume the first-list gate for a completed native header.
-                prepare(index.sessions())?;
+            } else {
+                false
+            };
+            if !same_inventory {
+                let subset = rows.iter().all(|row| {
+                    let uid = row["uid"].as_str().unwrap_or("");
+                    let sid = row["sid"].as_str().unwrap_or("");
+                    let created = row["created"].as_str().unwrap_or("");
+                    let cwd = row["cwd"].as_str().unwrap_or("");
+                    state.prepared_identities.get(uid).is_some_and(
+                        |(_, k_sid, k_created, k_cwd)| {
+                            k_sid == sid && k_created == created && k_cwd == cwd
+                        },
+                    )
+                });
+                if !subset {
+                    // Prepare this exact inventory before taking the metadata snapshot.
+                    // Internal readers/background ticks and incomplete birth metadata
+                    // must not consume the first-list gate for a completed native header.
+                    prepare(rows)?;
+                }
+                let mut identities: HashMap<String, PreparedIdentity> =
+                    HashMap::with_capacity(rows.len());
+                for row in rows {
+                    let uid = row["uid"].as_str().unwrap_or("");
+                    let sid = row["sid"].as_str().unwrap_or("");
+                    let created = row["created"].as_str().unwrap_or("");
+                    let cwd = row["cwd"].as_str().unwrap_or("");
+                    let next_slot = identities.len();
+                    identities
+                        .entry(uid.to_owned())
+                        .and_modify(|entry| {
+                            entry.1.clear();
+                            entry.1.push_str(sid);
+                            entry.2.clear();
+                            entry.2.push_str(created);
+                            entry.3.clear();
+                            entry.3.push_str(cwd);
+                        })
+                        .or_insert_with(|| {
+                            (
+                                next_slot,
+                                sid.to_owned(),
+                                created.to_owned(),
+                                cwd.to_owned(),
+                            )
+                        });
+                }
+                state.prepared_seen.clear();
+                state.prepared_seen.resize(identities.len(), 0);
+                state.prepared_epoch = 0;
+                state.prepared_identities = identities;
             }
-            state.prepared_identities = identities;
-            state.prepared_signature = Some(index.sig().to_owned());
+            match &mut state.prepared_signature {
+                Some(sig) => {
+                    sig.clear();
+                    sig.push_str(index.sig());
+                }
+                slot @ None => *slot = Some(index.sig().to_owned()),
+            }
         }
         let pending_deletions = self
             .trash

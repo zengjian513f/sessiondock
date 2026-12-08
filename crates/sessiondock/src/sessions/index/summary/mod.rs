@@ -22,8 +22,8 @@ pub(super) mod grok;
 pub mod kiro;
 pub(crate) mod opencode;
 
-use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -258,7 +258,7 @@ pub struct Record {
     /// Newline-separated piece index inside its region (line limits
     /// count pieces, blank ones included).
     pub line: usize,
-    pub value: Value,
+    pub value: Arc<Value>,
 }
 
 #[derive(Default)]
@@ -285,13 +285,40 @@ pub fn parse_head(blob: &[u8], limit: usize) -> Region {
 
 /// Every complete line of the tail blob; when the tail
 /// starts inside the file its first piece is a partial record and dropped.
-pub fn parse_tail(blob: &[u8], tail_start: u64) -> Region {
+fn parse_tail(blob: &[u8], tail_start: u64, head: &Region) -> Region {
     let mut region = Region::default();
+    let mut head_record = 0usize;
+    let mut head_corrupt = 0usize;
     for (index, line) in split_lines(blob, tail_start).enumerate() {
         if index == 0 && tail_start > 0 {
             continue;
         }
-        decode_line(&line, index, &mut region);
+        if !line.terminated {
+            continue;
+        }
+        let trimmed = line.bytes.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        while head_record < head.records.len() && head.records[head_record].start < line.start {
+            head_record += 1;
+        }
+        if head_record < head.records.len() && head.records[head_record].start == line.start {
+            region.records.push(Record {
+                start: line.start,
+                line: index,
+                value: Arc::clone(&head.records[head_record].value),
+            });
+            continue;
+        }
+        while head_corrupt < head.corrupt.len() && head.corrupt[head_corrupt] < line.start {
+            head_corrupt += 1;
+        }
+        if head_corrupt < head.corrupt.len() && head.corrupt[head_corrupt] == line.start {
+            region.corrupt.push(line.start);
+            continue;
+        }
+        decode_trimmed(trimmed, line.start, index, &mut region);
     }
     region
 }
@@ -311,7 +338,7 @@ fn split_lines(blob: &[u8], base: u64) -> impl Iterator<Item = Line<'_>> {
         }
         let rest = &blob[offset..];
         let start = base + offset as u64;
-        match rest.iter().position(|byte| *byte == b'\n') {
+        match memchr::memchr(b'\n', rest) {
             Some(position) => {
                 offset += position + 1;
                 Some(Line {
@@ -340,14 +367,40 @@ fn decode_line(line: &Line<'_>, index: usize, region: &mut Region) {
     if trimmed.is_empty() {
         return;
     }
+    decode_trimmed(trimmed, line.start, index, region);
+}
+
+fn decode_trimmed(trimmed: &[u8], start: u64, index: usize, region: &mut Region) {
     match crate::sessions::records::decode_summary_record(trimmed) {
         Ok(value) if value.is_object() => region.records.push(Record {
-            start: line.start,
+            start,
             line: index,
-            value,
+            value: Arc::new(value),
         }),
-        _ => region.corrupt.push(line.start),
+        _ => region.corrupt.push(start),
     }
+}
+
+fn count_unique_sorted(left: &[u64], right: &[u64]) -> usize {
+    let (mut i, mut j, mut count) = (0, 0, 0);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Less => {
+                i += 1;
+                count += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                j += 1;
+                count += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+                count += 1;
+            }
+        }
+    }
+    count + (left.len() - i) + (right.len() - j)
 }
 
 /// Both regions of one file, iterated in file order without duplicates
@@ -355,13 +408,26 @@ fn decode_line(line: &Line<'_>, index: usize, region: &mut Region) {
 pub struct Records {
     pub head: Region,
     pub tail: Region,
+    tail_unique_start: usize,
+    corrupt_count: usize,
 }
 
 impl Records {
     pub fn parse(data: &DataFile<'_>, head_limit: usize) -> Self {
+        let head = parse_head(data.head, head_limit);
+        let tail = parse_tail(data.tail, data.tail_start, &head);
+        let tail_unique_start = match head.records.last() {
+            Some(last) => tail
+                .records
+                .partition_point(|record| record.start <= last.start),
+            None => 0,
+        };
+        let corrupt_count = count_unique_sorted(&head.corrupt, &tail.corrupt);
         Self {
-            head: parse_head(data.head, head_limit),
-            tail: parse_tail(data.tail, data.tail_start),
+            head,
+            tail,
+            tail_unique_start,
+            corrupt_count,
         }
     }
 
@@ -369,29 +435,23 @@ impl Records {
         Self {
             head: Region::default(),
             tail: Region::default(),
+            tail_unique_start: 0,
+            corrupt_count: 0,
         }
     }
 
     /// Every record seen, in file order, each physical line once.
-    pub fn all(&self) -> impl Iterator<Item = &Record> {
-        let seen: BTreeSet<u64> = self.head.records.iter().map(|r| r.start).collect();
-        self.head.records.iter().chain(
-            self.tail
-                .records
-                .iter()
-                .filter(move |record| !seen.contains(&record.start)),
-        )
+    pub fn all(&self) -> impl DoubleEndedIterator<Item = &Record> {
+        self.head
+            .records
+            .iter()
+            .chain(&self.tail.records[self.tail_unique_start..])
     }
 
     /// Complete lines seen that are not JSON objects. Skipped by the
     /// head/tail line readers; `skipped_warnings` reports the count.
     pub fn corrupt_lines(&self) -> usize {
-        self.head
-            .corrupt
-            .iter()
-            .chain(&self.tail.corrupt)
-            .collect::<BTreeSet<_>>()
-            .len()
+        self.corrupt_count
     }
 }
 
@@ -400,10 +460,7 @@ pub fn committed_end(data: &DataFile<'_>) -> Option<u64> {
     if data.stamp.size == 0 {
         return Some(0);
     }
-    data.tail
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map(|position| data.tail_start + position as u64 + 1)
+    memchr::memrchr(b'\n', data.tail).map(|position| data.tail_start + position as u64 + 1)
 }
 
 const CURSOR_SCHEMA: &str = "rs-m2-1";

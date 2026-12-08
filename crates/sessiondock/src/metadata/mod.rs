@@ -65,6 +65,7 @@ pub struct MetadataStore {
     writers: Mutex<()>,
     disk: disk::Disk,
     state: Mutex<State>,
+    continued_edges: Mutex<continued::EdgeCache>,
 }
 
 impl MetadataStore {
@@ -82,6 +83,7 @@ impl MetadataStore {
                 version: fingerprint.as_ref().and(version),
                 fingerprint,
             }),
+            continued_edges: Default::default(),
         })
     }
 
@@ -160,7 +162,7 @@ impl MetadataStore {
         &self,
         rows: &[serde_json::Value],
     ) -> Result<(), MetadataError> {
-        continued::observe(self.directory(), rows)
+        continued::observe(self.directory(), rows, &self.continued_edges)
             .map_err(|e| MetadataError::new(503, "record_index", e.to_string()))
     }
 

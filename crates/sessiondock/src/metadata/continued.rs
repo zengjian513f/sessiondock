@@ -3,9 +3,13 @@
 //! distinct so a saved link can report ambiguity.
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
+    sync::Mutex,
 };
+
+type SidEdges = HashMap<String, HashSet<String>>;
+pub(super) type EdgeCache = HashMap<String, SidEdges>;
 
 #[derive(Default)]
 pub(crate) struct Records(BTreeMap<String, BTreeMap<String, Vec<String>>>);
@@ -49,30 +53,63 @@ impl Records {
     }
 }
 
-pub(super) fn observe(dir: &Path, rows: &[serde_json::Value]) -> rusqlite::Result<()> {
-    let mut edges = rows
-        .iter()
-        .filter(|r| r["source"] == "codex")
-        .filter_map(|r| {
-            Some((
-                r["sid"].as_str()?,
-                r["uid"].as_str()?,
-                r["continued_in"].as_str()?,
-            ))
-        })
-        .peekable();
-    if edges.peek().is_none() {
+pub(super) fn observe(
+    dir: &Path,
+    rows: &[serde_json::Value],
+    known: &Mutex<EdgeCache>,
+) -> rusqlite::Result<()> {
+    let edges = || {
+        rows.iter()
+            .filter(|r| r["source"] == "codex")
+            .filter_map(|r| {
+                Some((
+                    r["sid"].as_str()?,
+                    r["uid"].as_str()?,
+                    r["continued_in"].as_str()?,
+                ))
+            })
+    };
+    if edges().next().is_none() {
         return Ok(());
     }
-    let mut db = Connection::open(dir.join("continued-records.sqlite"))?;
+    let path = dir.join("continued-records.sqlite");
+    let mut cache = known.lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.is_empty() && !path.is_file() {
+        cache.clear();
+    }
+    let is_cached = |cache: &EdgeCache, sid: &str, previous: &str, current: &str| {
+        cache
+            .get(sid)
+            .and_then(|by_prev| by_prev.get(previous))
+            .is_some_and(|currents| currents.contains(current))
+    };
+    if !cache.is_empty()
+        && edges().all(|(sid, previous, current)| is_cached(&cache, sid, previous, current))
+    {
+        return Ok(());
+    }
+    let mut db = Connection::open(&path)?;
     let tx = db.transaction()?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS edges(sid TEXT NOT NULL,current TEXT NOT NULL, previous TEXT NOT NULL, PRIMARY KEY(sid,current,previous)) WITHOUT ROWID")?;
+    let mut inserted = Vec::new();
     {
         let mut add =
             tx.prepare("INSERT OR IGNORE INTO edges(sid,current,previous) VALUES (?1,?2,?3)")?;
-        for (sid, previous, current) in edges {
-            add.execute(params![sid, current, previous])?;
+        for (sid, previous, current) in edges() {
+            if !is_cached(&cache, sid, previous, current) {
+                add.execute(params![sid, current, previous])?;
+                inserted.push((sid, previous, current));
+            }
         }
     }
-    tx.commit()
+    tx.commit()?;
+    for (sid, previous, current) in inserted {
+        cache
+            .entry(sid.to_owned())
+            .or_default()
+            .entry(previous.to_owned())
+            .or_default()
+            .insert(current.to_owned());
+    }
+    Ok(())
 }

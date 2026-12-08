@@ -108,6 +108,7 @@ const SESSION_FILE_MARKERS: [&str; 5] = [
 pub struct SessionRoots {
     prefixes: Vec<String>,
     agy_home: Option<PathBuf>,
+    agy_dirs: Option<(PathBuf, PathBuf)>,
     grok_agent_host: Option<PathBuf>,
 }
 
@@ -122,6 +123,7 @@ impl SessionRoots {
                 .filter(|prefix| prefix.len() > 1)
                 .collect(),
             agy_home: None,
+            agy_dirs: None,
             grok_agent_host: None,
         }
     }
@@ -143,11 +145,18 @@ impl SessionRoots {
     /// Agy holds the native conversation SQLite file (1.2+) or presence lock
     /// file (1.5+), not its text projection.
     pub fn with_agy_home(mut self, home: Option<PathBuf>) -> Self {
+        self.agy_dirs = home
+            .as_ref()
+            .and_then(|path| path.canonicalize().ok())
+            .map(|resolved| (resolved.join("conversations"), resolved.join("presence")));
         self.agy_home = home;
         self
     }
 
     fn agy_dirs(&self) -> Option<(PathBuf, PathBuf)> {
+        if let Some(dirs) = &self.agy_dirs {
+            return Some(dirs.clone());
+        }
         let home = self.agy_home.as_ref()?.canonicalize().ok()?;
         Some((home.join("conversations"), home.join("presence")))
     }
@@ -155,8 +164,8 @@ impl SessionRoots {
     fn agy_sid_in(conversations: &Path, presence: &Path, target: &Path) -> Option<String> {
         let parent = target.parent()?;
         let ext = target.extension()?;
-        let matches = (parent == conversations && ext == "db")
-            || (parent == presence && ext == "lock");
+        let matches =
+            (parent == conversations && ext == "db") || (parent == presence && ext == "lock");
         if !matches {
             return None;
         }
@@ -168,18 +177,18 @@ impl SessionRoots {
     }
 
     fn holds(&self, target: &str) -> bool {
-        let in_root = SESSION_FILE_MARKERS
-            .iter()
-            .any(|marker| target.contains(marker))
-            || self
-                .prefixes
+        let valid_ext = target.ends_with(".jsonl")
+            || target.ends_with(".lock")
+            || (target.ends_with(".json")
+                && (target.ends_with("/session.json") || target.contains("/cli/")));
+        valid_ext
+            && (SESSION_FILE_MARKERS
                 .iter()
-                .any(|prefix| target.starts_with(prefix));
-        in_root
-            && (target.ends_with(".jsonl")
-                || target.ends_with("/session.json")
-                || target.ends_with(".lock")
-                || (target.contains("/cli/") && target.ends_with(".json")))
+                .any(|marker| target.contains(marker))
+                || self
+                    .prefixes
+                    .iter()
+                    .any(|prefix| target.starts_with(prefix)))
     }
 }
 
@@ -399,7 +408,7 @@ pub(crate) fn resolve_path(path: &str) -> String {
 /// `(comm, ppid)` from `/proc/<pid>/stat`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Parent {
-    pub name: String,
+    pub name: Arc<str>,
     pub ppid: u32,
 }
 
@@ -449,6 +458,31 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct PidStr {
+    buf: [u8; 10],
+    start: usize,
+}
+
+impl PidStr {
+    fn new(mut pid: u32) -> Self {
+        let mut buf = [0u8; 10];
+        let mut pos = buf.len();
+        loop {
+            pos -= 1;
+            buf[pos] = b'0' + (pid % 10) as u8;
+            pid /= 10;
+            if pid == 0 {
+                break;
+            }
+        }
+        Self { buf, start: pos }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[self.start..]).unwrap_or("0")
+    }
 }
 
 fn read_proc_file(path: &Path, out: &mut Vec<u8>) -> std::io::Result<()> {
@@ -521,7 +555,11 @@ impl ProcTree {
     }
 
     fn pid_dir(&self, pid: u32) -> PathBuf {
-        self.root.join(pid.to_string())
+        let pid_str = PidStr::new(pid);
+        let mut dir = PathBuf::with_capacity(self.root.as_os_str().len() + 24);
+        dir.push(&self.root);
+        dir.push(pid_str.as_str());
+        dir
     }
 
     /// Full command line with NULs as spaces.
@@ -907,7 +945,7 @@ pub fn parse_parent(stat: &str) -> Option<Parent> {
         .parse()
         .ok()?;
     Some(Parent {
-        name: stat[open + 1..close].to_owned(),
+        name: Arc::from(&stat[open + 1..close]),
         ppid,
     })
 }
@@ -1037,18 +1075,23 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
     }
     stats.processes = entries.len();
     let mut cmd_buf = Vec::with_capacity(512);
-    let mut scanned_cmds: Vec<(u32, Arc<str>, bool)> = Vec::with_capacity(entries.len());
+    let mut path_buf = PathBuf::with_capacity(tree.root.as_os_str().len() + 32);
+    let mut scanned_cmds: Vec<(u32, Option<Arc<str>>, bool)> = Vec::with_capacity(entries.len());
     for &pid in &entries {
-        if read_proc_file(&tree.pid_dir(pid).join("cmdline"), &mut cmd_buf).is_err() {
-            lock(&tree.memo).cmdlines.insert(pid, None);
-            lock(&tree.memo).codex_app_servers.insert(pid, false);
+        let pid_str = PidStr::new(pid);
+        path_buf.clear();
+        path_buf.push(&tree.root);
+        path_buf.push(pid_str.as_str());
+        path_buf.push("cmdline");
+        if read_proc_file(&path_buf, &mut cmd_buf).is_err() {
+            scanned_cmds.push((pid, None, false));
             continue;
         }
         if cmd_buf.is_empty() {
-            scanned_cmds.push((pid, empty_cmdline(), false));
+            scanned_cmds.push((pid, Some(empty_cmdline()), false));
         } else {
             let daemon = parse_codex_app_server(&cmd_buf);
-            for byte in cmd_buf.iter_mut() {
+            for byte in &mut cmd_buf {
                 if *byte == 0 {
                     *byte = b' ';
                 }
@@ -1057,7 +1100,7 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
                 Ok(valid) => Arc::from(valid),
                 Err(_) => Arc::from(String::from_utf8_lossy(&cmd_buf).as_ref()),
             };
-            scanned_cmds.push((pid, text, daemon));
+            scanned_cmds.push((pid, Some(text), daemon));
         }
     }
     {
@@ -1065,11 +1108,15 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
         memo.cmdlines.reserve(scanned_cmds.len());
         memo.codex_app_servers.reserve(scanned_cmds.len());
         for &(pid, ref cmd, daemon) in &scanned_cmds {
-            memo.cmdlines.insert(pid, Some(cmd.clone()));
+            memo.cmdlines.insert(pid, cmd.clone());
             memo.codex_app_servers.insert(pid, daemon);
         }
     }
+    let mut resolved_agy_dirs: Option<Option<(PathBuf, PathBuf)>> = None;
     for (pid, cmd, _) in scanned_cmds {
+        let Some(cmd) = cmd else {
+            continue;
+        };
         if cmd.is_empty() {
             continue;
         }
@@ -1081,7 +1128,12 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
                     .or_default()
                     .insert(i64::from(pid));
             }
-            if let Ok(target) = std::fs::read_link(tree.root().join(pid.to_string()).join("cwd"))
+            let pid_str = PidStr::new(pid);
+            path_buf.clear();
+            path_buf.push(&tree.root);
+            path_buf.push(pid_str.as_str());
+            path_buf.push("cwd");
+            if let Ok(target) = std::fs::read_link(&path_buf)
                 && let Some(started) = tree.started_at(pid)
             {
                 opencode.insert(
@@ -1215,27 +1267,27 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
             };
             sids.entry(key).or_default().insert(holder);
         }
+        let directory = tree.pid_dir(pid);
         let head = argv0.rsplit('/').next().unwrap_or(argv0);
-        if main && matches!(head, "claude" | "droid") && cmd_sids.is_empty() {
-            let directory = tree.root().join(pid.to_string());
-            if let Ok(target) = std::fs::read_link(directory.join("cwd"))
-                && let Some(started) = tree.started_at(pid)
-            {
-                let bare = if head == "droid" {
-                    &mut bare_droid
-                } else {
-                    &mut bare_claude
-                };
-                bare.insert(
-                    pid,
-                    BareClaude {
-                        cwd: resolve_path(&target.to_string_lossy()),
-                        started,
-                    },
-                );
-            }
+        if main
+            && matches!(head, "claude" | "droid")
+            && cmd_sids.is_empty()
+            && let Ok(target) = std::fs::read_link(directory.join("cwd"))
+            && let Some(started) = tree.started_at(pid)
+        {
+            let bare = if head == "droid" {
+                &mut bare_droid
+            } else {
+                &mut bare_claude
+            };
+            bare.insert(
+                pid,
+                BareClaude {
+                    cwd: resolve_path(&target.to_string_lossy()),
+                    started,
+                },
+            );
         }
-        let directory = tree.root().join(pid.to_string());
         if let Ok(bytes) = std::fs::read(directory.join("environ")) {
             for entry in bytes.split(|byte| *byte == 0) {
                 let Some((prefix, family)) = ENV_FAMILY
@@ -1260,14 +1312,18 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
         let Ok(fds) = std::fs::read_dir(directory.join("fd")) else {
             continue;
         };
-        let agy_dirs = (main && cli_family(argv0) == Some("agy"))
-            .then(|| roots.agy_dirs())
-            .flatten();
+        let agy_dirs = if main && cli_family(argv0) == Some("agy") {
+            resolved_agy_dirs
+                .get_or_insert_with(|| roots.agy_dirs())
+                .as_ref()
+        } else {
+            None
+        };
         for entry in fds.flatten() {
             let Ok(target) = std::fs::read_link(entry.path()) else {
                 continue;
             };
-            if let Some((conversations, presence)) = agy_dirs.as_ref()
+            if let Some((conversations, presence)) = agy_dirs
                 && let Some(sid) = SessionRoots::agy_sid_in(conversations, presence, &target)
             {
                 sids.entry(format!("agy:{}", sid.to_ascii_lowercase()))
@@ -1410,6 +1466,15 @@ impl Scan {
     /// Holders of the session file and of any
     /// JSONL under a Grok session directory (`events.jsonl` for `grok -p`).
     pub(crate) fn session_path_pids(&self, session: &SessionRow) -> BTreeSet<i64> {
+        let mut scratch = String::new();
+        self.session_path_pids_with_scratch(session, &mut scratch)
+    }
+
+    fn session_path_pids_with_scratch(
+        &self,
+        session: &SessionRow,
+        scratch: &mut String,
+    ) -> BTreeSet<i64> {
         let mut found = BTreeSet::new();
         if self.paths.is_empty() || session.source == "kiro" || session.path.is_empty() {
             return found;
@@ -1417,10 +1482,15 @@ impl Scan {
         if let Some(pids) = self.paths.get(&session.path) {
             found.extend(pids);
         }
-        let base = session.path.as_str();
-        let prefix = format!("{}/", base.trim_end_matches('/'));
-        for (held, pids) in self.paths.range(prefix.clone()..) {
-            if !held.starts_with(&prefix) {
+        let trimmed = session.path.trim_end_matches('/');
+        scratch.clear();
+        scratch.push_str(trimmed);
+        scratch.push('/');
+        for (held, pids) in self.paths.range::<str, _>((
+            std::ops::Bound::Included(scratch.as_str()),
+            std::ops::Bound::Unbounded,
+        )) {
+            if !held.starts_with(scratch.as_str()) {
                 break;
             }
             found.extend(pids);
@@ -1464,14 +1534,19 @@ impl Scan {
 
     /// Positive pids are CLI main processes, negative related helpers.
     pub fn pids_of(&self, session: &SessionRow) -> BTreeSet<i64> {
+        let mut scratch = String::new();
+        self.pids_of_with_scratch(session, &mut scratch)
+    }
+
+    fn pids_of_with_scratch(&self, session: &SessionRow, scratch: &mut String) -> BTreeSet<i64> {
         let mut found = BTreeSet::new();
-        let sid = Self::identity_key(session);
-        if !sid.is_empty()
-            && let Some(pids) = self.sids.get(&sid)
+        if !self.sids.is_empty()
+            && !session.sid.is_empty()
+            && let Some(pids) = self.sids.get(&Self::identity_key(session))
         {
             found.extend(pids);
         }
-        found.extend(self.session_path_pids(session));
+        found.extend(self.session_path_pids_with_scratch(session, scratch));
         found.extend(self.bare_session_pids(session));
         if session.source == "codex" {
             // One app-server can hold many independent threads. Its file
@@ -1524,8 +1599,9 @@ impl Scan {
     pub fn active_processes(&self, sessions: &[SessionRow]) -> ActiveProcesses {
         let mut raw: HashMap<&str, BTreeSet<i64>> = HashMap::new();
         let mut candidates: IndexMap<i64, IndexMap<&str, ()>> = IndexMap::new();
+        let mut scratch = String::new();
         for session in sessions {
-            let pids = self.pids_of(session);
+            let pids = self.pids_of_with_scratch(session, &mut scratch);
             if !pids.is_empty() {
                 for &pid in &pids {
                     candidates
@@ -1592,11 +1668,11 @@ impl Scan {
                         .kiro_acp
                         .contains_key(&session.sid.to_ascii_lowercase());
                 }
-                if session.source == "codex" {
+                if session.source == "codex" || self.sids.is_empty() || session.sid.is_empty() {
                     return false;
                 }
                 let sid = Self::identity_key(session);
-                !sid.is_empty() && self.sids.contains_key(&sid)
+                self.sids.contains_key(&sid)
             })
             .map(|session| session.uid.clone())
             .collect();
@@ -1639,12 +1715,21 @@ fn expand_user(path: &str) -> String {
 /// Index rows always carry a zone (`…Z`); a naive
 /// stamp is read as UTC here.
 pub(crate) fn parse_created(created: &str) -> Option<f64> {
-    let text = created.replace('Z', "+00:00");
-    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&text) {
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(created) {
         return Some(parsed.timestamp_micros() as f64 / 1e6);
     }
-    let naive = chrono::NaiveDateTime::parse_from_str(&text, "%Y-%m-%dT%H:%M:%S%.f")
-        .or_else(|_| chrono::NaiveDateTime::parse_from_str(&text, "%Y-%m-%dT%H:%M:%S"))
+    let replaced;
+    let text = if created.contains('Z') {
+        replaced = created.replace('Z', "+00:00");
+        if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&replaced) {
+            return Some(parsed.timestamp_micros() as f64 / 1e6);
+        }
+        replaced.as_str()
+    } else {
+        created
+    };
+    let naive = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S"))
         .ok()?;
     Some(naive.and_utc().timestamp_micros() as f64 / 1e6)
 }

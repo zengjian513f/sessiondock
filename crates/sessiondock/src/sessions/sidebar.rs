@@ -1,8 +1,17 @@
 //! Compact sidebar projections: child counts are cheap; child rows are opt-in.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+type OpenSids<'a> = HashMap<&'a str, HashSet<&'a str>>;
+type OpenParents<'a> = HashMap<&'a str, OpenSids<'a>>;
+
+fn is_open(open: &OpenParents<'_>, source: &str, sid: &str, node: &str) -> bool {
+    open.get(source)
+        .and_then(|by_sid| by_sid.get(sid))
+        .is_some_and(|nodes| nodes.contains(node))
+}
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct ExpandedParent {
@@ -20,7 +29,7 @@ pub(crate) fn project(document: &mut Value, expanded: &[ExpandedParent], node_id
     let Some(rows) = document["sessions"].as_array_mut() else {
         return;
     };
-    let mut local_counts = BTreeMap::new();
+    let mut local_counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut remote_counts = BTreeMap::new();
     for row in rows.iter() {
         if crate::metadata::nest_uid(row) != text(row, "uid") {
@@ -34,33 +43,50 @@ pub(crate) fn project(document: &mut Value, expanded: &[ExpandedParent], node_id
         );
         if !source.is_empty() && !sid.is_empty() {
             if node.is_empty() || node == node_id {
-                *local_counts
-                    .entry((source.to_owned(), sid.to_owned()))
-                    .or_insert(0usize) += 1;
+                if let Some(by_sid) = local_counts.get_mut(source) {
+                    if let Some(count) = by_sid.get_mut(sid) {
+                        *count += 1;
+                    } else {
+                        by_sid.insert(sid.to_owned(), 1);
+                    }
+                } else {
+                    local_counts
+                        .entry(source.to_owned())
+                        .or_default()
+                        .insert(sid.to_owned(), 1);
+                }
             } else {
                 *remote_counts
                     .entry((
                         node.to_owned(),
                         source.to_owned(),
                         sid.to_owned(),
-                        serde_json::from_value::<crate::metadata::ParentBinding>(
-                            parent["binding"].clone(),
-                        )
-                        .ok(),
+                        crate::metadata::ParentBinding::deserialize(&parent["binding"]).ok(),
                     ))
                     .or_insert(0usize) += 1;
             }
         }
     }
-    let is_open = |source: &str, sid: &str, node: &str| {
-        expanded.iter().any(|parent| {
-            let wanted_node = if parent.node_id.is_empty() {
-                node_id
-            } else {
-                &parent.node_id
-            };
-            parent.source == source && parent.sid == sid && wanted_node == node
-        })
+    let mut open_parents: OpenParents<'_> = HashMap::new();
+    for parent in expanded {
+        let wanted_node = if parent.node_id.is_empty() {
+            node_id
+        } else {
+            parent.node_id.as_str()
+        };
+        open_parents
+            .entry(parent.source.as_str())
+            .or_default()
+            .entry(parent.sid.as_str())
+            .or_default()
+            .insert(wanted_node);
+    }
+    let local_count = |source: &str, sid: &str| -> usize {
+        local_counts
+            .get(source)
+            .and_then(|by_sid| by_sid.get(sid))
+            .copied()
+            .unwrap_or(0)
     };
     rows.retain_mut(|row| {
         let parent = &row["nest_parent"];
@@ -70,7 +96,12 @@ pub(crate) fn project(document: &mut Value, expanded: &[ExpandedParent], node_id
             } else {
                 text(parent, "node_id")
             };
-            if !is_open(text(parent, "source"), text(parent, "sid"), node) {
+            if !is_open(
+                &open_parents,
+                text(parent, "source"),
+                text(parent, "sid"),
+                node,
+            ) {
                 return false;
             }
         }
@@ -79,11 +110,8 @@ pub(crate) fn project(document: &mut Value, expanded: &[ExpandedParent], node_id
         }
         let source = text(row, "source");
         let sid = text(row, "sid");
-        let mut count = local_counts
-            .get(&(source.to_owned(), sid.to_owned()))
-            .copied()
-            .unwrap_or(0)
-            + row["agent_items"].as_array().map_or(0, Vec::len);
+        let mut count =
+            local_count(source, sid) + row["agent_items"].as_array().map_or(0, Vec::len);
         if row["rewind_sid"].is_null() {
             for old in row["rewind_ancestors"]
                 .as_array()
@@ -91,13 +119,10 @@ pub(crate) fn project(document: &mut Value, expanded: &[ExpandedParent], node_id
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                count += local_counts
-                    .get(&(source.to_owned(), old.to_owned()))
-                    .copied()
-                    .unwrap_or(0);
+                count += local_count(source, old);
             }
         }
-        let open = is_open(source, sid, node_id);
+        let open = is_open(&open_parents, source, sid, node_id);
         row["child_count"] = json!(count);
         if !open && let Some(row) = row.as_object_mut() {
             row.remove("agent_items");

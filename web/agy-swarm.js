@@ -62,23 +62,43 @@ const AgySwarmBoard = {
 
   notice(dialog, text) {
     const node = dialog.querySelector('.agy-swarm-notice');
-    node.textContent = text;
-    node.hidden = !text;
+    const hidden = !text;
+    if (node.textContent !== text) node.textContent = text;
+    if (node.hidden !== hidden) node.hidden = hidden;
+  },
+
+  sameMember(a, b) {
+    return a?.name === b?.name && a?.role === b?.role
+      && a?.phase === b?.phase && a?.model === b?.model && !!a?.killed === !!b?.killed;
+  },
+
+  sameMembers(a, b) {
+    return Array.isArray(a) && Array.isArray(b)
+      && a.length === b.length && a.every((member, index) => this.sameMember(member, b[index]));
+  },
+
+  samePost(a, b) {
+    return a?.seq === b?.seq && a?.agent === b?.agent
+      && a?.time === b?.time && a?.text === b?.text;
   },
 
   render(board, raw) {
     const {dialog, data: previous} = board;
     const next = raw?.board;
     const title = dialog.querySelector('.agy-swarm-header p');
-    title.textContent = next?.title || '';
-    title.hidden = !title.textContent;
-    dialog.querySelector('.agy-swarm-columns').hidden = !next;
+    const nextTitle = next?.title || '';
+    const titleHidden = !nextTitle;
+    if (title.textContent !== nextTitle) title.textContent = nextTitle;
+    if (title.hidden !== titleHidden) title.hidden = titleHidden;
+    const columns = dialog.querySelector('.agy-swarm-columns');
+    const columnsHidden = !next;
+    if (columns.hidden !== columnsHidden) columns.hidden = columnsHidden;
     this.notice(dialog, next ? '' : raw?.unavailable === 'remote'
       ? '远程 Swarm 看板需在 Agy 中打开。' : '当前会话还没有 Swarm 看板。');
     board.data = next;
     if (!next) return;
 
-    if (JSON.stringify(previous?.members) !== JSON.stringify(next.members)) {
+    if (!this.sameMembers(previous?.members, next.members)) {
       const states = {RUNNING:'运行中', WAITING:'等待中', STOPPED:'已停止',
         STARTING:'启动中', PARKED:'等待中', KILLED:'已结束'};
       const roles = {coordinator:'协调者', worker:'成员', verifier:'验证者',
@@ -96,23 +116,29 @@ const AgySwarmBoard = {
 
     const feed = dialog.querySelector('.agy-swarm-posts');
     const oldPosts = previous?.posts || [];
-    const appended = oldPosts.length <= next.posts.length && oldPosts.every((post, index) =>
-      post.seq === next.posts[index].seq && post.agent === next.posts[index].agent
-      && post.text === next.posts[index].text && post.time === next.posts[index].time);
-    if (previous && appended && oldPosts.length === next.posts.length) return;
+    const nextPosts = next.posts || [];
+    const appended = oldPosts.length <= nextPosts.length
+      && (!oldPosts.length || (this.samePost(oldPosts[oldPosts.length - 1], nextPosts[oldPosts.length - 1])
+        && oldPosts.every((post, index) => this.samePost(post, nextPosts[index]))));
+    if (previous && appended && oldPosts.length === nextPosts.length) return;
     const follow = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
     if (!appended || !oldPosts.length) feed.replaceChildren();
-    for (const post of next.posts.slice(appended ? oldPosts.length : 0)) {
-      const item = el('article', 'agy-swarm-post');
-      const header = el('div', 'agy-swarm-post-head');
-      if (post.agent) header.append(el('strong', '', '@' + post.agent));
-      if (post.time) header.append(el('time', '', fmtTime(post.time)));
-      const message = el('div', 'md');
-      message.innerHTML = md(post.text, true);
-      item.append(header, message);
-      feed.append(item);
+    const slice = nextPosts.slice(appended ? oldPosts.length : 0);
+    if (slice.length) {
+      const fragment = document.createDocumentFragment();
+      for (const post of slice) {
+        const item = el('article', 'agy-swarm-post');
+        const header = el('div', 'agy-swarm-post-head');
+        if (post.agent) header.append(el('strong', '', '@' + post.agent));
+        if (post.time) header.append(el('time', '', fmtTime(post.time)));
+        const message = el('div', 'md');
+        message.innerHTML = md(post.text, true);
+        item.append(header, message);
+        fragment.append(item);
+      }
+      feed.append(fragment);
     }
-    if (!next.posts.length) feed.append(el('p', 'agy-swarm-empty', '暂无帖子'));
+    if (!nextPosts.length) feed.append(el('p', 'agy-swarm-empty', '暂无帖子'));
     if (follow) feed.scrollTop = feed.scrollHeight;
   },
 };

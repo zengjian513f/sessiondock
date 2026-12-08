@@ -725,11 +725,12 @@ pub async fn events(
         Ok((snapshot, events)) => (snapshot, Some(events)),
         Err(error) => (state.native_sdks.input_fallback(&target, &error), None),
     };
-    let (input_snapshot, mut queue_events) = state.native_sdks.input_events(&target);
+    let queue_scope = crate::native_sdk::NativeSdks::input_scope(&target);
+    let (mut input_rev, mut cached_inputs, mut queue_events) =
+        state.native_sdks.input_events(&queue_scope);
     let snapshot = state
         .native_sdks
-        .with_inputs(&target, snapshot, Some(input_snapshot));
-    let queue_scope = crate::native_sdk::NativeSdks::input_scope(&target);
+        .with_inputs(&target, snapshot, Some(cached_inputs.clone()));
     let sdks = state.native_sdks.clone();
     let source = source.to_owned();
     let shutdown = state.shutdown.clone();
@@ -743,7 +744,8 @@ pub async fn events(
                 _ = heartbeat.tick() => {
                     if events.is_none() && let Ok((snapshot,receiver))=sdks.subscribe(&source,&key) {
                         events=Some(receiver);
-                        yield Ok(Event::default().event("sdk").data(encoder.encode(sdks.with_inputs(&target,snapshot,None)).to_string()));
+                        let inputs = sdks.refresh_input_snapshot(&queue_scope, &mut input_rev, &mut cached_inputs);
+                        yield Ok(Event::default().event("sdk").data(encoder.encode(sdks.with_inputs(&target,snapshot,Some(inputs))).to_string()));
                     }
                     yield Ok(Event::default().event("heartbeat").data("{}"));
                 },
@@ -755,16 +757,19 @@ pub async fn events(
                         }
                     },
                     Err(broadcast::error::RecvError::Lagged(_))=>{
-                        yield Ok(Event::default().event("sdk").data(json!({"type":"input_queue","raw":{"input_queue":sdks.input_snapshot(&target)}}).to_string()));
+                        let inputs = sdks.refresh_input_snapshot(&queue_scope, &mut input_rev, &mut cached_inputs);
+                        yield Ok(Event::default().event("sdk").data(json!({"type":"input_queue","raw":{"input_queue":inputs}}).to_string()));
                     },
                     Err(broadcast::error::RecvError::Closed)=>break,
                 },
                 event = async { match events.as_mut() {Some(events)=>events.recv().await,None=>std::future::pending().await} } => match event {
                     Ok(Frame::Snapshot(frame)) => {
-                        yield Ok(Event::default().event("sdk").data(encoder.encode(sdks.with_inputs(&target, (*frame).clone(), None)).to_string()));
+                        let inputs = sdks.refresh_input_snapshot(&queue_scope, &mut input_rev, &mut cached_inputs);
+                        yield Ok(Event::default().event("sdk").data(encoder.encode(sdks.with_inputs(&target, (*frame).clone(), Some(inputs))).to_string()));
                     }
                     Ok(Frame::Update(update)) => {
-                        if let Some(packet) = encoder.update(&update, sdks.input_snapshot(&target)) {
+                        let inputs = sdks.refresh_input_snapshot(&queue_scope, &mut input_rev, &mut cached_inputs);
+                        if let Some(packet) = encoder.update(&update, inputs) {
                             yield Ok(Event::default().event("sdk").data(packet));
                         } else {
                             yield Ok(Event::default().event("sdk").data(json!({"method":"bridge/reset","raw":{}}).to_string()));
@@ -773,7 +778,16 @@ pub async fn events(
                     }
                     Ok(Frame::Wire(event)) => {
                         match serde_json::from_str::<Value>(&event) {
-                            Ok(snapshot)=>yield Ok(Event::default().event("sdk").data(encoder.encode(sdks.with_inputs(&target,snapshot,None)).to_string())),
+                            Ok(snapshot) => {
+                                let inputs = (snapshot["type"] == "snapshot").then(|| {
+                                    sdks.refresh_input_snapshot(
+                                        &queue_scope,
+                                        &mut input_rev,
+                                        &mut cached_inputs,
+                                    )
+                                });
+                                yield Ok(Event::default().event("sdk").data(encoder.encode(sdks.with_inputs(&target,snapshot,inputs)).to_string()));
+                            }
                             Err(_)=>yield Ok(Event::default().event("sdk").data(&*event)),
                         }
                     },

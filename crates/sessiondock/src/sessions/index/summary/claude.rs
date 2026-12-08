@@ -53,7 +53,7 @@ fn main_turn(records: &Records) -> Option<&'static str> {
         .iter()
         .rev()
         .chain(records.head.records.iter().rev())
-        .map(|record| &record.value)
+        .map(|record| &*record.value)
         .filter(|value| !truthy(&value["isSidechain"]))
         .find_map(|value| match value["type"].as_str()? {
             "system" if value["subtype"] == "turn_duration" || claude_compact(value) => {

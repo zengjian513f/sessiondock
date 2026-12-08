@@ -273,30 +273,51 @@ const ConversationUI = {
     const box = sdkActive ? SdkView.box : document.querySelector('#msgs');
     const boxVisible = Boolean(box && box.isConnected && !box.hidden && !box.classList.contains('hidden'));
     const messages = [];
-    const pushMessage = (role, rawText) => {
+    const normalizeMessage = (role, rawText) => {
       const normRole = role === 'user' ? 'user' : 'assistant';
       const trimmed = String(rawText || '').trim();
-      if (!trimmed) return;
-      if (normRole === 'user' && trimmed.startsWith('<user_shell_command>')) return;
+      if (!trimmed) return null;
+      if (normRole === 'user' && trimmed.startsWith('<user_shell_command>')) return null;
       const clipped = trimmed.length > 600 ? trimmed.slice(-600) : trimmed;
+      return { role: normRole, text: clipped };
+    };
+    const pushMessage = (role, rawText) => {
+      const entry = normalizeMessage(role, rawText);
+      if (!entry) return;
       const prev = messages[messages.length - 1];
-      if (prev && prev.role === normRole && prev.text === clipped) return;
-      messages.push({ role: normRole, text: clipped });
+      if (prev && prev.role === entry.role && prev.text === entry.text) return;
+      messages.push(entry);
     };
     if (boxVisible) {
-      const nodes = box.querySelectorAll('.msg');
-      for (const node of nodes) {
-        const role = node.dataset.role || '';
-        if (role !== 'user' && role !== 'assistant' && role !== 'assistant·subagent') continue;
-        if (node.classList.contains('tool-msg') || node.classList.contains('user-shell-command')) continue;
-        if (node.closest('.turn-process, .turn-process-body, .grp, .tool-group, .sdk-tool-group, .silent-tool-result, [hidden], .hidden')) continue;
-        const raw = typeof node._messageData?.text === 'string'
-          ? node._messageData.text
-          : (typeof node._sdkMessage?.text === 'string'
-            ? node._sdkMessage.text
-            : (node.querySelector('.mb')?.innerText || ''));
-        pushMessage(role, raw);
+      const rawContainers = sdkActive
+        ? [SdkView.live, SdkView.history].filter(c => c && c.isConnected && !c.hidden && !c.classList.contains('hidden'))
+        : [box];
+      const containers = rawContainers.length ? rawContainers : [box];
+      const reversed = [];
+      for (const container of containers) {
+        for (let node = container.lastElementChild; node && reversed.length < 6; node = node.previousElementSibling) {
+          if (!node.classList.contains('msg')) continue;
+          const role = node.dataset.role || '';
+          if (role !== 'user' && role !== 'assistant' && role !== 'assistant·subagent') continue;
+          if (node.hidden || node.hasAttribute('hidden') || node.classList.contains('hidden')
+              || node.classList.contains('tool-msg') || node.classList.contains('user-shell-command')
+              || node.classList.contains('silent-tool-result') || node.classList.contains('turn-process')
+              || node.classList.contains('turn-process-body') || node.classList.contains('grp')
+              || node.classList.contains('tool-group') || node.classList.contains('sdk-tool-group')) continue;
+          const raw = typeof node._messageData?.text === 'string'
+            ? node._messageData.text
+            : (typeof node._sdkMessage?.text === 'string'
+              ? node._sdkMessage.text
+              : (node.querySelector('.mb')?.textContent || ''));
+          const entry = normalizeMessage(role, raw);
+          if (!entry) continue;
+          const prev = reversed[reversed.length - 1];
+          if (prev && prev.role === entry.role && prev.text === entry.text) continue;
+          reversed.push(entry);
+        }
+        if (reversed.length >= 6) break;
       }
+      for (let i = reversed.length - 1; i >= 0; i -= 1) messages.push(reversed[i]);
     }
     if (messages.length === 0 && boxVisible) {
       const appendStructured = list => {

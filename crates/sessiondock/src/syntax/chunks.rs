@@ -35,9 +35,15 @@ pub(super) fn split(html: &str) -> Option<Vec<Chunk>> {
         let (text, next) = rest.split_at(rest.find('<').unwrap_or(rest.len()));
         for line in text.split_inclusive('\n') {
             part.push_str(line);
-            end += html_escape::decode_html_entities(line)
-                .encode_utf16()
-                .count();
+            end += if line.contains('&') {
+                html_escape::decode_html_entities(line)
+                    .encode_utf16()
+                    .count()
+            } else if line.is_ascii() {
+                line.len()
+            } else {
+                line.encode_utf16().count()
+            };
             lines += usize::from(line.ends_with('\n'));
             // Whole line groups match the initial plain-text layout. Keep an
             // extra cut for dense single lines, where a line budget cannot help.

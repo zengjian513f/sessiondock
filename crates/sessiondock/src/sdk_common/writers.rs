@@ -188,8 +188,14 @@ pub(crate) fn snapshot(proc_root: &Path, files: &[PathBuf]) -> Result<Snapshot, 
 }
 
 #[cfg(target_os = "linux")]
-fn native_snapshot(proc_root: &Path, _files: &[PathBuf]) -> Result<Snapshot, String> {
+fn native_snapshot(proc_root: &Path, files: &[PathBuf]) -> Result<Snapshot, String> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
     let tree = crate::runtime::procscan::ProcTree::open(proc_root.to_path_buf());
+    let real_proc = proc_root == Path::new("/proc");
+    // SAFETY: geteuid has no arguments or memory effects.
+    let euid = unsafe { libc::geteuid() };
+    let need_files = !files.is_empty();
+    let mut stat_buf = [0u8; 512];
     let mut processes = Vec::new();
     for entry in std::fs::read_dir(proc_root)
         .map_err(|e| format!("SDK writer enumeration: {e}"))?
@@ -202,31 +208,66 @@ fn native_snapshot(proc_root: &Path, _files: &[PathBuf]) -> Result<Snapshot, Str
         let Ok(bytes) = std::fs::read(path.join("cmdline")) else {
             continue;
         };
-        let args = bytes
+        if bytes.is_empty() {
+            continue;
+        }
+        let args: Vec<String> = bytes
             .split(|b| *b == 0)
             .filter(|s| !s.is_empty())
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .collect();
-        let ppid = std::fs::read_to_string(path.join("stat"))
-            .ok()
-            .and_then(|s| {
-                s.rsplit_once(')')
-                    .and_then(|(_, fields)| fields.split_whitespace().nth(1)?.parse().ok())
-            })
-            .unwrap_or(0);
-        let files = std::fs::read_dir(path.join("fd"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-            .collect();
+        if args.is_empty() {
+            continue;
+        }
+        let (ppid, started) = {
+            let mut heap = String::new();
+            let stat_text = match std::fs::File::open(path.join("stat")) {
+                Ok(mut file) => match file.read(&mut stat_buf) {
+                    Ok(n) if n < stat_buf.len() => std::str::from_utf8(&stat_buf[..n]).ok(),
+                    Ok(n) => {
+                        heap.push_str(&String::from_utf8_lossy(&stat_buf[..n]));
+                        let _ = file.read_to_string(&mut heap);
+                        Some(heap.as_str())
+                    }
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            };
+            if let Some((_, after)) = stat_text.and_then(|s| s.rsplit_once(')')) {
+                let mut fields = after.split_ascii_whitespace();
+                let _state = fields.next();
+                let ppid = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let ticks = fields.nth(17).and_then(|v| v.parse::<u64>().ok());
+                let started = ticks.and_then(|t| tree.start_seconds(t)).unwrap_or(0.0);
+                (ppid, started)
+            } else {
+                (0, 0.0)
+            }
+        };
+        let inspect_private =
+            !real_proc || euid == 0 || path.metadata().ok().is_none_or(|meta| meta.uid() == euid);
+        let cwd = if inspect_private {
+            std::fs::read_link(path.join("cwd")).ok()
+        } else {
+            None
+        };
+        let open_files = if need_files && inspect_private {
+            std::fs::read_dir(path.join("fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
         processes.push(Process {
             pid,
             ppid,
             args,
-            cwd: std::fs::read_link(path.join("cwd")).ok(),
-            files,
-            started: tree.started_at(pid).unwrap_or(0.0),
+            cwd,
+            files: open_files,
+            started,
         });
     }
     Ok(Snapshot::new(processes))

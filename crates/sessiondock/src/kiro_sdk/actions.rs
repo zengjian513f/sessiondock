@@ -288,98 +288,134 @@ fn ensure_model_in_list(list: &mut Vec<Value>, model_id: Option<&str>) {
 }
 
 impl Bridge {
-    pub(super) fn check_conflict(&self, sid: &str, own_pid: Option<u32>) -> Result<(), String> {
+    pub(super) async fn check_conflict(
+        &self,
+        sid: &str,
+        own_pid: Option<u32>,
+    ) -> Result<(), String> {
         if sid.is_empty() {
             return Ok(());
         }
-        if cfg!(not(target_os = "linux")) || self.proc_root.join("sdk-writers.json").is_file() {
-            // Windows file ownership queries need concrete log paths. Resolve
-            // only this launcher's native HOME; never treat a directory listing
-            // or an unopened log as live ACP ownership.
-            let mut files = Vec::new();
-            if cfg!(windows) {
-                let home = self
-                    .profile
-                    .env
-                    .get("HOME")
-                    .or_else(|| self.profile.env.get("USERPROFILE"))
-                    .cloned()
-                    .or_else(|| std::env::var("HOME").ok())
-                    .or_else(|| std::env::var("USERPROFILE").ok());
-                let mut pending: Vec<_> = home
-                    .into_iter()
-                    .map(|home| std::path::PathBuf::from(home).join(".kiro/logs"))
-                    .collect();
-                while let Some(directory) = pending.pop() {
-                    let entries = match std::fs::read_dir(directory) {
-                        Ok(entries) => entries,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(error) => {
-                            return Err(format!("kiro_sdk: log ownership observation: {error}"));
-                        }
-                    };
-                    for entry in entries {
-                        let entry = entry.map_err(|error| error.to_string())?;
-                        let kind = entry.file_type().map_err(|error| error.to_string())?;
-                        if kind.is_dir() {
-                            pending.push(entry.path());
-                        } else if kind.is_file() && entry.file_name() == "kiro.log" {
-                            files.push(entry.path());
+        let proc_root = self.proc_root.clone();
+        let sid = sid.to_owned();
+        let profile_home = if cfg!(windows) {
+            self.profile
+                .env
+                .get("HOME")
+                .or_else(|| self.profile.env.get("USERPROFILE"))
+                .cloned()
+        } else {
+            None
+        };
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if cfg!(not(target_os = "linux")) || proc_root.join("sdk-writers.json").is_file() {
+                // Windows file ownership queries need concrete log paths. Resolve
+                // only this launcher's native HOME; never treat a directory listing
+                // or an unopened log as live ACP ownership.
+                let mut files = Vec::new();
+                if cfg!(windows) {
+                    let home = profile_home
+                        .or_else(|| std::env::var("HOME").ok())
+                        .or_else(|| std::env::var("USERPROFILE").ok());
+                    let mut pending: Vec<_> = home
+                        .into_iter()
+                        .map(|home| std::path::PathBuf::from(home).join(".kiro/logs"))
+                        .collect();
+                    while let Some(directory) = pending.pop() {
+                        let entries = match std::fs::read_dir(directory) {
+                            Ok(entries) => entries,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(error) => {
+                                return Err(format!(
+                                    "kiro_sdk: log ownership observation: {error}"
+                                ));
+                            }
+                        };
+                        for entry in entries {
+                            let entry = entry.map_err(|error| error.to_string())?;
+                            let kind = entry.file_type().map_err(|error| error.to_string())?;
+                            if kind.is_dir() {
+                                pending.push(entry.path());
+                            } else if kind.is_file() && entry.file_name() == "kiro.log" {
+                                files.push(entry.path());
+                            }
                         }
                     }
                 }
+                let snapshot = crate::sdk_common::writers::snapshot(&proc_root, &files)?;
+                let owned = own_pid.into_iter().collect();
+                for process in &snapshot.processes {
+                    if snapshot.owns(process.pid, &owned) {
+                        continue;
+                    }
+                    if !(process.is_cli("kiro")
+                        || process.is_cli("kiro-cli")
+                        || process.is_cli("kiro-cli-chat")
+                        || crate::runtime::procscan::is_kiro_acp_cmd(&process.args.join(" ")))
+                    {
+                        continue;
+                    }
+                    let explicit = process
+                        .option(&["--resume-id"])
+                        .is_some_and(|value| value.eq_ignore_ascii_case(&sid));
+                    if explicit || process.kiro_sessions().contains(&sid.to_ascii_lowercase()) {
+                        return Err("kiro_sdk_session_busy: 该 Kiro 会话由独立 CLI/ACP 程序运行；请先在原程序结束会话。".into());
+                    }
+                }
+                return Ok(());
             }
-            let snapshot = crate::sdk_common::writers::snapshot(&self.proc_root, &files)?;
-            let owned = own_pid.into_iter().collect();
-            for process in &snapshot.processes {
-                if snapshot.owns(process.pid, &owned) {
-                    continue;
+            // Only an explicit CLI resume identity is evidence of external ownership.
+            // Kiro's private lock files and storage layout are not an integration API.
+            let tree = Arc::new(crate::runtime::procscan::ProcTree::open(proc_root));
+            let roots = crate::runtime::procscan::SessionRoots::default();
+            let scan = crate::runtime::procscan::scan(tree.clone(), None, &roots);
+            let is_ours = |pid: i64| -> bool {
+                let Some(own) = own_pid else {
+                    return false;
+                };
+                let mut current = pid.unsigned_abs() as u32;
+                let mut seen = std::collections::BTreeSet::new();
+                while current != 0 && seen.insert(current) {
+                    if current == own {
+                        return true;
+                    }
+                    let Some(parent) = scan.tree.parent(current) else {
+                        break;
+                    };
+                    let started = scan.tree.started_at(current).unwrap_or(0.0);
+                    if let Some(parent_started) = scan.tree.started_at(parent.ppid)
+                        && started > 0.0
+                        && parent_started > started
+                    {
+                        break;
+                    }
+                    current = parent.ppid;
                 }
-                if !(process.is_cli("kiro")
-                    || process.is_cli("kiro-cli")
-                    || process.is_cli("kiro-cli-chat")
-                    || crate::runtime::procscan::is_kiro_acp_cmd(&process.args.join(" ")))
-                {
-                    continue;
-                }
-                let explicit = process
-                    .option(&["--resume-id"])
-                    .is_some_and(|value| value.eq_ignore_ascii_case(sid));
-                if explicit || process.kiro_sessions().contains(&sid.to_ascii_lowercase()) {
-                    return Err("kiro_sdk_session_busy: 该 Kiro 会话由独立 CLI/ACP 程序运行；请先在原程序结束会话。".into());
-                }
+                false
+            };
+            let sid_only = sid.to_ascii_lowercase();
+            let sid_lower = format!("kiro:{sid_only}");
+            if scan
+                .kiro_acp
+                .get(&sid_only)
+                .is_some_and(|pids| pids.iter().any(|pid| !is_ours(i64::from(*pid))))
+            {
+                return Err("kiro_sdk_session_busy: 该 Kiro 会话由外部 ACP 程序运行；当前仅可查看，请先在原程序结束会话。".into());
             }
-            return Ok(());
-        }
-        // Only an explicit CLI resume identity is evidence of external ownership.
-        // Kiro's private lock files and storage layout are not an integration API.
-        let tree = Arc::new(crate::runtime::procscan::ProcTree::open(
-            self.proc_root.clone(),
-        ));
-        let roots = crate::runtime::procscan::SessionRoots::default();
-        let scan = crate::runtime::procscan::scan(tree.clone(), None, &roots);
-        let ownership = crate::sdk_common::writers::snapshot(&self.proc_root, &[])?;
-        let owned = own_pid.into_iter().collect();
-        let is_ours = |pid: i64| -> bool { ownership.owns(pid.unsigned_abs() as u32, &owned) };
-        let sid_lower = format!("kiro:{}", sid.to_ascii_lowercase());
-        if scan
-            .kiro_acp
-            .get(&sid.to_ascii_lowercase())
-            .is_some_and(|pids| pids.iter().any(|pid| !is_ours(i64::from(*pid))))
-        {
-            return Err("kiro_sdk_session_busy: 该 Kiro 会话由外部 ACP 程序运行；当前仅可查看，请先在原程序结束会话。".into());
-        }
-        if scan
-            .sids
-            .get(&sid_lower)
-            .is_some_and(|pids| pids.iter().any(|pid| !is_ours(*pid)))
-        {
-            return Err(
-                "kiro_sdk_session_busy: 该 Kiro 会话正在 CLI 终端中运行，请先停止 CLI 终端再启动 SDK 模式。"
-                    .into(),
-            );
-        }
-        Ok(())
+            if scan
+                .sids
+                .get(&sid_lower)
+                .is_some_and(|pids| pids.iter().any(|pid| !is_ours(*pid)))
+            {
+                return Err(
+                    "kiro_sdk_session_busy: 该 Kiro 会话正在 CLI 终端中运行，请先停止 CLI 终端再启动 SDK 模式。"
+                        .into(),
+                );
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| format!("kiro_sdk: process scan failed: {error}"))?
     }
 
     pub(super) fn setting_params(
@@ -1030,7 +1066,7 @@ impl Bridge {
             );
         }
         let source = self.catalog.resolve_uid(uid)?;
-        self.check_conflict(&source.sid, None)?;
+        self.check_conflict(&source.sid, None).await?;
         let cwd = if cwd.is_empty() {
             source.cwd.as_str()
         } else {
@@ -1093,7 +1129,7 @@ impl Bridge {
         {
             return Err("kiro_sdk_session_busy: 请先停止 SDK 会话再删除".into());
         }
-        self.check_conflict(&entry.sid, None)?;
+        self.check_conflict(&entry.sid, None).await?;
         self.mutate_once(
             &format!("delete:{}", entry.uid),
             "session/delete",

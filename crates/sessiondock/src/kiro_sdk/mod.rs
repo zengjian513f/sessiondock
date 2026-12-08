@@ -915,7 +915,7 @@ impl Bridge {
                 .await?;
             return Ok(session);
         }
-        self.check_conflict(&entry.sid, None)?;
+        self.check_conflict(&entry.sid, None).await?;
         self.starting.lock().unwrap().insert(uid.into());
         let _starting = StartingGuard {
             set: &self.starting,
@@ -1006,7 +1006,7 @@ impl Bridge {
         }
 
         let sid = session.session_id.lock().unwrap().clone();
-        if let Err(err) = self.check_conflict(&sid, Some(session.pid)) {
+        if let Err(err) = self.check_conflict(&sid, Some(session.pid)).await {
             session.prompt_starting.store(false, Ordering::Release);
             return Err(err);
         }

@@ -5,7 +5,7 @@ pub(super) mod launches;
 #[path = "transfer.rs"]
 mod transfer;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -922,7 +922,7 @@ impl MetadataSnapshot {
         let parents = fork_parent_uids(rows);
         // A validated Codex continuation names the current physical rollout.
         // Use the newest saved decision, including a deliberate empty parent.
-        let mut previous_decisions = BTreeMap::new();
+        let mut previous_decisions = HashMap::new();
         for row in rows.iter() {
             let uid = row["uid"].as_str().unwrap_or_default();
             let current = nest_uid(row);
@@ -951,11 +951,13 @@ impl MetadataSnapshot {
         // under itself and hide it from the compact catalog. Project that edge
         // away without changing the user's saved metadata.
         let self_parents = continued_self_parents(rows);
-        for row in rows.iter_mut() {
-            if self_parents.contains(row["uid"].as_str().unwrap_or_default()) {
-                row.as_object_mut()
-                    .expect("session row")
-                    .remove("nest_parent");
+        if !self_parents.is_empty() {
+            for row in rows.iter_mut() {
+                if self_parents.contains(row["uid"].as_str().unwrap_or_default()) {
+                    row.as_object_mut()
+                        .expect("session row")
+                        .remove("nest_parent");
+                }
             }
         }
         project_rewind_parents(rows);
@@ -976,7 +978,13 @@ impl MetadataSnapshot {
         parents: &BTreeSet<String>,
         nest_parent: Option<&NestParent>,
     ) {
-        let uid = row["uid"].as_str().unwrap_or("").to_owned();
+        let (saved, is_fork_parent) = {
+            let uid = row["uid"].as_str().unwrap_or("");
+            (
+                self.document.sessions.get(uid),
+                !parents.is_empty() && parents.contains(uid),
+            )
+        };
         let Some(object) = row.as_object_mut() else {
             return;
         };
@@ -995,7 +1003,6 @@ impl MetadataSnapshot {
         ] {
             object.remove(key);
         }
-        let saved = self.document.sessions.get(&uid);
         if let Some(saved) = saved {
             if let Some(sid) = &saved.rewind_sid {
                 object.insert("rewind_sid".into(), json!(sid));
@@ -1025,16 +1032,12 @@ impl MetadataSnapshot {
         if let Some(parent) = nest_parent {
             object.insert("nest_parent".into(), json!(parent));
         }
-        object.insert(
-            "predecessors".into(),
-            json!(
-                saved
-                    .map(|row| &row.predecessors)
-                    .cloned()
-                    .unwrap_or_default()
-            ),
-        );
-        if parents.contains(&uid) {
+        let predecessors = match saved {
+            Some(row) if !row.predecessors.is_empty() => json!(&row.predecessors),
+            _ => Value::Array(Vec::new()),
+        };
+        object.insert("predecessors".into(), predecessors);
+        if is_fork_parent {
             object.insert("fork_parent".into(), json!(true));
             object.insert(
                 "fork_parent_visible".into(),
@@ -1057,7 +1060,8 @@ pub(crate) fn nest_uid(row: &Value) -> &str {
 /// A saved parent identifies a logical conversation. Project only confirmed,
 /// unique rewind descendants. The durable choice still belongs to its owner.
 pub(crate) fn project_rewind_parents(rows: &mut [Value]) {
-    let mut current = BTreeMap::<(String, String, String), Option<String>>::new();
+    type SourceRewinds = HashMap<String, HashMap<String, Option<String>>>;
+    let mut current: HashMap<String, SourceRewinds> = HashMap::new();
     for row in rows
         .iter()
         .filter(|r| r["rewind_sid"].is_null() && r["agent_id"].is_null())
@@ -1068,13 +1072,14 @@ pub(crate) fn project_rewind_parents(rows: &mut [Value]) {
             .flatten()
             .filter_map(Value::as_str)
         {
-            let key = (
-                row["node_id"].as_str().unwrap_or("").into(),
-                row["source"].as_str().unwrap_or("").into(),
-                origin.into(),
-            );
+            let node = row["node_id"].as_str().unwrap_or("");
+            let source = row["source"].as_str().unwrap_or("");
             current
-                .entry(key)
+                .entry(node.to_owned())
+                .or_default()
+                .entry(source.to_owned())
+                .or_default()
+                .entry(origin.to_owned())
                 .and_modify(|v| *v = None)
                 .or_insert_with(|| row["sid"].as_str().map(str::to_owned));
         }
@@ -1089,7 +1094,11 @@ pub(crate) fn project_rewind_parents(rows: &mut [Value]) {
                 .as_str()
                 .or_else(|| row["node_id"].as_str())
                 .unwrap_or("");
-            if let Some(Some(next)) = current.get(&(node.into(), source.into(), sid.into())) {
+            if let Some(Some(next)) = current
+                .get(node)
+                .and_then(|by_src| by_src.get(source))
+                .and_then(|by_sid| by_sid.get(sid))
+            {
                 row["nest_parent"]["sid"] = json!(next);
             }
         }
@@ -1113,29 +1122,49 @@ pub(crate) fn nest_row<'a>(rows: &'a [Value], original: &'a Value) -> Option<&'a
 }
 
 fn continued_self_parents(rows: &[Value]) -> BTreeSet<String> {
-    let identity = |row: &Value| {
-        ["node_id", "source", "sid"].map(|key| row[key].as_str().unwrap_or_default().to_owned())
-    };
-    let by_identity: BTreeMap<_, _> = rows.iter().map(|row| (identity(row), row)).collect();
-    let by_uid: BTreeMap<_, _> = rows
+    let mut has_nested = false;
+    let mut has_continued = false;
+    for row in rows {
+        if !has_nested && row["nest_parent"]["sid"].as_str().is_some() {
+            has_nested = true;
+        }
+        if !has_continued && row["continued_in"].as_str().is_some() {
+            has_continued = true;
+        }
+        if has_nested && has_continued {
+            break;
+        }
+    }
+    if !has_nested || !has_continued {
+        return BTreeSet::new();
+    }
+    fn identity(row: &Value) -> (&str, &str, &str) {
+        (
+            row["node_id"].as_str().unwrap_or_default(),
+            row["source"].as_str().unwrap_or_default(),
+            row["sid"].as_str().unwrap_or_default(),
+        )
+    }
+    let by_identity: HashMap<_, _> = rows.iter().map(|row| (identity(row), row)).collect();
+    let by_uid: HashMap<_, _> = rows
         .iter()
         .filter_map(|row| row["uid"].as_str().map(|uid| (uid, row)))
         .collect();
     rows.iter()
         .filter_map(|row| {
             let uid = row["uid"].as_str()?;
-            let [node, source, _] = identity(row);
+            let (node, source, _) = identity(row);
             let parent = &row["nest_parent"];
             let parent_node = parent["node_id"]
                 .as_str()
-                .filter(|node| !node.is_empty())
-                .unwrap_or(&node);
-            let mut current = *by_identity.get(&[
-                parent_node.to_owned(),
-                parent["source"].as_str()?.to_owned(),
-                parent["sid"].as_str()?.to_owned(),
-            ])?;
-            let mut seen = BTreeSet::new();
+                .filter(|n| !n.is_empty())
+                .unwrap_or(node);
+            let mut current = *by_identity.get(&(
+                parent_node,
+                parent["source"].as_str()?,
+                parent["sid"].as_str()?,
+            ))?;
+            let mut seen = HashSet::new();
             while current["source"] == source
                 && current["node_id"].as_str().unwrap_or_default() == node
             {
@@ -1156,7 +1185,7 @@ fn continued_self_parents(rows: &[Value]) -> BTreeSet<String> {
 /// Source and optional node identity both constrain SID relationships. Invalid
 /// unsupported rows cannot assert a reliable fork edge that hides another row.
 pub fn fork_parent_uids(rows: &[Value]) -> BTreeSet<String> {
-    let edges: BTreeSet<_> = rows
+    let edges: HashSet<_> = rows
         .iter()
         .filter(|row| row["supported"] != false && row["agent_id"].is_null())
         .filter_map(|row| {
@@ -1172,6 +1201,9 @@ pub fn fork_parent_uids(rows: &[Value]) -> BTreeSet<String> {
                 })
         })
         .collect();
+    if edges.is_empty() {
+        return BTreeSet::new();
+    }
     rows.iter()
         .filter(|row| {
             edges.contains(&(

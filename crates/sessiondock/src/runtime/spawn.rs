@@ -75,19 +75,63 @@ fn newer_than_child(parent: &SessionRow, child: &SessionRow) -> bool {
 /// for every owned session whose chain names another listed session.
 /// `sdk_owners` supplies verified `(uid, pid)` pairs for SDK-hosted CLIs so
 /// nested headless CLIs launched under `sdkhost` inherit their SDK parent.
-pub fn spawn_parents(
+fn spawn_parents_where(
     scan: &Scan,
     sessions: &[SessionRow],
     owned: &IndexMap<String, Vec<i64>>,
     sdk_owners: &[(String, u32)],
+    mut allow_child: impl FnMut(&str) -> bool,
 ) -> BTreeMap<String, NestParent> {
-    if !owned.values().any(|pids| pids.iter().any(|pid| *pid > 0)) && scan.opencode.is_empty() {
+    let mut pending_owned: Vec<(&String, &Vec<i64>)> = owned
+        .iter()
+        .filter(|(uid, pids)| pids.iter().any(|pid| *pid > 0) && allow_child(uid))
+        .collect();
+    let pending_opencode: Vec<&SessionRow> = if scan.opencode.is_empty() {
+        Vec::new()
+    } else {
+        sessions
+            .iter()
+            .filter(|row| {
+                row.source == "opencode"
+                    && row.cwd.is_some()
+                    && allow_child(&row.uid)
+                    && parse_created(&row.created).is_some_and(|created| {
+                        scan.opencode
+                            .values()
+                            .any(|process| process.started <= created + OPENCODE_BIRTH_SLACK)
+                    })
+            })
+            .collect()
+    };
+    if pending_owned.is_empty() && pending_opencode.is_empty() {
         return BTreeMap::new();
     }
     let rows: HashMap<&str, &SessionRow> = sessions
         .iter()
         .map(|session| (session.uid.as_str(), session))
         .collect();
+    if !pending_owned.is_empty() {
+        let continued_targets: std::collections::HashSet<&str> = sessions
+            .iter()
+            .filter_map(|row| row.continued_in.as_deref())
+            .collect();
+        pending_owned.retain(|(uid, pids)| {
+            let Some(&row) = rows.get(uid.as_str()) else {
+                return false;
+            };
+            if continued_targets.contains(uid.as_str()) {
+                return false;
+            }
+            // A later resume is a new process, not a newly created session.
+            !matches!(
+                (parse_created(&row.created), scan.started_at(pids)),
+                (Some(created), Some(started)) if created + 1.0 < started
+            )
+        });
+    }
+    if pending_owned.is_empty() && pending_opencode.is_empty() {
+        return BTreeMap::new();
+    }
     let by_key: HashMap<(String, String), String> = sessions
         .iter()
         .filter(|session| !session.sid.is_empty())
@@ -110,50 +154,32 @@ pub fn spawn_parents(
         }
     }
     let mut found = BTreeMap::new();
-    if owned.values().any(|pids| pids.iter().any(|pid| *pid > 0)) {
-        let continued_targets: std::collections::HashSet<&str> = sessions
-            .iter()
-            .filter_map(|row| row.continued_in.as_deref())
-            .collect();
-        for (uid, pids) in owned {
-            if !pids.iter().any(|pid| *pid > 0) {
-                continue;
-            }
-            if !rows.contains_key(uid.as_str()) || continued_targets.contains(uid.as_str()) {
-                continue;
-            }
-            // A later resume is a new process, not a newly created session.
-            if matches!((parse_created(&rows[uid.as_str()].created), scan.started_at(pids)),
-                (Some(created), Some(started)) if created + 1.0 < started)
-            {
-                continue;
-            }
-            let mut candidates = BTreeSet::new();
-            for pid in pids.iter().filter(|pid| **pid > 0) {
-                candidates.extend(spawn_candidates(
-                    scan,
-                    pid.unsigned_abs() as u32,
-                    uid,
-                    &by_key,
-                    &pid_owner,
-                ));
-            }
-            candidates.remove(uid);
-            let Some(parent) = latest_parent(&candidates, &rows, rows[uid.as_str()]) else {
-                continue;
-            };
-            found.insert(
-                uid.clone(),
-                NestParent {
-                    binding: None,
-                    node_id: None,
-                    source: parent.source.clone(),
-                    sid: parent.sid.clone(),
-                },
-            );
+    for (uid, pids) in pending_owned {
+        let mut candidates = BTreeSet::new();
+        for pid in pids.iter().filter(|pid| **pid > 0) {
+            candidates.extend(spawn_candidates(
+                scan,
+                pid.unsigned_abs() as u32,
+                uid,
+                &by_key,
+                &pid_owner,
+            ));
         }
+        candidates.remove(uid);
+        let Some(parent) = latest_parent(&candidates, &rows, rows[uid.as_str()]) else {
+            continue;
+        };
+        found.insert(
+            uid.clone(),
+            NestParent {
+                binding: None,
+                node_id: None,
+                source: parent.source.clone(),
+                sid: parent.sid.clone(),
+            },
+        );
     }
-    for child in sessions.iter().filter(|row| row.source == "opencode") {
+    for child in pending_opencode {
         if found.contains_key(&child.uid) {
             continue;
         }
@@ -204,8 +230,16 @@ fn opencode_parent<'a>(
     if scan.opencode.is_empty() {
         return None;
     }
+    let raw_cwd = child.cwd.as_deref()?;
     let created = parse_created(&child.created)?;
-    let cwd = resolve_path(child.cwd.as_deref()?);
+    if !scan
+        .opencode
+        .values()
+        .any(|process| process.started <= created + OPENCODE_BIRTH_SLACK)
+    {
+        return None;
+    }
+    let cwd = resolve_path(raw_cwd);
     let mut chosen: Option<&SessionRow> = None;
     let mut matched = false;
     for (pid, process) in &scan.opencode {
@@ -269,6 +303,36 @@ pub fn sdk_parent_owners(
         .collect()
 }
 
+fn can_initialize_nest_parent(snapshot: &crate::metadata::MetadataSnapshot, uid: &str) -> bool {
+    snapshot.nest_initialized(uid) != Some(true) && snapshot.nest_parent(uid).is_none()
+}
+
+fn has_pending_discovery(
+    snapshot: &crate::metadata::MetadataSnapshot,
+    scan: &Scan,
+    sessions: &[SessionRow],
+    owned: &IndexMap<String, Vec<i64>>,
+) -> bool {
+    if owned.iter().any(|(uid, pids)| {
+        pids.iter().any(|pid| *pid > 0) && can_initialize_nest_parent(snapshot, uid)
+    }) {
+        return true;
+    }
+    if scan.opencode.is_empty() {
+        return false;
+    }
+    sessions.iter().any(|row| {
+        row.source == "opencode"
+            && row.cwd.is_some()
+            && can_initialize_nest_parent(snapshot, &row.uid)
+            && parse_created(&row.created).is_some_and(|created| {
+                scan.opencode
+                    .values()
+                    .any(|process| process.started <= created + OPENCODE_BIRTH_SLACK)
+            })
+    })
+}
+
 /// Save only previously undecided attachments. The metadata lock rechecks the
 /// decision so a concurrent user detach cannot be overwritten by this scan.
 pub fn record(
@@ -278,9 +342,11 @@ pub fn record(
     owned: &IndexMap<String, Vec<i64>>,
     sdk_owners: &[(String, u32)],
 ) -> Result<(), MetadataError> {
-    let snapshot = metadata.snapshot();
+    let mut snapshot = metadata.snapshot();
+    let mut refreshed = false;
     if !snapshot.reported_threads().is_empty() {
         super::sdk_spawn::resolve_reported_threads(metadata, sessions, None)?;
+        refreshed = true;
     }
     if snapshot.has_uninitialized_local_nest_parents() {
         let by_key: HashMap<_, _> = sessions
@@ -305,11 +371,17 @@ pub fn record(
             .collect();
         if !invalid.is_empty() {
             metadata.discard_invalid_initial_nest_parents(&invalid)?;
+            refreshed = true;
         }
     }
-    let found: Vec<_> = spawn_parents(scan, sessions, owned, sdk_owners)
-        .into_iter()
-        .collect();
+    if refreshed {
+        snapshot = metadata.snapshot();
+    }
+    let found: Vec<_> = spawn_parents_where(scan, sessions, owned, sdk_owners, |uid| {
+        can_initialize_nest_parent(&snapshot, uid)
+    })
+    .into_iter()
+    .collect();
     if !found.is_empty() && snapshot.needs_initial_nest_parents(&found)? {
         let identities = sessions
             .iter()
@@ -333,7 +405,12 @@ pub fn prepare_list(
     let sessions: Vec<_> = rows.iter().filter_map(SessionRow::from_value).collect();
     let scan = scanner.scan_blocking();
     let active = scan.active_processes(&sessions);
-    let sdk_owners = sdk_parent_owners(handle, native_sdks, &scan, &sessions, &active.owned);
+    let sdk_owners = if has_pending_discovery(&metadata.snapshot(), &scan, &sessions, &active.owned)
+    {
+        sdk_parent_owners(handle, native_sdks, &scan, &sessions, &active.owned)
+    } else {
+        Vec::new()
+    };
     record(metadata, &scan, &sessions, &active.owned, &sdk_owners)
 }
 
@@ -370,10 +447,30 @@ async fn tick(state: &AppState) -> Result<(), String> {
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let active = snapshot.scan.active_processes(&sessions);
-        let sdk_owners =
-            sdk_parent_owners(&handle, &native_sdks, &snapshot.scan, &sessions, &active.owned);
-        record(&metadata, &snapshot.scan, &sessions, &active.owned, &sdk_owners)
-            .map_err(|error| error.message)
+        let sdk_owners = if has_pending_discovery(
+            &metadata.snapshot(),
+            &snapshot.scan,
+            &sessions,
+            &active.owned,
+        ) {
+            sdk_parent_owners(
+                &handle,
+                &native_sdks,
+                &snapshot.scan,
+                &sessions,
+                &active.owned,
+            )
+        } else {
+            Vec::new()
+        };
+        record(
+            &metadata,
+            &snapshot.scan,
+            &sessions,
+            &active.owned,
+            &sdk_owners,
+        )
+        .map_err(|error| error.message)
     })
     .await
     .map_err(|_| "nest discovery failed".to_owned())?

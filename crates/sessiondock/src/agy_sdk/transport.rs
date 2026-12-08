@@ -216,6 +216,10 @@ impl ProcessConfig {
                     (path, canonical, identity)
                 })
                 .collect();
+            let has_identity = targets.iter().any(|(_, _, identity)| identity.is_some());
+            // SAFETY: geteuid has no arguments or memory effects.
+            let euid = unsafe { libc::geteuid() };
+            let self_pid = std::process::id();
             let entries = std::fs::read_dir(&self.proc_root)
                 .map_err(|error| format!("agy_sdk_process_scan: {error}"))?;
             for entry in entries.flatten() {
@@ -229,15 +233,14 @@ impl ProcessConfig {
                 // Our history/step readers open the native database read-only
                 // while SDK admission runs on another worker. They are not an
                 // independent CLI owner. Do not exempt other service children.
-                if pid == std::process::id() || self.owned.lock().unwrap().contains(&pid) {
+                if pid == self_pid || self.owned.lock().unwrap().contains(&pid) {
                     continue;
                 }
                 let directory = entry.path();
-                // SAFETY: geteuid has no arguments or memory effects.
                 if directory
                     .metadata()
                     .ok()
-                    .is_some_and(|meta| meta.uid() != unsafe { libc::geteuid() })
+                    .is_some_and(|meta| meta.uid() != euid)
                 {
                     continue;
                 }
@@ -247,13 +250,20 @@ impl ProcessConfig {
                 for fd in fds.flatten() {
                     let link = fd.path();
                     let target = std::fs::read_link(&link).ok();
-                    let link_identity = std::fs::metadata(&link)
-                        .ok()
-                        .map(|meta| (meta.dev(), meta.ino()));
-                    let matched = targets.iter().any(|(path, canonical, identity)| {
-                        target.as_ref().is_some_and(|t| t == path || t == canonical)
-                            || (identity.is_some() && link_identity == *identity)
+                    let direct_match = target.as_ref().is_some_and(|t| {
+                        targets
+                            .iter()
+                            .any(|(path, canonical, _)| t == path || t == canonical)
                     });
+                    let matched = direct_match
+                        || (has_identity
+                            && target.as_ref().is_none_or(|t| t.starts_with("/"))
+                            && std::fs::metadata(&link)
+                                .ok()
+                                .map(|meta| (meta.dev(), meta.ino()))
+                                .is_some_and(|id| {
+                                    targets.iter().any(|(_, _, identity)| *identity == Some(id))
+                                }));
                     if matched {
                         crate::log::transition(
                             "info",

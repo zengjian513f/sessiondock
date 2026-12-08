@@ -45,21 +45,26 @@
     while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
     return `${value.toLocaleString('zh-CN', {maximumFractionDigits: i ? 1 : 0})}<small> ${units[i]}${unit === 'rate' ? '/s' : ''}</small>`;
   }
+  function metricCell(values, fallback, key, unit) {
+    const raw = values?.[key];
+    const item = typeof raw === 'number' ? {value: raw, status: 'ok'} : (raw || {});
+    const usable = Number.isFinite(item.value) && !['unsupported', 'unavailable', 'offline', 'stale', 'warming_up', 'not_sampled', 'queued'].includes(item.status);
+    const detail = /[\u3400-\u9fff]/.test(item.reason || '') ? item.reason : '';
+    const status = reasons[item.status] || (!usable ? reasons[fallback] || '暂无采样' : '');
+    const stamp = Number.isFinite(item.sampled_at) ? `采样 ${new Date(item.sampled_at * 1000).toLocaleTimeString('zh-CN', {hour12:false})}` : '';
+    const cadence = key === 'memory_pss_bytes' && item.refresh_interval_seconds > 0
+      ? `目标约 ${item.refresh_interval_seconds.toLocaleString('zh-CN')} 秒更新` : '';
+    const tip = [descriptions[key], status, detail, cadence, stamp].filter(Boolean).join(' · ');
+    const coverage = key === 'memory_pss_bytes' && Number.isFinite(item.coverage_total)
+      && item.coverage_observed < item.coverage_total
+      ? `<small> · ${esc(item.coverage_observed || 0)}/${esc(item.coverage_total)} 已观测</small>` : '';
+    const ddHtml = `${usable ? number(item.value, unit) : (['not_sampled','queued'].includes(item.status) ? reasons[item.status] : '—')}${coverage}`;
+    return {partial: item.status === 'partial', tip, ddHtml};
+  }
   function metrics(values, fallback, owner = 'totals') {
     return fields.map(([key, label, unit]) => {
-      const raw = values?.[key];
-      const item = typeof raw === 'number' ? {value: raw, status: 'ok'} : (raw || {});
-      const usable = Number.isFinite(item.value) && !['unsupported', 'unavailable', 'offline', 'stale', 'warming_up', 'not_sampled', 'queued'].includes(item.status);
-      const detail = /[\u3400-\u9fff]/.test(item.reason || '') ? item.reason : '';
-      const status = reasons[item.status] || (!usable ? reasons[fallback] || '暂无采样' : '');
-      const stamp = Number.isFinite(item.sampled_at) ? `采样 ${new Date(item.sampled_at * 1000).toLocaleTimeString('zh-CN', {hour12:false})}` : '';
-      const cadence = key === 'memory_pss_bytes' && item.refresh_interval_seconds > 0
-        ? `目标约 ${item.refresh_interval_seconds.toLocaleString('zh-CN')} 秒更新` : '';
-      const tip = [descriptions[key], status, detail, cadence, stamp].filter(Boolean).join(' · ');
-      const coverage = key === 'memory_pss_bytes' && Number.isFinite(item.coverage_total)
-        && item.coverage_observed < item.coverage_total
-        ? `<small> · ${esc(item.coverage_observed || 0)}/${esc(item.coverage_total)} 已观测</small>` : '';
-      return `<div class="sr-metric${item.status === 'partial' ? ' sr-partial' : ''}" tabindex="0" data-metric-key="${esc(JSON.stringify([owner, key]))}" title="${esc(tip)}"><dt>${label}</dt><dd>${usable ? number(item.value, unit) : (['not_sampled','queued'].includes(item.status) ? reasons[item.status] : '—')}${coverage}</dd></div>`;
+      const {partial, tip, ddHtml} = metricCell(values, fallback, key, unit);
+      return `<div class="sr-metric${partial ? ' sr-partial' : ''}" tabindex="0" data-metric-key="${esc(JSON.stringify([owner, key]))}" title="${esc(tip)}"><dt>${label}</dt><dd>${ddHtml}</dd></div>`;
     }).join('');
   }
   const probeStates = {off:'未探测', starting:'正在启动', active:'探测中', stopping:'正在停止', failed:'探测失败', unsupported:'不支持探测'};
@@ -138,9 +143,11 @@
     if (!dialog) return;
     const state = !wantsProbe() ? 'off' : observedProbeState === 'active' ? 'active'
       : probePending ? 'starting' : observedProbeState;
+    const text = probeStates[state] || '未探测';
     const label = dialog.querySelector('.sr-probe');
-    label.dataset.state = state;
-    label.textContent = probeStates[state] || '未探测';
+    if (label.dataset.state === state && label.textContent === text) return;
+    if (label.dataset.state !== state) label.dataset.state = state;
+    if (label.textContent !== text) label.textContent = text;
   }
   async function reconcileProbe() {
     // Closed with no lease or request in flight: nothing to send, and the
@@ -189,13 +196,105 @@
     }
   }
 
+  function topologySignature(nodes) {
+    const ids = nodes.map(node => String(node.node_id ?? ''));
+    return new Set(ids).size === ids.length ? JSON.stringify(ids) : '';
+  }
+  function patchContent(data) {
+    const nodes = data.nodes || [];
+    const sig = topologySignature(nodes);
+    if (!sig || content._srTopology !== sig) return false;
+    const summaryHead = content.querySelector(':scope > .sr-summary-head');
+    const summarySpans = summaryHead ? summaryHead.querySelectorAll(':scope > span') : [];
+    const headingCount = content.querySelector(':scope > .sr-section-heading > span');
+    const sections = content.querySelectorAll(':scope > section.sr-node');
+    if (summarySpans.length < 2 || !headingCount || sections.length !== nodes.length) return false;
+    if (!nodes.length && !content.querySelector(':scope > .sr-empty')) return false;
+
+    const sectionParts = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const head = sections[i].querySelector(':scope > .sr-node-head');
+      const h3 = head?.querySelector(':scope > h3');
+      const statusEl = head?.querySelector(':scope > .sr-status');
+      if (!head || !h3 || !statusEl) return false;
+      sectionParts.push({head, h3, statusEl});
+    }
+
+    const cellsByKey = new Map();
+    for (const cell of content.querySelectorAll('[data-metric-key]')) {
+      cellsByKey.set(cell.dataset.metricKey, cell);
+    }
+    const verifyGroup = owner => fields.every(([key]) => cellsByKey.has(JSON.stringify([owner, key])));
+    if (!verifyGroup('totals') || !nodes.every(node => verifyGroup(node.node_id))) return false;
+
+    const summaryLabel = nodes.length > 1 ? '跨机器合计' : '合计';
+    if (summarySpans[0].textContent !== summaryLabel) summarySpans[0].textContent = summaryLabel;
+    const stamp = data.sampled_at ? new Date(data.sampled_at * 1000).toLocaleTimeString('zh-CN', {hour12: false}) : '';
+    const stampLabel = stamp ? `采样 ${stamp}` : '实时采样';
+    if (summarySpans[1].textContent !== stampLabel) summarySpans[1].textContent = stampLabel;
+
+    const countText = String(nodes.length);
+    if (headingCount.textContent !== countText) headingCount.textContent = countText;
+
+    const patchMetrics = (values, fallback, owner = 'totals') => {
+      for (const [key, , unit] of fields) {
+        const cell = cellsByKey.get(JSON.stringify([owner, key]));
+        const {partial, tip, ddHtml} = metricCell(values, fallback, key, unit);
+        if (cell.classList.contains('sr-partial') !== partial) cell.classList.toggle('sr-partial', partial);
+        if (cell.title !== tip) cell.title = tip;
+        const dd = cell.querySelector('dd');
+        if (dd && (dd._srHtml ?? dd.innerHTML) !== ddHtml) {
+          dd.innerHTML = ddHtml;
+          dd._srHtml = ddHtml;
+        } else if (dd) {
+          dd._srHtml = ddHtml;
+        }
+      }
+    };
+
+    patchMetrics(data.totals?.metrics || data.totals);
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const {head, h3, statusEl} = sectionParts[i];
+      const nodeTitle = String(node.node_name || node.node_id || '');
+      if (h3.textContent !== nodeTitle) h3.textContent = nodeTitle;
+      const ok = node.status === 'ok';
+      const statusText = ok ? '在线' : (reasons[node.status] || '状态未知');
+      if (statusEl.classList.contains('sr-status-ok') !== ok) statusEl.classList.toggle('sr-status-ok', ok);
+      if (statusEl.textContent !== statusText) statusEl.textContent = statusText;
+
+      let diagEl = head.querySelector(':scope > .sr-diagnostic');
+      const item = node.diagnostic;
+      if (!item) {
+        if (diagEl) diagEl.remove();
+      } else {
+        const seconds = String(Math.max(0, Math.ceil(Number(item.remaining_seconds) || 0)));
+        const probeState = String(item.state ?? '');
+        const isErr = item.state === 'failed';
+        const diagText = `${probeStates[item.state] || '探测状态未知'}${item.error ? ` · ${item.error}` : ''}`;
+        if (!diagEl) {
+          diagEl = document.createElement('span');
+          diagEl.className = 'sr-diagnostic';
+          head.append(diagEl);
+        }
+        if (diagEl.classList.contains('sr-error') !== isErr) diagEl.classList.toggle('sr-error', isErr);
+        if (diagEl.dataset.probeState !== probeState) diagEl.dataset.probeState = probeState;
+        if (diagEl.dataset.probeSeconds !== seconds) diagEl.dataset.probeSeconds = seconds;
+        if (diagEl.textContent !== diagText) diagEl.textContent = diagText;
+      }
+      patchMetrics(node.metrics, node.status, node.node_id);
+    }
+    return true;
+  }
+
   async function refresh(force = false) {
     if (!dialog?.open || document.hidden || globalThis.SessionDockSleep?.sleeping || (pending && !force)) return;
     const selected = selection();
-    if (!selected) { content.innerHTML = '<p class="sr-empty">请选择一个会话。</p>'; return; }
+    if (!selected) { content._srTopology = ''; content.innerHTML = '<p class="sr-empty">请选择一个会话。</p>'; return; }
     const changed = currentUid !== selected.uid;
     currentUid = selected.uid;
-    subtitle.textContent = selected.title || selected.sid || selected.uid;
+    const nextSubtitle = selected.title || selected.sid || selected.uid;
+    if (subtitle.textContent !== nextSubtitle) subtitle.textContent = nextSubtitle;
     const ticket = ++generation;
     pending = true;
     const reportLoad = state => {
@@ -203,25 +302,31 @@
       loadState = state;
     };
     if (changed) dialog.querySelector('.sr-probe-error').textContent = '';
-    if (changed || force || !content.innerHTML) content.innerHTML = '<p class="sr-empty">正在读取资源采样…</p>';
+    if (changed || force || !content.innerHTML) {
+      content._srTopology = '';
+      content.innerHTML = '<p class="sr-empty">正在读取资源采样…</p>';
+    }
     try {
       const data = await loader(currentUid, scope);
       if (ticket !== generation || !dialog.open) return;
-      // Polling replaces the metric nodes. Keep keyboard users on the same
-      // machine/metric, without moving their current reading position.
-      const active = document.activeElement;
-      const metricKey = content.contains(active) ? active.dataset.metricKey : null;
-      content.innerHTML = render(data);
-      if (metricKey) {
-        const replacement = [...content.querySelectorAll('[data-metric-key]')]
-          .find(element => element.dataset.metricKey === metricKey);
-        (replacement || dialog.querySelector('#sr-title')).focus({preventScroll: true});
+      if (!patchContent(data)) {
+        // Initial load or node topology change replaces the metric nodes.
+        // Keep keyboard users on the same machine/metric without scrolling.
+        const active = document.activeElement;
+        const metricKey = content.contains(active) ? active.dataset.metricKey : null;
+        content.innerHTML = render(data);
+        content._srTopology = topologySignature(data.nodes || []);
+        if (metricKey) {
+          const replacement = [...content.querySelectorAll('[data-metric-key]')]
+            .find(element => element.dataset.metricKey === metricKey);
+          (replacement || dialog.querySelector('#sr-title')).focus({preventScroll: true});
+        }
       }
       reportLoad('ready');
       updateProbe(data);
       void reconcileProbe();
     } catch (error) {
-      if (ticket === generation && dialog.open) { content.innerHTML = `<p class="sr-empty sr-error">${esc(error.message || '资源统计暂不可用')}</p>`; reportLoad('error'); }
+      if (ticket === generation && dialog.open) { content._srTopology = ''; content.innerHTML = `<p class="sr-empty sr-error">${esc(error.message || '资源统计暂不可用')}</p>`; reportLoad('error'); }
     } finally { if (ticket === generation) pending = false; }
   }
   function open(session, host = null) {

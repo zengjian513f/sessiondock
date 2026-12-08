@@ -1640,7 +1640,7 @@ enum FileRead {
     Vanished,
     Unreadable,
     Data {
-        head: Vec<u8>,
+        head: Option<Vec<u8>>,
         tail: Vec<u8>,
         tail_start: u64,
         stamp: Stamp,
@@ -1700,8 +1700,7 @@ fn read_data_from(open: &mut dyn FnMut() -> Result<Box<dyn StampedSource>, OpenE
             let Ok(whole) = file.read_range(0, size) else {
                 return FileRead::Unreadable;
             };
-            let head_len = whole.len().min(HEAD_BYTES as usize);
-            (whole[..head_len].to_vec(), whole, 0)
+            (None, whole, 0)
         } else {
             let Ok(head) = file.read_range(0, HEAD_BYTES) else {
                 return FileRead::Unreadable;
@@ -1710,7 +1709,7 @@ fn read_data_from(open: &mut dyn FnMut() -> Result<Box<dyn StampedSource>, OpenE
             let Ok(tail) = file.read_range(start, TAIL_BYTES) else {
                 return FileRead::Unreadable;
             };
-            (head, tail, start)
+            (Some(head), tail, start)
         };
         let Some(after) = file.stamp() else {
             return FileRead::Unreadable;
@@ -1735,7 +1734,13 @@ fn read_exact_at(
     length: u64,
 ) -> std::io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(start))?;
+    if length == 0 {
+        return Ok(Vec::new());
+    }
     let mut buffer = Vec::new();
+    if let Ok(capacity) = usize::try_from(length) {
+        let _ = buffer.try_reserve_exact(capacity.saturating_add(1));
+    }
     file.take(length).read_to_end(&mut buffer)?;
     Ok(buffer)
 }
@@ -1862,7 +1867,9 @@ fn read_candidate(
     let data_file = data
         .as_ref()
         .map(|(head, tail, tail_start, stamp)| DataFile {
-            head,
+            head: head
+                .as_deref()
+                .unwrap_or_else(|| &tail[..tail.len().min(HEAD_BYTES as usize)]),
             tail,
             tail_start: *tail_start,
             stamp: *stamp,
@@ -1951,7 +1958,9 @@ fn read_candidate(
             } => {
                 events_stamp = Some(stamp);
                 let events = DataFile {
-                    head: &head,
+                    head: head
+                        .as_deref()
+                        .unwrap_or_else(|| &tail[..tail.len().min(HEAD_BYTES as usize)]),
                     tail: &tail,
                     tail_start,
                     stamp,
@@ -2024,7 +2033,7 @@ fn prefix_ordinal(entry: &CandidateRef, cut: u64) -> Option<u64> {
             return None;
         }
         let line = &bytes[..bytes.len() - 1];
-        let begin = line.iter().rposition(|byte| *byte == b'\n').map(|i| i + 1);
+        let begin = memchr::memrchr(b'\n', line).map(|i| i + 1);
         if begin.is_some() || start == 0 {
             let record: Value = serde_json::from_slice(&line[begin.unwrap_or(0)..]).ok()?;
             if Stamp::of(&Metadata::from_file(&file).ok()?) != stamp {

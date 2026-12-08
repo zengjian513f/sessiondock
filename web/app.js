@@ -2395,8 +2395,10 @@ function saveUnread() {
   store.set('unread', [...S.unread].filter(([, row]) => (+row?.count || +row || 0) > 0));
 }
 
-function sessionFrozen(uid) {
-  return !!uid && typeof T !== 'undefined' && (T.list || []).some(row => !row.stale
+function sessionFrozen(uid, liveIndex = null) {
+  if (!uid) return false;
+  if (liveIndex) return liveIndex.frozenUids.has(uid);
+  return typeof T !== 'undefined' && (T.list || []).some(row => !row.stale
     && row.frozen === true && (row.uid === uid || row.current_uid === uid || `tmux:${row.name}` === uid));
 }
 
@@ -2437,11 +2439,12 @@ const pendingRowRunning = row => !!row && !row.stale && pendingPhase(row) === 'r
 
 // Display evidence is independent of a fleet poll: an exact managed CLI
 // observation or an attached SDK snapshot may arrive while that poll is stale.
-function sessionLiveStatus(uid) {
+function sessionLiveStatus(uid, liveIndex = null) {
   const draft = typeof composerDrafts !== 'undefined'
     ? composerDrafts.get(composerDraftOwner(uid)) : null;
-  const tmux = S.liveTmux.has(uid)
-    || (typeof T !== 'undefined' && T.list?.some(row => row.uid === uid && row.initializes_claude && !row.stale))
+  const initClaude = liveIndex ? liveIndex.initClaudeUids.has(uid)
+    : (typeof T !== 'undefined' && T.list?.some(row => row.uid === uid && row.initializes_claude && !row.stale));
+  const tmux = S.liveTmux.has(uid) || initClaude
     || (draft?.cli?.instance?.running === true && typeof takenOver === 'function' && !!takenOver(uid));
   const sdk = S.liveSdk.has(uid) || (typeof SdkView !== 'undefined'
     && SdkView.uid === uid && !SdkView.agent && SdkView.connected === true);
@@ -2451,7 +2454,7 @@ function sessionLiveStatus(uid) {
 
 /** 角标颜色只说现在：绿 = 在跑，蓝 = 由受管终端或 SDK 连接承载，灰 = 已停止。
  *  颜色不随计数固化——以前把计数时的 tmux 态存进 localStorage，会话退出后角标还是蓝的。 */
-function paintItemStatus(node) {
+function paintItemStatus(node, liveIndex = null) {
   if (!node) return;
   const badge = node.querySelector(':scope > .ico > .item-status');
   if (!badge) return;
@@ -2460,12 +2463,12 @@ function paintItemStatus(node) {
   // 临时会话没有 live 集合里的 uid，跑没跑以行上已算好的 live 类为准；已结束的行不亮点。
   const isPending = !!node.dataset.tmuxName;
   const pending = isPending && node.classList.contains('live');
-  const status = sessionLiveStatus(uid);
+  const status = sessionLiveStatus(uid, liveIndex);
   const active = isPending ? pending : status.live || status.children;
   const unconfirmed = !isPending && !active && S.lastKnownLive.get(uid);
   const retained = !active && status.retained;
   const tmux = isPending ? pending : status.tmux || unconfirmed === 'tmux';
-  const frozen = sessionFrozen(uid);
+  const frozen = sessionFrozen(uid, liveIndex);
   const attention = !frozen && active ? sessionInputAttention(uid) : '';
   paintStatusMarker(badge, frozen, count, attention, unconfirmed);
   badge.classList.toggle('visible', frozen || active || retained || !!unconfirmed || count > 0);
@@ -2574,7 +2577,7 @@ function paintSelectedAgentStatus(uid, agent) {
   if (row) paintAgentStatus(row);
 }
 
-function paintHeaderTurn() {
+function paintHeaderTurn(liveIndex = null) {
   SdkUI.syncTitleRename();
   syncSessionFreezeOverlay();
   const h = $('#dlive');
@@ -2585,14 +2588,14 @@ function paintHeaderTurn() {
     paintAgentBadge(h, S.sel, S.agent, item);
     return;
   }
-  paintHeaderBadge(h, S.sel);
+  paintHeaderBadge(h, S.sel, liveIndex);
 }
 
-function paintHeaderBadge(h, uid) {
+function paintHeaderBadge(h, uid, liveIndex = null) {
   const row = document.querySelector(`.item[data-uid="${CSS.escape(uid || '')}"]`);
-  const status = sessionLiveStatus(uid);
+  const status = sessionLiveStatus(uid, liveIndex);
   const tmux = status.tmux || !!row?.classList.contains('live-tmux');
-  const frozen = sessionFrozen(uid);
+  const frozen = sessionFrozen(uid, liveIndex);
   const pending = !!row?.dataset.tmuxName && row.classList.contains('live');
   const active = status.live || status.children || pending;
   const unconfirmed = !active && S.lastKnownLive.get(uid);
@@ -2766,20 +2769,40 @@ async function runLivePoll(force) {
   } catch { /* 服务端没起来就下轮再说 */ }
 }
 
+function liveTermIndex() {
+  const pendingRunningNames = new Set(), frozenUids = new Set(), initClaudeUids = new Set();
+  if (typeof T !== 'undefined') {
+    for (const row of T.list || []) {
+      if (pendingRowRunning(row)) pendingRunningNames.add(row.name);
+      if (!row.stale) {
+        if (row.frozen === true) {
+          if (row.uid) frozenUids.add(row.uid);
+          if (row.current_uid) frozenUids.add(row.current_uid);
+          frozenUids.add(`tmux:${row.name}`);
+        }
+        if (row.initializes_claude) initClaudeUids.add(row.uid);
+      }
+    }
+    for (const row of T.pending || []) {
+      if (pendingRowRunning(row)) pendingRunningNames.add(row.name);
+    }
+  }
+  return {pendingRunningNames, frozenUids, initClaudeUids};
+}
+
 /** 只改小圆点, 不重渲染整个列表 —— 否则每几秒就会打断滚动和选中。 */
 function paintLive() {
   if (transferSidebarPaused()) { sidebarRenderDeferred = true; return; }
+  const liveIndex = liveTermIndex();
   for (const n of document.querySelectorAll('.item.agent')) paintAgentStatus(n);
   for (const n of document.querySelectorAll('.item[data-uid]')) {
-    const pendingRunning = n.dataset.tmuxName
-      && typeof T !== 'undefined' && [...(T.list || []), ...(T.pending || [])]
-        .some(t => t.name === n.dataset.tmuxName && pendingRowRunning(t));
+    const pendingRunning = n.dataset.tmuxName && liveIndex.pendingRunningNames.has(n.dataset.tmuxName);
     n.classList.toggle('live', n.dataset.tmuxName ? !!pendingRunning : S.live.has(n.dataset.uid));
     n.classList.toggle('live-tmux', n.dataset.tmuxName ? !!pendingRunning : S.liveTmux.has(n.dataset.uid));
-    paintItemStatus(n);
+    paintItemStatus(n, liveIndex);
   }
-  if ($('#dlive')) paintHeaderTurn();
-  const selected = S.sessions.find(x => x.uid === S.sel);
+  if ($('#dlive')) paintHeaderTurn(liveIndex);
+  const selected = indexedSessions().byUid.get(S.sel);
   if (selected) {
     renderSessionAction(selected);
     if (SdkView.active === CodexSdkView && CodexSdkView.connected && CodexSdkView.pane) CodexSdkView.paintStatus();
@@ -2790,10 +2813,11 @@ function paintLive() {
   refreshSessionRunControls();
   paintTreeDeleteAvailability($('#a-delete-tree'), selected);
   if (menuUid) {
-    paintItemDeleteAction(sidebarSessions().find(row => row.uid === menuUid));
-    paintTreeStopAvailability($('#item-menu [data-act="stop-tree"]'), sidebarSessions().find(row => row.uid === menuUid));
+    const menuRow = sidebarSessions().find(row => row.uid === menuUid);
+    paintItemDeleteAction(menuRow);
+    paintTreeStopAvailability($('#item-menu [data-act="stop-tree"]'), menuRow);
     paintTransferAvailability($('#item-menu [data-act="clone"]'), menuUid);
-    paintTreeDeleteAvailability($('#item-menu [data-act="delete-tree"]'), sidebarSessions().find(row => row.uid === menuUid));
+    paintTreeDeleteAvailability($('#item-menu [data-act="delete-tree"]'), menuRow);
   }
   renderSessionCounts();
   renderChips();
@@ -2948,12 +2972,13 @@ let sessionIndexRows = null, sessionIndex = null;
 function indexedSessions() {
   if (sessionIndexRows !== S.sessions) {
     sessionIndexRows = S.sessions;
-    const byUid = new Map(), byNative = new Map(), forkChildren = new Map();
+    const byUid = new Map(), byNative = new Map(), lastByNative = new Map(), forkChildren = new Map();
     const currentNative = new Set(), copies = new Set();
     for (const row of S.sessions) {
       byUid.set(row.uid, row);
       const key = JSON.stringify([row.node_id || '', row.source, String(row.sid)]);
       if (!byNative.has(key)) byNative.set(key, row);
+      lastByNative.set(key, row);
       if (!row.continued_in) {
         if (currentNative.has(key)) copies.add(key);
         currentNative.add(key);
@@ -2964,7 +2989,7 @@ function indexedSessions() {
         forkChildren.get(parent).push(row);
       }
     }
-    sessionIndex = {byUid, byNative, forkChildren, copies};
+    sessionIndex = {byUid, byNative, lastByNative, forkChildren, copies};
   }
   return sessionIndex;
 }
@@ -3022,9 +3047,13 @@ function forkLeaf(session) {
 function forkLeafUid(uid) {
   return forkLeaf(S.sessions.find(s => s.uid === uid))?.uid || uid;
 }
-const sidebarSessions = () => [...pendingTmuxSessions(),
-  ...(typeof T === 'undefined' ? [] : T.sdkSessions.filter(row => !S.sessions.some(native => native.uid === row.uid))), ...S.sessions]
-  .filter(s => !sessionHidden(s) && sidebarChildVisible(s));
+function sidebarSessions() {
+  const byUid = indexedSessions().byUid;
+  const openParents = expandedSidebarParentSet();
+  return [...pendingTmuxSessions(),
+    ...(typeof T === 'undefined' ? [] : T.sdkSessions.filter(row => !byUid.has(row.uid))), ...S.sessions]
+    .filter(s => !sessionHidden(s) && sidebarChildVisible(s, openParents));
+}
 const sessionScopeActive = s => s.pending || s.sdk_pending || S.live.has(s.uid) || S.liveSdkChildren.has(s.uid);
 const sessionInScope = s => !S.activeOnly || sessionScopeActive(s);
 
@@ -3259,13 +3288,21 @@ function expandedSidebarParents() {
     return [parent, ...(row?.rewind_ancestors || []).map(sid => ({...parent, sid}))];
   });
 }
-function sidebarChildVisible(s) {
+const sidebarParentKey = (nodeId, source, sid) =>
+  JSON.stringify([nodeId || '', typeof source, source ?? null, typeof sid, sid ?? null]);
+function expandedSidebarParentSet() {
+  if (S.childMode !== 'hidden' || !S.lazyOpen.size) return null;
+  return new Set(expandedSidebarParents().map(open =>
+    sidebarParentKey(open.node_id, open.source, open.sid)));
+}
+function sidebarChildVisible(s, openParents) {
   if (S.childMode !== 'hidden') return true;
   if (s.agent_id) return false;
   const parent = s.nest_parent;
-  return !parent?.sid || expandedSidebarParents().some(open =>
-    open.source === parent.source && open.sid === parent.sid
-    && (open.node_id || '') === (parent.node_id || s.node_id || ''));
+  if (!parent?.sid) return true;
+  if (!S.lazyOpen.size) return false;
+  const open = openParents instanceof Set ? openParents : expandedSidebarParentSet();
+  return !!open?.has(sidebarParentKey(parent.node_id || s.node_id, parent.source, parent.sid));
 }
 
 const sidebarNested = () => S.nest || S.childMode === 'hidden';
@@ -3278,7 +3315,8 @@ function pruneLazyRows() {
     previous = S.sessions.length;
     const listed = new Set(S.sessions.map(s => s.uid));
     for (const uid of S.lazyOpen.keys()) if (!listed.has(uid)) S.lazyOpen.delete(uid);
-    S.sessions = S.sessions.filter(sidebarChildVisible);
+    const openParents = expandedSidebarParentSet();
+    S.sessions = S.sessions.filter(s => sidebarChildVisible(s, openParents));
   } while (S.sessions.length !== previous);
   S.sessions = S.sessions.map(s => {
     const normalized = s.source === 'kiro' && !s.title ? {...s, title: '新建 Kiro 会话'} : s;
@@ -3346,7 +3384,7 @@ async function loadSessions(force, preserveList = false) {
   refreshSessionMeta();
   renderChips();
   renderSide();
-  showSessionCount(sidebarSessions().length);
+  showSessionCount();
   seedCursors ? seedSidebarCursors(d.sessions) : syncSidebarUpdates(d.sessions);
   void followSelectedTimeline(wasListed);
   return true;
@@ -3421,7 +3459,7 @@ async function readSessionPoll(observation) {
       patchSide(visible());
       return true;
     }
-    showSessionCount(sidebarSessions().length);
+    showSessionCount();
     patchSide(visible());
     return true;
   } catch { return superseded() ? null : false; }
@@ -3691,9 +3729,11 @@ const sessionDirectoryFilterKey = s => directoryFilterKey(s.cwd || '');
 const directorySelected = s => S.directories === null || S.directories.has(sessionDirectoryFilterKey(s));
 
 function visible() {
-  const eligible = s => PROJECT_VIEW.match(s) && !s.pending_delete && (S.results !== null || sidebarChildVisible(s)) && (!sessionHidden(s) || s.uid === S.sel) && !S.off.has(s.source)
+  const openParents = S.results !== null ? null : expandedSidebarParentSet();
+  const eligible = s => PROJECT_VIEW.match(s) && !s.pending_delete && (S.results !== null || sidebarChildVisible(s, openParents)) && (!sessionHidden(s) || s.uid === S.sel) && !S.off.has(s.source)
     && nodeSelected(s) && directorySelected(s) && (globalThis.SessionDockGroups?.matches(s) ?? true);
-  let pool = (S.results || sidebarSessions()).filter(eligible);
+  const basePool = S.results === null ? sidebarSessions().filter(eligible) : null;
+  let pool = S.results !== null ? S.results.filter(eligible) : basePool;
   if (S.activeOnly) {
     const active = sessionScopeActive;
     const children = sidebarNested() && S.view !== 'group' && !S.term
@@ -3710,7 +3750,7 @@ function visible() {
     // They carry structural metadata, never a child's snippet or siblings.
     const found = new Map(pool.map(s => [s.uid, s]));
     const parents = new Map();
-    const ancestry = new Map(sidebarSessions().filter(eligible).map(s => [s.uid, s]));
+    const ancestry = new Map((basePool || sidebarSessions().filter(eligible)).map(s => [s.uid, s]));
     for (const row of pool) ancestry.set(row.uid, row);
     const {children} = nestEdges([...ancestry.values()]);
     for (const [uid, rows] of children) for (const row of rows) parents.set(row.uid, uid);
@@ -4937,7 +4977,7 @@ async function toggleSessionStar(uid) {
     if (stat) {
       stat.textContent = ' 星标保存失败';
       stat.classList.add('err');
-      setTimeout(() => { stat.classList.remove('err'); showSessionCount(sidebarSessions().length); }, 1800);
+      setTimeout(() => { stat.classList.remove('err'); showSessionCount(); }, 1800);
     }
     console.error('星标保存失败', error);
   } finally {
@@ -5151,8 +5191,7 @@ function nestSpecParent(session) {
     ? {parent: session.nest_parent} : null;
 }
 
-function nestParentOf(session, byKey, allByKey = new Map(S.sessions.map(s =>
-  [spawnKey(s.node_id, s.source, s.sid), s]))) {
+function nestParentOf(session, byKey, allByKey = indexedSessions().lastByNative) {
   const spec = nestSpecParent(session);
   if (!spec) return null;
   const key = spawnKey(spec.parent.node_id || session.node_id, spec.parent.source, spec.parent.sid);
@@ -5180,7 +5219,8 @@ function nestParentOf(session, byKey, allByKey = new Map(S.sessions.map(s =>
 function nestEdges(list, all = S.sessions) {
   const children = new Map(), nested = new Set();
   const byKey = new Map(list.map(s => [spawnKey(s.node_id, s.source, s.sid), s]));
-  const allByKey = new Map(all.map(s => [spawnKey(s.node_id, s.source, s.sid), s]));
+  const allByKey = all === S.sessions ? indexedSessions().lastByNative
+    : new Map(all.map(s => [spawnKey(s.node_id, s.source, s.sid), s]));
   const parentOf = new Map();
   for (const s of list) {
     const spec = nestSpecParent(s);
@@ -5402,8 +5442,16 @@ const rowKey = row => row.agent ? `${row.s.uid}#${row.agent.id}` : row.s.uid;
 function groupBy(list, {skipClosed = false} = {}) {
   const {children, nested} = S.view === 'group' && S.childMode !== 'hidden'
     ? {children: new Map(), nested: new Set()} : nestTree(list);
-  const memo = new Map();
-  const stamp = s => sidebarNested() ? nestStamp(s, children, memo) : (+new Date(s.updated) || 0);
+  const memo = new Map(), flatTimes = new Map();
+  const flatStamp = value => {
+    let parsed = flatTimes.get(value);
+    if (parsed === undefined) {
+      parsed = +new Date(value) || 0;
+      flatTimes.set(value, parsed);
+    }
+    return parsed;
+  };
+  const stamp = s => sidebarNested() ? nestStamp(s, children, memo) : flatStamp(s.updated);
   const m = new Map(), latest = new Map(), dates = new Map();
   for (const s of list) {
     if (nested.has(s.uid) || (S.view === 'group' && (!s.group || (globalThis.SessionDockGroups?.available && !globalThis.SessionDockGroups.contains(s.group))))) continue;
@@ -6104,7 +6152,7 @@ function renderSide(suppliedList = null) {
   for (const old of oldGroups.values()) old.remove();
   globalThis.SessionDockGroups?.paintSidebar(side);
   if (side._windowed) layoutSidebarWindow({force: true, top});
-  fitTimelineDirectories();
+  if (!side._windowed) fitTimelineDirectories();
   if (S.term && S.opts.regex && regexFailed) {
     $('#stat').textContent = '正则匹配暂不可用，请按 Enter 重试或修改搜索内容。';
     $('#stat').classList.add('err');
@@ -6707,7 +6755,7 @@ function revealSessionInSidebar(uid, agent, catalog = null) {
     changed = true;
   }
   // 按需模式也沿祖先链展开，但保留用户选择的显示模式和目标自身的折叠。
-  const byKey = new Map(S.sessions.map(s => [spawnKey(s.node_id, s.source, s.sid), s]));
+  const byKey = indexedSessions().lastByNative;
   const seen = new Set();
   for (let current = row; current && !seen.has(current.uid);
        current = sidebarNested() ? nestParentOf(current, byKey) : null) {
@@ -12239,6 +12287,37 @@ function applySyntaxBlock(job, result) {
   if (S.term) markMatches(code);
 }
 
+const SYNTAX_BATCH_LIMIT = 256;
+const SYNTAX_CHAR_LIMIT = 65536;
+const SYNTAX_CACHE_LIMIT = 1024;
+const SYNTAX_CACHE_MAX_SOURCE = 512;
+const syntaxCache = new Map();
+const SYNTAX_SELECTOR = 'code.code-block:not([data-syntax-done]), '
+  + 'code.tool-command:not([data-syntax-done]), '
+  + 'pre.tool-out:not([data-syntax-done]), '
+  + '.diff-line > code[data-code-path]:not([data-syntax-done]), '
+  + '.tool-diff-line > code[data-code-path]:not([data-syntax-done])';
+
+function syntaxCacheKey(block) {
+  return `${block.kind}\0${block.language}\0${block.path}\0${block.command || ''}\0${block.source}`;
+}
+
+function readSyntaxCache(key) {
+  if (!syntaxCache.has(key)) return undefined;
+  const value = syntaxCache.get(key);
+  syntaxCache.delete(key);
+  syntaxCache.set(key, value);
+  return value;
+}
+
+function writeSyntaxCache(key, value) {
+  if (syntaxCache.has(key)) syntaxCache.delete(key);
+  else if (syntaxCache.size >= SYNTAX_CACHE_LIMIT) {
+    syntaxCache.delete(syntaxCache.keys().next().value);
+  }
+  syntaxCache.set(key, value ?? null);
+}
+
 function scheduleSyntax() {
   if (syntaxRequest || syntaxFrame !== null || !syntaxQueue.size) return;
   syntaxFrame = requestAnimationFrame(flushSyntax);
@@ -12246,8 +12325,8 @@ function scheduleSyntax() {
 
 async function flushSyntax() {
   syntaxFrame = null;
-  const jobs = [], waiting = [];
-  let characters = 0;
+  const entries = [], blocks = [], waiting = [], batchIndices = new Map();
+  let characters = 0, whitespaceMatched = false;
   for (const code of syntaxQueue) {
     syntaxQueue.delete(code);
     if (code.dataset.syntaxDone) continue;
@@ -12261,74 +12340,109 @@ async function flushSyntax() {
     if (code._toolStream) {
       const job = streamSyntaxJob(code);
       if (!job) continue;
-      jobs.push(job);
+      blocks.push(job.block);
+      entries.push({job, index: blocks.length - 1});
       characters += job.block.source.length;
     } else {
       const source = code.textContent;
+      if (!source.trim()) {
+        code.dataset.syntaxDone = '1';
+        if (S.term && source) { markMatches(code); whitespaceMatched = true; }
+        continue;
+      }
       const kind = code.matches('code.tool-command') ? 'command'
         : code.matches('pre.tool-out') ? 'tool' : 'code';
-      jobs.push({code, block: {kind, source, language: code.dataset.codeLang || '', path: code.dataset.codePath || '', command: code._outputCommand, chunked: true}});
-      characters += source.length;
+      const block = {kind, source, language: code.dataset.codeLang || '', path: code.dataset.codePath || '', command: code._outputCommand, chunked: true};
+      const job = {code, block};
+      const key = source.length <= SYNTAX_CACHE_MAX_SOURCE ? syntaxCacheKey(block) : '';
+      if (key) {
+        const cached = readSyntaxCache(key);
+        if (cached !== undefined) {
+          entries.push({job, index: -1, result: cached});
+        } else {
+          let index = batchIndices.get(key);
+          if (index === undefined) {
+            index = blocks.length;
+            blocks.push(block);
+            batchIndices.set(key, index);
+            characters += source.length;
+          }
+          entries.push({job, index});
+        }
+      } else {
+        blocks.push(block);
+        entries.push({job, index: blocks.length - 1});
+        characters += source.length;
+      }
     }
     // Batch small diff lines into one round trip. Large blocks travel whole.
-    if (jobs.length >= 16 || characters >= 65536) break;
+    if (entries.length >= SYNTAX_BATCH_LIMIT || characters >= SYNTAX_CHAR_LIMIT) break;
   }
+  if (whitespaceMatched && S.term) updateMatchNav();
+  const hasRemaining = syntaxQueue.size > 0;
   for (const code of waiting) syntaxQueue.add(code);
-  if (!jobs.length) return;
+  if (!entries.length) return;
+  const waitingSet = waiting.length ? new Set(waiting) : null;
   const request = syntaxRequest = new AbortController();
   try {
-    const response = await fetch(appUrl('api/syntax/highlight'), {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(jobs.map(job => job.block)), signal: request.signal,
-    });
-    if (!response.ok) return;
-    const results = await response.json();
-    if (!Array.isArray(results) || results.length !== jobs.length) return;
+    let fetched = null;
+    if (blocks.length) {
+      try {
+        const response = await fetch(appUrl('api/syntax/highlight'), {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(blocks), signal: request.signal,
+        });
+        if (response.ok) {
+          const payload = await response.json();
+          if (Array.isArray(payload) && payload.length === blocks.length) {
+            fetched = payload;
+            for (const [key, index] of batchIndices) writeSyntaxCache(key, fetched[index]);
+          }
+        }
+      } catch {
+        // Plain text remains readable. A later paint can retry a transient failure.
+      }
+    }
+    const ready = fetched ? entries : entries.filter(entry => entry.index < 0);
     let i = 0;
-    while (i < jobs.length && !request.signal.aborted) {
+    while (i < ready.length && !request.signal.aborted) {
       const counts = {blocks: 0, characters: 0, html_characters: 0};
       measureBrowserWork('syntax.apply', () => {
         const start = performance.now();
         do {
+          const entry = ready[i];
+          const result = entry.index < 0 ? entry.result : fetched[entry.index];
           counts.blocks++;
-          counts.characters += jobs[i].block.source.length;
-          counts.html_characters += results[i]?.html?.length
-            || results[i]?.chunks?.reduce((sum, chunk) => sum + chunk.html.length, 0) || 0;
-          applySyntaxBlock(jobs[i], results[i]);
+          counts.characters += entry.job.block.source.length;
+          counts.html_characters += result?.html?.length
+            || result?.chunks?.reduce((sum, chunk) => sum + chunk.html.length, 0) || 0;
+          applySyntaxBlock(entry.job, result);
           i++;
-        } while (i < jobs.length && performance.now() - start < 8);
+        } while (i < ready.length && performance.now() - start < 8);
         if (S.term) updateMatchNav();
       }, counts);
-      if (i < jobs.length) await new Promise(resolve => requestAnimationFrame(resolve));
+      if (i < ready.length) await new Promise(resolve => requestAnimationFrame(resolve));
     }
-  } catch {
-    // Plain text remains readable. A later paint can retry a transient failure.
   } finally {
     syntaxRequest = null;
-    if (!request.signal.aborted) for (const job of jobs) retryToolStream(job);
-    scheduleSyntax();
+    if (!request.signal.aborted) for (const {job} of entries) retryToolStream(job);
+    if (hasRemaining || (syntaxQueue.size && (!waitingSet || [...syntaxQueue].some(node => !waitingSet.has(node))))) {
+      scheduleSyntax();
+    }
   }
 }
 
 function paintSyntax(root = document) {
-  const select = selector => [
-    ...(root.matches?.(selector) ? [root] : []),
-    ...root.querySelectorAll(selector),
-  ];
-  const blocks = select('code.code-block:not([data-syntax-done])');
-  const summaries = select('code.tool-command:not([data-syntax-done])');
-  const tools = select('pre.tool-out:not([data-syntax-done])').filter(
-    pre => !pre.querySelector(':scope > .tool-diff-line'));
-  const diffLines = select(
-    '.diff-line > code[data-code-path]:not([data-syntax-done]), '
-    + '.tool-diff-line > code[data-code-path]:not([data-syntax-done])');
-  const nodes = [...new Set([...blocks, ...summaries, ...tools, ...diffLines])];
-  if (!nodes.length) return;
-  for (const code of nodes) {
+  let queued = false;
+  const enqueue = code => {
+    if (code.tagName === 'PRE' && code.querySelector(':scope > .tool-diff-line')) return;
     syntaxQueue.add(code);
     syntaxGenerations.set(code, renderSeq);
-  }
-  scheduleSyntax();
+    queued = true;
+  };
+  if (root.matches?.(SYNTAX_SELECTOR)) enqueue(root);
+  for (const code of root.querySelectorAll(SYNTAX_SELECTOR)) enqueue(code);
+  if (queued) scheduleSyntax();
 }
 
 // Keep the original line groups in place while the server prepares colours.

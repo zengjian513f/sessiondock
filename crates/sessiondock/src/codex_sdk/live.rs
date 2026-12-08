@@ -6,7 +6,10 @@
 //! exactly once.
 
 use std::{
-    sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -124,11 +127,18 @@ impl LiveThread {
         }
     }
 
-    pub(super) fn set_background(&self, generation: u64, commands: Vec<super::background::Command>) {
+    pub(super) fn set_background(
+        &self,
+        generation: u64,
+        commands: Vec<super::background::Command>,
+    ) {
         let mut state = self.state.lock().expect("live");
         if state.generation == Some(generation) && state.background.replace(commands) {
             let rows = state.background.rows();
-            let event = state.event("bridge/backgroundCommands", json!({"background_commands": rows}));
+            let event = state.event(
+                "bridge/backgroundCommands",
+                json!({"background_commands": rows}),
+            );
             let _ = self.tx.send(event);
         }
     }
@@ -141,7 +151,9 @@ impl LiveThread {
 
     pub(super) fn background_output(&self, generation: u64, task: &str) -> Option<Value> {
         let state = self.state.lock().expect("live");
-        (state.generation == Some(generation)).then(|| state.background.output(task)).flatten()
+        (state.generation == Some(generation))
+            .then(|| state.background.output(task))
+            .flatten()
     }
 
     pub fn active_turn(&self) -> Option<String> {
@@ -504,8 +516,10 @@ impl State {
                     while parts.len() <= index {
                         parts.push(json!(""));
                     }
-                    let joined = format!("{}{delta}", parts[index].as_str().unwrap_or_default());
-                    parts[index] = json!(joined);
+                    match &mut parts[index] {
+                        Value::String(text) => text.push_str(delta),
+                        value => *value = Value::String(delta.to_owned()),
+                    }
                 }
             }
             "serverRequest/resolved" => {

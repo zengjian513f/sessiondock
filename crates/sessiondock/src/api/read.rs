@@ -701,12 +701,26 @@ pub async fn watch(
                         Some(PromptScope::Claude { sid }) => {
                             let live = state.prompts.clone();
                             let wanted = sid.clone();
+                            let prev_rev = claude_revision;
                             let current = tokio::task::spawn_blocking(move || {
-                                (live.claude_revision(&wanted), live.claude_prompt_raw(&wanted))
-                            }).await.unwrap_or((None, Value::Null));
-                            if current.0 != claude_revision {
-                                claude_revision = current.0;
-                                yield Ok(Event::default().data(prompt_only(current.1)));
+                                let rev = live.claude_revision(&wanted);
+                                if rev != prev_rev {
+                                    let prompt = if rev.is_some() {
+                                        live.claude_prompt_raw(&wanted)
+                                    } else {
+                                        Value::Null
+                                    };
+                                    Some((rev, prompt))
+                                } else {
+                                    None
+                                }
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some((rev, prompt)) = current {
+                                claude_revision = rev;
+                                yield Ok(Event::default().data(prompt_only(prompt)));
                             }
                         }
                         Some(PromptScope::Codex { uid }) => {

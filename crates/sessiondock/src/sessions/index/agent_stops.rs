@@ -210,12 +210,17 @@ pub fn update(scan: &mut StopScan, root: &Path, data: &Path, stamp: Stamp) {
 /// Feed every complete line in `[scan.scanned, size)` to [`collect`] and
 /// advance `scan.scanned` past the last LF read, regardless of record size.
 fn read_lines(file: &mut std::fs::File, size: u64, scan: &mut StopScan) -> Result<(), ()> {
+    let remaining =
+        usize::try_from(size.saturating_sub(scan.scanned).min(CHUNK as u64)).map_err(|_| ())?;
+    if remaining == 0 {
+        return Ok(());
+    }
     file.seek(SeekFrom::Start(scan.scanned)).map_err(|_| ())?;
-    let mut buffer = vec![0u8; CHUNK];
+    let mut buffer = vec![0u8; remaining];
     let mut carry: Vec<u8> = Vec::new();
     let mut position = scan.scanned;
     while position < size {
-        let want = usize::try_from((size - position).min(CHUNK as u64)).map_err(|_| ())?;
+        let want = usize::try_from((size - position).min(buffer.len() as u64)).map_err(|_| ())?;
         let read = file.read(&mut buffer[..want]).map_err(|_| ())?;
         if read == 0 {
             break;
@@ -223,7 +228,7 @@ fn read_lines(file: &mut std::fs::File, size: u64, scan: &mut StopScan) -> Resul
         position += read as u64;
         let mut chunk = &buffer[..read];
         while !chunk.is_empty() {
-            let Some(lf) = chunk.iter().position(|byte| *byte == b'\n') else {
+            let Some(lf) = memchr::memchr(b'\n', chunk) else {
                 carry.try_reserve(chunk.len()).map_err(|_| ())?;
                 carry.extend_from_slice(chunk);
                 break;

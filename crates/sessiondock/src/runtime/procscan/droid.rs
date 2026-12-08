@@ -27,6 +27,7 @@ pub(super) fn identities(
             .insert(*pid, process.started);
     }
     let mut latest: BTreeMap<u32, (f64, String)> = BTreeMap::new();
+    let mut buf = Vec::with_capacity(1024);
     for (path, processes) in logs {
         let Ok(file) = std::fs::File::open(path) else {
             continue;
@@ -34,10 +35,28 @@ pub(super) fn identities(
         if !file.metadata().is_ok_and(|m| m.is_file()) {
             continue;
         }
-        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
-            if !line.contains("\"sessionId\"") {
+        let mut reader = std::io::BufReader::new(file);
+        loop {
+            buf.clear();
+            let Ok(read) = reader.read_until(b'\n', &mut buf) else {
+                break;
+            };
+            if read == 0 {
+                break;
+            }
+            let mut raw = buf.as_slice();
+            if let Some(stripped) = raw.strip_suffix(b"\n") {
+                raw = stripped;
+            }
+            if let Some(stripped) = raw.strip_suffix(b"\r") {
+                raw = stripped;
+            }
+            if !contains_bytes(raw, b"\"sessionId\"") || !contains_bytes(raw, b" | Context: ") {
                 continue;
             }
+            let Ok(line) = std::str::from_utf8(raw) else {
+                continue;
+            };
             let Some((prefix, context)) = line.split_once(" | Context: ") else {
                 continue;
             };
@@ -87,6 +106,13 @@ pub(super) fn identities(
         .into_iter()
         .map(|(pid, (_, sid))| (pid, sid))
         .collect()
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty()
+        || haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 /// Droid exec resumes with -s/--session-id; TUI uses -r/--resume.

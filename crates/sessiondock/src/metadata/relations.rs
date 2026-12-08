@@ -1,5 +1,5 @@
 //! Work handoffs between top-level sessions. Native parent/fork semantics stay separate.
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -71,37 +71,47 @@ pub fn resolve(owner: &Value, relation: &Predecessor) -> String {
 
 /// Reverse adjacency is derived, so an edge has exactly one durable writer.
 pub fn decorate(rows: &mut [Value]) {
-    let known: BTreeMap<_, _> = rows
-        .iter()
-        .map(|r| (r["uid"].as_str().unwrap_or("").to_owned(), r))
-        .collect();
-    let mut reverse: BTreeMap<String, Vec<Predecessor>> = BTreeMap::new();
-    for owner in rows.iter().filter(|row| top_level(row)) {
-        for raw in owner["predecessors"].as_array().into_iter().flatten() {
-            let Ok(edge) = serde_json::from_value::<Predecessor>(raw.clone()) else {
-                continue;
-            };
-            let uid = resolve(owner, &edge);
-            if let Some(source) = known.get(&uid).filter(|row| top_level(row)) {
-                let mut back = descriptor(owner, source);
-                back.kind = edge.kind;
-                back.status = edge.status;
-                back.artifact = edge.artifact;
-                back.evidence = edge.evidence;
-                reverse.entry(uid).or_default().push(back);
+    let has_edges = rows.iter().any(|row| {
+        top_level(row)
+            && row["predecessors"]
+                .as_array()
+                .is_some_and(|edges| !edges.is_empty())
+    });
+    let mut reverse: HashMap<String, Vec<Predecessor>> = HashMap::new();
+    if has_edges {
+        let known: HashMap<&str, &Value> = rows
+            .iter()
+            .map(|r| (r["uid"].as_str().unwrap_or(""), r))
+            .collect();
+        for owner in rows.iter().filter(|row| top_level(row)) {
+            for raw in owner["predecessors"].as_array().into_iter().flatten() {
+                let Ok(edge) = Predecessor::deserialize(raw) else {
+                    continue;
+                };
+                let uid = resolve(owner, &edge);
+                if let Some(source) = known.get(uid.as_str()).filter(|row| top_level(row)) {
+                    let mut back = descriptor(owner, source);
+                    back.kind = edge.kind;
+                    back.status = edge.status;
+                    back.artifact = edge.artifact;
+                    back.evidence = edge.evidence;
+                    reverse.entry(uid).or_default().push(back);
+                }
             }
         }
     }
     for row in rows {
-        row["successors"] = json!(
+        row["successors"] = if reverse.is_empty() {
+            Value::Array(Vec::new())
+        } else {
             reverse
                 .remove(row["uid"].as_str().unwrap_or(""))
-                .unwrap_or_default()
-        );
+                .map_or_else(|| Value::Array(Vec::new()), |items| json!(items))
+        };
         if !row["predecessors"].is_array() {
-            row["predecessors"] = json!([]);
+            row["predecessors"] = Value::Array(Vec::new());
         }
-        row["relations_top_level"] = json!(top_level(row));
+        row["relations_top_level"] = Value::Bool(top_level(row));
     }
 }
 

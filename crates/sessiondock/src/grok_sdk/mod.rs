@@ -155,21 +155,8 @@ impl Bridge {
         let Some(state) = &self.state_dir else {
             return Vec::new();
         };
-        let mut owners = Vec::new();
-        for (uid, sid) in identities {
-            if let Some(key) =
-                crate::native_sdk::resources::checkpoint_host(state, "grok", uid, sid)
-                && let Some(process) = crate::native_sdk::resources::hosted_process(
-                    &self.proc_root,
-                    &state.join("sdkhost"),
-                    &key,
-                )
-                .await
-            {
-                owners.push((uid.clone(), process));
-            }
-        }
-        owners
+        crate::native_sdk::resources::checkpoint_owners(&self.proc_root, state, "grok", identities)
+            .await
     }
 
     fn save_attempts(

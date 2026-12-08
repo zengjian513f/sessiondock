@@ -1,7 +1,8 @@
 //! Shared, viewport-independent conversation presentation. Plans refer to
 //! message positions; original bodies and native identities stay authoritative.
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::HashMap;
 
 fn role(m: &Value) -> &str {
     m["role"].as_str().unwrap_or("")
@@ -26,17 +27,20 @@ fn text(v: &Value) -> String {
         _ => v.to_string(),
     }
 }
-fn message_text(m: &Value) -> std::borrow::Cow<'_, str> {
+fn text_cow(v: &Value) -> Cow<'_, str> {
+    match v {
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        Value::Null => Cow::Borrowed(""),
+        _ => Cow::Owned(v.to_string()),
+    }
+}
+fn message_text(m: &Value) -> Cow<'_, str> {
     let value = if m["text"].is_null() {
         &m["content"]
     } else {
         &m["text"]
     };
-    match value {
-        Value::String(s) => s.as_str().into(),
-        Value::Null => "".into(),
-        _ => value.to_string().into(),
-    }
+    text_cow(value)
 }
 fn present(v: &Value) -> bool {
     match v {
@@ -51,7 +55,11 @@ fn nonempty(v: &Value) -> bool {
     v.as_array().is_some_and(|a| !a.is_empty())
 }
 fn same_turn(a: &Value, b: &Value) -> bool {
-    !a["turn_id"].is_null() && !b["turn_id"].is_null() && text(&a["turn_id"]) == text(&b["turn_id"])
+    match (&a["turn_id"], &b["turn_id"]) {
+        (Value::Null, _) | (_, Value::Null) => false,
+        (Value::String(left), Value::String(right)) => left == right,
+        (left, right) => text(left) == text(right),
+    }
 }
 fn tool(m: &Value) -> bool {
     matches!(role(m), "tool" | "tool_result") && !nonempty(&m["changes"])
@@ -71,15 +79,15 @@ impl Entry {
 struct Planner<'a> {
     messages: &'a [&'a Value],
 }
-impl Planner<'_> {
+impl<'a> Planner<'a> {
     fn messages(&self, ids: &[usize], open_tail: bool) -> Vec<Value> {
-        let mut entries: Vec<Entry> = Vec::new();
-        let mut calls = BTreeMap::new();
+        let mut entries: Vec<Entry> = Vec::with_capacity(ids.len());
+        let mut calls: HashMap<Cow<'a, str>, usize> = HashMap::new();
         for &i in ids {
             let m = self.messages[i];
             if role(m) == "tool" {
                 if present(&m["call_id"]) {
-                    calls.insert(text(&m["call_id"]), entries.len());
+                    calls.insert(text_cow(&m["call_id"]), entries.len());
                 }
                 entries.push(Entry {
                     index: i,
@@ -88,7 +96,7 @@ impl Planner<'_> {
                 });
             } else if role(m) == "tool_result"
                 && present(&m["call_id"])
-                && let Some(owner) = calls.remove(&text(&m["call_id"]))
+                && let Some(owner) = calls.remove(text_cow(&m["call_id"]).as_ref())
             {
                 entries[owner].result = Some(i);
             } else {
@@ -162,7 +170,8 @@ impl Planner<'_> {
         let mut paths = Vec::<String>::new();
         let mut added = 0.;
         let mut removed = 0.;
-        let mut times = Vec::new();
+        let mut time_span: Option<(i64, i64)> = None;
+        let mut time_count = 0usize;
         let number = |v: &Value| -> Option<f64> {
             match v {
                 Value::Null => Some(0.),
@@ -219,9 +228,9 @@ impl Planner<'_> {
             if let Some(changes) = m["changes"].as_array() {
                 for change in changes {
                     if present(&change["path"]) {
-                        let path = text(&change["path"]);
-                        if !paths.contains(&path) {
-                            paths.push(path);
+                        let path = text_cow(&change["path"]);
+                        if !paths.iter().any(|existing| existing == path.as_ref()) {
+                            paths.push(path.into_owned());
                         }
                     }
                     added += number(&change["added"])
@@ -236,7 +245,12 @@ impl Planner<'_> {
                 .as_str()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             {
-                times.push(at.timestamp_millis());
+                let ms = at.timestamp_millis();
+                time_span = Some(match time_span {
+                    Some((min, max)) => (min.min(ms), max.max(ms)),
+                    None => (ms, ms),
+                });
+                time_count += 1;
             }
         }
         let mut stats = Vec::new();
@@ -267,8 +281,10 @@ impl Planner<'_> {
         if errors > 0 {
             stats.push(format!("调用报错 {errors}"));
         }
-        if times.len() > 1 {
-            let duration = times.iter().max().unwrap() - times.iter().min().unwrap();
+        if time_count > 1
+            && let Some((min, max)) = time_span
+        {
+            let duration = max - min;
             if duration >= 1000 {
                 let seconds = duration as f64 / 1000.;
                 if seconds < 10. {
@@ -415,32 +431,37 @@ impl Planner<'_> {
         out.extend(tail);
         out
     }
+    fn next_turn(&self, ids: &[usize], start: usize) -> (usize, usize) {
+        let mut next = start + 1;
+        while next < ids.len()
+            && user(self.messages[ids[next]])
+            && same_turn(self.messages[ids[start]], self.messages[ids[next]])
+        {
+            next += 1;
+        }
+        while next < ids.len() && !user(self.messages[ids[next]]) {
+            next += 1;
+        }
+        let turn = &ids[start..next];
+        let mut prompt = 1;
+        while prompt < turn.len()
+            && ((user(self.messages[turn[prompt]])
+                && same_turn(self.messages[turn[0]], self.messages[turn[prompt]]))
+                || (role(self.messages[turn[prompt]]) == "system"
+                    && self.messages[turn[prompt]]["native_type"] == "USER_SETTINGS_CHANGE"))
+        {
+            prompt += 1;
+        }
+        (next, prompt)
+    }
     fn turns(&self, ids: &[usize], complete: bool, fold_tail: bool, native: bool) -> Vec<Value> {
         let Some(mut start) = ids.iter().position(|&i| user(self.messages[i])) else {
             return self.segment(ids, 0, complete, fold_tail, true, native);
         };
         let mut out = self.segment(&ids[..start], 0, true, true, false, native);
         while start < ids.len() {
-            let mut next = start + 1;
-            while next < ids.len()
-                && user(self.messages[ids[next]])
-                && same_turn(self.messages[ids[start]], self.messages[ids[next]])
-            {
-                next += 1;
-            }
-            while next < ids.len() && !user(self.messages[ids[next]]) {
-                next += 1;
-            }
+            let (next, prompt) = self.next_turn(ids, start);
             let turn = &ids[start..next];
-            let mut prompt = 1;
-            while prompt < turn.len()
-                && ((user(self.messages[turn[prompt]])
-                    && same_turn(self.messages[turn[0]], self.messages[turn[prompt]]))
-                    || (role(self.messages[turn[prompt]]) == "system"
-                        && self.messages[turn[prompt]]["native_type"] == "USER_SETTINGS_CHANGE"))
-            {
-                prompt += 1;
-            }
             let historical = next < ids.len();
             out.extend(self.segment(
                 turn,
@@ -454,6 +475,36 @@ impl Planner<'_> {
         }
         out
     }
+    fn turn_variants(&self, ids: &[usize], native: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+        let Some(mut start) = ids.iter().position(|&i| user(self.messages[i])) else {
+            return (
+                self.segment(ids, 0, false, false, true, native),
+                self.segment(ids, 0, false, true, true, native),
+                self.segment(ids, 0, true, true, true, native),
+            );
+        };
+        let mut base = self.segment(&ids[..start], 0, true, true, false, native);
+        loop {
+            let (next, prompt) = self.next_turn(ids, start);
+            let turn = &ids[start..next];
+            if next < ids.len() {
+                base.extend(self.segment(turn, prompt, true, true, false, native));
+                start = next;
+            } else {
+                let active_tail = self.segment(turn, prompt, false, false, true, native);
+                let fold_tail = self.segment(turn, prompt, false, true, true, native);
+                let complete_tail = self.segment(turn, prompt, true, true, true, native);
+                let mut fold = Vec::with_capacity(base.len() + fold_tail.len());
+                fold.extend_from_slice(&base);
+                fold.extend(fold_tail);
+                let mut complete = Vec::with_capacity(base.len() + complete_tail.len());
+                complete.extend_from_slice(&base);
+                complete.extend(complete_tail);
+                base.extend(active_tail);
+                return (base, fold, complete);
+            }
+        }
+    }
 }
 
 /// Head and tail are separate spans: no process or conclusion crosses a gap.
@@ -466,12 +517,22 @@ pub(crate) fn plans(messages: &[&Value], split: Option<usize>, native: bool) -> 
         ],
         None => vec![(0, messages.len())],
     };
-    let spans: Vec<Value>=ranges.into_iter().filter(|(a,b)|a<b).map(|(start,end)| {
-        let ids: Vec<_>=(start..end).collect();
-        json!({"start":start,"end":end,"active":planner.turns(&ids,false,false,native),
-            "fold":planner.turns(&ids,false,true,native),"complete":planner.turns(&ids,true,true,native)})
-    }).collect();
-    json!({"version":1,"spans":spans})
+    let spans: Vec<Value> = ranges
+        .into_iter()
+        .filter(|(a, b)| a < b)
+        .map(|(start, end)| {
+            let ids: Vec<_> = (start..end).collect();
+            let (active, fold, complete) = planner.turn_variants(&ids, native);
+            json!({
+                "start": start,
+                "end": end,
+                "active": active,
+                "fold": fold,
+                "complete": complete,
+            })
+        })
+        .collect();
+    json!({"version": 1, "spans": spans})
 }
 
 /// Runs at the provider's publication point, before fan-out to browser streams.

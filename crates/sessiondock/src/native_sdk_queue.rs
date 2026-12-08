@@ -6,7 +6,10 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::broadcast;
 
@@ -51,10 +54,21 @@ impl Input {
     }
 }
 
+pub(super) struct InputHead {
+    pub id: String,
+    pub delivery_id: String,
+    pub state: String,
+    pub runtime_state: String,
+    pub consumption: String,
+    pub result_message_id: Option<Value>,
+    pub fifo_input: Option<Value>,
+}
+
 type Document = BTreeMap<String, Vec<Input>>;
 pub(super) struct Journal {
     database: Mutex<rusqlite::Connection>,
     rows: Mutex<Document>,
+    revision: AtomicU64,
     pub events: broadcast::Sender<Arc<str>>,
 }
 
@@ -256,6 +270,7 @@ impl Journal {
         let journal = Self {
             database: Mutex::new(database),
             rows: Mutex::new(rows),
+            revision: AtomicU64::new(1),
             events,
         };
         for (key, entries) in journal.rows.lock().expect("SDK input journal").iter() {
@@ -302,7 +317,7 @@ impl Journal {
             .transpose()
     }
 
-    fn install(rows: &mut Document, key: &str, row: Input) {
+    fn install(&self, rows: &mut Document, key: &str, row: Input) {
         let entries = rows.entry(key.to_owned()).or_default();
         if let Some(index) = entries.iter().position(|entry| entry.id == row.id) {
             if hot(&row) {
@@ -316,6 +331,7 @@ impl Journal {
         if entries.is_empty() {
             rows.remove(key);
         }
+        self.revision.fetch_add(1, Ordering::AcqRel);
     }
 
     fn publish(&self, key: &str, rows: &Document) {
@@ -378,7 +394,7 @@ impl Journal {
             compact(&mut row);
             self.save(key, &row)?;
             log_transition(Some(&before), &row, "stop");
-            Self::install(&mut rows, key, row);
+            self.install(&mut rows, key, row);
         }
         self.publish(key, &rows);
         Ok(())
@@ -424,7 +440,7 @@ impl Journal {
         };
         self.save(&key, &input)?;
         log_transition(None, &input, "admission");
-        Self::install(&mut rows, &key, input.clone());
+        self.install(&mut rows, &key, input.clone());
         self.publish(&key, &rows);
         Ok(input)
     }
@@ -449,7 +465,7 @@ impl Journal {
         compact(&mut input);
         self.save(key, &input)?;
         log_transition(Some(&before), &input, "update");
-        Self::install(&mut rows, key, input.clone());
+        self.install(&mut rows, key, input.clone());
         self.publish(key, &rows);
         Ok(input)
     }
@@ -464,6 +480,33 @@ impl Journal {
                 row.operation == "turn" && (!terminal(row) || !row.runtime_state.is_empty())
             })
             .cloned()
+    }
+
+    pub fn first_head(&self, key: &str) -> Option<InputHead> {
+        let rows = self.rows.lock().ok()?;
+        let row = rows.get(key)?.iter().find(|row| {
+            row.operation == "turn" && (!terminal(row) || !row.runtime_state.is_empty())
+        })?;
+        let fifo_input = if row.state == "queued" && row.target["source"] == "agy" {
+            row.input.as_ref().map(|input| {
+                json!({
+                    "model": input["model"],
+                    "effort": input["effort"],
+                    "mode": input["mode"],
+                })
+            })
+        } else {
+            None
+        };
+        Some(InputHead {
+            id: row.id.clone(),
+            delivery_id: row.delivery_id.clone(),
+            state: row.state.clone(),
+            runtime_state: row.runtime_state.clone(),
+            consumption: row.consumption.clone(),
+            result_message_id: row.result.as_ref().map(|r| r["message_id"].clone()),
+            fifo_input,
+        })
     }
 
     pub fn has_queued_turn(&self, key: &str) -> bool {
@@ -504,13 +547,29 @@ impl Journal {
         })).collect::<Vec<_>>())
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     pub fn visible(&self, key: &str) -> Value {
         Self::visible_rows(&self.rows.lock().expect("SDK input journal"), key)
     }
 
-    pub fn subscribe(&self, key: &str) -> (Value, broadcast::Receiver<Arc<str>>) {
+    pub fn visible_with_revision(&self, key: &str) -> (u64, Value) {
         let rows = self.rows.lock().expect("SDK input journal");
-        (Self::visible_rows(&rows, key), self.events.subscribe())
+        (
+            self.revision.load(Ordering::Acquire),
+            Self::visible_rows(&rows, key),
+        )
+    }
+
+    pub fn subscribe(&self, key: &str) -> (u64, Value, broadcast::Receiver<Arc<str>>) {
+        let rows = self.rows.lock().expect("SDK input journal");
+        (
+            self.revision.load(Ordering::Acquire),
+            Self::visible_rows(&rows, key),
+            self.events.subscribe(),
+        )
     }
 
     pub fn receipt(input: &Input) -> Value {
