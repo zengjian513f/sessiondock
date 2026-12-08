@@ -325,7 +325,9 @@ DELTA：侧栏资源列及旧偏好已移除；会话资源从右侧「资源」
 
 `search` 能力为 false 时不发 NDJSON，状态是「当前只能筛选标题和目录。」
 
-全文搜索只换左栏。右侧已打开会话的内容、滚动和展开保持原样。搜索态的分组折叠和嵌套折叠与平时分开，开始时是展开的。[`tests/search_no_fold_browser.py`](../tests/search_no_fold_browser.py)、[`tests/search_uuid_browser.py`](../tests/search_uuid_browser.py)。
+提交全文搜索时换左栏结果并更新正文标注，保持已打开会话的滚动和展开状态。搜索态的分组折叠和嵌套折叠与平时分开，开始时是展开的。[`tests/search_no_fold_browser.py`](../tests/search_no_fold_browser.py)、[`tests/search_uuid_browser.py`](../tests/search_uuid_browser.py)。
+
+**DELTA（BUG-20261208-034901-dd8052）：** 点击有正文命中的会话或子代理结果后，在打开的对话或 SDK 历史中滚到第一处匹配，标为当前命中。首尾窗口之间有历史缺口时，按时间顺序补页到首个命中页，保留实时读取游标。「正在定位匹配」允许中止补页，修改查询或离开当前会话也结束此次定位。验收见 [搜索](../tests/search_browser.py)和 [搜索高亮](../tests/search_highlight_browser.py)。
 
 **DELTA（BUG-20261010-093039-38d9b1）：按需模式同样展开全文命中的子会话。**
 全文结果里的独立子会话和子代理直接可见，主会话仅作为子代理的结构行时不显示命中摘要。

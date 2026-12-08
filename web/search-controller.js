@@ -6,7 +6,7 @@
 globalThis.SessionDockSearch = Object.freeze({
   create({state: S, select: $, capabilities: SessionDockCapabilities, store,
     hub: HUB_MODE, sources: SOURCES, nodes: Nodes, appUrl, esc,
-    resetRegexSearch, reTerm, renderSide, showSessionCount, sidebarMatchCount, refreshSearchHighlights,
+    resetRegexSearch, reTerm, renderSide, showSessionCount, sidebarMatchCount, refreshSearchHighlights, cancelSearchResultJump,
     renderNodes, selectedNodeIds, applyNodeState, selectSessionScope, visible, audit, requestId, requestHeaders}) {
     $('#q').oninput = e => {
       cancelSearch();
@@ -43,6 +43,7 @@ globalThis.SessionDockSearch = Object.freeze({
     function cancelSearch(clearQuery = false) {
       clearTimeout(searchInputTimer);
       searchInputTimer = null;
+      cancelSearchResultJump();
       resetRegexSearch();
       ++searchRun;
       if (searchAbort && searchTrace) audit('search.cancelled', {

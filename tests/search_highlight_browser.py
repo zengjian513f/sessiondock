@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Search annotations in ordinary and seven SDK views, using private fixtures."""
+"""Search annotations in ordinary and eight SDK views, using private fixtures."""
 import argparse
 from pathlib import Path
 import tempfile
@@ -14,7 +14,7 @@ from sdk_mode_fixtures import provider
 from sdk_selection_fixtures import snapshots
 from sdk_ui_fixtures import start_sdk
 
-SOURCES = ('codex', 'claude', 'grok', 'agy', 'opencode', 'kiro', 'codebuddy')
+SOURCES = ('codex', 'claude', 'grok', 'agy', 'opencode', 'kiro', 'codebuddy', 'droid')
 
 
 def exercise(browser, base, source, events, width, theme, screenshots):
@@ -71,7 +71,7 @@ def exercise(browser, base, source, events, width, theme, screenshots):
     expect(page.locator('#sdk-input')).to_be_enabled()
     page.keyboard.press('Escape')
 
-    def query(text):
+    def query(text, select=False):
         if width < 600 and not page.locator('#q').is_visible():
             page.locator('.mobile-back').click()
         page.locator('#q').fill(text)
@@ -79,8 +79,9 @@ def exercise(browser, base, source, events, width, theme, screenshots):
         # Enter uses a routed search result, keeping the actual user navigation.
         page.locator('#q').press('Enter')
         expect(page.locator('#side-search-label')).to_have_text('搜索结果')
-        if width < 600:
+        if width < 600 or select:
             page.locator(f'#side .item[data-uid="{uid}"]').click()
+        if width < 600:
             start_sdk(page)
         expect(page.locator('.sdk-history')).to_contain_text('搜索检查 54')
 
@@ -148,11 +149,13 @@ def exercise(browser, base, source, events, width, theme, screenshots):
     expect(page.locator('#mcount')).to_have_text('1/1 处匹配')
     capture('live')
 
-    query('HiddenNeedle')
+    query('HiddenNeedle', select=True)
     process = page.locator('.sdk-history .turn-process[data-turn-id="fold"]')
     fold_toggle = process.locator('.fold-toggle').first
     expect(fold_toggle).to_have_attribute('aria-expanded', 'true')
-    expect(process.locator('mark')).to_have_text('HiddenNeedle')
+    expect(process.locator('mark.cur')).to_have_text('HiddenNeedle')
+    expect(process.locator('mark.cur')).to_be_in_viewport()
+    capture('search-location')
     if source == 'codex':
         fold_toggle.click()
         query('HiddenNeedl.')
@@ -164,7 +167,7 @@ def exercise(browser, base, source, events, width, theme, screenshots):
     expect(long.locator('.more')).to_have_attribute('aria-expanded', 'true')
     expect(long.locator('mark')).to_have_text('TailNeedle')
 
-    if source not in ('kiro', 'codebuddy'):
+    if source not in ('kiro', 'codebuddy', 'droid'):
         page.locator('#a-chat').click()
         ordinary_long = page.locator('#msgs .msg[data-role="user"]').last
         expect(ordinary_long.locator('.more')).to_have_attribute('aria-expanded', 'true')

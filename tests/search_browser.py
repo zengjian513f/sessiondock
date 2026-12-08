@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 
 
 from input_hit_fixtures import hit_fill
@@ -18,6 +19,8 @@ from input_hit_fixtures import hit_fill
 from playwright.sync_api import expect, sync_playwright
 
 from history_fixtures import BINARY, Corpus, claude_row, codex_message, codex_row, isolated_server
+from hub_fixtures import Hub
+from node_auth_fixtures import TOKEN, free_port, node_env
 
 
 def corpus(root):
@@ -44,13 +47,82 @@ def corpus(root):
     return data
 
 
+def search_result_location(browser, base, width, theme, screenshots, surface):
+    context = browser.new_context(viewport={'width': width, 'height': 900},
+                                  color_scheme=theme, service_workers='block')
+    try:
+        page = context.new_page()
+        errors, pages = [], []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.on('request', lambda request: pages.append(request.url)
+                if '/page?cursor=' in request.url else None)
+        page.goto(base, wait_until='domcontentloaded')
+        query = page.locator('#q')
+        page.locator('#opts button[data-o="regex"]').click()
+        query.fill('ArchiveNe[e]dle')
+        query.press('Enter')
+        result = page.locator('#side .item').filter(has_text='Search location fixture')
+        expect(result.locator('.snip mark')).to_have_text('ArchiveNeedle')
+        result.locator('.t').click()
+        mark = page.locator('#msgs mark.cur')
+        expect(mark).to_have_text('ArchiveNeedle')
+        bubble = mark.locator('xpath=ancestor::div[contains(@class,"message-bubble")]').first
+        expect(bubble).to_contain_text('旧记录 0111')
+        expect(mark).to_be_in_viewport()
+        expect(page.locator('#msgs .history-gap')).to_have_count(1)
+        expect(page.locator('#mcount')).to_have_text('1/2 处匹配')
+        assert len(pages) == 3, pages
+        if screenshots:
+            page.screenshot(path=str(screenshots / f'{surface}-{width}-{theme}-history.png'))
+            bubble.screenshot(path=str(screenshots / f'{surface}-{width}-{theme}-match.png'))
+
+        if width < 600:
+            page.locator('#detail .mobile-back').click()
+        # Re-select the same result after its matching page is in the cache.
+        result.locator('.t').press('Enter')
+        expect(mark).to_have_text('ArchiveNeedle')
+        expect(mark).to_be_in_viewport()
+        assert len(pages) == 3, pages
+        if width >= 600:
+            # A cold tab has an independent history cache. Hold its first
+            # pagination request while leaving fulltext search.
+            cold = context.new_page()
+            cold.goto(base, wait_until='domcontentloaded')
+            cold.locator('#q').fill('ArchiveNe[e]dle')
+            cold.locator('#q').press('Enter')
+            held = []
+            cold.route('**/page?cursor=*', lambda route: held.append(route))
+            cold_result = cold.locator('#side .item').filter(has_text='Search location fixture')
+            with cold.expect_request(lambda request: '/page?cursor=' in request.url):
+                cold_result.locator('.t').click()
+            gap = cold.locator('#msgs .history-gap-load')
+            expect(gap).to_contain_text('正在定位匹配')
+            with cold.expect_event('requestfailed', lambda request: '/page?cursor=' in request.url):
+                cold.locator('#side-search-exit').click()
+            held[0].abort()
+            cold.unroute_all(behavior='wait')
+            expect(gap).to_contain_text('载入全部')
+            expect(cold.locator('#msgs mark')).to_have_count(0)
+            cold.close()
+        assert not errors, errors
+        print(f'PASS {surface} {width}/{theme}: search lands on older duplicate across three pages, then cached result',
+              flush=True)
+    finally:
+        context.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
+    parser.add_argument("--screenshots", type=Path)
     args = parser.parse_args()
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sessiondock-search-browser-") as directory:
         data = corpus(Path(directory))
-        with isolated_server(data, args.binary) as (base, _opener), sync_playwright() as playwright:
+        port = free_port()
+        extra = {**node_env(data.root, port, '127.0.0.0/8'), 'SESSIONDOCK_HISTORY_PAGE_EVENTS': '40'}
+        with isolated_server(data, args.binary, extra_env=extra) as (base, _opener), sync_playwright() as playwright:
             launch = {"headless": True}
             if os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE"):
                 launch["executable_path"] = os.environ["PLAYWRIGHT_CHROMIUM_EXECUTABLE"]
@@ -365,6 +437,25 @@ def main():
                 assert any(status == 200 and "application/x-ndjson" in mime for _, status, mime in searches)
                 assert all("progress=1" in url for url, _, _ in searches)
                 print("PASS legacy search browser: AND/OR across messages, phrases, per-term highlighting, stored mode, inline regex, NDJSON results/progress and flags")
+                context.close()
+                sid = 'search-location'
+                data.put(sid, 'codex', [
+                    codex_row('session_meta', {'id': sid, 'cwd': '/synthetic/search'}),
+                    codex_message('user', 'Search location fixture'),
+                    *[codex_message('user', f'旧记录 {index:04d}。' + (' ArchiveNeedle 已确认。'
+                      if index in (111, 576) else ' 页面操作与后续结果保持一致。')) for index in range(580)],
+                ], [])
+                hub_root = data.root / 'hub'
+                hub_root.mkdir()
+                hub = Hub(args.binary.resolve().with_name('sessiondock-hub'), hub_root,
+                          [SimpleNamespace(name='SearchNode', token=TOKEN, port=port)])
+                try:
+                    hub.start()
+                    for surface, endpoint in (('node', base), ('hub', f'http://127.0.0.1:{hub.port}')):
+                        for width, theme in ((1280, 'light'), (390, 'dark')):
+                            search_result_location(browser, endpoint, width, theme, args.screenshots, surface)
+                finally:
+                    hub.stop()
             finally:
                 browser.close()
 

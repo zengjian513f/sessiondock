@@ -99,6 +99,10 @@ def lazy_search(browser, base, data, width, screenshots=None):
         assert len(lists) == before + 1, lists[before:]
         only.click()
         expect(page.locator('#msgs')).to_contain_text('SidecarOnly body 慢特征')
+        expect(page.locator('#msgs mark.cur')).to_have_text('慢特征')
+        expect(page.locator('#msgs mark.cur')).to_be_in_viewport()
+        if screenshots:
+            page.screenshot(path=str(screenshots / f'sidecar-location-{width}.png'))
         if width == 390:
             page.locator('.mobile-back').click()
         search('Needle')

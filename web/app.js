@@ -1186,6 +1186,7 @@ function showMobileDetail() {
 }
 
 function showMobileList() {
+  cancelSearchResultJump();
   if (!S.sel) setSessionPageTitle();
   SessionContentView.close();
   if (typeof T !== 'undefined' && !$('#termpane').classList.contains('hidden')) closeTermPane(true);
@@ -5570,6 +5571,13 @@ function sidebarTitle(session, agent = null) {
   return `<a class="t" draggable="false" href="${esc(url.href)}" title="${esc(title)}">${hl(title)}</a>`;
 }
 
+function openSidebarSession(session, agent = null) {
+  if (session.pending) return openPendingSession(session);
+  if (S.results !== null && (agent || session).hits > 0)
+    return openSearchResult(session.uid, agent?.id || null);
+  return openSession(session.uid, agent?.id || null);
+}
+
 function agentRow(s, a, depth) {
   const it = htmlEl('div', 'item sd-session-card agent tree',
     `${nestLeadMarkup({s, agent: a, depth, kids: 0, closed: false})}
@@ -5586,7 +5594,7 @@ function agentRow(s, a, depth) {
   it.onclick = event => {
     if (sidebarTextSelectionActive()) { event.preventDefault(); return; }
     if (S.nestAttach || S.picking) return;
-    openSession(s.uid, a.id);
+    openSidebarSession(it._nestRow?.s || s, it._nestRow?.agent || a);
   };
   paintAgentStatus(it);
   return it;
@@ -5706,7 +5714,7 @@ function patchSidebarRow(node, row, highlightKey) {
     if (sidebarTextSelectionActive()) { event.preventDefault(); return; }
     if (S.nestAttach) { void pickNestParent(s); return; }
     if (S.picking) { if (sessionPickable(s)) toggleSessionPick(s.uid); return; }
-    s.pending ? openPendingSession(s) : openSession(s.uid);
+    openSidebarSession(s);
   };
   paintItemStatus(node);
 }
@@ -5762,7 +5770,7 @@ function createSidebarRow(r, picked = pickedSessions) {
     if (sidebarTextSelectionActive()) { event.preventDefault(); return; }
     if (S.nestAttach) { void pickNestParent(s); return; }
     if (S.picking) { if (sessionPickable(s)) toggleSessionPick(s.uid); return; }
-    s.pending ? openPendingSession(s) : openSession(s.uid);
+    openSidebarSession(s);
   };
   const star = it.querySelector('.item-star');
   if (star) star.onclick = event => {
@@ -6481,7 +6489,7 @@ function markMatches(root) {
   const history = root.closest('.sdk-history');
   if (history) history._searchHighlightKey = key;
   const disclosures = prepareSearchDisclosures(root, key);
-  if (S.opts.regex) { markRegexMatches(root, key, disclosures); return 0; }
+  if (S.opts.regex) return markRegexMatches(root, key, disclosures);
   const re = reTerm(true);
   if (!re) return 0;
   // 只高亮正文: 折叠预览是正文副本, 高亮在那里会造成重复计数。
@@ -6558,16 +6566,24 @@ async function markRegexMatches(root, key, disclosures) {
   updateMatchNav();
 }
 
+function visibleSearchMarks(box) {
+  return [...(box?.querySelectorAll('mark') || [])].filter(mark =>
+    mark.checkVisibility ? mark.checkVisibility({visibilityProperty: true}) : mark.offsetParent);
+}
+
 function jumpMark(delta) {
-  const paneMarks = [...(activeSearchBox()?.querySelectorAll('mark') || [])];
-  const marks = paneMarks.filter(m => m.checkVisibility ? m.checkVisibility({ visibilityProperty: true }) : m.offsetParent);
+  const box = activeSearchBox(), marks = visibleSearchMarks(box);
   if (!marks.length) return;
-  S.cur = (S.cur + delta + marks.length) % marks.length;
-  marks.forEach(m => m.classList.remove('cur'));
-  marks[S.cur].classList.add('cur');
-  marks[S.cur].scrollIntoView({ block: 'center', behavior: 'smooth' });
-  const c = $('#mcount');
-  if (c) c.textContent = `${S.cur + 1}/${marks.length}${paneMarks.length >= MARK_MAX ? '+' : ''} 处匹配`;
+  const index = marks.findIndex(mark => mark.classList.contains('cur'));
+  const next = index < 0 ? (delta > 0 ? 0 : marks.length - 1) : (index + delta + marks.length) % marks.length;
+  focusSearchMark(box, marks[next]);
+}
+
+function focusSearchMark(box, mark) {
+  box.querySelector('mark.cur')?.classList.remove('cur');
+  mark.classList.add('cur');
+  jumpWithinConversation(mark);
+  updateMatchNav();
 }
 
 function updateMatchNav({jump = false} = {}) {
@@ -6588,7 +6604,12 @@ function updateMatchNav({jump = false} = {}) {
   const box = activeSearchBox();
   const hits = box?.querySelectorAll('mark').length || 0;
   const markCapped = hits >= MARK_MAX;
-  c.textContent = hits ? `${hits}${markCapped ? '+' : ''} 处匹配` : '本页无匹配';
+  const current = box?.querySelector('mark.cur');
+  const marks = current ? visibleSearchMarks(box) : null;
+  const index = marks?.indexOf(current) ?? -1;
+  S.cur = index;
+  c.textContent = index >= 0 ? `${index + 1}/${marks.length}${markCapped ? '+' : ''} 处匹配`
+    : hits ? `${hits}${markCapped ? '+' : ''} 处匹配` : '本页无匹配';
   const capped = markCapped || Boolean(box?.querySelector('.hashit'));
   c.classList.toggle('capped', capped);
   if (capped) {
@@ -6601,6 +6622,67 @@ function updateMatchNav({jump = false} = {}) {
   c._navBound = true;
   if (jump && hits) jumpMark(1);
   return hits;
+}
+
+let searchResultJump = null;
+function cancelSearchResultJump() {
+  searchResultJump?.abort();
+  searchResultJump = null;
+}
+
+async function openSearchResult(uid, agent) {
+  const opening = openSession(uid, agent, {exact: true});
+  const view = inflight, key = searchHighlightKey();
+  const jump = searchResultJump = new AbortController();
+  const signal = AbortSignal.any([jump.signal, view.signal]);
+  const current = () => !signal.aborted && key === searchHighlightKey()
+    && S.sel === uid && S.agent === agent;
+  $('#detail').addEventListener('click', event => {
+    if (event.target.closest('.session-views button')) jump.abort();
+  }, {capture: true, signal});
+  try {
+    await opening;
+    if (!current()) return;
+    // A saved console layout can cover the conversation. Keep its layout
+    // preference while revealing the history this result belongs to.
+    if (typeof T !== 'undefined' && !$('#termpane').classList.contains('hidden')) closeTermPane(true);
+    if (!SessionContentView.kind && !sessionHasChatView(uid) && SdkView.available(uid, agent))
+      SessionContentView.open('sdk', uid, agent);
+    const kind = SessionContentView.kind, generation = kind === 'sdk' ? SdkView.generation : null;
+    const samePane = () => current() && SessionContentView.kind === kind
+      && (generation == null || SdkView.current(generation));
+    let box = activeSearchBox();
+    if (!box) return;
+    await markMatches(box);
+    if (!samePane()) return;
+    const first = visibleSearchMarks(box)[0];
+    const gap = box.querySelector('.history-gap');
+    const button = gap?.querySelector('.history-gap-load');
+    if (button && historyPagesEnabled() && !(first?.compareDocumentPosition(gap) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+      // The first match may be in the omitted middle even when the tail has
+      // matches. Read forward only as far as the first matching page.
+      const re = reTerm(false);
+      const until = async messages => {
+        for (const message of messages) {
+          if (!samePane()) break;
+          if (!SEARCH_ROLES.has(message.role) || !message.text) continue;
+          if (S.opts.regex ? (await regexMatches(message.text)).length : re?.test(message.text)) return true;
+        }
+        return false;
+      };
+      const located = await loadHistoryPage(uid, agent, button, 'all', {signal, current: samePane, until});
+      if (!located || !samePane()) return;
+      box = activeSearchBox();
+      if (!box) return;
+      await markMatches(box);
+    }
+    if (!samePane() || box !== activeSearchBox()) return;
+    const mark = visibleSearchMarks(box)[0];
+    if (mark) focusSearchMark(box, mark);
+  } finally {
+    jump.abort();
+    if (searchResultJump === jump) searchResultJump = null;
+  }
 }
 
 // ---------------------------------------------------------------- 详情
@@ -6794,6 +6876,7 @@ function revealSessionInSidebar(uid, agent, catalog = null) {
 }
 
 async function openSession(uid, agent = null, {exact = false, historyMode = 'push', follow = false, sidebarCatalog = null} = {}) {
+  cancelSearchResultJump();
   const selectedAgent = agent || null;
   if (!selectedAgent && !exact) uid = followContinuedSession(uid, sidebarCatalog || S.sessions);
   if (!selectedAgent && !exact && hiddenForkParent(S.sessions.find(s => s.uid === uid))) {
@@ -7283,7 +7366,7 @@ function paintHistoryPageControls(gap, request) {
     const active = button.dataset.mode === request.mode;
     button.disabled = !active || !request.chain;
     if (active) button.textContent = request.chain
-      ? `正在加载历史… ${(request.loaded || 0).toLocaleString()} / ${request.target.toLocaleString()} 条 · 点击中止`
+      ? `${request.seeking ? '正在定位匹配' : '正在加载历史'}… ${(request.loaded || 0).toLocaleString()} / ${request.target.toLocaleString()} 条 · 点击中止`
       : '正在读取这一页…';
   }
 }
@@ -7425,7 +7508,7 @@ function restoreHistoryPageScroll(top, scrollTop, entry, request) {
   requestAnimationFrame(() => { restore(); requestAnimationFrame(restore); });
 }
 
-async function loadHistoryPage(uid, agent, button, mode = 'all') {
+async function loadHistoryPage(uid, agent, button, mode = 'all', seek = null) {
   agent = agent || null;
   const key = viewKey(uid, agent), entry = cache.get(key);
   if (!historyPagesEnabled() || !entry?.partial) return;
@@ -7438,10 +7521,11 @@ async function loadHistoryPage(uid, agent, button, mode = 'all') {
   if (previous) { previous.ac?.abort(); historyPageRequests.delete(key); }
   const request = {key, uid, agent, entry, cursor: entry.partial.cursor, viewRequest: inflight,
     sdkGeneration: sdkHistoryPageGeneration(uid, agent, button), mode,
-    chain: mode === 'all' && HISTORY_PAGE_CHAIN, aborted: false,
+    chain: mode === 'all' && (!!seek || HISTORY_PAGE_CHAIN), aborted: false, seeking: !!seek,
     basePartial: entry.partial, target: Number(entry.partial.omitted || 0), loaded: 0};
   if (!currentHistoryPage(request)) return;
   const ac = new AbortController();
+  const signal = seek ? AbortSignal.any([ac.signal, seek.signal]) : ac.signal;
   request.ac = ac;
   let timer = setTimeout(() => ac.abort(), SYNC_STALL_MS);
   historyPageRequests.set(key, request);
@@ -7454,7 +7538,7 @@ async function loadHistoryPage(uid, agent, button, mode = 'all') {
   try {
     for (;;) {
       if (!/^[0-9a-f]{32}$/.test(request.cursor || '')) throw new Error('历史分页凭据缺失，请重新载入当前历史。');
-      const {data, bytes} = await fetchHistoryPage(uid, agent, request.cursor, ac.signal, partial, mode);
+      const {data, bytes} = await fetchHistoryPage(uid, agent, request.cursor, signal, partial, mode);
       if (!currentHistoryPage(request)) return;
       const backward = mode === 'backward';
       const page = validateHistoryPage(data, partial, request.cursor, backward);
@@ -7468,7 +7552,8 @@ async function loadHistoryPage(uid, agent, button, mode = 'all') {
         resume: partial.resume ? {...partial.resume, stop: backward ? page.start : page.stop} : undefined} : null;
       request.loaded += data.messages.length;
       request.cursor = partial?.cursor || null;
-      if (!request.chain || !partial) break;
+      if (!request.chain || !partial || (seek && await seek.until(data.messages))) break;
+      if (seek && !seek.current()) break;
       const currentGap = historyPageRoot(request)?.querySelector('.history-gap');
       if (currentGap) paintHistoryPageControls(currentGap, request);
       clearTimeout(timer);
@@ -7476,12 +7561,12 @@ async function loadHistoryPage(uid, agent, button, mode = 'all') {
     }
   } catch (error) {
     // 用户中止连续翻页：已取到的页保留，按钮回到剩余数；其余失败照常提示。
-    if (!(error?.name === 'AbortError' && request.aborted)) failure = error;
+    if (!(error?.name === 'AbortError' && (request.aborted || seek?.signal.aborted))) failure = error;
   } finally {
     clearTimeout(timer);
     // Publish accepted pages together. Live appends can continue to update
     // the original tail and checkpoints while the gap is being filled.
-    if (pages.length && cache.get(key) === entry && entry.partial === request.basePartial) {
+    if (pages.length && (!seek || seek.current()) && cache.get(key) === entry && entry.partial === request.basePartial) {
       const at = request.basePartial.head;
       const merged = entry.msgs.slice(0, at);
       for (const page of pages) for (const message of page) merged.push(message);
@@ -7504,11 +7589,12 @@ async function loadHistoryPage(uid, agent, button, mode = 'all') {
     await renderSession(entry.meta, entry.msgs, entry.activity, {startWatch: false, historyPageEntry: entry});
     if (currentHistoryPageEntry(request)) {
       if (request.sdkGeneration != null) SdkView.useHistory(entry, true);
-      restoreHistoryPageScroll(top, scrollTop, entry, request);
+      if (!seek?.current() || request.aborted || failure) restoreHistoryPageScroll(top, scrollTop, entry, request);
       if (failure) historyPageFailure(request, historyPageRoot(request)?.querySelector(`[data-mode="${mode}"]`), failure);
     }
   } else if (failure) historyPageFailure(request,
     historyPageRoot(request)?.querySelector(`[data-mode="${mode}"]`) || button, failure);
+  return !request.aborted && !failure;
 }
 
 /** 页已取到、只等渲染：视图与缓存条目仍是发起时的那份即可（游标已推进）。 */
@@ -7679,7 +7765,7 @@ async function renderSession(meta, msgs, activity = null, { startWatch = true, h
   progressDone();
 
   markMatches(box);
-  updateMatchNav({jump: true});
+  updateMatchNav({jump: !searchResultJump || searchResultJump.signal.aborted});
   if (!preview && typeof renderComposer === 'function') {
     if (S.agent) $('#composer').classList.add('hidden');
     else renderComposer();
@@ -13423,7 +13509,7 @@ MOBILE.addEventListener?.('change', e => {
 const searchController = SessionDockSearch.create({
   state: S, select: $, capabilities: SessionDockCapabilities, store,
   hub: HUB_MODE, sources: SOURCES, nodes: Nodes, appUrl, esc,
-  resetRegexSearch, reTerm, renderSide, showSessionCount, sidebarMatchCount, refreshSearchHighlights,
+  resetRegexSearch, reTerm, renderSide, showSessionCount, sidebarMatchCount, refreshSearchHighlights, cancelSearchResultJump,
   renderNodes, selectedNodeIds, applyNodeState, selectSessionScope, visible,
   audit: browserAuditEvent, requestId,
   requestHeaders: trace => ({'X-SessionDock-Trace': trace, 'X-SessionDock-Page': AUDIT_PAGE_ID}),
