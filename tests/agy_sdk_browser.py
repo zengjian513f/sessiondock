@@ -1212,15 +1212,19 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
                'docs': {'role': 'worker', 'phase': 'WAITING', 'model': MODEL},
                'verifier': {'role': 'verifier', 'phase': 'STARTING', 'model': MODEL}}
     first = {'seq': 1, 'agent': 'coordinator', 'time': '2026-12-04T10:02:00Z',
-             'text': '@docs 核对 SDK 入口文档。@verifier 检查节点与 Hub 的行为。'}
+             'text': '## 本轮任务\n\n@docs 核对 SDK 入口文档。@verifier 检查节点与 Hub 的行为。'}
     second = {'seq': 2, 'agent': 'docs', 'time': '2026-12-04T10:03:00Z',
-              'text': '已核对 **README** 和会话操作说明。'}
+              'text': '已核对 [SDK 文档](https://example.invalid/sdk) 和 `--swarm-only` 的用法。\n\n'
+                      '```text\nnode：成员及帖子均可读取\nhub：同一看板经节点代理读取\n```'}
     third = {'seq': 3, 'agent': 'verifier', 'time': '2026-12-04T10:04:00Z',
-             'text': '**验证完成**。节点和 Hub 显示同一批原生帖子。'}
+             'text': '**验证完成**。节点和 Hub 显示同一批原生帖子。\n\n'
+                     '- 草稿在关闭看板后仍可继续编辑。\n- 停止协调会话后仍可查看成员和帖子。'}
     title = 'SDK 文档和入口验收'
     task = '/swarm 让成员核对 SDK 文档，并由验证者验收。'
+    css_value = '(node, prop) => getComputedStyle(node).getPropertyValue(prop)'
     for index, (width, theme) in enumerate(((1280, 'light'), (1280, 'dark'), (390, 'light'), (390, 'dark'))):
-        context = browser.new_context(viewport={'width': width, 'height': 900}, color_scheme=theme,
+        viewport = {'width': width, 'height': 900 if width > 720 else 720}
+        context = browser.new_context(viewport=viewport, color_scheme=theme,
                                       service_workers='block', permissions=['local-network-access'])
         try:
             page = context.new_page()
@@ -1230,36 +1234,66 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
             request_count = len(fixture.inputs())
             composer = page.locator('#sdk-input')
             composer.fill('准备保留的会话草稿')
-            action = page.get_by_role('button', name='Swarm 看板', exact=True, include_hidden=True)
-            if not action.is_visible():
+            prose = page.locator('.sdk-msgs .mb p').first
+            expect(prose).to_be_visible()
+            if screenshots and surface == 'node' and index in (0, 3):
+                page.screenshot(path=screenshots / f'agy-session-{width}-{theme}.png')
+            if width > 720:
+                actions = page.locator('.sdk-pickers')
+            else:
                 page.locator('#sdk-more').click()
-            action.click()
+                actions = page.locator('#sdk-more-menu')
+            actions.get_by_role('button', name='Swarm 看板', exact=True).click()
             dialog = page.get_by_role('dialog', name='Swarm 看板')
             expect(dialog).to_be_visible()
+            heading = dialog.get_by_role('heading', name='Swarm 看板')
+            close = dialog.get_by_role('button', name='关闭')
+            posts = dialog.get_by_role('article')
+            for element, reference, properties in (
+                (heading, page.locator('#settings-title'), ('font-family', 'font-size', 'line-height')),
+                (close, page.locator('#settings-dialog .modal-close'), ('border-radius', 'background-color')),
+            ):
+                for prop in properties:
+                    expect(element).to_have_css(prop, reference.evaluate(css_value, prop))
+            expect(close).to_have_text('×')
             if index == 0:
                 expect(dialog).to_contain_text('当前会话还没有 Swarm 看板')
                 if screenshots:
                     page.screenshot(path=screenshots / f'agy-swarm-{surface}-empty.png')
                 roster.write_text(json.dumps({'title': title, 'members': members}))
-                feed.write_text(json.dumps(first) + '\n' + json.dumps(second) + '\n' + json.dumps(third))
+                feed.write_text('')
                 anchor.write_text(json.dumps({'version': 1, 'backend': 'local', 'swarm_id': SID}))
-                expect(dialog).to_contain_text(title)
+                expect(dialog.get_by_text('暂无帖子')).to_be_visible()
+                if screenshots:
+                    page.screenshot(path=screenshots / f'agy-swarm-{surface}-no-posts.png')
+                feed.write_text('\n'.join(map(json.dumps, (first, second, third))))
+                expect(posts).to_have_count(2)
                 expect(dialog).not_to_contain_text('验证完成')
                 with feed.open('a') as file:
                     file.write('\n')
-                expect(dialog.locator('.agy-swarm-post').last).to_contain_text('验证完成')
+                expect(posts.last).to_contain_text('验证完成')
             expect(dialog).to_contain_text(title)
-            expect(dialog.get_by_role('listitem')).to_have_count(3)
+            expect(dialog.get_by_role('region', name='成员').get_by_role('listitem')).to_have_count(3)
             expect(dialog).to_contain_text('等待中')
-            expect(dialog.get_by_role('button', name='关闭')).to_be_visible()
-            expect(dialog.locator('.agy-swarm-post-head').first).to_be_visible()
-            expect(dialog.locator('.agy-swarm-post')).to_have_count(3)
+            expect(posts).to_have_count(3)
+            expect(posts.first.get_by_role('heading', name='本轮任务')).to_be_visible()
+            expect(posts.nth(1).get_by_role('link', name='SDK 文档')).to_be_visible()
+            expect(posts.nth(1).locator('pre')).to_have_css('white-space', 'pre-wrap')
+            for prop in ('font-family', 'font-size', 'line-height', 'white-space'):
+                expect(posts.first.locator('p')).to_have_css(prop, prose.evaluate(css_value, prop))
+            scroll = dialog.locator('.agy-swarm-posts')
+            if width <= 720:
+                scroll.press('Home')
+                expect(scroll).to_have_js_property('scrollTop', 0)
+                expect(posts.first).to_be_in_viewport()
             if screenshots:
                 page.screenshot(path=screenshots / f'agy-swarm-{surface}-{width}-{theme}.png')
             if width > 720:
                 page.keyboard.press('Escape')
             else:
-                dialog.get_by_role('button', name='关闭').click()
+                scroll.press('End')
+                expect(posts.last).to_be_in_viewport()
+                close.click()
             expect(dialog).to_be_hidden()
             expect(composer).to_have_value('准备保留的会话草稿')
             assert len(fixture.inputs()) == request_count

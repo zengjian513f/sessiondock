@@ -7,9 +7,9 @@ const AgySwarmBoard = {
     const dialog = el('dialog', 'app-dialog agy-swarm-board');
     dialog.setAttribute('aria-labelledby', 'agy-swarm-heading');
     dialog.innerHTML = `
-      <div class="agy-swarm-header">
+      <div class="modal-head agy-swarm-header">
         <div><h2 id="agy-swarm-heading">Swarm 看板</h2><p hidden></p></div>
-        <button class="btn" type="button" autofocus>关闭</button>
+        <button class="modal-close" type="button" title="关闭" aria-label="关闭" autofocus>×</button>
       </div>
       <p class="agy-swarm-notice" role="status">正在读取看板…</p>
       <div class="agy-swarm-columns" hidden>
@@ -127,13 +127,15 @@ const AgySwarmBoard = {
     if (slice.length) {
       const fragment = document.createDocumentFragment();
       for (const post of slice) {
-        const item = el('article', 'agy-swarm-post');
-        const header = el('div', 'agy-swarm-post-head');
+        const item = el('article', 'msg message-with-header agy-swarm-post');
+        const header = el('div', 'message-header');
         if (post.agent) header.append(el('strong', '', '@' + post.agent));
-        if (post.time) header.append(el('time', '', fmtTime(post.time)));
-        const message = el('div', 'md');
+        if (post.time) header.append(el('time', 'message-time', fmtTime(post.time)));
+        const bubble = el('div', 'message-bubble');
+        const message = el('div', 'mb');
         message.innerHTML = md(post.text, true);
-        item.append(header, message);
+        bubble.append(message);
+        item.append(header, bubble);
         fragment.append(item);
       }
       feed.append(fragment);
