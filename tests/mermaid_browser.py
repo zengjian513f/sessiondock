@@ -17,7 +17,7 @@ from sdk_start_stop_fixtures import provider
 
 HORIZONTAL = '''flowchart LR
     subgraph morning["09:31 盘前特征缓存"]
-        input["静态输入 [B, 61]（昨日日终统计、前五日特征和十一列早盘竞价）"] --> encode["LayerNorm(61) + Linear(61->48) + SiLU 激活，保留所有编码维度"]
+        input["1. 静态输入 [B, 61]（昨日日终统计、前五日特征和十一列早盘竞价）"] --> encode["LayerNorm(61) + Linear(61->48) + SiLU 激活，保留所有编码维度"]
         input --> GRU["时序状态 GRUCell(48, 32)"]
         input --> pool["池化 Conv1d(48,32)+MaxPool1d(4)+LayerNorm(32)+Linear(32,64)+SiLU+Linear(64,32)"]
         encode --> cache["缓存特征 [B, 32]"]
@@ -147,6 +147,8 @@ def check(page, base, label, width, theme, screenshots):
         diagram = horizontal.frame_locator('iframe').locator('svg').first
         expect(diagram).to_be_visible()
         expect(diagram).to_contain_text('缓存特征')
+        expect(diagram).to_contain_text('1. 静态输入')
+        expect(diagram).not_to_contain_text('Unsupported markdown: list')
         expect(diagram).to_contain_text('Linear(61->48)')
         assert diagram.locator('.cluster').count() == 2
         check_labels(diagram)
@@ -306,11 +308,14 @@ def check_fallback_and_search(browser, base, screenshots):
         expect(chart.locator('iframe')).to_be_visible()
         page.locator('#q').press('Escape')
         expect(chart.locator('iframe')).to_be_visible()
-        initial = chart.locator('iframe').get_attribute('srcdoc')
+        # Closing search can leave the chart offscreen. Bring it back into
+        # view so the lazy renderer can repaint it for the current theme.
+        chart.scroll_into_view_if_needed()
+        expect(chart).to_be_in_viewport()
         page.emulate_media(color_scheme='light')
         expect(page.locator('html')).to_have_attribute('data-theme', 'light')
-        expect(chart.locator('iframe')).not_to_have_attribute('srcdoc', initial)
         frame_html = chart.frame_locator('iframe').locator('html')
+        expect(frame_html).to_have_css('color-scheme', 'light')
         expect(frame_html).to_have_css('background-color', chart.evaluate('el => getComputedStyle(el).backgroundColor'))
     finally:
         page.close()
