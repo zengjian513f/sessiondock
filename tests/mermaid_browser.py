@@ -240,11 +240,11 @@ def check(page, base, label, width, theme, screenshots):
         text_mode.click()
         text_mode.click()
         label_text = frame.locator('foreignObject p').filter(has_text='通道拼接')
-        expect(label_text).to_be_visible()
-        bounds = label_text.evaluate('text => text.getBoundingClientRect().toJSON()')
-        frame_bounds = vertical.locator('iframe').bounding_box()
-        x = frame_bounds['x'] + bounds['x']
-        y = frame_bounds['y'] + bounds['y'] + bounds['height'] / 2
+        label_text.scroll_into_view_if_needed()
+        expect(label_text).to_be_in_viewport(ratio=0.99)
+        bounds = label_text.bounding_box()
+        x = bounds['x']
+        y = bounds['y'] + bounds['height'] / 2
         # Chromium's native input dispatch keeps the selection drag inside the
         # sandboxed frame instead of using Playwright's cross-frame DnD interception.
         for action, delta, buttons in (('mousePressed', .5, 1),
@@ -254,7 +254,8 @@ def check(page, base, label, width, theme, screenshots):
                 'type': action, 'x': x + delta, 'y': y, 'button': 'left',
                 'buttons': buttons, 'clickCount': 1,
             })
-        assert '通道拼接' in label_text.evaluate('el => el.ownerDocument.getSelection().toString()')
+        selection = label_text.evaluate('el => el.ownerDocument.getSelection().toString()')
+        assert '通道拼接' in selection, (label, view, width, theme, selection)
         invalid.scroll_into_view_if_needed()
         expect(invalid.get_by_role('status')).to_have_text('Mermaid 源码')
         expect(invalid.locator('code')).to_be_visible()
