@@ -17,9 +17,9 @@
 .agy-swarm-roster, .agy-swarm-feed { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .agy-swarm-roster { flex: 0 0 224px; border-inline-end: 1px solid var(--border); }
 .agy-swarm-roster-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; }
-.agy-swarm-roster-head h3, .agy-swarm-feed-head h3 { margin: 0; font-size: 13px; color: var(--muted); }
+.agy-swarm-roster-head h3, .agy-swarm-feed > h3 { margin: 0; font-size: 13px; color: var(--muted); }
 .agy-swarm-feed { flex: 1; background: var(--bg); }
-.agy-swarm-feed-head { flex: none; padding: 10px 16px; overflow-wrap: anywhere; }
+.agy-swarm-feed > h3 { flex: none; padding: 10px 16px; overflow-wrap: anywhere; }
 .agy-swarm-select { display: none; }
 .agy-swarm-roster ul, .agy-swarm-posts {
   margin: 0; overflow: auto; overscroll-behavior: contain;
@@ -55,18 +55,18 @@
     inset: 0; margin: 0; border: 0; border-radius: 0; max-width: none; max-height: none;
     width: calc(100vw / var(--interface-scale)); height: calc(100dvh / var(--interface-scale));
   }
-  .agy-swarm-header { padding-top: max(10px, env(safe-area-inset-top)); padding-bottom: 10px; align-items: center; }
+  .agy-swarm-header { padding-block: max(2px, env(safe-area-inset-top)) 2px; align-items: center; gap: 8px; }
+  .agy-swarm-header h2 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .agy-swarm-header .modal-close { width: 40px; height: 40px; }
   .agy-swarm-columns { flex-grow: 1; }
-  .agy-swarm-roster, .agy-swarm-post-author { display: none; }
-  .agy-swarm-feed-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-block: 6px; }
-  :is(.agy-swarm-header, .agy-swarm-feed-head, .agy-swarm-posts, .agy-swarm-notice) {
+  .agy-swarm-roster, .agy-swarm-header p, .agy-swarm-feed > h3 { display: none; }
+  :is(.agy-swarm-header, .agy-swarm-posts, .agy-swarm-notice) {
     padding-left: max(16px, env(safe-area-inset-left)); padding-right: max(16px, env(safe-area-inset-right));
   }
   .agy-swarm-select:not([hidden]) {
-    display: block; min-width: 0; max-width: min(65%, 250px); min-height: 38px; padding: 4px 8px;
+    display: block; min-width: 0; max-width: min(46%, 220px); min-height: 38px; padding: 4px 8px;
     background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
     font: inherit; font-size: 16px; text-overflow: ellipsis;
   }
-  .agy-swarm-posts { flex: 1; padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+  .agy-swarm-posts { flex: 1; padding-block: 6px max(12px, env(safe-area-inset-bottom)); }
 }

@@ -1200,6 +1200,23 @@ def check_writer_logs(events, blocked_input, warm_input):
     print('Agy: one writer check per warm send, explicit occupancy failure and same-process recovery verified', flush=True)
 
 
+def assert_swarm_mobile_layout(dialog, viewport):
+    assert dialog.bounding_box() == {'x': 0, 'y': 0, **viewport}
+    toolbar = dialog.locator('.agy-swarm-header')
+    toolbar_rect = toolbar.bounding_box()
+    assert toolbar_rect['height'] <= 45
+    for control in (toolbar.get_by_role('heading', name='Swarm 看板'),
+                    toolbar.get_by_role('combobox', name='筛选成员'),
+                    toolbar.get_by_role('button', name='关闭')):
+        rect = control.bounding_box()
+        assert abs(rect['y'] + rect['height'] / 2 - toolbar_rect['height'] / 2) <= 1
+    expect(toolbar.locator('p')).to_be_hidden()
+    feed = dialog.get_by_role('region', name=re.compile(r'^帖子'))
+    expect(feed.locator('#agy-swarm-posts')).to_be_hidden()
+    feed_rect = feed.bounding_box()
+    assert feed_rect['width'] == viewport['width'] and feed_rect['y'] == toolbar_rect['height']
+
+
 def exercise_swarm_board(browser, base, fixture, screenshots, surface):
     board_path = fixture.native / 'brain' / SID / '.system_generated/swarm'
     board_path.mkdir(exist_ok=True)
@@ -1232,7 +1249,7 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
     css_value = '(node, prop) => getComputedStyle(node).getPropertyValue(prop)'
     for index, (width, theme) in enumerate(((1280, 'light'), (1280, 'dark'), (390, 'light'), (390, 'dark'))):
         mobile = width <= 720
-        viewport = {'width': width, 'height': 580 if mobile else 900}
+        viewport = {'width': width, 'height': 560 if mobile else 900}
         context = browser.new_context(viewport=viewport, color_scheme=theme, is_mobile=mobile, has_touch=mobile,
                                       service_workers='block', permissions=['local-network-access'])
         try:
@@ -1296,9 +1313,7 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
                 expect(picker).to_be_visible()
                 expect(picker).to_have_value('')
                 expect(picker.locator('option')).to_have_count(len(members) + 1)
-                assert dialog.bounding_box() == {'x': 0, 'y': 0, **viewport}
-                assert feed_rect['width'] == width and feed_rect['y'] < 100
-                assert picker.bounding_box()['height'] <= 44
+                assert_swarm_mobile_layout(dialog, viewport)
             else:
                 expect(picker).to_be_hidden()
                 expect(member_panel.get_by_role('listitem')).to_have_count(len(members))
@@ -1316,7 +1331,8 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
                 expect(posts.first.locator('p')).to_have_css(prop, prose.evaluate(css_value, prop))
             scroll = dialog.locator('.agy-swarm-posts')
             if mobile:
-                scroll.press('Home')
+                page.mouse.move(width / 2, viewport['height'] / 2)
+                page.mouse.wheel(0, -1000)
                 expect(scroll).to_have_js_property('scrollTop', 0)
                 expect(posts.first).to_be_in_viewport()
                 assert scroll.evaluate('node => node.scrollHeight > node.clientHeight')
@@ -1326,7 +1342,6 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
             if mobile:
                 picker.select_option('docs')
                 expect(picker).to_have_value('docs')
-                expect(dialog.get_by_role('heading', name='帖子', exact=True)).to_be_visible()
             else:
                 if theme == 'dark':
                     docs_member.press('Space')
@@ -1360,7 +1375,7 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
                 expect(picker).to_be_visible()
                 expect(member_panel).to_be_hidden()
                 expect(close).to_be_in_viewport()
-                assert dialog.bounding_box() == {'x': 0, 'y': 0, **landscape}
+                assert_swarm_mobile_layout(dialog, landscape)
                 if screenshots:
                     page.screenshot(path=screenshots / f'agy-swarm-{surface}-landscape.png')
                 page.set_viewport_size(viewport)

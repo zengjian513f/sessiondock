@@ -6,9 +6,13 @@ const AgySwarmBoard = {
     view.closeToolbarMenus();
     const dialog = el('dialog', 'app-dialog agy-swarm-board');
     dialog.setAttribute('aria-labelledby', 'agy-swarm-heading');
+    dialog.setAttribute('aria-describedby', 'agy-swarm-topic');
     dialog.innerHTML = `
       <div class="modal-head agy-swarm-header">
-        <div><h2 id="agy-swarm-heading">Swarm 看板</h2><p hidden></p></div>
+        <div><h2 id="agy-swarm-heading">Swarm 看板</h2><p id="agy-swarm-topic" hidden></p></div>
+        <select class="agy-swarm-select" aria-label="筛选成员" aria-controls="agy-swarm-post-list" hidden>
+          <option value="">全部成员</option>
+        </select>
         <button class="modal-close" type="button" title="关闭" aria-label="关闭" autofocus>×</button>
       </div>
       <p class="agy-swarm-notice" role="status">正在读取看板…</p>
@@ -21,12 +25,7 @@ const AgySwarmBoard = {
           <ul></ul>
         </section>
         <section class="agy-swarm-feed" aria-labelledby="agy-swarm-posts">
-          <div class="agy-swarm-feed-head">
-            <h3 id="agy-swarm-posts">帖子<span class="agy-swarm-post-author"></span></h3>
-            <select class="agy-swarm-select" aria-label="筛选成员" aria-controls="agy-swarm-post-list" hidden>
-              <option value="">全部成员</option>
-            </select>
-          </div>
+          <h3 id="agy-swarm-posts">帖子</h3>
           <div class="agy-swarm-posts" id="agy-swarm-post-list" tabindex="0"></div>
         </section>
       </div>`;
@@ -116,13 +115,13 @@ const AgySwarmBoard = {
     const select = dialog.querySelector('.agy-swarm-select');
     select.selectedIndex = member === null ? 0 : Array.from(select.options)
       .findIndex((option, index) => index > 0 && option.value === member);
-    dialog.querySelector('.agy-swarm-post-author').textContent = member === null ? '' : ` · @${member}`;
+    dialog.querySelector('#agy-swarm-posts').textContent = member === null ? '帖子' : `帖子 · @${member}`;
   },
 
   render(board, raw) {
     const {dialog, data: previous} = board;
     const next = raw?.board;
-    const title = dialog.querySelector('.agy-swarm-header p');
+    const title = dialog.querySelector('#agy-swarm-topic');
     const nextTitle = next?.title || '';
     const titleHidden = !nextTitle;
     if (title.textContent !== nextTitle) title.textContent = nextTitle;
@@ -134,6 +133,7 @@ const AgySwarmBoard = {
       ? '远程 Swarm 看板需在 Agy 中打开。' : '当前会话还没有 Swarm 看板。');
     board.data = next;
     if (!next) {
+      dialog.querySelector('.agy-swarm-select').hidden = true;
       this.setMember(board, null);
       return;
     }
