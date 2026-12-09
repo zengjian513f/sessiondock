@@ -976,6 +976,18 @@ pub fn build(
         }
     }
     let reused_set: HashSet<&str> = reused_uids.iter().map(String::as_str).collect();
+    let catalog_seed = |uid: &str, entry: &CandidateRef| {
+        Arc::new(CatalogSeed {
+            uid: uid.to_owned(),
+            source: entry.source,
+            declared_ids: entry.summary.declared_ids.clone(),
+            scope: graph.select_main(uid).and_then(|()| {
+                graph.chain(uid)?;
+                graph.native_scope(uid)
+            }),
+            subagent: graph.agents.contains_key(uid),
+        })
+    };
     let catalog = if let Some(prev) = prev_catalog {
         let mut catalog = prev.clone();
         let vanished: Vec<String> = catalog
@@ -990,39 +1002,13 @@ pub fn build(
             if reused_set.contains(uid.as_str()) && catalog.contains_key(uid.as_str()) {
                 continue;
             }
-            catalog.insert(
-                uid.clone(),
-                Arc::new(CatalogSeed {
-                    uid: uid.clone(),
-                    source: entry.source,
-                    declared_ids: entry.summary.declared_ids.clone(),
-                    scope: graph.select_main(uid).and_then(|()| {
-                        graph.chain(uid)?;
-                        graph.native_scope(uid)
-                    }),
-                    subagent: graph.agents.contains_key(uid),
-                }),
-            );
+            catalog.insert(uid.clone(), catalog_seed(uid, entry));
         }
         catalog
     } else {
         entries
             .iter()
-            .map(|(uid, entry)| {
-                (
-                    uid.clone(),
-                    Arc::new(CatalogSeed {
-                        uid: uid.clone(),
-                        source: entry.source,
-                        declared_ids: entry.summary.declared_ids.clone(),
-                        scope: graph.select_main(uid).and_then(|()| {
-                            graph.chain(uid)?;
-                            graph.native_scope(uid)
-                        }),
-                        subagent: graph.agents.contains_key(uid),
-                    }),
-                )
-            })
+            .map(|(uid, entry)| (uid.clone(), catalog_seed(uid, entry)))
             .collect()
     };
     Built {

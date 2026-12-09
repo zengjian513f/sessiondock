@@ -4,7 +4,6 @@
 // 已落盘的历史仍由普通读模型给出，气泡与消息模式完全相同；进行中的回合、
 // 审批和提问来自节点与共享 Codex app-server 的连接（/api/codex-sdk/*）。
 // 这里只负责呈现与交互，不解析终端画面，也不另存历史。
-const CODEX_SDK_STREAM_STALL_MS = 30000;
 const CodexSdkView = {
   ...SdkUI.methods,
   uid: '', agent: null, pane: null, es: null, generation: 0,
@@ -25,13 +24,8 @@ const CodexSdkView = {
   },
 
   open(uid, pane, agent = null, {historyReady = null, readOnly = false, observing = false} = {}) {
-    this.close();
+    const generation = this.openBase(uid, pane, agent, {historyReady, readOnly});
     this.stopped = false;
-    this.uid = uid; this.agent = agent; this.pane = pane;
-    this.historyReady = historyReady;
-    this.readOnly = readOnly;
-    this.pendingAtOpen = !agent && !!this.pending(uid);
-    const generation = ++this.generation;
     const remembered=UsageUI.remembered(uid,agent);
     this.limits=null;this.cachedUsage=remembered?.usage || null;
     this.limitsRecordedAt=null;this.limitsAccountAt=null;
@@ -78,40 +72,19 @@ const CodexSdkView = {
   },
 
   close() {
-    this.sdkCursor = null;
-    this.cancelSnapshotBuild();
     UsageUI.watchers.delete(this.pane);
-    if(this.uid)UsageUI.remember(this.uid,this.agent,{usage:this.summary && Object.hasOwn(this.summary,'usage') ? this.summary.usage : this.cachedUsage});
-    this.quotaRead?.abort();this.quotaRead=null;
-    this.recordedRead?.abort();this.recordedRead=null;this.recordedEnd=null;this.recordedAt=null;this.recordedModel=null;
-    this.setConnected(false);
-    if (this.input) PathCompletion.close(this.input);
-    CodexSdkCompose.close(this);
-    CodexSdkActions.close(this);
-    CodexSdkControls.close(this);
-    CodexSdkGoal.close(this);
-    this.generation++;
-    this.es?.close();
-    this.es = null;
-    SdkUI.closeToolbar(this);
-    disposeMessageObservers(this.box);
-    clearTimeout(this.historyTimer);
-    clearTimeout(this.openRetryTimer);
-    clearTimeout(this.reconnectTimer);
-    clearTimeout(this.streamWatchdog);
+    if (this.uid) UsageUI.remember(this.uid, this.agent, {usage: this.summary && Object.hasOwn(this.summary, 'usage') ? this.summary.usage : this.cachedUsage});
+    this.quotaRead?.abort(); this.quotaRead = null;
+    this.recordedRead?.abort(); this.recordedRead = null; this.recordedEnd = this.recordedAt = this.recordedModel = null;
+    this.closeBase(() => { CodexSdkActions.close(this); CodexSdkControls.close(this); CodexSdkGoal.close(this); });
     this.cancelStreamPaint();
-    this.openRead?.abort();
-    this.openRead = null; this.openFailed = false; this.openRetryTimer = 0; this.openRetryDelay = 1000;
+    clearTimeout(this.openRetryTimer); this.openRetryTimer = 0; this.openRetryDelay = 1000;
     clearTimeout(this.limitsRetryTimer);
-    this.limitsRead?.abort();
-    this.limitsRead = null; this.limitsRetryTimer = 0; this.limitsRetryDelay = 1000;
+    this.limitsRead?.abort(); this.limitsRead = null; this.limitsRetryTimer = 0; this.limitsRetryDelay = 1000;
     this.items.clear(); this.nodes.clear(); this.requests.clear();
-    this.turn = null; this.replayOmitted = new Set(); this.summary = null; this.cachedUsage = null; this.limits = null; this.limitsRecordedAt = null; this.limitsFresh = false;
+    this.turn = null; this.replayOmitted = new Set(); this.summary = this.cachedUsage = this.limits = this.limitsRecordedAt = null; this.limitsFresh = false;
     this.models = [];
-    this.pane = this.box = this.history = this.live = this.notice = this.input = null;
-    this.uid = ''; this.agent = null; this.historyData = null; this.historyEntry = null;
-    this.historyReady = null; this.historyFailed = false;
-    this._questionHistoryData = null; this._questionHistoryMessages = null; this._questionHistoryBase = null;
+    this._questionHistoryData = this._questionHistoryMessages = this._questionHistoryBase = null;
   },
 
   layoutToolbar(width = this.toolbarWidth) {
@@ -180,49 +153,8 @@ const CodexSdkView = {
   },
 
   connectEvents(generation) {
-    const uid = this.uid;
-    const query = new URLSearchParams({uid, agent: this.agent || ''});
-    if (this.observeOnly) query.set('observe', '1');
-    query.set('resume', '1');
-    if (this.sdkCursor) query.set('cursor', this.sdkCursor);
-    identifySdkStream(query, uid);
-    const es = new EventSource(appUrl(`api/codex-sdk/events?${query}`));
-    this.es = es;
     let received = false;
-    const activity = () => {
-      if (!this.current(generation) || this.es !== es) return;
-      clearTimeout(this.streamWatchdog);
-      this.streamWatchdog = setTimeout(() => {
-        if (!this.current(generation) || this.es !== es) return;
-        browserAuditEvent('sdk.stream.reconnect', {reason: 'heartbeat_timeout'}, {uid});
-        disconnected(true);
-      }, CODEX_SDK_STREAM_STALL_MS);
-    };
-    es.addEventListener('resumed', () => {
-      if (!this.current(generation) || this.es !== es) return;
-      activity();
-      received = true;
-      this.setConnected(true);
-      this.paintStatus();
-    });
-    es.addEventListener('sdk', event => {
-      if (!this.current(generation) || this.es !== es) return;
-      let packet;
-      try { packet = JSON.parse(event.data); } catch { return; }
-      activity();
-      received = true;
-      if (packet.type === 'snapshot') {
-        measureBrowserWork('codex.snapshot', () => this.applySnapshot(packet.raw),
-          {items: packet.raw?.items?.length || 0});
-        this.sdkCursor = event.lastEventId || null;
-        return;
-      }
-      measureBrowserWork('codex.event', () => this.applyEvent(packet.method, packet.raw || {}),
-        {method: packet.method, items: this.items.size});
-      if (this.es === es && packet.method !== 'bridge/reset') this.sdkCursor = event.lastEventId || null;
-    });
-    const disconnected = (stalled = false) => {
-      if (!this.current(generation) || this.es !== es) return;
+    const disconnected = (es, query, stalled = false) => {
       if (this.snapshotBuild || this.eventDrain) this.sdkCursor = null;
       this.cancelSnapshotBuild();
       this.reconnecting ||= this.connected;
@@ -240,9 +172,24 @@ const CodexSdkView = {
         } else this.scheduleReconnect();
       }
     };
-    es.onerror = () => disconnected();
-    es.addEventListener('heartbeat', activity);
-    activity();
+    this.openSdkEventStream(generation, 'api/codex-sdk/events',
+      this.observeOnly ? {observe: '1'} : {}, {
+        onResumed: () => { received = true; },
+        onStall: (es, query) => disconnected(es, query, true),
+        onPacket: (packet, event, es) => {
+          received = true;
+          if (packet.type === 'snapshot') {
+            measureBrowserWork('codex.snapshot', () => this.applySnapshot(packet.raw),
+              {items: packet.raw?.items?.length || 0});
+            this.sdkCursor = event.lastEventId || null;
+            return;
+          }
+          measureBrowserWork('codex.event', () => this.applyEvent(packet.method, packet.raw || {}),
+            {method: packet.method, items: this.items.size});
+          if (this.es === es && packet.method !== 'bridge/reset') this.sdkCursor = event.lastEventId || null;
+        },
+        onError: (es, query) => disconnected(es, query, false),
+      });
   },
 
   reconnect() {
@@ -372,11 +319,6 @@ const CodexSdkView = {
     this.paintGauges();
   },
 
-  /** 与其它 agent 共用窗口名称。 */
-  windowLabel(minutes) {
-    return UsageUI.window(minutes);
-  },
-
   gauge(slot, label, used, title) {
     const node = this.pane?.querySelector(`[data-gauge="${slot}"]`);
     if (!node) return;
@@ -429,7 +371,7 @@ const CodexSdkView = {
     }
     for (const [slot, window] of Object.entries(slots)) {
       if (!window) { this.gauge(slot, slot, NaN, ''); continue; }
-      const label = this.windowLabel(window.windowDurationMins);
+      const label = UsageUI.window(window.windowDurationMins);
       const reset = () => UsageUI.reset(window.resetsAt == null ? null : window.resetsAt * 1000);
       const recorded = this.limitsRecordedAt != null
         ? `；上次记录${this.limitsRecordedAt ? ` ${new Date(this.limitsRecordedAt).toLocaleString()}` : ''}` : '';
@@ -647,13 +589,6 @@ const CodexSdkView = {
 
   // ---------------------------------------------------------------- 事件
 
-  cancelSnapshotBuild() {
-    clearTimeout(this.snapshotBuild?.timer);
-    clearTimeout(this.eventDrain?.timer);
-    this.snapshotBuild = null;
-    this.eventDrain = null;
-  },
-
   drainSnapshotEvents(job) {
     if (!job.events.length) return;
     this.eventDrain = job;
@@ -678,31 +613,23 @@ const CodexSdkView = {
     if (!queued && backlog) { backlog.events.push({snapshot: raw}); return; }
     const items = raw.items || [];
     if (items.length < 80) { this.applySnapshotNow(raw); return; }
-    const job = {generation: this.generation, index: 0, nodes: new Map(), events: [], timer: 0};
-    this.snapshotBuild = job;
-    const prepare = () => {
-      if (this.snapshotBuild !== job || !this.current(job.generation)) return;
-      measureBrowserWork('codex.prepare', () => {
-        const start = performance.now();
-        do {
-          const item = items[job.index++];
-          let message = item.questions?.length ? null : itemMessage(item);
-          if (message) {
-            message = SdkUI.messageTime(this, {...message, id: item.id, turn_id: raw.turn?.id,
-              ts: item.ts || item.timestamp, received_at: item.received_at, status: item.status});
-            job.nodes.set(item, {node: msgNode(message), ts: message.ts});
-          }
-        } while (job.index < items.length && performance.now() - start < 8);
-      });
-      if (job.index < items.length) { job.timer = setTimeout(prepare, 0); return; }
-      this.snapshotBuild = null;
-      this.preparedItems = job.nodes;
-      try { measureBrowserWork('codex.commit', () => this.applySnapshotNow(raw)); }
-      finally { this.preparedItems = null; }
-      const backlog = this.eventDrain || {events: job.events, read: 0, generation: job.generation};
-      this.drainSnapshotEvents(backlog);
-    };
-    job.timer = setTimeout(prepare, 0);
+    this.scheduleSnapshotPrepare(items, {
+      workName: 'codex.prepare', jobExtra: {events: []},
+      buildItem: (item, nodes) => {
+        let message = item.questions?.length ? null : itemMessage(item);
+        if (message) {
+          message = SdkUI.messageTime(this, {...message, id: item.id, turn_id: raw.turn?.id,
+            ts: item.ts || item.timestamp, received_at: item.received_at, status: item.status});
+          nodes.set(item, {node: msgNode(message), ts: message.ts});
+        }
+      },
+      onCommit: job => {
+        this.preparedItems = job.nodes;
+        try { measureBrowserWork('codex.commit', () => this.applySnapshotNow(raw)); }
+        finally { this.preparedItems = null; }
+        this.drainSnapshotEvents(this.eventDrain || {events: job.events, read: 0, generation: job.generation});
+      },
+    });
   },
 
   applySnapshotNow(raw) {
@@ -1230,49 +1157,37 @@ const CodexSdkView = {
   },
 
   async send(operation = 'turn') {
-    const input = this.input;
-    if (!input || !this.pane) return;
-    const expectedTurn = this.turn?.id, steer = operation === 'steer' && !!expectedTurn;
-    const generation = this.generation;
-    const button = this.pane.querySelector('#sdk-send');
-    if (button.disabled) { this.setFeedback(SdkUI.sendUnavailable(this), false, true); return; }
-    this.setFeedback('');
-    button.disabled = true;
-    button.setAttribute('aria-busy', 'true');
-    let steerRequest, steerOutcome;
-    const auditUid=this.uid;
-    try {
-      const payload = await CodexSdkCompose.collect(this);
-      if (!payload || !this.current(generation)) return;
-      const text = payload.text;
-      if (!steer && await this.command(text)) {
-        return;
+    if (!this.input || !this.pane) return;
+    const expectedTurn = this.turn?.id, steer = operation === 'steer' && !!expectedTurn, auditUid = this.uid;
+    await this.runSend(async generation => {
+      let steerRequest, steerOutcome;
+      try {
+        const payload = await CodexSdkCompose.collect(this);
+        if (!payload || !this.current(generation)) return;
+        const text = payload.text;
+        if (!steer && await this.command(text)) return;
+        // A leading slash can be part of a path or ordinary prose.
+        if (!steer && /^\/[a-z][a-z0-9_-]*(?:\s|$)/i.test(text)) {
+          this.setFeedback('不支持的命令。输入 /help 查看可用命令；草稿已保留。', true);
+          return;
+        }
+        const request_id = await CodexSdkCompose.submission(payload, null, null, this.agent, steer ? 'steer' : undefined);
+        if (steer) {
+          steerRequest = request_id;
+          browserAuditEvent('sdk.steer.requested', {source: 'codex'}, {uid: payload.uid, requestId: request_id});
+        }
+        const response = await this.request('api/codex-sdk/turn', {
+          uid: payload.uid, text, attachments: payload.attachments, quotes: payload.quotes,
+          request_id, ...(steer ? {expected_turn_id: expectedTurn} : {}),
+        });
+        if (steer) steerOutcome = response.raw?.accepted ? 'native_received' : 'unconfirmed';
+        if (!await CodexSdkCompose.accepted(this, payload, response, request_id)) return;
+        if (steer && response.raw?.accepted !== true) throw new Error(response.raw?.error || '原生尚未确认接收引导，请核对投递记录。');
+        await CodexSdkCompose.sent(this, payload);
+      } finally {
+        if (steerRequest) browserAuditEvent('sdk.steer.finished', {source: 'codex', outcome: steerOutcome || 'unconfirmed'}, {uid: auditUid, requestId: steerRequest});
       }
-      // A leading slash can be part of a path or ordinary prose.
-      if (!steer && /^\/[a-z][a-z0-9_-]*(?:\s|$)/i.test(text)) {
-        this.setFeedback('不支持的命令。输入 /help 查看可用命令；草稿已保留。', true);
-        return;
-      }
-      const request_id = await CodexSdkCompose.submission(payload, null, null, this.agent, steer ? 'steer' : undefined);
-      if(steer)steerRequest=request_id;
-      if(steer)browserAuditEvent('sdk.steer.requested',{source:'codex'},{uid:payload.uid,requestId:request_id});
-      const response = await this.request('api/codex-sdk/turn', {
-        uid: payload.uid, text, attachments: payload.attachments, quotes: payload.quotes,
-        request_id, ...(steer ? {expected_turn_id:expectedTurn} : {}),
-      });
-      if(steer)steerOutcome=response.raw?.accepted ? 'native_received' : 'unconfirmed';
-      if (!await CodexSdkCompose.accepted(this, payload, response, request_id)) return;
-      if(steer && response.raw?.accepted !== true)throw new Error(response.raw?.error || '原生尚未确认接收引导，请核对投递记录。');
-      await CodexSdkCompose.sent(this, payload);
-    } catch (error) {
-      if (this.current(generation)) this.setFeedback(`发送失败：${error.message}`, true);
-    } finally {
-      if(steerRequest)browserAuditEvent('sdk.steer.finished',{source:'codex',outcome:steerOutcome || 'unconfirmed'},{uid:auditUid,requestId:steerRequest});
-      if (this.current(generation)) CodexSdkCompose.failed(this);
-      button.disabled = false;
-      button.removeAttribute('aria-busy');
-      if (this.current(generation)) sdkSyncSettings(this);
-    }
+    });
   },
 
   async command(text) {
@@ -1321,18 +1236,8 @@ const CodexSdkView = {
     }
   },
 
-  async answer(request, result, card) {
-    const generation = this.generation;
-    card.querySelectorAll('button, input, textarea').forEach(control => { control.disabled = true; });
-    try {
-      await this.request('api/codex-sdk/respond', {uid: this.uid, key: request.key, result});
-      card.classList.add('sdk-answered');
-    } catch (error) {
-      if (this.current(generation)) {
-        card.querySelectorAll('button, input, textarea').forEach(control => { control.disabled = false; });
-        this.setFeedback(`回答失败：${error.message}`, true);
-      }
-    }
+  answer(request, result, card) {
+    return this.answerRequest('api/codex-sdk/respond', request, result, card);
   },
 };
 

@@ -92,14 +92,6 @@ impl Prefilter {
         self.clauses.is_empty()
     }
 
-    /// The literals of every clause, for tests and diagnostics.
-    pub fn literals(&self) -> Vec<Vec<&[u8]>> {
-        self.clauses
-            .iter()
-            .map(|clause| clause.iter().map(Finder::needle).collect())
-            .collect()
-    }
-
     /// Whether a body with this folded text can match.
     pub fn admits(&self, folded: &[u8]) -> bool {
         self.clauses

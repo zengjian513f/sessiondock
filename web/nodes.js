@@ -101,12 +101,8 @@ function nativeSdkAvailableFor(sourceOrUid, agent = null) {
   const source = typeof sessionSourceOf === 'function' ? sessionSourceOf(sourceOrUid) : value;
   return agentSdkAvailable(source, newNodeId());
 }
-function syncSessionViewBar(uid = typeof S !== 'undefined' ? S.sel : '') {
-  if (typeof renderTakeoverBtn === 'function') renderTakeoverBtn();
-  else SessionContentView.paintButtons(document.querySelector('#detail .session-views'), uid, S.agent);
-}
 Object.assign(globalThis, {
-  sessionHasRunningSdk, findTermForSession, nativeSdkAvailableFor, syncSessionViewBar,
+  sessionHasRunningSdk, findTermForSession, nativeSdkAvailableFor,
 });
 function sessionTerminalEnabled(uid) {
   return typeof T !== 'undefined' && (HUB_MODE ? !!Nodes.capabilities[nodeOf(uid)]?.enabled : T.enabled);

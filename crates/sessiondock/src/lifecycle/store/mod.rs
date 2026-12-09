@@ -524,18 +524,10 @@ impl LifecycleStore {
         }
         self.transition(record.record_id(), state, None)
     }
-    /// Called only for a fresh, operator-confirmed request. Matching retries
-    /// persist a new Intent revision before obtaining another host-call token.
-    pub fn begin_binding(
-        &mut self,
-        expected: &Record,
-        spec: &BindingSpec,
-    ) -> Result<BindingAuthority, Error> {
-        self.begin_binding_with(expected, spec, BindingMethod::Operator, None)
-    }
-    /// `begin_binding` with the asserting method and, for process evidence,
-    /// the private note describing it. A retry of the same spec keeps the
-    /// first method/evidence unless the new request carries a note.
+    /// Called only for a fresh, operator-confirmed request or verified process
+    /// evidence. Matching retries persist a new Intent revision before
+    /// obtaining another host-call token, keeping the first method/evidence
+    /// unless the new request carries a note.
     pub fn begin_binding_with(
         &mut self,
         expected: &Record,

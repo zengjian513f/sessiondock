@@ -204,13 +204,12 @@ impl Inner {
         id: &str,
     ) -> Result<Arc<Connection>, RpcError> {
         for connection in self.observed_connections().await {
-            if let Ok(result) = connection.request("thread/loaded/list", json!({})).await {
-                if result["data"]
+            if let Ok(result) = connection.request("thread/loaded/list", json!({})).await
+                && result["data"]
                     .as_array()
                     .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id)))
-                {
-                    return Ok(connection);
-                }
+            {
+                return Ok(connection);
             }
         }
         // Older explicit integrations may not implement loaded/list.

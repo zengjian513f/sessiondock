@@ -292,14 +292,6 @@ fn quote_plus(value: &str, out: &mut String) {
     }
 }
 
-/// `federation.public_payload` hook: the aggregation layer rewrites wire
-/// references per node; the registry caches the rewritten payload.
-pub type PublicPayload = fn(Value, &Node, &str) -> Value;
-
-fn identity_payload(data: Value, _node: &Node, _path: &str) -> Value {
-    data
-}
-
 /// Streamed search events (`progress` / `matches` callbacks).
 #[derive(Clone, Debug, PartialEq)]
 pub enum SearchEvent {
@@ -313,12 +305,6 @@ pub enum SearchEvent {
 pub struct Fetched {
     pub data: Arc<Value>,
     pub failure: Option<Value>,
-}
-
-impl Fetched {
-    pub fn ok(&self) -> bool {
-        self.failure.is_none()
-    }
 }
 
 type CacheKey = (String, String, String);
@@ -450,8 +436,8 @@ pub(crate) struct MergedTermList {
     pub errors: Vec<Value>,
     pub enabled: bool,
     pub sources: Map<String, Value>,
-    pub sessions: Arc<Vec<Value>>,
-    pub pending: Arc<Vec<Value>>,
+    pub sessions: Arc<Vec<Arc<Value>>>,
+    pub pending: Arc<Vec<Arc<Value>>>,
     pub sdk_sessions: Vec<Value>,
     pub capabilities: Map<String, Value>,
 }
@@ -580,8 +566,6 @@ pub struct Registry {
     networks: Vec<Network>,
     inner: Mutex<Inner>,
     wake: Notify,
-    public_payload: PublicPayload,
-    standard_public_payload: bool,
     list_responses: crate::list_sync::RemoteCache,
     nesting_state: Mutex<(u64, Arc<[crate::session_links::Record]>)>,
     sessions_agg_cache: Mutex<VecDeque<SessionsAggSlot>>,
@@ -617,8 +601,6 @@ impl Registry {
                 health: HashMap::new(),
             }),
             wake: Notify::new(),
-            public_payload: identity_payload,
-            standard_public_payload: false,
             list_responses: Default::default(),
             nesting_state: Mutex::new((1, Arc::from([]))),
             sessions_agg_cache: Mutex::new(VecDeque::new()),
@@ -648,20 +630,6 @@ impl Registry {
         Ok(registry)
     }
 
-    /// Install the wire-namespace rewrite applied to every node payload.
-    pub fn with_public_payload(mut self, public_payload: PublicPayload) -> Self {
-        self.public_payload = public_payload;
-        self.standard_public_payload = false;
-        self
-    }
-
-    /// Install the standard Hub wire-namespace rewrite (`namespace::public_payload`).
-    pub fn with_standard_public_payload(mut self) -> Self {
-        self.public_payload = super::namespace::public_payload;
-        self.standard_public_payload = true;
-        self
-    }
-
     pub fn with_snapshot_interval(mut self, interval: Duration) -> Self {
         let snapshots = super::snapshots::Snapshots::new(self.snapshot_dir.clone(), interval);
         for (key, cached) in &self.lock().cache {
@@ -678,10 +646,6 @@ impl Registry {
 
     pub async fn flush_snapshots(&self) {
         self.snapshots.flush(None, true).await;
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -1257,8 +1221,11 @@ impl Registry {
                         return Err(ClientError::Invalid("bad matches"));
                     }
                     let results = event["results"].take();
-                    let mut public =
-                        (self.public_payload)(json!({"results": results}), node, "/api/search");
+                    let mut public = super::namespace::public_payload(
+                        json!({"results": results}),
+                        node,
+                        "/api/search",
+                    );
                     let rows = match public.get_mut("results").map(Value::take) {
                         Some(Value::Array(rows)) => rows,
                         _ => Vec::new(),
@@ -1336,11 +1303,10 @@ impl Registry {
                 Ok((status, data)) => {
                     let node_owned = node.clone();
                     let path_owned = path.to_owned();
-                    let public_payload = self.public_payload;
                     client
                         .work(move || {
                             let data = if status == 200 && data.is_object() {
-                                public_payload(data, &node_owned, &path_owned)
+                                super::namespace::public_payload(data, &node_owned, &path_owned)
                             } else {
                                 data
                             };
@@ -1376,8 +1342,6 @@ impl Registry {
                         let responses = self.list_responses.clone();
                         let node_owned = node.clone();
                         let path_owned = path.to_owned();
-                        let public_payload = self.public_payload;
-                        let standard_public_payload = self.standard_public_payload;
                         client
                             .work(move || {
                                 let data: Value = serde_json::from_slice(&raw)
@@ -1420,7 +1384,7 @@ impl Registry {
                                             });
                                         }
                                         let rewritten = if base.is_object() {
-                                            public_payload(
+                                            super::namespace::public_payload(
                                                 (*base).clone(),
                                                 &node_owned,
                                                 &path_owned,
@@ -1452,11 +1416,10 @@ impl Registry {
                                         responses.put(scope, base.clone());
                                         let (rewritten, session_rows) = if !base.is_object() {
                                             ((*base).clone(), None)
-                                        } else if standard_public_payload
-                                            && let (
-                                                Some(origins),
-                                                Some((_, prev_public, prev_rows)),
-                                            ) = (origins.as_ref(), cached_public.as_ref())
+                                        } else if let (
+                                            Some(origins),
+                                            Some((_, prev_public, prev_rows)),
+                                        ) = (origins.as_ref(), cached_public.as_ref())
                                             && let Some(inc) = super::namespace::public_payload_incremental_with_rows(
                                                 &base,
                                                 prev_public,
@@ -1468,7 +1431,7 @@ impl Registry {
                                         {
                                             inc
                                         } else {
-                                            let rewritten = public_payload(
+                                            let rewritten = super::namespace::public_payload(
                                                 (*base).clone(),
                                                 &node_owned,
                                                 &path_owned,
@@ -1506,11 +1469,14 @@ impl Registry {
                     Ok((status, data)) => {
                         let node_owned = node.clone();
                         let path_owned = path.to_owned();
-                        let public_payload = self.public_payload;
                         client
                             .work(move || {
                                 let (data, session_rows) = if status == 200 && data.is_object() {
-                                    let rewritten = public_payload(data, &node_owned, &path_owned);
+                                    let rewritten = super::namespace::public_payload(
+                                        data,
+                                        &node_owned,
+                                        &path_owned,
+                                    );
                                     let rows =
                                         HubSessionRow::slice_from_payload(&path_owned, &rewritten);
                                     (rewritten, rows)
@@ -2304,15 +2270,6 @@ impl Monitor {
         client: Arc<Client>,
         shutdown: CancellationToken,
     ) -> Self {
-        Self::spawn_every(registry, client, shutdown, PROBE_INTERVAL)
-    }
-
-    pub fn spawn_every(
-        registry: Arc<Registry>,
-        client: Arc<Client>,
-        shutdown: CancellationToken,
-        interval: Duration,
-    ) -> Self {
         let shutdown = shutdown.child_token();
         // Like `start_monitor` clearing the event: a nudge from before the
         // monitor existed does not schedule a second immediate pass.
@@ -2328,7 +2285,7 @@ impl Monitor {
                 tokio::select! {
                     _ = stop.cancelled() => break,
                     _ = registry.wake.notified() => {}
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = tokio::time::sleep(PROBE_INTERVAL) => {}
                 }
             }
         });

@@ -251,10 +251,6 @@ impl PromptStore {
         }
     }
 
-    pub fn directory(&self) -> &Path {
-        &self.directory
-    }
-
     /// Only a plain session id names a file.
     pub fn path(&self, session_id: &str) -> Option<PathBuf> {
         SESSION_ID

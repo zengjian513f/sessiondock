@@ -175,12 +175,6 @@ export class GridTerm {
     this._encoder = new InputEncoder(() => this.model.modes);
 
     const term = this;
-    this.unicode = {activeVersion: '11'};
-    this.parser = {
-      registerOscHandler() {
-        return {dispose() {}};
-      },
-    };
     this.options = {
       get fontFamily() { return term.renderer.fontFamily; },
       set fontFamily(value) {
@@ -273,12 +267,7 @@ export class GridTerm {
   }
 
   get modes() {
-    const modes = this.model.modes;
-    return {
-      mouseTrackingMode: mouseTrackingMode(modes.mouse),
-      bracketedPasteMode: !!modes.bracketed_paste,
-      applicationCursorKeysMode: !!modes.app_cursor,
-    };
+    return {mouseTrackingMode: mouseTrackingMode(this.model.modes.mouse)};
   }
 
   open(hostElement) {

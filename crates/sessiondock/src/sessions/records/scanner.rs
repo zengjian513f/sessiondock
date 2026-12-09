@@ -140,22 +140,21 @@ impl Node {
         &mut self,
         materialize: &mut impl FnMut(&TextSpan) -> Result<String, String>,
     ) -> Result<(), String> {
-        match self {
-            Self::String(text @ Text::Span(_)) => {
-                let Text::Span(span) = &*text else {
-                    unreachable!("matched a span")
-                };
-                *text = Text::Inline(materialize(span)?);
-                Ok(())
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::String(text @ Text::Span(_)) => {
+                    let Text::Span(span) = &*text else {
+                        unreachable!("matched a span")
+                    };
+                    *text = Text::Inline(materialize(span)?);
+                }
+                Self::Array(values) => stack.extend(values.iter_mut().rev()),
+                Self::Object(values) => stack.extend(values.values_mut().rev()),
+                _ => {}
             }
-            Self::Array(values) => values
-                .iter_mut()
-                .try_for_each(|value| value.materialize_spans(materialize)),
-            Self::Object(values) => values
-                .values_mut()
-                .try_for_each(|value| value.materialize_spans(materialize)),
-            _ => Ok(()),
         }
+        Ok(())
     }
     /// Move small retained data into Value. No giant readback, placeholders,
     /// deep clones, image inference or media authorization occurs here.
@@ -182,11 +181,6 @@ impl Node {
 }
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ScanStats {
-    pub physical_bytes: u64,
-    pub nodes: usize,
-    pub keys: usize,
-    pub resident_bytes: usize,
-    pub peak_resident_bytes: usize,
     pub span_count: usize,
 }
 pub(crate) struct Document {
@@ -258,7 +252,7 @@ pub(crate) fn scan_projected(line: &[u8], projection: Projection) -> Result<Valu
             filled: 0,
             offset: 0,
         },
-        resident: Resident { used: 0, peak: 0 },
+        resident: Resident { used: 0 },
         stats: ScanStats::default(),
         // Retained row fields stay resident even when unusually large.
         limits: Limits {
@@ -368,7 +362,7 @@ fn scan_into<R: Read, T: Build>(
             filled: 0,
             offset: 0,
         },
-        resident: Resident { used: 0, peak: 0 },
+        resident: Resident { used: 0 },
         stats: ScanStats::default(),
         limits,
     };
@@ -378,9 +372,6 @@ fn scan_into<R: Read, T: Build>(
     if parser.input.peek()?.is_some() {
         return Err(parser.error(ErrorKind::Syntax));
     }
-    parser.stats.physical_bytes = parser.input.offset;
-    parser.stats.resident_bytes = parser.resident.used;
-    parser.stats.peak_resident_bytes = parser.resident.peak;
     Ok((root, parser.stats))
 }
 
@@ -432,16 +423,13 @@ impl<R: Read> Input<R> {
 
 struct Resident {
     used: usize,
-    peak: usize,
 }
 impl Resident {
     fn add(&mut self, count: usize, offset: u64) -> Result<(), ScanError> {
-        let next = self.used.checked_add(count).ok_or(ScanError {
+        self.used = self.used.checked_add(count).ok_or(ScanError {
             kind: ErrorKind::Allocation,
             offset,
         })?;
-        self.used = next;
-        self.peak = self.peak.max(next);
         Ok(())
     }
     fn release(&mut self, count: usize) {
@@ -814,7 +802,6 @@ impl<R: Read> Parser<R> {
     }
 
     fn node<T: Build>(&mut self, projection: Projection) -> Result<T, ScanError> {
-        self.stats.nodes += 1;
         self.resident.add(NODE_WEIGHT, self.input.offset)?;
         match self.input.peek()? {
             Some(b'n') => {
@@ -869,7 +856,6 @@ impl<R: Read> Parser<R> {
             return Ok(T::object(values));
         }
         loop {
-            self.stats.keys += 1;
             self.resident.add(KEY_WEIGHT, self.input.offset)?;
             let (child, key) = if let Some(fast) = self.try_fast_key(Some(projection))? {
                 (fast.child, fast.retained)

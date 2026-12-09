@@ -30,23 +30,6 @@ use serde_json::json;
 pub const WHOLE_BODY_BUDGET: u64 = 64 * 1024 * 1024;
 const WHOLE_BODY_UNIT: u64 = 8 * 1024 * 1024;
 
-/// Hand freed heap back to the OS after parses: transient projections leave
-/// glibc arenas fragmented, and a search must not raise the resident set for
-/// good. glibc only; a no-op elsewhere (and harmless under another global
-/// allocator, whose memory it does not manage).
-pub fn release_memory() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> i32;
-        }
-        // SAFETY: glibc's malloc_trim takes no pointers and is thread-safe.
-        unsafe {
-            malloc_trim(0);
-        }
-    }
-}
-
 fn cancelled_error() -> SessionError {
     SessionError {
         status: 499,
@@ -357,7 +340,7 @@ impl SearchService {
         // sessions sits at (threads × largest parse) of freed-but-resident
         // heap. Trim after every large parse and every 32 small ones.
         if bytes >= super::cache::SLOT_BYTES || produced.is_multiple_of(32) {
-            release_memory();
+            crate::sessions::memory::release();
         }
         Ok((cached.into(), built_folded))
     }

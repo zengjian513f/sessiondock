@@ -9,7 +9,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::codex_sdk::{rpc, service, thread_id};
+use super::codex_sdk::{resolve_thread, rpc};
 use crate::{codex_sdk::RpcError, error::ApiError, state::AppState};
 
 #[derive(Deserialize)]
@@ -54,8 +54,7 @@ pub async fn get_goal(
     State(state): State<AppState>,
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let id = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let raw = sdk.goal(&id, "get", Value::Null).await.map_err(rpc)?;
     Ok(Json(json!({"ok":true,"raw":raw})))
 }
@@ -64,8 +63,7 @@ pub async fn clear_goal(
     State(state): State<AppState>,
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let id = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let raw = sdk.goal(&id, "clear", Value::Null).await.map_err(rpc)?;
     Ok(Json(json!({"ok":true,"raw":raw})))
 }
@@ -84,8 +82,7 @@ pub async fn set_goal(
     State(state): State<AppState>,
     Json(body): Json<GoalUpdate>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let id = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let raw = sdk
         .goal(&id, "set", Value::Object(body.values))
         .await
@@ -105,8 +102,7 @@ pub async fn rename(
     State(state): State<AppState>,
     Json(body): Json<Rename>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let id = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let raw = sdk.rename_thread(&id, &body.name).await.map_err(rpc)?;
     state.reader.store.invalidate_inventory();
     Ok(Json(json!({"ok":true,"raw":raw})))
@@ -125,8 +121,7 @@ pub async fn fork(
     State(state): State<AppState>,
     Json(body): Json<Fork>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let id = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
     // Persist the explicit main-thread fork's display intent before native
     // files become observable. Inventory polling can otherwise follow the
     // child before the browser gets a chance to reveal its parent.
@@ -188,8 +183,7 @@ pub async fn turns(
     State(state): State<AppState>,
     Json(body): Json<Turns>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let id = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let raw = sdk
         .list_turns(&id, body.cursor.as_deref())
         .await
@@ -209,8 +203,7 @@ pub async fn revert(
     State(state): State<AppState>,
     Json(body): Json<Revert>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let id = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let raw = sdk
         .revert_thread(&id, &body.before_turn_id)
         .await
@@ -223,8 +216,7 @@ pub async fn compact(
     State(state): State<AppState>,
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let id = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let raw = sdk.compact_thread(&id).await.map_err(rpc)?;
     Ok(Json(json!({"ok":true,"raw":raw})))
 }
@@ -241,8 +233,7 @@ pub async fn review(
     State(state): State<AppState>,
     Json(body): Json<Review>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let id = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let raw = sdk.review_thread(&id, body.target).await.map_err(rpc)?;
     Ok(Json(json!({"ok":true,"raw":raw})))
 }

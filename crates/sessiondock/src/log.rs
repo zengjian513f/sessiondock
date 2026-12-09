@@ -12,6 +12,7 @@ use std::sync::{
 };
 use std::time::Instant;
 mod progress;
+#[allow(clippy::collapsible_if, clippy::needless_borrows_for_generic_args)]
 #[path = "../../runtime_log.rs"]
 mod runtime;
 
@@ -95,10 +96,6 @@ pub fn transition(level: &str, event: &str, mut fields: Value) {
 
 pub fn warn(event: &str, fields: Value) {
     emit("warn", event, fields);
-}
-
-pub fn error(event: &str, fields: Value) {
-    emit("error", event, fields);
 }
 
 /// The error `code` of an [`crate::error::ApiError`] answer, for the request log.

@@ -92,10 +92,6 @@ impl NodeToken {
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))
     }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
     /// Constant-time comparison (`secrets.compare_digest`); a length mismatch
     /// is a mismatch.
     pub fn verify(&self, presented: &str) -> bool {

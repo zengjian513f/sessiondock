@@ -6,7 +6,7 @@
 //! watch exhaustion, and queue overflows fall back to ordinary directory walks.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,7 +14,10 @@ use cap_fs_ext::DirExt;
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 
-use super::{Discovered, SessionError, SessionRoots, Stamp, file_metadata, utf8_name};
+use super::{
+    Discovered, SessionError, SessionRoots, Stamp, collect_jsonl_files, collect_subagents,
+    file_metadata, utf8_name,
+};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -278,6 +281,12 @@ impl DirNode {
         for child in self.children.values() {
             child.collect_items(out);
         }
+    }
+
+    fn clear_children(&mut self) {
+        self.children.clear();
+        self.has_dirty_child = false;
+        self.has_recheck_child = false;
     }
 
     #[cfg(target_os = "linux")]
@@ -730,23 +739,7 @@ fn refresh_node(
                 let (subs, dir_sym) = list_subdirs(dir, &node.path, true);
                 local_recheck |= file_alias || dir_sym;
                 node.items.clear();
-                for (name, stamp) in listed {
-                    if !name.ends_with(".jsonl") || stamp.size == 0 {
-                        continue;
-                    }
-                    let path = node.path.join(&name);
-                    node.items.push(Discovered {
-                        source,
-                        root: root.to_path_buf(),
-                        data: path.clone(),
-                        path,
-                        summary_path: None,
-                        stamp: Some(stamp),
-                        summary_stamp: None,
-                        events_stamp: None,
-                        agent_id: None,
-                    });
-                }
+                collect_jsonl_files(source, root, &node.path, listed, &mut node.items);
                 let desired = subs
                     .into_iter()
                     .map(|(n, is_sym)| {
@@ -762,21 +755,13 @@ fn refresh_node(
             }
             NodeKind::ProjectSession(source) => {
                 node.items.clear();
-                let sub_path = node.path.join("subagents");
-                let mut desired = Vec::new();
-                if let Ok(sym) = std::fs::symlink_metadata(&sub_path) {
-                    let is_sym = sym.file_type().is_symlink();
-                    local_recheck |= is_sym;
-                    if sym.is_dir()
-                        || (is_sym && std::fs::metadata(&sub_path).is_ok_and(|m| m.is_dir()))
-                    {
-                        desired.push((
-                            "subagents".to_owned(),
-                            NodeKind::ProjectSubagents(source),
-                            inherited_recheck || is_sym,
-                        ));
-                    }
-                }
+                let desired = single_child_dir(
+                    &node.path,
+                    "subagents",
+                    NodeKind::ProjectSubagents(source),
+                    inherited_recheck,
+                    &mut local_recheck,
+                );
                 sync_children(node, desired, inotify);
                 refresh_children(node, root, preopened, false, inotify, inherited_recheck)?;
             }
@@ -785,39 +770,8 @@ fn refresh_node(
                 let (listed, file_alias) = list_files(dir, &node.path);
                 local_recheck |= file_alias;
                 node.items.clear();
-                let sidecars: HashMap<&str, Stamp> = listed
-                    .iter()
-                    .filter(|(name, _)| source == "claude" && name.ends_with(".meta.json"))
-                    .map(|(name, stamp)| (name.as_str(), *stamp))
-                    .collect();
-                for (name, stamp) in &listed {
-                    let Some(stem) = name.strip_suffix(".jsonl") else {
-                        continue;
-                    };
-                    let Some(id) = stem.strip_prefix("agent-") else {
-                        continue;
-                    };
-                    if stamp.size == 0 {
-                        continue;
-                    }
-                    let sidecar = format!("{stem}.meta.json");
-                    let summary_stamp = sidecars.get(sidecar.as_str()).copied();
-                    let path = node.path.join(name);
-                    node.items.push(Discovered {
-                        source,
-                        root: root.to_path_buf(),
-                        data: path.clone(),
-                        path,
-                        summary_path: summary_stamp.map(|_| node.path.join(&sidecar)),
-                        stamp: Some(*stamp),
-                        summary_stamp,
-                        events_stamp: None,
-                        agent_id: Some(id.to_owned()),
-                    });
-                }
-                node.children.clear();
-                node.has_dirty_child = false;
-                node.has_recheck_child = false;
+                collect_subagents(source, root, &node.path, &listed, &mut node.items);
+                node.clear_children();
             }
             NodeKind::DroidRoot => {
                 let dir = preopened.expect("droid root");
@@ -825,22 +779,7 @@ fn refresh_node(
                 let (subs, dir_sym) = list_subdirs(dir, &node.path, true);
                 local_recheck |= file_alias || dir_sym;
                 node.items.clear();
-                for (name, stamp) in listed {
-                    if name.ends_with(".jsonl") && stamp.size > 0 {
-                        let path = node.path.join(name);
-                        node.items.push(Discovered {
-                            source: "droid",
-                            root: root.to_path_buf(),
-                            data: path.clone(),
-                            path,
-                            summary_path: None,
-                            stamp: Some(stamp),
-                            summary_stamp: None,
-                            events_stamp: None,
-                            agent_id: None,
-                        });
-                    }
-                }
+                collect_jsonl_files("droid", root, &node.path, listed, &mut node.items);
                 let desired = subs
                     .into_iter()
                     .map(|(n, is_sym)| (n, NodeKind::DroidProject, inherited_recheck || is_sym))
@@ -853,26 +792,8 @@ fn refresh_node(
                 let (listed, file_alias) = list_files(dir, &node.path);
                 local_recheck |= file_alias;
                 node.items.clear();
-                for (name, stamp) in listed {
-                    if !name.ends_with(".jsonl") || stamp.size == 0 {
-                        continue;
-                    }
-                    let path = node.path.join(name);
-                    node.items.push(Discovered {
-                        source: "droid",
-                        root: root.to_path_buf(),
-                        data: path.clone(),
-                        path,
-                        summary_path: None,
-                        stamp: Some(stamp),
-                        summary_stamp: None,
-                        events_stamp: None,
-                        agent_id: None,
-                    });
-                }
-                node.children.clear();
-                node.has_dirty_child = false;
-                node.has_recheck_child = false;
+                collect_jsonl_files("droid", root, &node.path, listed, &mut node.items);
+                node.clear_children();
             }
             NodeKind::CodexDir => {
                 let dir = preopened.expect("codex dir");
@@ -880,23 +801,7 @@ fn refresh_node(
                 let (subs, _) = list_subdirs(dir, &node.path, false);
                 local_recheck |= file_alias;
                 node.items.clear();
-                for (name, stamp) in listed {
-                    if !name.ends_with(".jsonl") || stamp.size == 0 {
-                        continue;
-                    }
-                    let path = node.path.join(name);
-                    node.items.push(Discovered {
-                        source: "codex",
-                        root: root.to_path_buf(),
-                        data: path.clone(),
-                        path,
-                        summary_path: None,
-                        stamp: Some(stamp),
-                        summary_stamp: None,
-                        events_stamp: None,
-                        agent_id: None,
-                    });
-                }
+                collect_jsonl_files("codex", root, &node.path, listed, &mut node.items);
                 let desired = subs
                     .into_iter()
                     .filter(|(name, _)| super::codex_history_subdir(node.path == root, name))
@@ -963,9 +868,7 @@ fn refresh_node(
                         agent_id: None,
                     });
                 }
-                node.children.clear();
-                node.has_dirty_child = false;
-                node.has_recheck_child = false;
+                node.clear_children();
             }
             NodeKind::MirrorRoot(source) => {
                 let dir = preopened.expect("mirror root");
@@ -997,51 +900,19 @@ fn refresh_node(
                 refresh_children(node, root, Some(dir), false, inotify, inherited_recheck)?;
             }
             NodeKind::MirrorSession(source) => {
-                node.items.clear();
-                let summary_file = node.path.join(super::super::opencode::SUMMARY_FILE);
-                let data_file = node.path.join(super::super::opencode::MESSAGES_FILE);
-                local_recheck |= has_alias_risk(&summary_file) || has_alias_risk(&data_file);
-                if let Ok(summary) = file_metadata(&summary_file)
-                    && summary.is_file()
-                {
-                    let stamp = file_metadata(&data_file)
-                        .ok()
-                        .filter(|meta| meta.is_file())
-                        .map(|meta| Stamp::of(&meta));
-                    node.items.push(Discovered {
-                        source,
-                        root: root.to_path_buf(),
-                        summary_path: Some(summary_file),
-                        data: data_file,
-                        path: node.path.clone(),
-                        stamp,
-                        summary_stamp: Some(Stamp::of(&summary)),
-                        events_stamp: None,
-                        agent_id: None,
-                    });
+                if discover_mirror_item(node, root, source, &mut local_recheck) {
                     if source == "kiro" {
-                        let agents_path = node.path.join("agents");
-                        let mut desired = Vec::new();
-                        if let Ok(sym) = std::fs::symlink_metadata(&agents_path) {
-                            let is_sym = sym.file_type().is_symlink();
-                            local_recheck |= is_sym;
-                            if sym.is_dir()
-                                || (is_sym
-                                    && std::fs::metadata(&agents_path).is_ok_and(|m| m.is_dir()))
-                            {
-                                desired.push((
-                                    "agents".to_owned(),
-                                    NodeKind::KiroAgents,
-                                    inherited_recheck || is_sym,
-                                ));
-                            }
-                        }
+                        let desired = single_child_dir(
+                            &node.path,
+                            "agents",
+                            NodeKind::KiroAgents,
+                            inherited_recheck,
+                            &mut local_recheck,
+                        );
                         sync_children(node, desired, inotify);
                         refresh_children(node, root, preopened, false, inotify, inherited_recheck)?;
                     } else {
-                        node.children.clear();
-                        node.has_dirty_child = false;
-                        node.has_recheck_child = false;
+                        node.clear_children();
                     }
                 } else {
                     for (_, removed) in std::mem::take(&mut node.children) {
@@ -1064,32 +935,8 @@ fn refresh_node(
                 refresh_children(node, root, Some(dir), false, inotify, inherited_recheck)?;
             }
             NodeKind::KiroAgent => {
-                node.items.clear();
-                let summary_file = node.path.join(super::super::opencode::SUMMARY_FILE);
-                let data_file = node.path.join(super::super::opencode::MESSAGES_FILE);
-                local_recheck |= has_alias_risk(&summary_file) || has_alias_risk(&data_file);
-                if let Ok(summary) = file_metadata(&summary_file)
-                    && summary.is_file()
-                {
-                    let stamp = file_metadata(&data_file)
-                        .ok()
-                        .filter(|meta| meta.is_file())
-                        .map(|meta| Stamp::of(&meta));
-                    node.items.push(Discovered {
-                        source: "kiro",
-                        root: root.to_path_buf(),
-                        summary_path: Some(summary_file),
-                        data: data_file,
-                        path: node.path.clone(),
-                        stamp,
-                        summary_stamp: Some(Stamp::of(&summary)),
-                        events_stamp: None,
-                        agent_id: None,
-                    });
-                }
-                node.children.clear();
-                node.has_dirty_child = false;
-                node.has_recheck_child = false;
+                discover_mirror_item(node, root, "kiro", &mut local_recheck);
+                node.clear_children();
             }
         }
         node.always_recheck = local_recheck;
@@ -1105,4 +952,53 @@ fn refresh_node(
         refresh_children(node, root, preopened, nofollow, inotify, inherited_recheck)?;
     }
     Ok(())
+}
+
+fn single_child_dir(
+    parent: &Path,
+    name: &str,
+    kind: NodeKind,
+    inherited_recheck: bool,
+    local_recheck: &mut bool,
+) -> Vec<(String, NodeKind, bool)> {
+    let sub_path = parent.join(name);
+    let mut desired = Vec::new();
+    if let Ok(sym) = std::fs::symlink_metadata(&sub_path) {
+        let is_sym = sym.file_type().is_symlink();
+        *local_recheck |= is_sym;
+        if sym.is_dir() || (is_sym && std::fs::metadata(&sub_path).is_ok_and(|m| m.is_dir())) {
+            desired.push((name.to_owned(), kind, inherited_recheck || is_sym));
+        }
+    }
+    desired
+}
+
+fn discover_mirror_item(
+    node: &mut DirNode,
+    root: &Path,
+    source: &'static str,
+    local_recheck: &mut bool,
+) -> bool {
+    node.items.clear();
+    let summary_file = node.path.join(super::super::opencode::SUMMARY_FILE);
+    let data_file = node.path.join(super::super::opencode::MESSAGES_FILE);
+    *local_recheck |= has_alias_risk(&summary_file) || has_alias_risk(&data_file);
+    let Ok(summary) = file_metadata(&summary_file) else {
+        return false;
+    };
+    if !summary.is_file() {
+        return false;
+    }
+    let stamp = file_metadata(&data_file)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| Stamp::of(&meta));
+    node.items.push(Discovered::mirror(
+        source,
+        root,
+        node.path.clone(),
+        stamp,
+        Stamp::of(&summary),
+    ));
+    true
 }

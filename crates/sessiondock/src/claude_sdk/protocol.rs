@@ -1,78 +1,29 @@
 //! Projection of observed native messages, not persisted history or an oracle.
 use super::*;
 
-use crate::sdk_common::projection::{self, block_row, streaming_block_row, text};
+pub(super) use crate::sdk_common::hosted::StreamStep as Observation;
+use crate::sdk_common::projection::{
+    self, StreamEventState, TurnResultState, can_use_tool_card, normalize_stream_models,
+    observe_rate_limit, observe_turn_result, text,
+};
 
-#[derive(Clone, Copy)]
-pub(super) enum Observation {
-    OffsetOnly,
-    Delta,
-    Milestone,
-    Published,
+fn upsert(live: &mut Live, row: Value) -> Option<usize> {
+    projection::upsert_row(&mut live.items, &mut live.message_time, row)
 }
 
-fn upsert(live: &mut Live, mut row: Value) -> Option<usize> {
-    live.message_time.stamp(&mut row);
-    if let Some(index) = live.items.iter().position(|item| item["id"] == row["id"]) {
-        projection::replace_stream_row(&mut live.items[index], row).then_some(index)
-    } else {
-        let index = live.items.len();
-        live.items.push(row);
-        Some(index)
-    }
-}
-
-fn stream_delta(live: &mut Live, index: u64, field: &'static str, part: &str) {
-    let Some(block) = live.streaming_blocks.get_mut(&index) else {
-        return;
-    };
-    let paths: Option<&'static [&'static str]> = match (block["type"].as_str(), field) {
-        (Some("text"), "text") => Some(&["native_block", "text"]),
-        (Some("thinking"), "thinking") => Some(&["native_block", "thinking"]),
-        (Some("tool_use"), "partial_json") => Some(&["native_block", "partial_json"]),
-        _ => None,
-    };
-    let can_append = paths.is_some() && block[field].is_string();
-    if let Some(Value::String(text)) = block.get_mut(field) {
-        text.push_str(part);
-    } else {
-        block[field] = json!(part);
-    }
-    // Consecutive deltas on this same block still project to the same row.
-    // Full native frames and deltas of another kind use the regular projection.
-    if can_append
-        && let Some(path) = paths
-        && let Some((offset, id, previous_field)) = live.streaming_rows.get(&index)
-        && *previous_field == field
-        && live.items.get(*offset).is_some_and(|row| row["id"] == *id)
-    {
-        live.items.append(*offset, path, part);
-        live.items.append(*offset, &["text"], part);
-        live.items.append(*offset, &["content"], part);
-        let row = live.items.edit_metadata(*offset);
-        let mut stamp = json!({});
-        live.message_time.stamp(&mut stamp);
-        if let Some(ts) = stamp.get_mut("ts") {
-            row["ts"] = ts.take();
-        }
-        if row["received_at"].is_null()
-            && let Some(at) = stamp.get_mut("received_at")
-        {
-            row["received_at"] = at.take();
-        }
-        return;
-    }
-    let mut row = streaming_block_row(&live.streaming_message, index, block);
-    if field == "partial_json" {
-        row["text"] = block[field].clone();
-        row["content"] = block[field].clone();
-    }
-    live.streaming_rows.remove(&index);
-    let id = row["id"].as_str().unwrap().to_owned();
-    if let Some(offset) = upsert(live, row)
-        && paths.is_some()
-    {
-        live.streaming_rows.insert(index, (offset, id, field));
+fn stream_state(live: &mut Live) -> StreamEventState<'_> {
+    StreamEventState {
+        items: &mut live.items,
+        message_time: &mut live.message_time,
+        model: &mut live.model,
+        retry: &mut live.retry,
+        native_running: &mut live.native_running,
+        state_observed: live.state_observed,
+        error: &mut live.error,
+        error_kind: &mut live.error_kind,
+        streaming_message: &mut live.streaming_message,
+        streaming_blocks: &mut live.streaming_blocks,
+        streaming_rows: &mut live.streaming_rows,
     }
 }
 
@@ -150,19 +101,7 @@ pub(super) fn observe_at(
                     Some("initialize") => {
                         let initialized = &response["response"];
                         live.models = initialized["models"].clone();
-                        if let Some(models) = live.models.as_array_mut() {
-                            for model in models {
-                                for (native, normalized) in [
-                                    ("value", "id"),
-                                    ("displayName", "name"),
-                                    ("supportedEffortLevels", "efforts"),
-                                ] {
-                                    if model[normalized].is_null() {
-                                        model[normalized] = model[native].clone();
-                                    }
-                                }
-                            }
-                        }
+                        normalize_stream_models(&mut live.models, false, None);
                         for field in ["fast_mode_state", "fast_mode_disabled_reason"] {
                             if let Some(value) = initialized.get(field) {
                                 live.settings[field] = value.clone();
@@ -231,21 +170,8 @@ pub(super) fn observe_at(
             milestone = true;
             let native = &frame["request"];
             if native["subtype"] == "can_use_tool" {
-                let question = native["tool_name"] == "AskUserQuestion";
-                let name = native["tool_name"].as_str().unwrap_or("tool");
-                let title = native["title"].as_str().unwrap_or(name);
-                let description = native["description"]
-                    .as_str()
-                    .or_else(|| native["decision_reason"].as_str());
-                let mut card = json!({"key":key,"type":if question {"question"} else {"approval"},
-                    "title":title,"description":description,"tool_name":name,"input":native["input"],
-                    "tool_use_id":native["tool_use_id"],"native":native});
-                if question {
-                    card["questions"] = native["input"]["questions"].clone();
-                } else {
-                    card["options"] = json!([{"label":"允许本次","value":"allow"},{"label":"拒绝","value":"deny"}]);
-                }
-                live.requests.insert(key.into(), card);
+                live.requests
+                    .insert(key.into(), can_use_tool_card(key, native));
             } else if native["subtype"] == "elicitation" {
                 let card = json!({"key":key,"type":"elicitation",
                     "title":native.get("title").unwrap_or(&native["mcp_server_name"]),
@@ -290,13 +216,10 @@ pub(super) fn observe_at(
             if let Some(key) = frame["request_id"].as_str()
                 && let Some(card) = live.requests.remove(key)
             {
-                retire_dialog(&mut live, &card);
+                projection::retire_dialog(&mut live.items, &card);
             }
         }
         "assistant" => {
-            if !live.state_observed {
-                live.native_running = true;
-            }
             let message = &frame["message"];
             let id = message["id"]
                 .as_str()
@@ -310,35 +233,7 @@ pub(super) fn observe_at(
                     "native /context summary",
                 );
             }
-            if let Some(model) = message["model"].as_str() {
-                live.model = Some(model.into());
-            }
-            if let Some(blocks) = message["content"].as_array() {
-                for (index, block) in blocks.iter().enumerate() {
-                    // Claude emits complete assistant frames per block. A
-                    // one-block frame still belongs to its observed native
-                    // streaming index, rather than always replacing index 0.
-                    let index = if blocks.len() == 1 && id == live.streaming_message {
-                        live.streaming_blocks
-                            .iter()
-                            .rev()
-                            .find(|(_, streamed)| streamed["type"] == block["type"])
-                            .map(|(index, _)| *index)
-                            .unwrap_or(index as u64)
-                    } else {
-                        index as u64
-                    };
-                    let mut row = block_row(id, index, block, frame["uuid"].as_str());
-                    if let Some(parent) = frame.get("parent_tool_use_id") {
-                        row["parent_tool_use_id"] = parent.clone();
-                    }
-                    upsert(&mut live, row);
-                }
-            }
-            if let Some(error) = frame.get("error").filter(|v| !v.is_null()) {
-                live.error = Some(text(error));
-                live.error_kind = Some("turn");
-            }
+            stream_state(&mut live).observe_assistant(&frame);
         }
         "user" => {
             let message = &frame["message"];
@@ -404,105 +299,32 @@ pub(super) fn observe_at(
             }
         }
         "stream_event" => {
-            if !live.state_observed {
-                live.native_running = true;
-            }
-            let event = &frame["event"];
-            match event["type"].as_str().unwrap_or("") {
-                "message_start" => {
-                    live.retry = Value::Null;
-                    live.streaming_message =
-                        event["message"]["id"].as_str().unwrap_or("stream").into();
-                    live.streaming_blocks.clear();
-                    if let Some(model) = event["message"]["model"].as_str() {
-                        live.model = Some(model.into());
-                    }
-                }
-                "content_block_start" => {
-                    if let Some(index) = event["index"].as_u64() {
-                        let block = event["content_block"].clone();
-                        let row = streaming_block_row(&live.streaming_message, index, &block);
-                        live.streaming_blocks.insert(index, block);
-                        upsert(&mut live, row);
-                    }
-                }
-                "content_block_delta" => {
-                    if let Some(index) = event["index"].as_u64() {
-                        let delta = &event["delta"];
-                        let field = match delta["type"].as_str().unwrap_or("") {
-                            "text_delta" => "text",
-                            "thinking_delta" => "thinking",
-                            "input_json_delta" => "partial_json",
-                            "signature_delta" => "signature",
-                            _ => "",
-                        };
-                        if !field.is_empty()
-                            && let Some(part) = delta[field].as_str()
-                        {
-                            stream_delta(&mut live, index, field, part);
-                        }
-                    }
-                }
-                "content_block_stop" => {
-                    if let Some(index) = event["index"].as_u64() {
-                        let message = live.streaming_message.clone();
-                        if let Some(block) = live.streaming_blocks.get_mut(&index) {
-                            if let Some(partial) = block["partial_json"].as_str()
-                                && let Ok(input) = parse_json(partial)
-                            {
-                                block["input"] = input;
-                            }
-                            let row = block_row(&message, index, block, None);
-                            upsert(&mut live, row);
-                        }
-                    }
-                }
-                _ => {}
-            }
+            stream_state(&mut live).observe_stream_event(&frame["event"]);
         }
         "result" => {
             milestone = true;
-            // modelUsage/cost are native running totals, while usage is the
-            // main-loop-only value for this turn. Neither is added to itself.
             usage::result(&mut live, &frame);
-            if frame["usage"].is_object() {
-                live.usage["last_turn"] = frame["usage"].clone();
-            }
-            live.retry = Value::Null;
-            live.last_turn = json!({"status":if live.interrupt_requested {
-                "interrupted"
-            } else if frame["is_error"] == true || frame["subtype"].as_str().is_some_and(|s| s != "success") {
-                "failed"
-            } else {"completed"},"id":frame["uuid"]});
-            live.turns.pop_front();
-            if !live.state_observed {
-                live.native_running = false;
-            }
-            if frame["is_error"].as_bool() == Some(true)
-                || frame["subtype"].as_str().is_some_and(|s| s != "success")
-            {
-                let errors = frame["errors"]
-                    .as_array()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v.iter().map(text).collect::<Vec<_>>().join("\n"));
-                let error = errors
-                    .or_else(|| frame["result"].as_str().map(str::to_owned))
-                    .unwrap_or_else(|| text(&frame["subtype"]));
-                live.error = Some(error.clone());
-                live.error_kind = Some(if live.interrupt_requested {
-                    "interrupted"
-                } else {
-                    "turn"
-                });
-                let id = frame["uuid"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("result:{}", offset.unwrap_or(live.seq)));
-                upsert(
-                    &mut live,
-                    json!({"id":id,"role":"system","text":error,"content":error,"error":true}),
-                );
-            }
+            let live = &mut *live;
+            let fallback_id = offset.unwrap_or(live.seq);
+            let state_observed = live.state_observed;
+            let interrupt_requested = live.interrupt_requested;
+            observe_turn_result(
+                TurnResultState {
+                    items: &mut live.items,
+                    message_time: &mut live.message_time,
+                    usage: &mut live.usage,
+                    retry: &mut live.retry,
+                    last_turn: &mut live.last_turn,
+                    turns: &mut live.turns,
+                    native_running: &mut live.native_running,
+                    state_observed,
+                    interrupt_requested,
+                    error: &mut live.error,
+                    error_kind: &mut live.error_kind,
+                    fallback_id,
+                },
+                &frame,
+            );
         }
         "system" => {
             if frame["subtype"] == "init" {
@@ -589,13 +411,10 @@ pub(super) fn observe_at(
             }
         }
         "rate_limit_event" => {
-            let info = &frame["rate_limit_info"];
-            let key = info["rateLimitType"].as_str().unwrap_or("current");
-            if !live.rate_limits.is_object() {
-                live.rate_limits = json!({});
-            }
-            live.rate_limits[key] = info.clone();
-            live.usage["rate_limit_event"] = info.clone();
+            let Live {
+                rate_limits, usage, ..
+            } = &mut *live;
+            observe_rate_limit(rate_limits, usage, &frame);
         }
         _ => {}
     }
@@ -672,17 +491,6 @@ pub(super) fn permission_result(card: &Value, result: &Value) -> Result<Value, S
         );
     }
     Err("claude_sdk: approval requires an explicit allow or deny behavior".into())
-}
-
-pub(super) fn retire_dialog(live: &mut Live, card: &Value) {
-    if card["type"] == "user_dialog"
-        && let Some(ids) = card["payload"]["retractedMessageUuids"].as_array()
-    {
-        live.items.retain(|row| {
-            !ids.iter()
-                .any(|id| id == &row["native_id"] || id == &row["id"])
-        });
-    }
 }
 
 // The initialize response and its pending requests share a durable checkpoint;

@@ -36,30 +36,13 @@ pub async fn info(
 }
 
 pub async fn catalog(State(state): State<AppState>) -> Result<JsonBytes, ApiError> {
-    if state.shutdown.is_cancelled() {
-        return Err(ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "shutdown",
-            "服务正在关闭",
-        ));
-    }
-    let permit = state.reader.acquire().await?;
-    let store = state.reader.store.clone();
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    metadata::run_blocking_bytes(state, |store, _| {
         store
             .top_level_catalog_bytes(true)
             .map(|bytes| JsonBytes(axum::body::Bytes::from(bytes)))
             .map_err(ApiError::from)
     })
     .await
-    .map_err(|_| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "metadata_worker_failed",
-            "偏好工作异常退出，请重新读取状态确认结果",
-        )
-    })?
 }
 pub fn top_level_catalog(mut value: Value) -> Value {
     if let Some(rows) = value["sessions"].as_array_mut() {

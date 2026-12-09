@@ -226,7 +226,7 @@ fn command_exit_code(content: &str) -> Option<i64> {
     for label in ["Created At: ", "Completed At: "] {
         chrono::DateTime::parse_from_rfc3339(lines.next()?.strip_prefix(label)?).ok()?;
     }
-    if lines.next()? != "" {
+    if !lines.next()?.is_empty() {
         return None;
     }
     lines

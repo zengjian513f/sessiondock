@@ -72,6 +72,34 @@ pub fn resolve(owner: &Value, relation: &Predecessor) -> String {
     crate::hub::namespace::qualify(node, &relation.session_uid, true).unwrap_or_default()
 }
 
+fn reverse_predecessors<'a, R: Borrow<Value>>(
+    rows: &'a [R],
+    known: &HashMap<&'a str, &'a Value>,
+) -> HashMap<String, Vec<Predecessor>> {
+    let mut reverse: HashMap<String, Vec<Predecessor>> = HashMap::new();
+    for item in rows {
+        let owner = item.borrow();
+        if !top_level(owner) {
+            continue;
+        }
+        for raw in owner["predecessors"].as_array().into_iter().flatten() {
+            let Ok(edge) = Predecessor::deserialize(raw) else {
+                continue;
+            };
+            let uid = resolve(owner, &edge);
+            if let Some(&source) = known.get(uid.as_str()).filter(|row| top_level(row)) {
+                let mut back = descriptor(owner, source);
+                back.kind = edge.kind;
+                back.status = edge.status;
+                back.artifact = edge.artifact;
+                back.evidence = edge.evidence;
+                reverse.entry(uid).or_default().push(back);
+            }
+        }
+    }
+    reverse
+}
+
 /// Reverse adjacency is derived, so an edge has exactly one durable writer.
 pub fn decorate(rows: &mut [Value]) {
     let has_edges = rows.iter().any(|row| {
@@ -80,29 +108,15 @@ pub fn decorate(rows: &mut [Value]) {
                 .as_array()
                 .is_some_and(|edges| !edges.is_empty())
     });
-    let mut reverse: HashMap<String, Vec<Predecessor>> = HashMap::new();
-    if has_edges {
+    let mut reverse = if has_edges {
         let known: HashMap<&str, &Value> = rows
             .iter()
             .map(|r| (r["uid"].as_str().unwrap_or(""), r))
             .collect();
-        for owner in rows.iter().filter(|row| top_level(row)) {
-            for raw in owner["predecessors"].as_array().into_iter().flatten() {
-                let Ok(edge) = Predecessor::deserialize(raw) else {
-                    continue;
-                };
-                let uid = resolve(owner, &edge);
-                if let Some(source) = known.get(uid.as_str()).filter(|row| top_level(row)) {
-                    let mut back = descriptor(owner, source);
-                    back.kind = edge.kind;
-                    back.status = edge.status;
-                    back.artifact = edge.artifact;
-                    back.evidence = edge.evidence;
-                    reverse.entry(uid).or_default().push(back);
-                }
-            }
-        }
-    }
+        reverse_predecessors(rows, &known)
+    } else {
+        HashMap::new()
+    };
     for row in rows {
         row["successors"] = if reverse.is_empty() {
             Value::Array(Vec::new())
@@ -175,33 +189,11 @@ where
             || r["rewind_sid"].is_string()
             || active.get(&key(r)).is_some_and(|&n| n > 1)
     };
-    let mut reverse: HashMap<String, Vec<Predecessor>> = HashMap::new();
-    if has_edges {
-        for item in rows {
-            let owner = item.borrow();
-            if !top_level(owner) {
-                continue;
-            }
-            for raw in owner["predecessors"].as_array().into_iter().flatten() {
-                let Ok(edge) = Predecessor::deserialize(raw) else {
-                    continue;
-                };
-                let resolved = resolve(owner, &edge);
-                if let Some(source) = known
-                    .get(resolved.as_str())
-                    .copied()
-                    .filter(|row| top_level(row))
-                {
-                    let mut back = descriptor(owner, source);
-                    back.kind = edge.kind;
-                    back.status = edge.status;
-                    back.artifact = edge.artifact;
-                    back.evidence = edge.evidence;
-                    reverse.entry(resolved).or_default().push(back);
-                }
-            }
-        }
-    }
+    let mut reverse = if has_edges {
+        reverse_predecessors(rows, &known)
+    } else {
+        HashMap::new()
+    };
     let make_entry = |owner: &'a Value, edge: &Predecessor, distance: usize| -> Value {
         let resolved = resolve(owner, edge);
         let found = known

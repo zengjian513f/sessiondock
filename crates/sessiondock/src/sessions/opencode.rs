@@ -113,10 +113,6 @@ impl Mirror {
         }
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     /// Run [`Mirror::sync`] every [`POLL`] until `stop` is cancelled.
     pub fn spawn(mut self, stop: tokio_util::sync::CancellationToken) -> io::Result<()> {
         std::thread::Builder::new()

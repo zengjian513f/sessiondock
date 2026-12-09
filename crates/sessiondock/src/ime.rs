@@ -131,10 +131,6 @@ impl ImeService {
         Some(Arc::new(Self { base_url, client }))
     }
 
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
-
     pub async fn forward_http(
         &self,
         method: Method,
@@ -185,8 +181,8 @@ impl ImeService {
             }
         };
 
-        let status = StatusCode::from_u16(upstream.status().as_u16())
-            .unwrap_or(StatusCode::BAD_GATEWAY);
+        let status =
+            StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         let resp_ct = upstream
             .headers()
             .get(header::CONTENT_TYPE)
@@ -424,8 +420,7 @@ async fn connect_upstream_ws(
     let _ = tcp.set_nodelay(true);
 
     let io_stream = if tls {
-        let native =
-            native_tls::TlsConnector::new().map_err(|e| format!("TLS 初始化失败：{e}"))?;
+        let native = native_tls::TlsConnector::new().map_err(|e| format!("TLS 初始化失败：{e}"))?;
         let connector = tokio_native_tls::TlsConnector::from(native);
         let tls_stream = tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, connector.connect(&host, tcp))
             .await

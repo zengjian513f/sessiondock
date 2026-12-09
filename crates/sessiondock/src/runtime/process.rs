@@ -124,6 +124,7 @@ pub struct ProcClock {
 }
 
 impl ProcClock {
+    #[cfg(target_os = "linux")]
     pub const AT_CLKTCK: usize = 17;
     pub const DEFAULT_TICKS: u64 = 100;
     /// 100 ns `FILETIME` units per second.
@@ -148,6 +149,7 @@ impl ProcClock {
 
     /// `AT_CLKTCK` from the ELF auxiliary vector of this process, the same
     /// source glibc's `sysconf(_SC_CLK_TCK)` uses. No entry means the default.
+    #[cfg(target_os = "linux")]
     pub fn parse_auxv(bytes: &[u8]) -> u64 {
         let width = std::mem::size_of::<usize>();
         bytes

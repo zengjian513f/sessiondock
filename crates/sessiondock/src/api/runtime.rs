@@ -52,15 +52,18 @@ fn external_scan_result(
     }
 }
 
-async fn external_scan(state: &AppState) -> Result<Option<Arc<Scan>>, ApiError> {
-    let scanner = state.proc_scan.clone().unwrap_or_else(|| {
+fn proc_scanner(state: &AppState) -> Arc<crate::runtime::procscan::ProcScanner> {
+    state.proc_scan.clone().unwrap_or_else(|| {
         Arc::new(crate::runtime::procscan::ProcScanner::new(
             "/proc".into(),
             None,
             crate::runtime::procscan::SessionRoots::default(),
         ))
-    });
-    external_scan_result(scanner.snapshot(true).await)
+    })
+}
+
+async fn external_scan(state: &AppState) -> Result<Option<Arc<Scan>>, ApiError> {
+    external_scan_result(proc_scanner(state).snapshot(true).await)
 }
 
 /// One process-table snapshot over a frozen session-list document. The map is
@@ -223,7 +226,7 @@ pub async fn live(
     let force = query
         .as_deref()
         .is_some_and(|query| query.split('&').any(|pair| pair == "force=1"));
-    let mut value = live_value(&state, force).await?;
+    let mut value = live_document(&state, force).await?;
     if query
         .as_deref()
         .is_some_and(|q| q.split('&').any(|pair| pair == "identity=sid"))
@@ -246,10 +249,10 @@ pub async fn live(
                         message: e.to_string(),
                     })?);
                 }
-                let pool = store.search_pool()?;
+                let pool = store.search_arc_pool()?;
                 Ok(crate::session_links::public::live(
                     &value,
-                    pool.rows.iter().chain(&pending),
+                    pool.rows.iter().map(Arc::as_ref).chain(&pending),
                     &node,
                 ))
             })
@@ -258,9 +261,7 @@ pub async fn live(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
 }
 
-pub(super) async fn live_value(state: &AppState, force: bool) -> Result<Value, ApiError> {
-    live_document(state, force).await
-}
+pub(super) use self::live_document as live_value;
 
 pub(crate) async fn live_document(state: &AppState, force: bool) -> Result<Value, ApiError> {
     let generation = lifecycle_generation(state);
@@ -268,14 +269,7 @@ pub(crate) async fn live_document(state: &AppState, force: bool) -> Result<Value
         Some(runtime) => Some(shared(state, runtime, force).await?),
         None => None,
     };
-    let scanner = state.proc_scan.clone().unwrap_or_else(|| {
-        Arc::new(crate::runtime::procscan::ProcScanner::new(
-            "/proc".into(),
-            None,
-            crate::runtime::procscan::SessionRoots::default(),
-        ))
-    });
-    let scanned = scanner.snapshot(force).await;
+    let scanned = proc_scanner(state).snapshot(force).await;
     // Wait for a reader like the SSE coordinators: the legacy poller must
     // not see a spurious `reader_busy` from liveness. Only the topology
     // fields leave the reader; the document itself is neither cloned nor
@@ -465,13 +459,7 @@ async fn assemble(
         })?;
         response["managed"] = managed;
     }
-    let scanner = state.proc_scan.clone().unwrap_or_else(|| {
-        Arc::new(crate::runtime::procscan::ProcScanner::new(
-            "/proc".into(),
-            None,
-            crate::runtime::procscan::SessionRoots::default(),
-        ))
-    });
+    let scanner = proc_scanner(state);
     let mut scan_report = json!({"enabled": true, "root": scanner.root().to_string_lossy()});
     match scanned {
         Ok(snapshot) => {

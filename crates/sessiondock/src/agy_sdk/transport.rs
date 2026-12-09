@@ -1,5 +1,5 @@
 //! Verified Agy 1.4.2 NDJSON wire format (official headless CLI, not an app-server).
-use crate::lifecycle::launcher::{CliProfile, DENIED_ENV};
+use crate::lifecycle::launcher::CliProfile;
 use serde_json::{Value, json};
 use std::{
     io,
@@ -14,17 +14,6 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-
-static REDACT_PATTERNS: std::sync::LazyLock<Vec<regex::Regex>> = std::sync::LazyLock::new(|| {
-    [
-        r"(?i)(bearer\s+)[^\s\x22']+",
-        r"(?i)((?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|authorization)\s*[:=]\s*[\x22']?)[^\s,\x22'}]+",
-        r"(https?://)[^/\s:@]+:[^/\s@]+@",
-    ]
-    .into_iter()
-    .map(|pattern| regex::Regex::new(pattern).expect("static redact regex"))
-    .collect()
-});
 
 pub(super) struct ProcessConfig {
     profile: CliProfile,
@@ -98,19 +87,7 @@ impl ProcessConfig {
                 "agy_sdk_home_mismatch: launcher HOME must own configured AGY_HOME",
             ));
         }
-        let sensitive = |key: &str| {
-            let key = key.to_ascii_uppercase();
-            ["KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL"]
-                .iter()
-                .any(|part| key.contains(part))
-        };
-        let mut secrets: Vec<_> = std::env::vars()
-            .chain(profile.env.clone())
-            .filter(|(key, value)| sensitive(key) && !value.is_empty())
-            .map(|(_, value)| value)
-            .collect();
-        secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
-        secrets.dedup();
+        let secrets = crate::sdk_common::diagnostic_secrets(&profile);
         Ok(Self {
             host_dir: Some(
                 crate::sdk_common::host::state_dir(state_dir.map(|p| p.as_path())).join("sdkhost"),
@@ -150,31 +127,13 @@ impl ProcessConfig {
     }
 
     fn command(&self, cwd: &Path) -> Command {
-        let mut command = Command::new(&self.profile.executable);
-        command
-            .args(&self.profile.args)
-            .current_dir(cwd)
-            .kill_on_drop(true);
-        for key in &self.profile.env_remove {
-            command.env_remove(key);
-        }
-        command.envs(&self.profile.env);
-        for key in DENIED_ENV {
-            command.env_remove(key);
-        }
+        let mut command = crate::sdk_common::host::command(&self.profile);
+        command.current_dir(cwd).kill_on_drop(true);
         command
     }
 
     pub fn redact(&self, text: &str) -> String {
-        let mut text = text.to_owned();
-        for secret in self.secrets.lock().unwrap().iter() {
-            text = text.replace(secret, "[redacted]");
-        }
-        // Retain useful diagnostics while removing recognizable credentials not present in profile.env.
-        for regex in &*REDACT_PATTERNS {
-            text = regex.replace_all(&text, "${1}[redacted]").into_owned();
-        }
-        text
+        crate::sdk_common::redact(text.to_owned(), &self.secrets.lock().unwrap())
     }
 
     /// Agy has no documented shared local daemon or writer lease. Refuse observed native holders.

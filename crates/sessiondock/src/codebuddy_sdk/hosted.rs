@@ -1,140 +1,65 @@
 //! Restartable stream transport. Only this adapter interprets CodeBuddy frames.
 use super::*;
-use crate::sdk_common::hosted::{Projection, Runtime, Stdout, Termination, uncertain_write};
-use crate::sdk_common::private_dir;
+use crate::sdk_common::diagnostic_secrets;
+use crate::sdk_common::hosted::{
+    HostedSessionRef, MissingCheckpoint, Projection, Runtime, RuntimeFinish, Stdout, Termination,
+    adapter_checkpoint_path, ensure_checkpoint_loaded, fail_write, finish_runtime,
+    open_outbox_sender, reattach_session, recover_session, wait_pending_initialize,
+};
+use crate::sdk_common::outbox::Sender;
+use crate::sdk_common::projection::{retire_dialog, stream_frame_id};
 use sdkhost_client::Client;
-use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::oneshot;
 
-use crate::sdk_common::outbox::{Entry, Sender};
-fn frame_id(frame: &Value) -> Option<String> {
-    frame["uuid"]
-        .as_str()
-        .or_else(|| frame["request_id"].as_str())
-        .or_else(|| frame["response"]["request_id"].as_str())
-        .map(|id| format!("{}:{id}", frame["type"].as_str().unwrap_or("frame")))
-}
 fn error(error: impl std::fmt::Display) -> String {
     format!("codebuddy_sdk_host: {error}")
 }
 
 impl Bridge {
-    fn checkpoint_path(&self, session: &Session) -> Result<PathBuf, String> {
-        let root = self
-            .state_dir
-            .as_ref()
-            .ok_or("codebuddy_sdk_host: state directory unavailable")?
-            .join("sdk-adapters/codebuddy");
-        private_dir(&root).map_err(error)?;
-        Ok(crate::sdk_common::checkpoint_file(
-            &root,
-            &session.uid,
-            &session.sid,
-        ))
+    fn session_ref<'a>(&'a self, session: &'a Session) -> HostedSessionRef<'a> {
+        HostedSessionRef {
+            state_dir: self.state_dir.as_deref(),
+            source: "codebuddy",
+            uid: &session.uid,
+            sid: &session.sid,
+        }
     }
+
     pub(super) async fn reattach_hosted(
         self: &Arc<Self>,
         session: &Arc<Session>,
     ) -> Result<Value, String> {
-        if self.state_dir.is_none() {
-            return Ok(json!({"attached":false}));
-        }
-        if lock(&session.live).checkpoint.is_none() {
-            let path = self.checkpoint_path(session)?;
-            let bytes = match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Ok(json!({"attached":false}));
-                }
-                Err(e) => return Err(error(e)),
-            };
-            let mut restored: Live = serde_json::from_slice(&bytes).map_err(error)?;
-            restored.checkpoint = Some(path);
-            *lock(&session.live) = restored;
-        }
-        let key = lock(&session.live).host_key.clone();
-        let Some(key) = key else {
-            return Ok(json!({"attached":false}));
-        };
-        Client::attach(&self.state_dir.as_ref().unwrap().join("sdkhost"), &key)
-            .await
-            .map_err(error)?;
-        self.attach_hosted(session, false).await?;
-        Ok(json!({"attached":lock(&session.live).host_key.is_some()}))
+        reattach_session(self.session_ref(session), &session.live, || {
+            self.attach_hosted(session, false)
+        })
+        .await
     }
+
     pub(super) async fn recover_hosted(
         self: &Arc<Self>,
         session: &Arc<Session>,
         input: &Value,
     ) -> Result<Value, String> {
-        let id = input["request_id"]
-            .as_str()
-            .ok_or("codebuddy_sdk_recovery: request identity missing")?;
-        if lock(&session.live).checkpoint.is_none() {
-            let path = self.checkpoint_path(session)?;
-            let mut restored: Live =
-                serde_json::from_slice(&std::fs::read(&path).map_err(error)?).map_err(error)?;
-            restored.checkpoint = Some(path);
-            *lock(&session.live) = restored;
-        }
-        let (receipt, active, key, path) = {
-            let live = lock(&session.live);
-            (
-                live.accepted
-                    .get(id)
-                    .cloned()
-                    .ok_or("codebuddy_sdk_recovery: input association unavailable; not replayed")?,
-                live.turns.iter().any(|turn| turn == id),
-                live.host_key.clone(),
-                live.checkpoint.clone().unwrap(),
-            )
-        };
-        if let Some(key) = key {
-            // The association is saved before enqueueing. A crash in that gap
-            // must stay unknown rather than inventing a send or a running turn.
-            let entries: Vec<Entry> =
-                match std::fs::read(path.with_file_name(format!("{key}-outbox.json"))) {
-                    Ok(bytes) => serde_json::from_slice(&bytes).map_err(error)?,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-                    Err(e) => return Err(error(e)),
-                };
-            let entry = entries.iter().find(|entry| {
+        recover_session(
+            self.session_ref(session),
+            &session.live,
+            input,
+            |entry, receipt| {
                 entry.frame["type"] == "user" && entry.frame["uuid"] == receipt["message_id"]
-            });
-            if active && entry.is_none() {
-                let mut live = lock(&session.live);
-                live.turns.retain(|turn| turn != id);
-                live.error = Some(
-                    "codebuddy_sdk_write_uncertain: input was not durably enqueued; not replayed"
-                        .into(),
-                );
-                live.error_kind = Some("transport");
-                session.publish(&mut live);
-                return Err(live.error.clone().unwrap());
-            }
-            let client = Client::attach(&self.state_dir.as_ref().unwrap().join("sdkhost"), &key)
-                .await
-                .map_err(error)?;
-            self.attach_hosted(session, false).await?;
-            if active && let Some(entry) = entry {
-                let receipt = client.receipt(&entry.id).await.map_err(error)?;
-                let state = receipt
-                    .as_ref()
-                    .map_or("missing", |receipt| receipt.state.as_str());
-                if state != "written" {
-                    return Err(uncertain_write("codebuddy", state));
-                }
-            }
-        } else if active {
-            return Err("codebuddy_sdk_recovery: runtime unavailable; not replayed".into());
-        }
-        Ok(receipt)
+            },
+            |live| session.publish(live),
+            || self.attach_hosted(session, false),
+        )
+        .await
     }
+
     pub(super) async fn ensure_hosted(
         self: &Arc<Self>,
         session: &Arc<Session>,
     ) -> Result<(), String> {
         self.attach_hosted(session, true).await
     }
+
     async fn attach_hosted(
         self: &Arc<Self>,
         session: &Arc<Session>,
@@ -144,20 +69,18 @@ impl Bridge {
             return Ok(());
         }
         self.native_home()?;
-        let checkpoint = self.checkpoint_path(session)?;
-        if lock(&session.live).checkpoint.is_none() {
-            match std::fs::read(&checkpoint) {
-                Ok(bytes) => {
-                    let mut restored: Live = serde_json::from_slice(&bytes).map_err(error)?;
-                    restored.checkpoint = Some(checkpoint.clone());
-                    *lock(&session.live) = restored;
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    lock(&session.live).checkpoint = Some(checkpoint.clone())
-                }
-                Err(e) => return Err(error(e)),
-            }
-        }
+        let checkpoint = adapter_checkpoint_path(
+            self.state_dir.as_deref(),
+            "codebuddy",
+            &session.uid,
+            &session.sid,
+        )?;
+        ensure_checkpoint_loaded(
+            &session.live,
+            &checkpoint,
+            "codebuddy",
+            MissingCheckpoint::SetPath,
+        )?;
         let directory = self.state_dir.as_ref().unwrap().join("sdkhost");
         let existing_key = lock(&session.live).host_key.clone();
         let attached = match &existing_key {
@@ -196,8 +119,6 @@ impl Bridge {
                 "--include-partial-messages",
                 "--replay-user-messages",
             ]);
-            // CodeBuddy locates a transcript by SID under the process cwd's
-            // project directory, so the exact cwd is part of the identity.
             if session.path.is_file() {
                 command.arg("--resume").arg(&session.sid);
             } else if let Some(source) = &session.fork_source {
@@ -219,7 +140,6 @@ impl Bridge {
                     command.arg("--effort").arg(effort);
                 }
             }
-
             command.current_dir(&session.cwd);
             Client::launch_or_attach(&directory, &key, &command)
                 .await
@@ -228,31 +148,16 @@ impl Bridge {
         let client = Arc::new(client);
         let status = client.status().await.map_err(error)?;
         let key = lock(&session.live).host_key.clone().unwrap();
-        let outbox_path = checkpoint.with_file_name(format!("{key}-outbox.json"));
-        let entries = match std::fs::read(&outbox_path) {
-            Ok(bytes) => serde_json::from_slice::<Vec<Entry>>(&bytes).map_err(error)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
-            Err(e) => return Err(error(e)),
-        };
-        let sender = Sender {
-            identity: frame_id,
-            source: "codebuddy",
-            entries: Arc::new(Mutex::new(entries)),
-            path: outbox_path,
-            wake: Arc::new(tokio::sync::Notify::new()),
-            closed: Arc::new(AtomicBool::new(false)),
-        };
+        let sender = open_outbox_sender(&checkpoint, &key, "codebuddy", stream_frame_id)?;
         let stop = session.stop.child_token();
         let (done, done_rx) = watch::channel(false);
         {
             let mut live = lock(&session.live);
-            live.outbound = Some(transport::Outbound::Hosted(sender.clone()));
+            live.outbound = Some(sender.clone());
             live.pid = Some(status.pid);
             live.runtime_stop = Some(stop.clone());
             live.runtime_done = Some(done_rx);
         }
-        // Catch up before returning open/recover: an old "idle" projection is not
-        // evidence that the surviving process has finished its current turn.
         let (caught_up, wait_catchup) = oneshot::channel();
         tokio::spawn(run(
             client,
@@ -262,7 +167,7 @@ impl Bridge {
             stop.clone(),
             done,
             caught_up,
-            transport::diagnostic_secrets(&self.profile),
+            diagnostic_secrets(&self.profile),
         ));
         wait_catchup.await.map_err(error)??;
         if lock(&session.live).outbound.is_none() {
@@ -272,12 +177,9 @@ impl Bridge {
             return Ok(());
         }
         if resumed {
-            // A completed startup handshake is never repeated on the same CLI.
             {
                 let mut live = lock(&session.live);
                 if live.ready {
-                    // Older builds persisted a previous process's transport
-                    // error alongside an initialized replacement still in replay.
                     if status.exit.is_none()
                         && !stop.is_cancelled()
                         && live.replaying
@@ -292,27 +194,10 @@ impl Bridge {
                     return Ok(());
                 }
             }
-            let pending_initialize = lock(&session.live)
-                .control_requests
-                .values()
-                .any(|r| r["subtype"] == "initialize");
-            if pending_initialize {
-                return tokio::time::timeout(Duration::from_secs(60), async {
-                    loop {
-                        {
-                            let live = lock(&session.live);
-                            if live.ready {
-                                return Ok(());
-                            }
-                            if live.outbound.is_none() {
-                                return Err("codebuddy_sdk_disconnected".into());
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                })
-                .await
-                .map_err(|_| "codebuddy_sdk_initialize_unknown".to_owned())?;
+            if wait_pending_initialize("codebuddy", &session.live, |r| r["subtype"] == "initialize")
+                .await?
+            {
+                return Ok(());
             }
         }
         self.initialize_session(session).await
@@ -337,7 +222,6 @@ impl Live {
     }
 }
 
-// Keep the owned lifecycle handles explicit at this single task-spawn boundary.
 #[allow(clippy::too_many_arguments)]
 async fn run(
     client: Arc<Client>,
@@ -377,60 +261,20 @@ async fn run(
         .await
     }
     .await;
-    sender.closed.store(true, Ordering::Release);
-    let mut live = lock(&session.live);
-    live.outbound = None;
-    live.pid = None;
-    live.runtime_stop = None;
-    live.runtime_done = None;
-    if !end.detached && (end.retired || end.deliberate) {
-        live.host_key = None;
-        live.ready = false;
-        if let Err(error) = &outcome {
-            live.runtime_error = Some(error.clone());
-            if live.last_turn.is_null() && live.error.is_none() {
-                live.last_turn = json!({"status":"incomplete","error":error});
-                live.error = Some(error.clone());
-                live.error_kind = Some("transport");
-            }
-        } else if !end.deliberate && (!live.turns.is_empty() || live.native_running) {
-            let error = "codebuddy_sdk_disconnected: native CLI exited with unfinished work; accepted input is not replayed";
-            live.runtime_error = Some(error.into());
-            if live.last_turn.is_null() && live.error.is_none() {
-                live.last_turn = json!({"status":"incomplete","error":error});
-                live.error = Some(error.into());
-                live.error_kind = Some("transport");
-            }
-        }
-        live.turns.clear();
-        live.native_running = false;
-        live.requests.clear();
-        live.background_tasks.clear();
-    }
-    if !end.detached
-        && !end.retired
-        && !end.deliberate
-        && let Err(error) = &outcome
-    {
-        live.runtime_error = Some(error.clone());
-        if live.last_turn.is_null() && live.error.is_none() {
-            live.error = Some(error.clone());
-            live.error_kind = Some("transport");
-        }
-    }
-    let control_error = live
-        .error
-        .clone()
-        .unwrap_or_else(|| "codebuddy_sdk_disconnected: request outcome unknown".into());
-    for (_, reply) in std::mem::take(&mut live.controls) {
-        let _ = reply.send(Err(control_error.clone()));
-    }
-    session.publish(&mut live);
-    drop(live);
-    let _ = done.send(true);
-    if let Some(reply) = caught_up {
-        let _ = reply.send(outcome);
-    }
+    let should_retire = !end.detached && (end.retired || end.deliberate);
+    finish_runtime(
+        &session.live,
+        RuntimeFinish {
+            source: "codebuddy",
+            sender: &sender,
+            end: &end,
+            should_retire,
+            outcome,
+            done,
+            caught_up,
+        },
+        |live| session.publish(live),
+    );
 }
 
 struct SessionProjection<'a> {
@@ -452,7 +296,7 @@ impl Projection for SessionProjection<'_> {
         {
             let mut live = lock(&self.session.live);
             if let Some(card) = live.requests.remove(id) {
-                protocol::retire_dialog(&mut live, &card);
+                retire_dialog(&mut live.items, &card);
             }
             live.save_checkpoint()?;
         }
@@ -460,16 +304,7 @@ impl Projection for SessionProjection<'_> {
     }
 
     fn write_failed(&self, error: &str) {
-        let mut live = lock(&self.session.live);
-        live.runtime_error = Some(error.into());
-        if live.error.is_none() && live.last_turn.is_null() {
-            live.error = Some(error.into());
-            live.error_kind = Some("transport");
-        }
-        for (_, reply) in std::mem::take(&mut live.controls) {
-            let _ = reply.send(Err(error.into()));
-        }
-        self.session.publish(&mut live);
+        fail_write(&self.session.live, error, |live| self.session.publish(live));
     }
 
     fn stdout(&mut self, batch: Stdout<'_>) -> Result<(), String> {
@@ -499,9 +334,6 @@ impl Projection for SessionProjection<'_> {
                 return Err(error);
             }
         }
-        // Replay can contain hundreds of thousands of frames. Persist their
-        // cursor and projection together and publish once the attachment
-        // boundary is read.
         if self.pending_projection
             && batch.offset >= batch.live_start
             && (batch.catching_up
@@ -524,18 +356,10 @@ impl Projection for SessionProjection<'_> {
     }
 
     fn stderr(&self, line: String) {
-        let mut live = lock(&self.session.live);
-        live.stderr.push_back(line);
-        if live.stderr.len() > 100 {
-            live.stderr.pop_front();
-        }
+        lock(&self.session.live).stderr.push(line);
     }
 
     fn last_diagnostic(&self) -> String {
-        lock(&self.session.live)
-            .stderr
-            .back()
-            .cloned()
-            .unwrap_or_default()
+        lock(&self.session.live).stderr.last()
     }
 }

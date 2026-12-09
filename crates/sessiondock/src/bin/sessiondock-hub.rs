@@ -78,19 +78,7 @@ fn print_effective_config(config: &HubConfig) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let workers = match std::env::var_os("SESSIONDOCK_ASYNC_WORKERS") {
-        Some(value) => value
-            .to_str()
-            .and_then(|text| text.trim().parse::<usize>().ok())
-            .filter(|n| *n >= 1)
-            .unwrap_or_else(sessiondock::config::Pools::default_async_workers),
-        None => sessiondock::config::Pools::default_async_workers(),
-    };
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .enable_all()
-        .build()?
-        .block_on(run())
+    sessiondock::config::Pools::build_runtime()?.block_on(run())
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
@@ -184,7 +172,7 @@ async fn serve(config: HubConfig) -> Result<(), Box<dyn Error>> {
     );
     let signal_shutdown = shutdown.clone();
     tokio::spawn(async move {
-        shutdown_signal().await;
+        sessiondock::shutdown_signal().await;
         signal_shutdown.cancel();
     });
     let stop = shutdown.clone();
@@ -203,21 +191,4 @@ async fn serve(config: HubConfig) -> Result<(), Box<dyn Error>> {
     sessiondock::log::shutdown().await;
     served?;
     Ok(())
-}
-
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = terminate.recv() => {},
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }

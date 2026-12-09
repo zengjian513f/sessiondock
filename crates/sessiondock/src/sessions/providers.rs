@@ -155,28 +155,13 @@ pub(super) fn parse_with_media(
     fallback: &str,
     sidecars: &BTreeMap<u64, Vec<Sidecar>>,
 ) -> (Value, Vec<Event>, Option<String>) {
-    parse_agent_with_media(source, path, records, summary, fallback, "", sidecars)
-}
-
-pub(super) fn parse_agent_with_media(
-    source: &str,
-    path: &Path,
-    records: &[(Value, u64)],
-    summary: Option<&Value>,
-    fallback: &str,
-    agent: &str,
-    sidecars: &BTreeMap<u64, Vec<Sidecar>>,
-) -> (Value, Vec<Event>, Option<String>) {
     parse_options_with_media(
         source,
         path,
         records,
         summary,
         fallback,
-        ParseOptions {
-            agent,
-            ..Default::default()
-        },
+        ParseOptions::default(),
         sidecars,
     )
 }
@@ -226,7 +211,7 @@ pub(super) fn parse_options_with_media<'a>(
     options: ParseOptions<'a>,
     sidecars: &'a BTreeMap<u64, Vec<Sidecar>>,
 ) -> (Value, Vec<Event>, Option<String>) {
-    let context = if sidecars.is_empty() {
+    let media = if sidecars.is_empty() {
         None
     } else {
         match MediaContext::new(records, sidecars) {
@@ -240,18 +225,6 @@ pub(super) fn parse_options_with_media<'a>(
             }
         }
     };
-    parse_context(source, path, records, summary, fallback, options, context)
-}
-
-fn parse_context<'a>(
-    source: &str,
-    path: &Path,
-    records: &'a [(Value, u64)],
-    summary: Option<&Value>,
-    fallback: &str,
-    options: ParseOptions<'a>,
-    media: Option<MediaContext<'a>>,
-) -> (Value, Vec<Event>, Option<String>) {
     let mut meta = metadata(source, path, records, summary, fallback);
     let buddy_lineage = (source == "codebuddy")
         .then(|| codebuddy::active_ids(records))
@@ -1321,14 +1294,8 @@ impl Parser<'_> {
                 && output["isError"] == true);
         // Remove recognized embedded blocks before any tool-envelope JSON is
         // rendered as text. Keep metadata parsing against the scrubbed shape.
-        let (mut text, mut fields, media, answer_cleaned) = if self.source == "codex" && !answer {
-            let (text, fields, media) =
-                tools::codex_output_with_media(output, self.media.as_ref())?;
-            (text, fields, media, None)
-        } else if self.source == "codex" {
-            let (cleaned, media) = tools::sanitize_output_with_media(output, self.media.as_ref())?;
-            let (text, fields) = tools::output(&cleaned)?;
-            (text, fields, media, Some(cleaned))
+        let (mut text, mut fields, media) = if self.source == "codex" {
+            tools::codex_output_with_media(output, self.media.as_ref())?
         } else {
             let (cleaned, media) = image_content::sanitize_tool_cow(output, self.media.as_ref())?;
             let text = tool_text_parts(
@@ -1339,7 +1306,7 @@ impl Parser<'_> {
                 },
                 &mut self.skipped,
             )?;
-            (text, json!({}), media, None)
+            (text, json!({}), media)
         };
         let mut failed = error || fields["error"] == true;
         if let Some(code) = fields["exit_code"]
@@ -1351,7 +1318,8 @@ impl Parser<'_> {
         }
         if answer {
             if self.source == "codex" {
-                let (answer, cancelled) = tools::answer(answer_cleaned.as_ref().unwrap_or(output))?;
+                let (cleaned, _) = tools::sanitize_output_with_media(output, None)?;
+                let (answer, cancelled) = tools::answer(&cleaned)?;
                 text = answer;
                 failed |= cancelled;
             } else if error

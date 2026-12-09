@@ -100,20 +100,15 @@ pub fn new(
     let (Some(root), Some(path)) = (&config.roots.opencode, &config.launcher_config) else {
         return Ok(None);
     };
-    let launcher = crate::lifecycle::launcher::read_config(path)
-        .map_err(|e| io::Error::other(format!("OpenCode SDK launcher: {e:?}")))?;
-    let mut profiles = launcher
-        .profiles
-        .into_iter()
-        .filter(|p| p.source == crate::lifecycle::model::Source::Opencode);
-    let Some(profile) = profiles.next() else {
+    let Some(profile) = crate::sdk_common::host::single_profile(
+        path,
+        crate::lifecycle::model::Source::Opencode,
+        "opencode_sdk",
+        "OpenCode",
+    )?
+    else {
         return Ok(None);
     };
-    if profiles.next().is_some() {
-        return Err(io::Error::other(
-            "OpenCode SDK requires exactly one profile",
-        ));
-    }
     // The API must use the default shared service. A private CLI runtime cannot
     // be shared safely with an independently running TUI.
     if profile

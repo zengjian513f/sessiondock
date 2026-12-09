@@ -222,10 +222,11 @@ impl TranscriptSummary {
                 self.cancellations.clear();
                 if record["type"] == "PLANNER_RESPONSE" {
                     for call in record["tool_calls"].as_array().into_iter().flatten() {
-                        if call["name"] == "manage_task" && call["args"]["Action"] == "kill" {
-                            if let Some(id) = call["args"]["TaskId"].as_str() {
-                                self.cancellations.insert(id.to_owned());
-                            }
+                        if call["name"] == "manage_task"
+                            && call["args"]["Action"] == "kill"
+                            && let Some(id) = call["args"]["TaskId"].as_str()
+                        {
+                            self.cancellations.insert(id.to_owned());
                         }
                     }
                 }
@@ -245,10 +246,9 @@ impl TranscriptSummary {
                     if let Some(id) = body
                         .strip_prefix("Task \"")
                         .and_then(|v| v.strip_suffix("\" cancelled."))
+                        && self.cancellations.remove(id)
                     {
-                        if self.cancellations.remove(id) {
-                            self.tasks.remove(id);
-                        }
+                        self.tasks.remove(id);
                     }
                 }
                 let Some(index) = record["step_index"].as_u64() else {
@@ -402,7 +402,7 @@ fn stamp(path: &Path) -> io::Result<Stamp> {
 /// summary reappears. These receipts never change native storage.
 pub(crate) fn record_deleted(root: &Path, sid: &str) -> io::Result<()> {
     let directory = root.join("deleted");
-    private_dir(&directory)?;
+    super::kiro::private_dir(&directory)?;
     publish(&directory.join(sid), sid.as_bytes(), false)
 }
 
@@ -745,49 +745,47 @@ impl Mirror {
         // Imported CLI catalog rows may keep their complete text in a separately
         // configured native store. Only read that SID's transcript; database and
         // lifecycle ownership remain under the CLI home.
-        if current.is_none() {
-            if let Some(fallback) = transcript_home {
-                let candidate = fallback
-                    .join("brain")
-                    .join(sid)
-                    .join(".system_generated/logs/transcript_full.jsonl");
-                match stamp(&candidate) {
-                    Ok(version) => {
-                        native = candidate;
-                        current = Some(version);
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                    Err(error) => return Err(error),
+        if current.is_none()
+            && let Some(fallback) = transcript_home
+        {
+            let candidate = fallback
+                .join("brain")
+                .join(sid)
+                .join(".system_generated/logs/transcript_full.jsonl");
+            match stamp(&candidate) {
+                Ok(version) => {
+                    native = candidate;
+                    current = Some(version);
                 }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
             }
         }
         let messages = directory.join(MESSAGES_FILE);
         let summary = directory.join(SUMMARY_FILE);
         let version_path = directory.join("mirror-version.json");
         // Restart reads only the small version, never unchanged bodies.
-        if !exported.contains_key(sid) {
-            if let Ok(bytes) = fs::read(&version_path) {
-                if let Ok(saved) = serde_json::from_slice::<Value>(&bytes) {
-                    let version = saved
-                        .get("native_version")
-                        .cloned()
-                        .and_then(|value| serde_json::from_value::<Option<Stamp>>(value).ok());
-                    let mirror_version = saved
-                        .get("mirror_version")
-                        .cloned()
-                        .and_then(|value| serde_json::from_value::<Stamp>(value).ok());
-                    if saved["format"] == FORMAT
-                        && mirror_version == stamp(&messages).ok()
-                        && saved["native_path"] == json!(native)
-                    {
-                        if let Some(version) = version {
-                            exported.insert(
-                                sid.to_owned(),
-                                (saved["catalog_session"].clone(), version, native.clone()),
-                            );
-                        }
-                    }
-                }
+        if !exported.contains_key(sid)
+            && let Ok(bytes) = fs::read(&version_path)
+            && let Ok(saved) = serde_json::from_slice::<Value>(&bytes)
+        {
+            let version = saved
+                .get("native_version")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<Option<Stamp>>(value).ok());
+            let mirror_version = saved
+                .get("mirror_version")
+                .cloned()
+                .and_then(|value| serde_json::from_value::<Stamp>(value).ok());
+            if saved["format"] == FORMAT
+                && mirror_version == stamp(&messages).ok()
+                && saved["native_path"] == json!(native)
+                && let Some(version) = version
+            {
+                exported.insert(
+                    sid.to_owned(),
+                    (saved["catalog_session"].clone(), version, native.clone()),
+                );
             }
         }
         let cached = exported.get(sid);
@@ -800,7 +798,7 @@ impl Mirror {
         {
             return Ok(());
         }
-        private_dir(&directory)?;
+        super::kiro::private_dir(&directory)?;
         let mut cache_session = session.clone();
         cache_session["native_database_version"] = database_version.clone();
         // Recompute existing mirrors when the transcript projection changes.
@@ -1026,16 +1024,6 @@ fn timestamp(text: &str) -> String {
     chrono::DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f%:z")
         .map(|time| time.to_rfc3339())
         .unwrap_or_else(|_| text.to_owned())
-}
-fn private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
 }
 struct Existing {
     /// Matched byte count. This is the whole previous file only when `prefix` is set.

@@ -52,7 +52,7 @@ fn run(
         service.workers,
     );
     if service.produced() != produced {
-        crate::search::service::release_memory();
+        crate::sessions::memory::release();
     }
     result
 }

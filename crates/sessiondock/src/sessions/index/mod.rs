@@ -421,6 +421,40 @@ struct Discovered {
 }
 
 impl Discovered {
+    fn jsonl(source: &'static str, root: &Path, path: PathBuf, stamp: Stamp) -> Self {
+        Self {
+            source,
+            root: root.to_path_buf(),
+            data: path.clone(),
+            path,
+            summary_path: None,
+            stamp: Some(stamp),
+            summary_stamp: None,
+            events_stamp: None,
+            agent_id: None,
+        }
+    }
+
+    fn mirror(
+        source: &'static str,
+        root: &Path,
+        path: PathBuf,
+        stamp: Option<Stamp>,
+        summary_stamp: Stamp,
+    ) -> Self {
+        Self {
+            source,
+            root: root.to_path_buf(),
+            summary_path: Some(path.join(super::opencode::SUMMARY_FILE)),
+            data: path.join(super::opencode::MESSAGES_FILE),
+            path,
+            stamp,
+            summary_stamp: Some(summary_stamp),
+            events_stamp: None,
+            agent_id: None,
+        }
+    }
+
     fn key(&self) -> CacheKey {
         CacheKey {
             stamp: self.stamp,
@@ -1327,6 +1361,59 @@ fn files(dir: &Dir, path: &Path) -> Vec<(String, Stamp)> {
     found
 }
 
+fn collect_jsonl_files(
+    source: &'static str,
+    root: &Path,
+    dir_path: &Path,
+    listed: Vec<(String, Stamp)>,
+    out: &mut Vec<Discovered>,
+) {
+    for (name, stamp) in listed {
+        if name.ends_with(".jsonl") && stamp.size > 0 {
+            out.push(Discovered::jsonl(source, root, dir_path.join(name), stamp));
+        }
+    }
+}
+
+fn collect_subagents(
+    source: &'static str,
+    root: &Path,
+    dir_path: &Path,
+    listed: &[(String, Stamp)],
+    out: &mut Vec<Discovered>,
+) {
+    let sidecars: HashMap<&str, Stamp> = listed
+        .iter()
+        .filter(|(name, _)| source == "claude" && name.ends_with(".meta.json"))
+        .map(|(name, stamp)| (name.as_str(), *stamp))
+        .collect();
+    for (name, stamp) in listed {
+        let Some(stem) = name.strip_suffix(".jsonl") else {
+            continue;
+        };
+        let Some(id) = stem.strip_prefix("agent-") else {
+            continue;
+        };
+        if stamp.size == 0 {
+            continue;
+        }
+        let sidecar = format!("{stem}.meta.json");
+        let summary_stamp = sidecars.get(sidecar.as_str()).copied();
+        let path = dir_path.join(name);
+        out.push(Discovered {
+            source,
+            root: root.to_path_buf(),
+            data: path.clone(),
+            path,
+            summary_path: summary_stamp.map(|_| dir_path.join(&sidecar)),
+            stamp: Some(*stamp),
+            summary_stamp,
+            events_stamp: None,
+            agent_id: Some(id.to_owned()),
+        });
+    }
+}
+
 impl Walk<'_> {
     /// `<root>/<project>/<sid>.jsonl` and `<root>/<project>/<sid>/subagents/agent-*.jsonl`.
     fn project_sessions(&mut self, root: &Dir, source: &'static str) -> Result<(), SessionError> {
@@ -1335,23 +1422,13 @@ impl Walk<'_> {
             let Ok(project_dir) = Dir::open_ambient_dir(&project_path, ambient_authority()) else {
                 continue;
             };
-            for (name, stamp) in files(&project_dir, &project_path) {
-                if !name.ends_with(".jsonl") || stamp.size == 0 {
-                    continue;
-                }
-                let path = project_path.join(&name);
-                self.found.push(Discovered {
-                    source,
-                    root: self.root.to_path_buf(),
-                    data: path.clone(),
-                    path,
-                    summary_path: None,
-                    stamp: Some(stamp),
-                    summary_stamp: None,
-                    events_stamp: None,
-                    agent_id: None,
-                });
-            }
+            collect_jsonl_files(
+                source,
+                self.root,
+                &project_path,
+                files(&project_dir, &project_path),
+                self.found,
+            );
             for session in subdirectories(&project_dir, &project_path) {
                 let session_path = project_path.join(&session);
                 let Ok(agents_dir) =
@@ -1359,82 +1436,34 @@ impl Walk<'_> {
                 else {
                     continue;
                 };
-                let agents_path = project_path.join(&session).join("subagents");
+                let agents_path = session_path.join("subagents");
                 let listed = files(&agents_dir, &agents_path);
-                let sidecars: HashMap<&str, Stamp> = listed
-                    .iter()
-                    .filter(|(name, _)| source == "claude" && name.ends_with(".meta.json"))
-                    .map(|(name, stamp)| (name.as_str(), *stamp))
-                    .collect();
-                for (name, stamp) in listed.iter().map(|(name, stamp)| (name.clone(), *stamp)) {
-                    let Some(stem) = name.strip_suffix(".jsonl") else {
-                        continue;
-                    };
-                    let Some(id) = stem.strip_prefix("agent-") else {
-                        continue;
-                    };
-                    if stamp.size == 0 {
-                        continue;
-                    }
-                    let sidecar = format!("{stem}.meta.json");
-                    let summary_stamp = sidecars.get(sidecar.as_str()).copied();
-                    let path = agents_path.join(&name);
-                    self.found.push(Discovered {
-                        source,
-                        root: self.root.to_path_buf(),
-                        data: path.clone(),
-                        path,
-                        summary_path: summary_stamp.map(|_| agents_path.join(&sidecar)),
-                        stamp: Some(stamp),
-                        summary_stamp,
-                        events_stamp: None,
-                        agent_id: Some(id.to_owned()),
-                    });
-                }
+                collect_subagents(source, self.root, &agents_path, &listed, self.found);
             }
         }
         Ok(())
     }
 
     fn droid(&mut self, root: &Dir) -> Result<(), SessionError> {
-        for (name, stamp) in files(root, self.root) {
-            if name.ends_with(".jsonl") && stamp.size > 0 {
-                let path = self.root.join(name);
-                self.found.push(Discovered {
-                    source: "droid",
-                    root: self.root.to_path_buf(),
-                    data: path.clone(),
-                    path,
-                    summary_path: None,
-                    stamp: Some(stamp),
-                    summary_stamp: None,
-                    events_stamp: None,
-                    agent_id: None,
-                });
-            }
-        }
+        collect_jsonl_files(
+            "droid",
+            self.root,
+            self.root,
+            files(root, self.root),
+            self.found,
+        );
         for project in subdirectories(root, self.root) {
             let project_path = self.root.join(&project);
             let Ok(project_dir) = Dir::open_ambient_dir(&project_path, ambient_authority()) else {
                 continue;
             };
-            for (name, stamp) in files(&project_dir, &project_path) {
-                if !name.ends_with(".jsonl") || stamp.size == 0 {
-                    continue;
-                }
-                let path = project_path.join(&name);
-                self.found.push(Discovered {
-                    source: "droid",
-                    root: self.root.to_path_buf(),
-                    data: path.clone(),
-                    path,
-                    summary_path: None,
-                    stamp: Some(stamp),
-                    summary_stamp: None,
-                    events_stamp: None,
-                    agent_id: None,
-                });
-            }
+            collect_jsonl_files(
+                "droid",
+                self.root,
+                &project_path,
+                files(&project_dir, &project_path),
+                self.found,
+            );
         }
         Ok(())
     }
@@ -1442,23 +1471,7 @@ impl Walk<'_> {
     /// History JSONL under the root, excluding its scratch directory.
     fn codex(&mut self, dir: &Dir, relative: PathBuf) -> Result<(), SessionError> {
         let path = self.root.join(&relative);
-        for (name, stamp) in files(dir, &path) {
-            if !name.ends_with(".jsonl") || stamp.size == 0 {
-                continue;
-            }
-            let path = self.root.join(&relative).join(&name);
-            self.found.push(Discovered {
-                source: "codex",
-                root: self.root.to_path_buf(),
-                data: path.clone(),
-                path,
-                summary_path: None,
-                stamp: Some(stamp),
-                summary_stamp: None,
-                events_stamp: None,
-                agent_id: None,
-            });
-        }
+        collect_jsonl_files("codex", self.root, &path, files(dir, &path), self.found);
         for child in subdirectories(dir, &path) {
             if !codex_history_subdir(relative.as_os_str().is_empty(), &child) {
                 continue;
@@ -1525,36 +1538,14 @@ impl Walk<'_> {
             let project_path = self.root.join(&project);
             for session in subdirectories(&project_dir, &project_path) {
                 let path = project_path.join(&session);
-                let Ok(summary) = file_metadata(&path.join(super::opencode::SUMMARY_FILE)) else {
-                    continue;
-                };
-                if !summary.is_file() {
+                if !self.try_mirror_entry(path.clone(), source) {
                     continue;
                 }
-                let data = path.join(super::opencode::MESSAGES_FILE);
-                let stamp = file_metadata(&data)
-                    .ok()
-                    .filter(|meta| meta.is_file())
-                    .map(|meta| Stamp::of(&meta));
-                self.mirror_entry(path.clone(), source, stamp, Stamp::of(&summary));
                 if source == "kiro" {
                     let agents_path = path.join("agents");
                     if let Ok(agents) = Dir::open_ambient_dir(&agents_path, ambient_authority()) {
                         for agent in subdirectories(&agents, &agents_path) {
-                            let path = agents_path.join(agent);
-                            let Ok(summary) =
-                                file_metadata(&path.join(super::opencode::SUMMARY_FILE))
-                            else {
-                                continue;
-                            };
-                            if !summary.is_file() {
-                                continue;
-                            }
-                            let stamp = file_metadata(&path.join(super::opencode::MESSAGES_FILE))
-                                .ok()
-                                .filter(|meta| meta.is_file())
-                                .map(|meta| Stamp::of(&meta));
-                            self.mirror_entry(path, source, stamp, Stamp::of(&summary));
+                            self.try_mirror_entry(agents_path.join(agent), source);
                         }
                     }
                 }
@@ -1562,24 +1553,25 @@ impl Walk<'_> {
         }
         Ok(())
     }
-    fn mirror_entry(
-        &mut self,
-        path: PathBuf,
-        source: &'static str,
-        stamp: Option<Stamp>,
-        summary_stamp: Stamp,
-    ) {
-        self.found.push(Discovered {
+    fn try_mirror_entry(&mut self, path: PathBuf, source: &'static str) -> bool {
+        let Ok(summary) = file_metadata(&path.join(super::opencode::SUMMARY_FILE)) else {
+            return false;
+        };
+        if !summary.is_file() {
+            return false;
+        }
+        let stamp = file_metadata(&path.join(super::opencode::MESSAGES_FILE))
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|meta| Stamp::of(&meta));
+        self.found.push(Discovered::mirror(
             source,
-            root: self.root.to_path_buf(),
-            summary_path: Some(path.join(super::opencode::SUMMARY_FILE)),
-            data: path.join(super::opencode::MESSAGES_FILE),
+            self.root,
             path,
             stamp,
-            summary_stamp: Some(summary_stamp),
-            events_stamp: None,
-            agent_id: None,
-        });
+            Stamp::of(&summary),
+        ));
+        true
     }
 }
 

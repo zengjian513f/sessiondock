@@ -396,10 +396,9 @@ header.header-fold-nodes #node-chips button { min-width: 28px; padding-inline: 6
 /* Keep this local: a :has() ancestor followed by a bare button selector makes
    Chromium invalidate buttons throughout long conversations on composer edits. */
 #continue-session-composer:not([hidden]) ~ .modal-actions > button { display: none; }
-.settings-form, .report-form { display: flex; flex-direction: column; gap: 8px; padding: 17px; }
 .settings-form, .report-form {
-  box-sizing: border-box; max-height: inherit; overflow-y: auto;
-  overscroll-behavior-y: contain;
+  display: flex; flex-direction: column; gap: 8px; padding: 17px;
+  box-sizing: border-box; max-height: inherit; overflow-y: auto; overscroll-behavior-y: contain;
 }
 .report-form > * { flex-shrink: 0; }
 #bug-report-error { min-height: 18px; color: #e5484d; font-size: 12px; }
@@ -544,10 +543,10 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
 #bug-report-dialog { width: min(calc(600px + var(--launch-tier-space, 0px)), calc(100vw - 28px)); }
 :is(#new-session-dialog, #bug-report-dialog):has(.launch-tier:not([hidden])) { --launch-tier-space: 32px; }
 :is(#new-session-form, #bug-report-form) .new-source {
-  display: flex; gap: 0; border: 1px solid var(--border); border-radius: 8px;
-  overflow: hidden; background: var(--panel-2);
+  display: flex; flex: 0 1 212px; min-width: 172px; gap: 0;
+  border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--panel-2);
 }
-:is(#new-session-form, #bug-report-form) .new-source label { flex: 1 1 0; display: flex; }
+:is(#new-session-form, #bug-report-form) .new-source label { flex: 1 1 38px; min-width: 30px; display: flex; }
 :is(#new-session-form, #bug-report-form) .new-source span {
   flex: 1; min-height: 37px; border: 0; border-radius: 0; background: transparent; color: var(--muted);
   transition: background-color .12s, color .12s;
@@ -562,11 +561,9 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
   background: color-mix(in srgb, var(--accent) 20%, var(--panel-2));
 }
 :is(#new-session-form, #bug-report-form) .new-source input:focus-visible + span { outline-offset: -2px; }
-:is(#new-session-form, #bug-report-form) .new-source { flex: 0 1 212px; min-width: 172px; }
 #new-session-form .new-source:has(input[value="agy"]) { flex-basis: 254px; min-width: 206px; }
 #new-session-form .new-source:has(input[value="kiro"]) { flex-basis: 280px; min-width: 224px; }
 #bug-report-form .new-source { flex: 0 1 280px; min-width: min(242px, 100%); }
-:is(#new-session-form, #bug-report-form) .new-source label { flex: 1 1 38px; min-width: 30px; }
 :is(#new-session-form, #bug-report-form) .new-source .src-label {
   position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
 }
@@ -699,14 +696,12 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
 .new-source input[value="grok"] + span .ico { color: var(--grok); }
 .new-source input[value="opencode"] + span .ico { color: var(--opencode); }
 .new-source input[value="agy"] + span .ico { color: var(--agy); }
-.new-source input[value="kiro"] + span .ico { color: var(--kiro); }
-.new-source input[value="codebuddy"] + span .ico { color: var(--codebuddy); }
-.sd-session-card [data-source="kiro"],
-.source-icon[data-source="kiro"] { color: var(--kiro, #9333ea); }
+.new-source input[value="kiro"] + span .ico, .source-icon[data-source="kiro"] { color: var(--kiro, #7c3aed); }
+.new-source input[value="codebuddy"] + span .ico, .source-icon[data-source="codebuddy"] { color: var(--codebuddy, #0d9488); }
+.new-source input[value="droid"] + span .ico, .source-icon[data-source="droid"] { color: var(--droid, #c66b32); }
 .b-kiro { --source-color: var(--kiro); }
-.sd-session-card [data-source="codebuddy"],
-.source-icon[data-source="codebuddy"] { color: var(--codebuddy, #0d9488); }
 .b-codebuddy { --source-color: var(--codebuddy); }
+.b-droid { --source-color: var(--droid); }
 .new-cwd-combobox { min-width: 0; }
 /* 启动目录独占一行。 */
 .new-where { display: flex; gap: 7px; min-width: 0; }
@@ -816,20 +811,18 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
 }
 #prog.on .txt { display: block; }
 
-/* 列表图标右上角：空心态是活动圆点，有新内容时扩成数字角标。 */
+/* 列表图标右上角：空心态是活动圆点，有新内容时扩成数字角标；轮转中外圈持续扩散，等你回答变琥珀色。 */
 .item-status {
+  --turn-ring: var(--live-direct);
   display: none; position: absolute; z-index: 1; top: -4px; right: -6px;
   width: 8px; height: 8px; border: 2px solid var(--panel); border-radius: 999px;
   background: var(--live-direct); color: #fff; font: 700 9px/1 system-ui, sans-serif;
   align-items: center; justify-content: center; font-variant-numeric: tabular-nums;
 }
 .item-status.visible { display: flex; }
-.item-status.tmux, .item-status.sdk { background: var(--live-tmux); }
+.item-status.tmux, .item-status.sdk { --turn-ring: var(--live-tmux); background: var(--live-tmux); }
 .item-status.idle { background: var(--muted); }   /* 已停止：未读内容或等待原生卸载 */
 .item-status.live-unconfirmed:not(.counted):not(.frozen) { opacity: .5; }
-/* 回合状态（进程在跑时）：轮转中外圈持续扩散，等你回答变琥珀色，空闲保持静止圆点。 */
-.item-status { --turn-ring: var(--live-direct); }
-.item-status.tmux, .item-status.sdk { --turn-ring: var(--live-tmux); }
 .item-status.turn-working { animation: turn-pulse 1.4s ease-out infinite; }
 .item-status.turn-waiting { background: var(--turn-waiting); }
 @media (prefers-reduced-motion: reduce) {
@@ -892,7 +885,6 @@ main { display: flex; flex: 1; min-height: 0; }
 .ctx-menu button[hidden] { display: none; }   /* display:block 会盖掉 hidden */
 .ctx-menu button:hover { background: var(--hover); }
 .ctx-menu button:disabled { opacity: .45; cursor: default; }
-.ctx-menu button[hidden] { display: none; }
 .ctx-menu button[data-act="delete"] { color: #e5484d; }
 .ctx-menu button[data-act="stop"] { color: var(--live-direct); }
 @media (max-width: 720px) {
@@ -1265,10 +1257,10 @@ mark.cur { background: #ff9f43; box-shadow: 0 0 0 2px rgba(255, 159, 67, .45); }
 .dhead-actions > :is(.session-menu-search, .session-menu-diagnostics) > .session-menu-action:hover { background: var(--hover); color: var(--text); }
 .iconbtn {
   display: inline-flex; align-items: center; justify-content: center; flex: none;
-  border: 0; background: transparent; color: var(--muted); cursor: pointer;
-  text-decoration: none;
+  position: relative; width: 28px; height: 28px; padding: 0;
+  border: 0; border-radius: 6px; background: transparent; color: var(--muted);
+  cursor: pointer; text-decoration: none;
 }
-.iconbtn { position: relative; width: 28px; height: 28px; border-radius: 6px; padding: 0; }
 .iconbtn.turn-mode {
   display: inline-flex; align-items: center; justify-content: center; gap: 3px;
   width: 28px; min-width: 28px; padding: 0;
@@ -1304,14 +1296,13 @@ mark.cur { background: #ff9f43; box-shadow: 0 0 0 2px rgba(255, 159, 67, .45); }
 .history-gap::after { grid-column: 3; }
 .history-gap-button { grid-column: 2; justify-self: center; }
 .history-gap-forward { grid-row: 1; }
-.history-gap-load { grid-row: 2; }
 .history-gap-backward { grid-row: 3; }
 .history-gap-button, .history-gap-reload {
   min-height: 31px; max-width: 100%; padding: 5px 12px; border: 0; border-radius: 0;
   background: transparent; color: var(--muted); font: inherit; font-size: 13px;
   cursor: pointer; box-shadow: none;
 }
-.history-gap-load { padding-inline: 5px; }
+.history-gap-load { grid-row: 2; padding-inline: 5px; }
 .history-gap-button:hover, .history-gap-reload:hover { color: var(--text); background: var(--hover); }
 .history-gap-button:focus-visible, .history-gap-reload:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
 .history-gap-button:disabled { cursor: wait; opacity: .7; }
@@ -1973,6 +1964,7 @@ sd-mermaid:is(:not([data-ready]), [data-view="source"], :not([data-view]):has(ma
 .hidden { display: none !important; }
 
 #right {
+  --composer-status-padding: 6px; --composer-status-gap: 4px;
   position: relative;
   flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column;
   overflow: hidden;
@@ -2007,7 +1999,6 @@ sd-mermaid:is(:not([data-ready]), [data-view="source"], :not([data-view]):has(ma
 .page-sleep-dialog .btn { width: auto; padding: 0 10px; gap: 6px; }
 
 /* 已接管会话的输入框；SDK 视图的输入框沿用同一外观。 */
-#right { --composer-status-padding: 6px; --composer-status-gap: 4px; }
 #composer, #sdk-composer {
   flex: none; display: flex; flex-direction: column; gap: 7px;
   position: relative; z-index: 2;
@@ -2305,13 +2296,12 @@ body.dragging-v { cursor: row-resize; user-select: none; }
   --terminal-bright-cyan: #7ee6ed;
   --terminal-bright-white: #b9c0ca;
 }
-.xterm-view { width: 100%; height: 100%; }
+.xterm-view { position: relative; width: 100%; height: 100%; }
 .btn.go.on { background: #22c55e; color: #fff; }
 .spin { padding: 14px; color: var(--muted); font-size: 13px; }
 .ico { width: 14px; height: 14px; }
 .source-icon { width: 18px; height: 18px; flex: none; }
 #side .item-status, .dtitle h2 .item-status { right: -4px; }
-.dtitle h2 { align-items: center; }
 .dtitle h2 > .ico > .source-icon {
   width: 26px; height: 26px; margin-top: 0;
 }
@@ -2471,15 +2461,14 @@ body.dragging-v { cursor: row-resize; user-select: none; }
 /* Saved input uses the same compact disclosure in reports and conversations. */
 .draft-save-error { width:100%; color:var(--danger); font-size:12px; }
 
-.xterm-view { position: relative; }
 .term-find {
-  position: absolute; z-index: 20; padding: 6px; border: 1px solid var(--border, #888);
-  border-radius: 6px; background: var(--bg, #fff); color: var(--text);
+  position: absolute; right: 8px; top: 4px; z-index: 20;
+  display: flex; gap: 4px; max-width: calc(100% - 16px); padding: 6px;
+  border: 1px solid var(--border, #888); border-radius: 6px; background: var(--bg, #fff); color: var(--text);
   box-shadow: 0 3px 12px #0003;
 }
 .term-context-menu[hidden], .term-find[hidden] { display: none; }
 .term-context-menu { position: absolute; z-index: 20; }
-.term-find { right: 8px; top: 4px; display: flex; gap: 4px; max-width: calc(100% - 16px); }
 .term-find input { min-width: 0; width: 180px; }
 .term-find [role="status"] { white-space: nowrap; align-self: center; }
 
@@ -2609,11 +2598,10 @@ header .btn[data-session-docked] { display: none; }
 .transfer-selected .transfer-badge { background: var(--sel); color: var(--accent); }
 .clone-members .transfer-number { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .clone-members .transfer-empty { height: 110px; text-align: center; color: var(--muted); }
-.transfer-error { padding: 7px 10px; margin: 14px 0 0; border-radius: 7px; font-size: 12px; overflow-wrap: anywhere; }
+.transfer-error { padding: 7px 10px; margin: 14px 0 0; border-radius: 7px; background: var(--diff-del-bg); color: var(--diff-del-fg); font-size: 12px; overflow-wrap: anywhere; }
 .transfer-notice, .transfer-environment { display: flex; align-items: baseline; gap: 6px; margin: 10px 0 0; color: var(--accent); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .transfer-notice::before, .transfer-environment::before { content: 'ⓘ'; flex-shrink: 0; }
 .transfer-notice[hidden], .transfer-environment[hidden] { display: none; }
-.transfer-error { background: var(--diff-del-bg); color: var(--diff-del-fg); }
 .transfer-footer { display: flex; justify-content: flex-end; align-items: center; gap: 8px; padding: 10px 18px; border-top: 1px solid var(--border); background: var(--panel-2); flex-shrink: 0; }
 .transfer-footer .btn { min-height: 32px; padding-inline: 16px; border-radius: 7px; }
 @media (max-width: 600px) {
@@ -2952,9 +2940,9 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 .sdk-control-section { display: grid; gap: 7px; }
 #sdk-more-menu { gap: 0; padding: 12px; }
 .sdk-native-menu > #sdk-actions:not(:has(> :not([hidden]))) { display: none; }
-.sdk-native-menu > #native-sdk-settings { padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
+.sdk-native-menu > #native-sdk-settings { gap: 2px; padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
 .sdk-native-menu > #native-sdk-settings:empty { display: none; }
-#sdk-actions > .sdk-action { width: 100%; min-height: 30px; padding: 5px 8px; border: 0; border-radius: 5px; background: transparent; font: 12.5px/1.4 var(--sans); }
+#sdk-actions > .sdk-action { display: flex; align-items: center; justify-content: flex-start; gap: 8px; width: 100%; min-height: 30px; padding: 5px 8px; border: 0; border-radius: 5px; background: transparent; font: 12.5px/1.4 var(--sans); }
 #sdk-actions > .sdk-action:hover { background: var(--hover); }
 #sdk-actions > .sdk-action[hidden] { display: none; }
 .sdk-toolbar-menu > .new-effort { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: auto; min-height: 30px; border: 0; border-radius: 0; background: transparent; }
@@ -2963,7 +2951,6 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 .sdk-toolbar-menu > .new-effort > select { flex: none; width: 128px; box-sizing: border-box; height: 28px; padding: 3px 6px; border: 1px solid var(--border); border-radius: 6px; font: inherit; }
 /* Overflowed pickers come first; separate them from overflowed actions only when both exist. */
 .sdk-native-menu > .new-effort:not([hidden]) ~ #sdk-actions:has(> :not([hidden])) { padding-top: 8px; margin-top: 8px; border-top: 1px solid var(--border); }
-.sdk-native-menu > #native-sdk-settings { gap: 2px; }
 .sdk-inline-usage { display: grid; gap: 12px; min-width: 0; }
 .sdk-usage-group { display: grid; gap: 8px; min-width: 0; }
 .sdk-usage-group h4 { margin: 0; color: var(--muted); font-size: 12px; font-weight: 500; }
@@ -2986,13 +2973,12 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 
 .sdk-queue:empty { display: none; }
 .sdk-queued .mb { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; }
-:is(.sdk-queued, .sdk-accepted) .queued-send-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-:is(.sdk-queued, .sdk-accepted) .queued-send-dismiss { margin-left: 0; min-height: 24px; }
+:is(.sdk-queued, .sdk-accepted) .queued-send-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; line-height: 1.4; }
+:is(.sdk-queued, .sdk-accepted) .queued-send-dismiss { margin-left: 0; min-height: 24px; color: var(--text); }
 :is(.sdk-queued, .sdk-accepted) .queued-send-state { flex: 1 1 auto; }
 
 .sdk-pickers > .sdk-action { flex: none; width: var(--sdk-status-row-height); min-width: 0; height: var(--sdk-status-row-height); padding: 3px; }
 .sdk-pickers > .sdk-action .sdk-action-label { display: none; }
-#sdk-actions > .sdk-action { display: flex; align-items: center; justify-content: flex-start; gap: 8px; }
 
 .msg.message-with-header { display: block; padding: 0; border-width: 0; background: transparent;
   box-shadow: none; overflow: visible; }
@@ -3038,9 +3024,7 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 .msg.hashit > .message-bubble { border-color: color-mix(in srgb, #ffb020 70%, var(--border)); }
 
 .msg.sdk-queued { opacity: 1; }
-:is(.sdk-queued, .sdk-accepted) .queued-send-foot { font-size: 11px; line-height: 1.4; }
 .sdk-queue-actions { display: inline-flex; flex: none; gap: 6px; margin-left: auto; }
-:is(.sdk-queued, .sdk-accepted) .queued-send-dismiss { color: var(--text); }
 
 /* Conversation mode uses the SDK status/usage strip without SDK controls. */
 #detail:has(> #conversation-status:not(.hidden)) + #composer .composer-status-slot { position: static; }
@@ -3090,8 +3074,3 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 
 /* Keep touch-hold steering on the send button out of native selection menus. */
 .sdk-steer-send { -webkit-touch-callout: none; user-select: none; touch-action: manipulation; }
-
-.new-source input[value="droid"] + span .ico { color: var(--droid); }
-.sd-session-card [data-source="droid"],
-.source-icon[data-source="droid"] { color: var(--droid, #c66b32); }
-.b-droid { --source-color: var(--droid); }

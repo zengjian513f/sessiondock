@@ -10,32 +10,19 @@ use std::{collections::BTreeMap, path::Path};
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     #[serde(default)]
-    pub default: DefaultTransport,
+    default: Option<String>,
     #[serde(default)]
     pub networks: Vec<Network>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DefaultTransport {
-    #[default]
-    Hub,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
     pub name: String,
-    pub transport: DirectTransport,
+    transport: String,
     #[serde(default)]
     pub priority: i64,
     pub nodes: BTreeMap<String, Endpoint>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DirectTransport {
-    Scp,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -76,8 +63,15 @@ impl Endpoint {
 impl Policy {
     pub fn read(path: &Path) -> std::io::Result<Self> {
         let policy: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        if policy.default.as_deref().is_some_and(|d| d != "hub") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "default transport must be hub",
+            ));
+        }
         for network in &policy.networks {
-            if network.name.is_empty()
+            if network.transport != "scp"
+                || network.name.is_empty()
                 || network
                     .nodes
                     .keys()
@@ -85,7 +79,7 @@ impl Policy {
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    "transfer network requires a name and persistent node IDs",
+                    "transfer network requires scp transport, a name and persistent node IDs",
                 ));
             }
             for endpoint in network.nodes.values() {

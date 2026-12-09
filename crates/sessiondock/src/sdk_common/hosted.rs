@@ -5,11 +5,594 @@ use super::{
 };
 use sdkhost_client::{Client, Status, Stream};
 use serde_json::Value;
-use std::{future::Future, io, pin::Pin, sync::atomic::Ordering, time::Duration};
-use tokio::sync::oneshot;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    io,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) type CatchUp = Option<oneshot::Sender<Result<(), String>>>;
+type CatchUp = Option<oneshot::Sender<Result<(), String>>>;
+pub(crate) type ControlReply = oneshot::Sender<Result<Value, String>>;
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(crate) struct StderrRing(VecDeque<String>);
+
+impl StderrRing {
+    pub fn push(&mut self, line: String) {
+        self.0.push_back(line);
+        if self.0.len() > 100 {
+            self.0.pop_front();
+        }
+    }
+
+    pub fn last(&self) -> String {
+        self.0.back().cloned().unwrap_or_default()
+    }
+}
+
+pub(crate) struct HostedFields<'a> {
+    pub checkpoint: &'a mut Option<PathBuf>,
+    pub last_checkpoint_error: &'a mut Option<String>,
+    pub host_key: &'a mut Option<String>,
+    pub seq: &'a mut u64,
+    pub items: &'a mut crate::sdk_frames::Rows,
+    pub requests: &'a mut BTreeMap<String, Value>,
+    pub controls: &'a mut BTreeMap<String, ControlReply>,
+    pub control_requests: &'a mut BTreeMap<String, Value>,
+    pub accepted: &'a mut BTreeMap<String, Value>,
+    pub turns: &'a mut VecDeque<String>,
+    pub outbound: &'a mut Option<Sender>,
+    pub ready: &'a mut bool,
+    pub native_running: &'a mut bool,
+    pub runtime_stop: &'a mut Option<CancellationToken>,
+    pub runtime_done: &'a mut Option<watch::Receiver<bool>>,
+    pub pid: &'a mut Option<u32>,
+    pub background_tasks: &'a mut Vec<Value>,
+    pub error: &'a mut Option<String>,
+    pub runtime_error: &'a mut Option<String>,
+    pub last_turn: &'a mut Value,
+    pub error_kind: &'a mut Option<&'static str>,
+    pub events: &'a mut crate::sdk_frames::Frames,
+}
+
+pub(crate) trait HostedLive: serde::Serialize + serde::de::DeserializeOwned {
+    fn checkpoint_state(&mut self) -> (&Option<PathBuf>, &mut Option<std::time::Instant>);
+    fn hosted(&self) -> (&crate::sdk_frames::Rows, &crate::sdk_frames::Frames);
+    fn hosted_mut(&mut self) -> HostedFields<'_>;
+    fn clear_extra_on_retire(&mut self) {}
+
+    fn save_checkpoint(&mut self) -> io::Result<()> {
+        let Some(path) = self.checkpoint_state().0.clone() else {
+            return Ok(());
+        };
+        super::save_atomic(&path, self)?;
+        *self.checkpoint_state().1 = Some(std::time::Instant::now());
+        Ok(())
+    }
+
+    fn save_checkpoint_throttled(&mut self) -> io::Result<()> {
+        if self
+            .checkpoint_state()
+            .1
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+        {
+            self.save_checkpoint()?;
+        }
+        Ok(())
+    }
+}
+
+macro_rules! impl_hosted_live {
+    ($ty:ty $(, |$self_ident:ident| $extra:block)?) => {
+        impl crate::sdk_common::hosted::HostedLive for $ty {
+            fn checkpoint_state(
+                &mut self,
+            ) -> (&Option<std::path::PathBuf>, &mut Option<std::time::Instant>) {
+                (&self.checkpoint, &mut self.last_checkpoint)
+            }
+
+            fn hosted(&self) -> (&crate::sdk_frames::Rows, &crate::sdk_frames::Frames) {
+                (&self.items, &self.events)
+            }
+
+            fn hosted_mut(&mut self) -> crate::sdk_common::hosted::HostedFields<'_> {
+                crate::sdk_common::hosted::HostedFields {
+                    checkpoint: &mut self.checkpoint,
+                    last_checkpoint_error: &mut self.last_checkpoint_error,
+                    host_key: &mut self.host_key,
+                    seq: &mut self.seq,
+                    items: &mut self.items,
+                    requests: &mut self.requests,
+                    controls: &mut self.controls,
+                    control_requests: &mut self.control_requests,
+                    accepted: &mut self.accepted,
+                    turns: &mut self.turns,
+                    outbound: &mut self.outbound,
+                    ready: &mut self.ready,
+                    native_running: &mut self.native_running,
+                    runtime_stop: &mut self.runtime_stop,
+                    runtime_done: &mut self.runtime_done,
+                    pid: &mut self.pid,
+                    background_tasks: &mut self.background_tasks,
+                    error: &mut self.error,
+                    runtime_error: &mut self.runtime_error,
+                    last_turn: &mut self.last_turn,
+                    error_kind: &mut self.error_kind,
+                    events: &mut self.events,
+                }
+            }
+
+            $(
+                fn clear_extra_on_retire(&mut self) {
+                    let $self_ident = self;
+                    $extra
+                }
+            )?
+        }
+    };
+}
+pub(crate) use impl_hosted_live;
+
+fn lock_live<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) enum MissingCheckpoint {
+    ReturnFalse,
+    ReturnError,
+    SetPath,
+}
+
+pub(crate) struct HostedSessionRef<'a> {
+    pub state_dir: Option<&'a Path>,
+    pub source: &'static str,
+    pub uid: &'a str,
+    pub sid: &'a str,
+}
+
+pub(crate) fn adapter_checkpoint_path(
+    state_dir: Option<&Path>,
+    source: &str,
+    uid: &str,
+    sid: &str,
+) -> Result<PathBuf, String> {
+    let root = state_dir
+        .ok_or_else(|| format!("{source}_sdk_host: state directory unavailable"))?
+        .join("sdk-adapters")
+        .join(source);
+    super::private_dir(&root).map_err(|e| host_error(source, e))?;
+    Ok(super::checkpoint_file(&root, uid, sid))
+}
+
+pub(crate) fn ensure_checkpoint_loaded<L: HostedLive>(
+    live_mutex: &Mutex<L>,
+    path: &Path,
+    source: &str,
+    missing: MissingCheckpoint,
+) -> Result<bool, String> {
+    if lock_live(live_mutex).checkpoint_state().0.is_some() {
+        return Ok(true);
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let mut restored: L =
+                serde_json::from_slice(&bytes).map_err(|e| host_error(source, e))?;
+            *restored.hosted_mut().checkpoint = Some(path.to_path_buf());
+            *lock_live(live_mutex) = restored;
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match missing {
+            MissingCheckpoint::ReturnFalse => Ok(false),
+            MissingCheckpoint::ReturnError => Err(host_error(source, e)),
+            MissingCheckpoint::SetPath => {
+                *lock_live(live_mutex).hosted_mut().checkpoint = Some(path.to_path_buf());
+                Ok(true)
+            }
+        },
+        Err(e) => Err(host_error(source, e)),
+    }
+}
+
+fn load_outbox_entries(
+    checkpoint: &Path,
+    key: &str,
+    source: &str,
+) -> Result<(PathBuf, Vec<Entry>), String> {
+    let outbox_path = checkpoint.with_file_name(format!("{key}-outbox.json"));
+    let entries = match std::fs::read(&outbox_path) {
+        Ok(bytes) => {
+            serde_json::from_slice::<Vec<Entry>>(&bytes).map_err(|e| host_error(source, e))?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(host_error(source, e)),
+    };
+    Ok((outbox_path, entries))
+}
+
+pub(crate) fn open_outbox_sender(
+    checkpoint: &Path,
+    key: &str,
+    source: &'static str,
+    identity: fn(&Value) -> Option<String>,
+) -> Result<Sender, String> {
+    let (path, entries) = load_outbox_entries(checkpoint, key, source)?;
+    Ok(Sender {
+        identity,
+        source,
+        entries: Arc::new(Mutex::new(entries)),
+        path,
+        wake: Arc::new(tokio::sync::Notify::new()),
+        closed: Arc::new(AtomicBool::new(false)),
+    })
+}
+
+pub(crate) async fn reattach_session<L, F, Fut>(
+    ctx: HostedSessionRef<'_>,
+    live_mutex: &Mutex<L>,
+    attach_only: F,
+) -> Result<Value, String>
+where
+    L: HostedLive,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    if ctx.state_dir.is_none() {
+        return Ok(serde_json::json!({"attached":false}));
+    }
+    let path = adapter_checkpoint_path(ctx.state_dir, ctx.source, ctx.uid, ctx.sid)?;
+    if !ensure_checkpoint_loaded(
+        live_mutex,
+        &path,
+        ctx.source,
+        MissingCheckpoint::ReturnFalse,
+    )? {
+        return Ok(serde_json::json!({"attached":false}));
+    }
+    let Some(key) = lock_live(live_mutex).hosted_mut().host_key.clone() else {
+        return Ok(serde_json::json!({"attached":false}));
+    };
+    Client::attach(&ctx.state_dir.unwrap().join("sdkhost"), &key)
+        .await
+        .map_err(|e| host_error(ctx.source, e))?;
+    attach_only().await?;
+    Ok(serde_json::json!({"attached":lock_live(live_mutex).hosted_mut().host_key.is_some()}))
+}
+
+pub(crate) async fn recover_session<L, F, Fut>(
+    ctx: HostedSessionRef<'_>,
+    live_mutex: &Mutex<L>,
+    input: &Value,
+    matches_entry: impl Fn(&Entry, &Value) -> bool,
+    publish: impl FnOnce(&mut L),
+    attach_only: F,
+) -> Result<Value, String>
+where
+    L: HostedLive,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let source = ctx.source;
+    let id = input["request_id"]
+        .as_str()
+        .ok_or_else(|| format!("{source}_sdk_recovery: request identity missing"))?;
+    let path = adapter_checkpoint_path(ctx.state_dir, source, ctx.uid, ctx.sid)?;
+    ensure_checkpoint_loaded(live_mutex, &path, source, MissingCheckpoint::ReturnError)?;
+    let (receipt, active, key, checkpoint) = {
+        let mut live = lock_live(live_mutex);
+        let fields = live.hosted_mut();
+        (
+            fields.accepted.get(id).cloned().ok_or_else(|| {
+                format!("{source}_sdk_recovery: input association unavailable; not replayed")
+            })?,
+            fields.turns.iter().any(|turn| turn == id),
+            fields.host_key.clone(),
+            fields.checkpoint.clone().unwrap(),
+        )
+    };
+    if let Some(key) = key {
+        let (_, entries) = load_outbox_entries(&checkpoint, &key, source)?;
+        let entry = entries.iter().find(|entry| matches_entry(entry, &receipt));
+        if active && entry.is_none() {
+            let mut live = lock_live(live_mutex);
+            let err_msg = format!(
+                "{source}_sdk_write_uncertain: input was not durably enqueued; not replayed"
+            );
+            {
+                let fields = live.hosted_mut();
+                fields.turns.retain(|turn| turn != id);
+                *fields.error = Some(err_msg.clone());
+                *fields.error_kind = Some("transport");
+            }
+            publish(&mut live);
+            return Err(err_msg);
+        }
+        let client = Client::attach(&ctx.state_dir.unwrap().join("sdkhost"), &key)
+            .await
+            .map_err(|e| host_error(source, e))?;
+        attach_only().await?;
+        if active && let Some(entry) = entry {
+            let receipt = client
+                .receipt(&entry.id)
+                .await
+                .map_err(|e| host_error(source, e))?;
+            let state = receipt
+                .as_ref()
+                .map_or("missing", |receipt| receipt.state.as_str());
+            if state != "written" {
+                return Err(uncertain_write(source, state));
+            }
+        }
+    } else if active {
+        return Err(format!(
+            "{source}_sdk_recovery: runtime unavailable; not replayed"
+        ));
+    }
+    Ok(receipt)
+}
+
+pub(crate) async fn wait_pending_initialize<L: HostedLive>(
+    source: &str,
+    live_mutex: &Mutex<L>,
+    is_init_request: impl Fn(&Value) -> bool,
+) -> Result<bool, String> {
+    let pending = {
+        let mut live = lock_live(live_mutex);
+        let fields = live.hosted_mut();
+        if *fields.ready {
+            return Ok(true);
+        }
+        fields.control_requests.values().any(is_init_request)
+    };
+    if !pending {
+        return Ok(false);
+    }
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            {
+                let mut live = lock_live(live_mutex);
+                let fields = live.hosted_mut();
+                if *fields.ready {
+                    return Ok(true);
+                }
+                if fields.outbound.is_none() {
+                    return Err(format!("{source}_sdk_disconnected"));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .map_err(|_| format!("{source}_sdk_initialize_unknown"))?
+}
+
+pub(crate) fn publish_live<L: HostedLive>(
+    source: &str,
+    live: &mut L,
+    force_checkpoint: bool,
+    header: impl FnOnce(&L) -> Value,
+) {
+    *live.hosted_mut().seq += 1;
+    let res = if force_checkpoint {
+        live.save_checkpoint()
+    } else {
+        live.save_checkpoint_throttled()
+    };
+    let edits = {
+        let fields = live.hosted_mut();
+        if let Err(error) = res {
+            let msg = format!("{source}_sdk_checkpoint: {error}");
+            *fields.last_checkpoint_error = Some(msg.clone());
+            *fields.error = Some(msg);
+            *fields.error_kind = Some("transport");
+        } else {
+            *fields.last_checkpoint_error = None;
+        }
+        fields.items.take_edits()
+    };
+    let (items, events) = live.hosted();
+    events.publish(source, edits, || {
+        (header(live), items.iter().enumerate().collect())
+    });
+}
+
+pub(crate) async fn send_control<L: HostedLive>(
+    source: &str,
+    live_mutex: &Mutex<L>,
+    request: Value,
+    timeout_secs: u64,
+    build_frame: impl FnOnce(&str, &Value) -> Value,
+) -> Result<Value, String> {
+    let id = super::uuid_v4().map_err(|_| format!("{source}_sdk: random identity unavailable"))?;
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut live = lock_live(live_mutex);
+        let outbound = live
+            .hosted_mut()
+            .outbound
+            .clone()
+            .ok_or_else(|| format!("{source}_sdk: native transport disconnected"))?;
+        {
+            let fields = live.hosted_mut();
+            fields.controls.insert(id.clone(), tx);
+            fields.control_requests.insert(id.clone(), request.clone());
+        }
+        live.save_checkpoint()
+            .map_err(|e| format!("{source}_sdk_checkpoint: {e}"))?;
+        if outbound.send(build_frame(&id, &request)).is_err() {
+            live.hosted_mut().controls.remove(&id);
+            return Err(format!("{source}_sdk: native transport disconnected"));
+        }
+    }
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(format!(
+            "{source}_sdk: native transport disconnected; request outcome unknown"
+        )),
+        Err(_) => {
+            lock_live(live_mutex).hosted_mut().controls.remove(&id);
+            Err(format!(
+                "{source}_sdk: native control response timed out; request outcome unknown"
+            ))
+        }
+    }
+}
+
+pub(crate) fn fail_initialize<L: HostedLive>(
+    live_mutex: &Mutex<L>,
+    error: String,
+    publish: impl FnOnce(&mut L),
+) -> String {
+    let mut live = lock_live(live_mutex);
+    {
+        let fields = live.hosted_mut();
+        *fields.error = Some(error.clone());
+        *fields.error_kind = Some("transport");
+        if let Some(stop) = fields.runtime_stop.as_ref() {
+            stop.cancel();
+        }
+    }
+    publish(&mut live);
+    error
+}
+
+pub(crate) fn fail_write<L: HostedLive>(
+    live_mutex: &Mutex<L>,
+    error: &str,
+    publish: impl FnOnce(&mut L),
+) {
+    let mut live = lock_live(live_mutex);
+    {
+        let fields = live.hosted_mut();
+        *fields.runtime_error = Some(error.into());
+        if fields.error.is_none() && fields.last_turn.is_null() {
+            *fields.error = Some(error.into());
+            *fields.error_kind = Some("transport");
+        }
+        for (_, reply) in std::mem::take(fields.controls) {
+            let _ = reply.send(Err(error.into()));
+        }
+    }
+    publish(&mut live);
+}
+
+pub(crate) struct RuntimeFinish<'a> {
+    pub source: &'static str,
+    pub sender: &'a Sender,
+    pub end: &'a Termination,
+    pub should_retire: bool,
+    pub outcome: Result<(), String>,
+    pub done: watch::Sender<bool>,
+    pub caught_up: CatchUp,
+}
+
+pub(crate) fn finish_runtime<L: HostedLive>(
+    live_mutex: &Mutex<L>,
+    finish: RuntimeFinish<'_>,
+    publish: impl FnOnce(&mut L),
+) {
+    finish.sender.closed.store(true, Ordering::Release);
+    let mut live = lock_live(live_mutex);
+    {
+        let fields = live.hosted_mut();
+        *fields.outbound = None;
+        *fields.pid = None;
+        *fields.runtime_stop = None;
+        *fields.runtime_done = None;
+        if finish.should_retire {
+            *fields.host_key = None;
+            *fields.ready = false;
+            if let Err(error) = &finish.outcome {
+                *fields.runtime_error = Some(error.clone());
+                if fields.last_turn.is_null() && fields.error.is_none() {
+                    *fields.last_turn = serde_json::json!({"status":"incomplete","error":error});
+                    *fields.error = Some(error.clone());
+                    *fields.error_kind = Some("transport");
+                }
+            } else if !finish.end.deliberate && (!fields.turns.is_empty() || *fields.native_running)
+            {
+                let error = format!(
+                    "{}_sdk_disconnected: native CLI exited with unfinished work; accepted input is not replayed",
+                    finish.source
+                );
+                *fields.runtime_error = Some(error.clone());
+                if fields.last_turn.is_null() && fields.error.is_none() {
+                    *fields.last_turn = serde_json::json!({"status":"incomplete","error":error});
+                    *fields.error = Some(error);
+                    *fields.error_kind = Some("transport");
+                }
+            }
+            fields.turns.clear();
+            *fields.native_running = false;
+            fields.requests.clear();
+            fields.background_tasks.clear();
+        }
+        if !finish.end.detached
+            && !finish.end.retired
+            && !finish.end.deliberate
+            && let Err(error) = &finish.outcome
+        {
+            *fields.runtime_error = Some(error.clone());
+            if fields.last_turn.is_null() && fields.error.is_none() {
+                *fields.error = Some(error.clone());
+                *fields.error_kind = Some("transport");
+            }
+        }
+    }
+    if finish.should_retire {
+        live.clear_extra_on_retire();
+    }
+    {
+        let fields = live.hosted_mut();
+        let control_error = fields.error.clone().unwrap_or_else(|| {
+            format!(
+                "{}_sdk_disconnected: request outcome unknown",
+                finish.source
+            )
+        });
+        for (_, reply) in std::mem::take(fields.controls) {
+            let _ = reply.send(Err(control_error.clone()));
+        }
+    }
+    publish(&mut live);
+    drop(live);
+    let _ = finish.done.send(true);
+    if let Some(reply) = finish.caught_up {
+        let _ = reply.send(finish.outcome);
+    }
+}
+
+pub(crate) async fn stop_session<L: HostedLive>(
+    label: &str,
+    live_mutex: &Mutex<L>,
+    stop: &CancellationToken,
+) -> Result<bool, String> {
+    let mut done = {
+        let mut live = lock_live(live_mutex);
+        let fields = live.hosted_mut();
+        let _ = fields.events.send(Arc::from(
+            serde_json::json!({"method":"bridge/stopped"}).to_string(),
+        ));
+        fields.runtime_done.clone()
+    };
+    stop.cancel();
+    if let Some(done) = done.as_mut() {
+        tokio::time::timeout(Duration::from_secs(10), done.wait_for(|done| *done))
+            .await
+            .map_err(|_| format!("{label} SDK 停止尚未确认"))?
+            .map_err(|_| format!("{label} SDK 停止确认通道已关闭"))?;
+    }
+    Ok(true)
+}
 
 pub(crate) trait Projection {
     const ATTACHMENT_BOUNDARY: bool = false;
@@ -33,13 +616,188 @@ pub(crate) struct Stdout<'a> {
     pub catching_up: bool,
 }
 
-pub(crate) enum Observation {
+enum Observation {
     OffsetOnly,
     Delta,
     Published,
 }
 
-pub(crate) struct DeltaBatch {
+#[derive(Clone, Copy)]
+pub(crate) enum StreamStep {
+    OffsetOnly,
+    Delta,
+    Milestone,
+    Published,
+}
+
+pub(crate) struct MilestoneBatch {
+    deltas: DeltaBatch,
+    offset_dirty: bool,
+    milestone: bool,
+}
+
+impl MilestoneBatch {
+    pub fn new() -> Self {
+        Self {
+            deltas: DeltaBatch::new(),
+            offset_dirty: false,
+            milestone: false,
+        }
+    }
+
+    pub fn mark_whitespace(&mut self) {
+        self.offset_dirty = true;
+    }
+
+    pub fn record(&mut self, step: StreamStep) {
+        match step {
+            StreamStep::OffsetOnly => {
+                self.offset_dirty = true;
+                self.deltas.record(Observation::OffsetOnly);
+            }
+            StreamStep::Delta => {
+                self.offset_dirty = true;
+                self.deltas.record(Observation::Delta);
+            }
+            StreamStep::Milestone => {
+                self.milestone = true;
+                self.offset_dirty = true;
+                self.deltas.record(Observation::Delta);
+            }
+            StreamStep::Published => {
+                self.milestone = false;
+                self.offset_dirty = false;
+                self.deltas.record(Observation::Published);
+            }
+        }
+    }
+
+    pub fn finish<L: HostedLive>(
+        &mut self,
+        source: &str,
+        batch: &Stdout<'_>,
+        live_mutex: &Mutex<L>,
+        publish: impl Fn(&mut L, bool),
+    ) -> Result<(), String> {
+        let milestone = std::mem::replace(&mut self.milestone, false);
+        let offset_dirty = std::mem::replace(&mut self.offset_dirty, false);
+        if milestone {
+            let mut live = lock_live(live_mutex);
+            publish(&mut live, true);
+            if let Some(error) = live.hosted_mut().last_checkpoint_error.clone() {
+                return Err(error);
+            }
+            self.deltas.record(Observation::Published);
+        } else if self.deltas.due(batch) {
+            let mut live = lock_live(live_mutex);
+            publish(&mut live, batch.eof);
+            if let Some(error) = live.hosted_mut().last_checkpoint_error.clone() {
+                return Err(error);
+            }
+            self.deltas.record(Observation::Published);
+        } else if offset_dirty {
+            let mut live = lock_live(live_mutex);
+            let res = if batch.eof {
+                live.save_checkpoint()
+            } else {
+                live.save_checkpoint_throttled()
+            };
+            res.map_err(|e| host_error(source, e))?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn discard_idle_session<L: HostedLive>(
+    source: &str,
+    uid: &str,
+    live_mutex: &Mutex<L>,
+    stop: &CancellationToken,
+    sessions: &mut BTreeMap<String, impl Clone>,
+    creates: &mut BTreeMap<String, (Value, Value)>,
+) -> Result<Value, String> {
+    let active = {
+        let mut live = lock_live(live_mutex);
+        let fields = live.hosted_mut();
+        !fields.turns.is_empty() || *fields.native_running
+    };
+    if active {
+        return Err(format!(
+            "{source}_sdk: active work must be explicitly interrupted before discard"
+        ));
+    }
+    stop.cancel();
+    sessions.remove(uid);
+    creates.retain(|_, (_, receipt)| receipt["uid"] != uid);
+    Ok(serde_json::json!({"discarded":true,"native_history_preserved":true}))
+}
+
+pub(crate) fn check_settings_action<'a>(
+    source: &str,
+    actions: &BTreeMap<String, Value>,
+    input: &'a Value,
+) -> Result<(&'a str, Option<Value>), String> {
+    let request_id = input["request_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{source}_sdk: settings request_id is required"))?;
+    if let Some(previous) = actions.get(request_id) {
+        if previous["input"] != *input {
+            return Err(format!(
+                "{source}_sdk: settings request_id already used with different input"
+            ));
+        }
+        let receipt = previous.get("receipt").cloned().ok_or_else(|| {
+            format!(
+                "{source}_sdk: settings already attempted; native outcome may be unknown, inspect current settings before retrying"
+            )
+        })?;
+        return Ok((request_id, Some(receipt)));
+    }
+    Ok((request_id, None))
+}
+
+pub(crate) fn respond_stream_request<L: HostedLive>(
+    source: &str,
+    live_mutex: &Mutex<L>,
+    input: &Value,
+    permission_result: impl FnOnce(&Value, &Value) -> Result<Value, String>,
+    publish: impl FnOnce(&mut L),
+) -> Result<Value, String> {
+    let key = input["key"]
+        .as_str()
+        .ok_or_else(|| format!("{source}_sdk: response key is required"))?;
+    let mut live = lock_live(live_mutex);
+    let (card, sender) = {
+        let fields = live.hosted_mut();
+        let card = fields
+            .requests
+            .get(key)
+            .cloned()
+            .ok_or_else(|| format!("{source}_sdk_request_gone: request no longer pending"))?;
+        let sender = fields
+            .outbound
+            .clone()
+            .ok_or_else(|| format!("{source}_sdk: native transport disconnected"))?;
+        (card, sender)
+    };
+    let result = permission_result(&card, &input["result"])?;
+    sender
+        .send(serde_json::json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": key, "response": result}
+        }))
+        .map_err(|_| format!("{source}_sdk: native transport disconnected"))?;
+    {
+        let fields = live.hosted_mut();
+        super::projection::retire_dialog(fields.items, &card);
+        fields.requests.remove(key);
+    }
+    publish(&mut live);
+    Ok(serde_json::json!({"responded":true,"key":key}))
+}
+
+struct DeltaBatch {
     pending: bool,
     last_publish: std::time::Instant,
 }
@@ -149,7 +907,7 @@ fn host_error(source: &str, error: impl std::fmt::Display) -> String {
     format!("{source}_sdk_host: {error}")
 }
 
-pub(crate) fn uncertain_write(source: &str, state: &str) -> String {
+fn uncertain_write(source: &str, state: &str) -> String {
     format!("{source}_sdk_write_uncertain: {state}")
 }
 

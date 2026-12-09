@@ -187,7 +187,6 @@ pub struct Report {
     pub report_id: String,
     pub path: PathBuf,
     pub prompt: String,
-    pub manifest: Value,
 }
 
 /// A `create` failure: before the directory exists it is a `400`;
@@ -285,9 +284,6 @@ impl BugReportService {
     /// The audit segments a bundle's `events.jsonl` is queried from.
     pub fn audit_dir(&self) -> &Path {
         &self.audit_dir
-    }
-    pub fn directory(&self) -> &Path {
-        &self.directory
     }
     pub fn attachment_root(&self) -> PathBuf {
         self.repository.join(ATTACHMENT_DIR)
@@ -637,7 +633,6 @@ impl BugReportService {
             report_id,
             path: report_dir,
             prompt,
-            manifest,
         })
     }
 }
@@ -705,6 +700,7 @@ pub fn attachment_block(attachments: &[(Attachment, String)]) -> String {
 /// the first event that diverges, fix minimally, validate proportionately,
 /// then commit, push and deploy the validated fix. `origin` names the machine
 /// the problem was seen on; `local_hostname` is the worker's machine.
+#[allow(clippy::too_many_arguments)]
 pub fn worker_prompt(
     report_id: &str,
     report_dir: &Path,

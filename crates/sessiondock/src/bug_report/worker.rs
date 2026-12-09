@@ -6,7 +6,7 @@
 
 use std::{
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 use ptyhost_client::HostClient;
@@ -16,15 +16,10 @@ use tokio_util::sync::CancellationToken;
 use super::{BugReportService, Report, source_label, source_name, update_manifest};
 use crate::{
     audit::{AuditService, query::ServerEvent},
-    delivery::driver::{
-        ComposerKind, ComposerState, ScreenCapture, inspect_for, same_text_ignoring_whitespace,
-    },
     lifecycle::{
         model::{LaunchSpec, Source, State},
         service::LifecycleService,
     },
-    state::Reader,
-    terminal::TerminalService,
 };
 
 /// Origin label recorded in audit rows for the worker's server-originated
@@ -32,8 +27,6 @@ use crate::{
 pub const PAGE: &str = "sessiondock-bug-report";
 /// How long injection waits for a ready composer.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(90);
-/// How long an empty composer or stable frame must last before paste.
-pub const SETTLE: Duration = Duration::from_millis(600);
 const POLL: Duration = Duration::from_millis(250);
 fn now_text() -> String {
     crate::audit::query::rfc3339(SystemTime::now())
@@ -44,9 +37,7 @@ fn now_text() -> String {
 pub struct WorkerContext {
     pub service: Arc<BugReportService>,
     pub lifecycle: Arc<LifecycleService>,
-    pub terminal: Arc<TerminalService>,
     pub client: Arc<HostClient>,
-    pub reader: Reader,
     pub audit: Arc<AuditService>,
     pub shutdown: CancellationToken,
     pub submissions: tokio_util::task::TaskTracker,
@@ -241,230 +232,4 @@ pub async fn launch(
         context.audit("bug_report.worker_submission", "info", &report_id, status);
     });
     Ok(worker)
-}
-
-/// Composer draft: empty, editing, or unknown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Draft {
-    Empty,
-    Editing,
-    Unknown,
-}
-
-impl Draft {
-    pub fn wire(self) -> &'static str {
-        match self {
-            Self::Empty => "empty",
-            Self::Editing => "editing",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-/// Composer probe: the delivery driver's composer model for Claude/Codex,
-/// Frame-stability probe for Grok.
-pub enum Probe {
-    Composer {
-        kind: ComposerKind,
-        pre_paste: Option<String>,
-    },
-    Screen(ScreenProbe),
-}
-
-impl Probe {
-    pub fn new(source: Source) -> Self {
-        match source {
-            Source::Claude => Self::Composer {
-                kind: ComposerKind::Claude,
-                pre_paste: None,
-            },
-            Source::Codex => Self::Composer {
-                kind: ComposerKind::Codex,
-                pre_paste: None,
-            },
-            Source::Grok
-            | Source::Opencode
-            | Source::Agy
-            | Source::Kiro
-            | Source::Codebuddy
-            | Source::Droid
-            | Source::Shell => Self::Screen(ScreenProbe::default()),
-        }
-    }
-
-    /// Readiness state before the paste.
-    pub fn state(&mut self, capture: &ScreenCapture) -> Draft {
-        match self {
-            Self::Composer { kind, .. } => match inspect_for(*kind, capture).state {
-                ComposerState::Empty => Draft::Empty,
-                ComposerState::Editing => Draft::Editing,
-                ComposerState::Unknown => Draft::Unknown,
-            },
-            Self::Screen(probe) => probe.state(capture),
-        }
-    }
-
-    /// Evidence that the paste reached the editor: the composer shows the
-    /// exact text (soft wraps ignored) or the TUI's collapsed-paste
-    /// placeholder; when the block cannot be located (a screen too small for
-    /// the prompt), a changed frame that now carries the report id.
-    pub fn paste_visible(
-        &mut self,
-        capture: &ScreenCapture,
-        prompt: &str,
-        report_id: &str,
-    ) -> Option<&'static str> {
-        if capture.lag.is_some_and(|lag| lag > 0) {
-            return None;
-        }
-        match self {
-            Self::Composer { kind, pre_paste } => {
-                let view = inspect_for(*kind, capture);
-                if view.state == ComposerState::Editing
-                    && let Some(text) = &view.text
-                {
-                    if same_text_ignoring_whitespace(text, prompt) {
-                        return Some("text");
-                    }
-                    if paste_placeholder(text) {
-                        return Some("placeholder");
-                    }
-                }
-                (pre_paste.as_deref() != Some(capture.text.as_str())
-                    && screen_shows(&capture.text, prompt, report_id))
-                .then_some("screen")
-            }
-            Self::Screen(probe) => probe.paste_visible(capture, prompt, report_id),
-        }
-    }
-
-    /// Post-paste probe: `editing` while the draft is still there,
-    /// `empty` once the composer cleared, `unknown` for any other frame.
-    pub fn after_enter(&mut self, capture: &ScreenCapture, prompt: &str, report_id: &str) -> Draft {
-        if capture.lag.is_some_and(|lag| lag > 0) {
-            return Draft::Unknown;
-        }
-        match self {
-            Self::Composer { kind, .. } => {
-                let view = inspect_for(*kind, capture);
-                match view.state {
-                    ComposerState::Empty => Draft::Empty,
-                    ComposerState::Editing => {
-                        let still = view.text.as_deref().is_some_and(|text| {
-                            same_text_ignoring_whitespace(text, prompt)
-                                || paste_placeholder(text)
-                                || text.contains(report_id)
-                        });
-                        if still {
-                            Draft::Editing
-                        } else {
-                            Draft::Unknown
-                        }
-                    }
-                    ComposerState::Unknown => Draft::Unknown,
-                }
-            }
-            Self::Screen(probe) => probe.after_enter(capture),
-        }
-    }
-}
-
-pub use crate::delivery::driver::paste_placeholder;
-
-/// Paste evidence when the composer block cannot be read as a whole (a
-/// screen or composer too small for the prompt): the frame shows the report
-/// id or the prompt's last line. An editor scrolled to its end shows the
-/// tail; one showing its head shows the id. Whitespace is ignored because
-/// the rows may soft-wrap anywhere.
-pub fn screen_shows(screen: &str, prompt: &str, report_id: &str) -> bool {
-    let plain: String = crate::delivery::driver::strip_ansi(screen)
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
-    if plain.contains(report_id) {
-        return true;
-    }
-    let tail: String = prompt
-        .lines()
-        .rev()
-        .map(|line| {
-            line.chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect::<String>()
-        })
-        .find(|line| line.chars().count() >= 8)
-        .unwrap_or_default();
-    let count = tail.chars().count();
-    let tail: String = tail.chars().skip(count.saturating_sub(24)).collect();
-    !tail.is_empty() && plain.contains(&tail)
-}
-
-/// A non-blank frame that stopped changing is
-/// "empty"; after the paste the frame equal to the pasted one is "editing"
-/// and any other non-blank frame counts as moved on.
-#[derive(Default)]
-pub struct ScreenProbe {
-    last: Option<String>,
-    last_change: Option<Instant>,
-    pre_paste: Option<String>,
-    pasted_frame: Option<String>,
-}
-
-impl ScreenProbe {
-    fn touch(&mut self, capture: &ScreenCapture) {
-        if self.last.as_deref() != Some(capture.text.as_str()) {
-            self.last = Some(capture.text.clone());
-            self.last_change = Some(Instant::now());
-        }
-    }
-
-    pub fn state(&mut self, capture: &ScreenCapture) -> Draft {
-        self.touch(capture);
-        if capture.lag.is_some_and(|lag| lag > 0) {
-            return Draft::Unknown;
-        }
-        let blank = crate::delivery::driver::strip_ansi(&capture.text)
-            .trim()
-            .is_empty();
-        let settled = self
-            .last_change
-            .is_some_and(|changed| changed.elapsed() >= SETTLE);
-        if blank || !settled {
-            Draft::Unknown
-        } else {
-            Draft::Empty
-        }
-    }
-
-    pub fn paste_visible(
-        &mut self,
-        capture: &ScreenCapture,
-        prompt: &str,
-        report_id: &str,
-    ) -> Option<&'static str> {
-        self.touch(capture);
-        if self.pre_paste.as_deref() != Some(capture.text.as_str())
-            && screen_shows(&capture.text, prompt, report_id)
-        {
-            self.pasted_frame = Some(capture.text.clone());
-            Some("screen")
-        } else {
-            None
-        }
-    }
-
-    pub fn after_enter(&mut self, capture: &ScreenCapture) -> Draft {
-        self.touch(capture);
-        if self.pasted_frame.as_deref() == Some(capture.text.as_str()) {
-            return Draft::Editing;
-        }
-        if crate::delivery::driver::strip_ansi(&capture.text)
-            .trim()
-            .is_empty()
-        {
-            Draft::Unknown
-        } else {
-            Draft::Empty
-        }
-    }
 }

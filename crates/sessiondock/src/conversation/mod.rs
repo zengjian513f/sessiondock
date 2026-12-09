@@ -36,7 +36,6 @@ pub struct Identity {
     pub key: String,
     pub uid: String,
     pub source: String,
-    pub sid: String,
     pub cwd: PathBuf,
     pub record: Option<Record>,
     // Request-local only: each host operation still verifies the pinned instance.
@@ -426,7 +425,6 @@ impl Conversations {
                 key: self.store.canonical(uid),
                 uid: uid.to_owned(),
                 source: row["source"].as_str().unwrap_or_default().to_owned(),
-                sid: row["sid"].as_str().unwrap_or_default().to_owned(),
                 cwd: PathBuf::from(row["cwd"].as_str().unwrap_or_default()),
                 record: None,
                 resolved: None,
@@ -441,7 +439,6 @@ impl Conversations {
                 key: self.store.canonical(uid),
                 uid: uid.to_owned(),
                 source: "codex".into(),
-                sid: row["sid"].as_str().unwrap_or_default().to_owned(),
                 cwd: PathBuf::from(row["cwd"].as_str().unwrap_or_default()),
                 record: None,
                 resolved: None,
@@ -452,7 +449,6 @@ impl Conversations {
                 key: self.store.canonical(uid),
                 uid: uid.into(),
                 source: "codex".into(),
-                sid: String::new(),
                 cwd: PathBuf::new(),
                 record: None,
                 resolved: None,
@@ -481,7 +477,6 @@ impl Conversations {
                     .canonical(&format!("launch:{}", record.record_id())),
                 uid: uid.into(),
                 source: crate::bug_report::source_name(record.spec().source()).into(),
-                sid: record.declared_sid().unwrap_or("").into(),
                 cwd: record.spec().cwd().into(),
                 record: Some(record),
                 resolved: None,
@@ -536,7 +531,6 @@ impl Conversations {
                 key: self.store.canonical(&native.uid),
                 uid: native.uid,
                 source: native.source,
-                sid: native.session_id,
                 cwd,
                 record: None,
                 resolved: None,
@@ -601,7 +595,8 @@ impl Conversations {
             let launch_key = format!("launch:{}", record.record_id());
             let launch_canonical = self.store.canonical(&launch_key);
             if !record.spec().launch().initializes_claude()
-                && native_key == bound_uid && launch_canonical != bound_uid
+                && native_key == bound_uid
+                && launch_canonical != bound_uid
             {
                 self.store.link(bound_uid, &launch_canonical)?;
                 launch_canonical
@@ -618,7 +613,6 @@ impl Conversations {
             key,
             uid: native.uid,
             source: native.source,
-            sid: native.session_id,
             cwd,
             record,
             resolved: Some(resolution),

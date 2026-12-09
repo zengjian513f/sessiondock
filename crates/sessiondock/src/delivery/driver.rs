@@ -44,8 +44,6 @@ pub struct DeliveryTarget {
 /// host requests without entering the browser lease registry.
 pub struct LeaseHandle {
     pub name: String,
-    pub uid: String,
-    pub instance_id: String,
     conversation: ConversationTarget,
 }
 
@@ -183,13 +181,6 @@ static CODEX_HELP_FOOTER: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("codex help footer")
 });
-
-/// Which CLI's composer model applies to a capture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ComposerKind {
-    Claude,
-    Codex,
-}
 
 /// The visible text of a capture: cursor-forward moves become the blank cells
 /// they stand for, every other escape (SGR, OSC, other CSI) is removed.
@@ -488,14 +479,6 @@ fn composer_text(rows: &[String], marker: usize) -> String {
         out.push_str(body.trim_end());
     }
     out
-}
-
-/// Dispatch on the CLI whose composer model applies.
-pub fn inspect_for(kind: ComposerKind, capture: &ScreenCapture) -> ComposerView {
-    match kind {
-        ComposerKind::Claude => inspect(capture),
-        ComposerKind::Codex => inspect_codex(capture),
-    }
 }
 
 fn nonblank(line: &str) -> bool {
@@ -920,8 +903,6 @@ impl HostTerminalDriver {
     pub fn conversation_native(&self, target: &DeliveryTarget) -> LeaseHandle {
         LeaseHandle {
             name: target.name.clone(),
-            uid: target.uid.clone(),
-            instance_id: target.instance_id.clone(),
             conversation: ConversationTarget::Native(target.bound.clone()),
         }
     }
@@ -929,8 +910,6 @@ impl HostTerminalDriver {
     pub fn conversation_launch(&self, target: Arc<ptyhost_client::LaunchTarget>) -> LeaseHandle {
         LeaseHandle {
             name: target.name().into(),
-            uid: format!("tmux:{}", target.name()),
-            instance_id: target.instance_id().into(),
             conversation: ConversationTarget::Launch(target),
         }
     }

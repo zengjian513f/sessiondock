@@ -68,8 +68,10 @@ fn invalid(message: impl Into<String>) -> io::Error {
 impl HubConfig {
     /// Read the environment and optional transfer policy; nothing is written.
     pub fn from_env() -> io::Result<Self> {
-        let mut config = Self::default();
-        config.integrations = crate::integrations::Integrations::from_env()?;
+        let mut config = Self {
+            integrations: crate::integrations::Integrations::from_env()?,
+            ..Self::default()
+        };
         if let Ok(value) = env::var("SESSIONDOCK_HUB_SNAPSHOT_INTERVAL_SECS") {
             let seconds: u64 = value
                 .parse()

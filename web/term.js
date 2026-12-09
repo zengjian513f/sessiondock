@@ -966,12 +966,60 @@ async function captureBugReportContext(originNode, uid, terminalName) {
   }
 }
 
-function closeBugReportAttachMenu() {
-  $('#bug-report-attach-menu').classList.add('hidden');
-  $('#bug-report-form .report-composer').style.removeProperty('padding-top');
-  $('#bug-report-add').classList.remove('on');
-  $('#bug-report-add').setAttribute('aria-expanded', 'false');
+function bindDialogBackdropClose(dialog) {
+  let pressed = false;
+  const hit = event => {
+    const rect = dialog.getBoundingClientRect();
+    return event.target === dialog && (event.clientX < rect.left || event.clientX >= rect.right
+      || event.clientY < rect.top || event.clientY >= rect.bottom);
+  };
+  dialog.addEventListener('pointerdown', event => { pressed = event.button === 0 && hit(event); });
+  dialog.addEventListener('pointercancel', () => { pressed = false; });
+  dialog.addEventListener('close', () => { pressed = false; });
+  dialog.addEventListener('click', event => {
+    // A selection dragged from the form to the backdrop also targets the dialog.
+    // Dismiss only when the gesture both starts and ends on the actual backdrop.
+    const dismiss = pressed && hit(event);
+    pressed = false;
+    if (dismiss) dialog.close();
+  });
 }
+
+function bindTermAttachPicker({button, menu, fileInput, outsideRoot, pickerSelector, pasteTarget, dropZone, addFiles, beforeOpen, onToggle, onClose, onAction}) {
+  const close = () => {
+    menu.classList.add('hidden'); onClose?.();
+    button.classList.remove('on'); button.setAttribute('aria-expanded', 'false');
+  };
+  button.onclick = event => {
+    event.stopPropagation(); beforeOpen?.();
+    const open = !menu.classList.toggle('hidden');
+    button.classList.toggle('on', open); button.setAttribute('aria-expanded', String(open));
+    onToggle?.(open);
+  };
+  menu.onclick = event => {
+    const item = event.target.closest('button[data-attach]');
+    if (!item) return;
+    close();
+    if (!onAction?.(item.dataset.attach)) chooseAttachmentFiles(item.dataset.attach, fileInput, addFiles);
+  };
+  fileInput.onchange = event => { addFiles([...event.target.files]); event.target.value = ''; };
+  outsideRoot.addEventListener('click', event => { if (!event.target.closest(pickerSelector)) close(); });
+  pasteTarget.addEventListener('paste', event => pasteAttachmentFiles(event, addFiles));
+  bindFileDrop(dropZone, addFiles);
+  return close;
+}
+
+const closeBugReportAttachMenu = bindTermAttachPicker({
+  button: $('#bug-report-add'), menu: $('#bug-report-attach-menu'), fileInput: $('#bug-report-file'),
+  outsideRoot: $('#bug-report-dialog'), pickerSelector: '#bug-report-dialog .attach-picker',
+  pasteTarget: $('#bug-report-form'), dropZone: $('#bug-report-form'), addFiles: addBugReportFiles,
+  onClose: () => $('#bug-report-form .report-composer').style.removeProperty('padding-top'),
+  onToggle: open => {
+    const row = $('#bug-report-form .report-composer');
+    if (!open) row.style.removeProperty('padding-top');
+    else { row.style.paddingTop = `${$('#bug-report-attach-menu').offsetHeight + 7}px`; $('#bug-report-add').scrollIntoView({block: 'nearest'}); }
+  },
+});
 
 async function openBugReportDialog() {
   if (!bugReportsEnabled()) return;
@@ -1050,62 +1098,12 @@ $('#bug-report-description').addEventListener('input', event => {
 });
 // 与 composer 一致：Enter 提交、Shift+Enter 换行；手机上 Enter 始终换行，只用按钮提交。
 $('#bug-report-description').addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !MOBILE.matches) {
-    e.preventDefault();
-    $('#bug-report-form').requestSubmit();
-  }
+  ConversationUI.submitOnEnter(e, () => $('#bug-report-form').requestSubmit());
 });
 window.addEventListener('resize', () => {
   if ($('#bug-report-dialog').open) autoGrow($('#bug-report-description'));
 });
-let bugReportBackdropPressed = false;
-function bugReportBackdropHit(event) {
-  const dialog = $('#bug-report-dialog');
-  const rect = dialog.getBoundingClientRect();
-  return event.target === dialog && (event.clientX < rect.left || event.clientX >= rect.right
-    || event.clientY < rect.top || event.clientY >= rect.bottom);
-}
-$('#bug-report-dialog').addEventListener('pointerdown', event => {
-  bugReportBackdropPressed = event.button === 0 && bugReportBackdropHit(event);
-});
-$('#bug-report-dialog').addEventListener('pointercancel', () => { bugReportBackdropPressed = false; });
-$('#bug-report-dialog').addEventListener('close', () => { bugReportBackdropPressed = false; });
-$('#bug-report-dialog').addEventListener('click', event => {
-  // A selection dragged from the form to the backdrop also targets the dialog.
-  // Dismiss only when the gesture both starts and ends on the actual backdrop.
-  const dismiss = bugReportBackdropPressed && bugReportBackdropHit(event);
-  bugReportBackdropPressed = false;
-  if (dismiss) $('#bug-report-dialog').close();
-});
-$('#bug-report-add').onclick = event => {
-  event.stopPropagation();
-  const menu = $('#bug-report-attach-menu');
-  const open = menu.classList.toggle('hidden');
-  $('#bug-report-add').classList.toggle('on', !open);
-  $('#bug-report-add').setAttribute('aria-expanded', String(!open));
-  const row = $('#bug-report-form .report-composer');
-  if (open) row.style.removeProperty('padding-top');
-  else {
-    row.style.paddingTop = `${menu.offsetHeight + 7}px`;
-    $('#bug-report-add').scrollIntoView({block: 'nearest'});
-  }
-};
-$('#bug-report-attach-menu').onclick = event => {
-  const button = event.target.closest('button[data-attach]');
-  if (!button) return;
-  closeBugReportAttachMenu();
-  chooseAttachmentFiles(button.dataset.attach, $('#bug-report-file'), addBugReportFiles);
-};
-$('#bug-report-file').onchange = event => {
-  addBugReportFiles([...event.target.files]);
-  event.target.value = '';
-};
-$('#bug-report-dialog').addEventListener('click', event => {
-  if (!event.target.closest('#bug-report-dialog .attach-picker')) closeBugReportAttachMenu();
-});
-// 截图通常来自系统剪贴板；粘贴落在描述框或对话框内任意位置都接收。
-$('#bug-report-form').addEventListener('paste', event => pasteAttachmentFiles(event, addBugReportFiles));
-bindFileDrop($('#bug-report-form'), addBugReportFiles);
+bindDialogBackdropClose($('#bug-report-dialog'));
 
 function setSendButtonBusy(button, label) {
   if (!button) return;
@@ -2518,25 +2516,7 @@ $('#new-cwd-options').onclick = e => {
 $('#new-session-dialog').addEventListener('close', closeCwdPicker);
 $('#new-session-form .new-source').addEventListener('change', () => NewModels.refresh());
 $('#new-node').addEventListener('change', () => NewModels.refresh());
-let newSessionBackdropPressed = false;
-function newSessionBackdropHit(event) {
-  const dialog = $('#new-session-dialog');
-  const rect = dialog.getBoundingClientRect();
-  return event.target === dialog && (event.clientX < rect.left || event.clientX >= rect.right
-    || event.clientY < rect.top || event.clientY >= rect.bottom);
-}
-$('#new-session-dialog').addEventListener('pointerdown', event => {
-  newSessionBackdropPressed = event.button === 0 && newSessionBackdropHit(event);
-});
-$('#new-session-dialog').addEventListener('pointercancel', () => { newSessionBackdropPressed = false; });
-$('#new-session-dialog').addEventListener('close', () => { newSessionBackdropPressed = false; });
-$('#new-session-dialog').addEventListener('click', event => {
-  // Like the report dialog, require both ends of the gesture on the backdrop.
-  // Selecting input text and releasing outside also targets the dialog.
-  const dismiss = newSessionBackdropPressed && newSessionBackdropHit(event);
-  newSessionBackdropPressed = false;
-  if (dismiss) $('#new-session-dialog').close();
-});
+bindDialogBackdropClose($('#new-session-dialog'));
 
 const termRows = () => Math.max(10, Math.floor(T.height / (termFontSize() * 1.31)));
 
@@ -5177,12 +5157,6 @@ function composerKindIcon(kind) {
   return { image: '▧', video: '▶', audio: '♪', file: '⌑' }[kind] || '⌑';
 }
 
-function closeAttachMenu() {
-  $('#attach-menu').classList.add('hidden');
-  $('#cadd').classList.remove('on');
-  $('#cadd').setAttribute('aria-expanded', 'false');
-}
-
 // 附件卡片同时服务对话输入框和缺陷报告框：两者的草稿结构、编号与上传流程一致。
 function renderAttachmentCards(box, attachments,
   { onInsert, onRemove, onRetry = null, disabled = false, uid = null, render = () => {} }) {
@@ -6308,33 +6282,19 @@ async function sendComposerEscape(now = performance.now()) {
 }
 $('#cesc').onclick = () => sendComposerEscape();
 
-$('#cadd').onclick = e => {
-  e.stopPropagation();
-  closeComposerHistory();
-  const menu = $('#attach-menu');
-  const open = menu.classList.toggle('hidden');
-  $('#cadd').classList.toggle('on', !open);
-  $('#cadd').setAttribute('aria-expanded', String(!open));
-};
-$('#attach-menu').onclick = e => {
-  const button = e.target.closest('button[data-attach]');
-  if (!button) return;
-  const type = button.dataset.attach;
-  closeAttachMenu();
-  if (type === 'quote') {
+const closeAttachMenu = bindTermAttachPicker({
+  button: $('#cadd'), menu: $('#attach-menu'), fileInput: $('#cfile'),
+  outsideRoot: document, pickerSelector: '.attach-picker',
+  pasteTarget: $('#cinput'), dropZone: $('#composer'), addFiles: addComposerFiles,
+  beforeOpen: closeComposerHistory,
+  onAction: type => {
+    if (type !== 'quote') return false;
     addComposerQuote(lastMessageSelectionUid === composerUid ? lastMessageSelection : '');
-    lastMessageSelection = '';
-    lastMessageSelectionUid = null;
-    return;
-  }
-  chooseAttachmentFiles(type, $('#cfile'), addComposerFiles);
-};
-$('#cfile').onchange = e => {
-  addComposerFiles([...e.target.files]);
-  e.target.value = '';
-};
+    lastMessageSelection = ''; lastMessageSelectionUid = null;
+    return true;
+  },
+});
 document.addEventListener('click', e => {
-  if (!e.target.closest('.attach-picker')) closeAttachMenu();
   if (!e.target.closest('.composer-input-wrap')) closeComposerHistory();
 });
 document.addEventListener('selectionchange', () => {
@@ -6407,9 +6367,6 @@ function bindFileDrop(zone, addFiles) {
     addFiles(files);
   });
 }
-
-$('#cinput').addEventListener('paste', e => pasteAttachmentFiles(e, addComposerFiles));
-bindFileDrop($('#composer'), addComposerFiles);
 
 function setTermShiftSelection(on) {
   T.shiftSelect = !!on;

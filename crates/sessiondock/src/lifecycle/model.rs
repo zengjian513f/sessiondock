@@ -307,26 +307,6 @@ impl LaunchSpec {
         };
         Self::with_launch(source, adapter_id, cwd, launch)
     }
-    /// Resume of a full native SID/UID that the caller resolved from the
-    /// frozen session inventory, never from a client-provided path.
-    pub fn resume(
-        source: Source,
-        adapter_id: String,
-        cwd: &Path,
-        sid: String,
-        uid: String,
-    ) -> Result<Self, Error> {
-        Self::with_launch(
-            source,
-            adapter_id,
-            cwd,
-            Launch::Resume {
-                sid,
-                uid,
-                initialize: false,
-            },
-        )
-    }
     pub fn with_launch(
         source: Source,
         adapter_id: String,

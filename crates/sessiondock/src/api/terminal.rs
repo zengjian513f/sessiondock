@@ -176,11 +176,7 @@ async fn claim_inner(
             "终端预约请求格式无效",
         )
     })?;
-    let _kiro_mode = if let Some(uid) = body.uid.as_deref().filter(|uid| uid.starts_with("kiro:")) {
-        Some(state.native_sdks.kiro_mode_lock(uid).lock_owned().await)
-    } else {
-        None
-    };
+    let _kiro_mode = kiro_mode_guard(&state, body.uid.as_deref()).await;
     let ip = claimant_ip(
         hub.is_some(),
         &headers,
@@ -206,19 +202,8 @@ async fn claim_inner(
                     service.claim_launch(target,&body.page,claimant,python_truthy(&body.force)).await.map_err(ApiError::from)
                 }
                 (Some(uid),Some(instance),None,None) => {
-                    if uid.starts_with("kiro:") && state.native_sdks.loaded_uids().contains(uid) {
-                        return Err(ApiError::new(
-                            StatusCode::CONFLICT,
-                            "sdk_session_busy",
-                            "该 Kiro 会话正在 SDK 模式中运行，请先停止 SDK 会话再切换到 CLI 终端。",
-                        ));
-                    }
-                    let observed=super::runtime::observe(&state).await?.ok_or_else(binding_unavailable)?;
-                    let target=observed.hosts.iter().filter_map(|host|host.bound_target()).find(|target|
-                        target.name()==body.name && target.uid()==uid && target.instance_id()==instance
-                    ).ok_or_else(binding_unavailable)?;
-                    authorize_native(&state,target).await?;
-                    service.claim_bound(target,&body.page,claimant,python_truthy(&body.force)).await.map_err(ApiError::from)
+                    let target = resolve_bound_target(&state, &body.name, uid, instance).await?;
+                    service.claim_bound(&target,&body.page,claimant,python_truthy(&body.force)).await.map_err(ApiError::from)
                 }
                 _ => Err(binding_unavailable()),
             }
@@ -287,12 +272,7 @@ pub async fn attach(
             "终端连接参数无效",
         )
     })?;
-    let _kiro_mode = if let Some(uid) = query.uid.as_deref().filter(|uid| uid.starts_with("kiro:"))
-    {
-        Some(state.native_sdks.kiro_mode_lock(uid).lock_owned().await)
-    } else {
-        None
-    };
+    let _kiro_mode = kiro_mode_guard(&state, query.uid.as_deref()).await;
     let binding_validation = match (
         &query.uid,
         &query.instance_id,
@@ -301,30 +281,9 @@ pub async fn attach(
     ) {
         (None, None, None, None) => Ok(()),
         (Some(uid), Some(instance), None, None) => {
-            async {
-                if uid.starts_with("kiro:") && state.native_sdks.loaded_uids().contains(uid) {
-                    return Err(ApiError::new(
-                        StatusCode::CONFLICT,
-                        "sdk_session_busy",
-                        "该 Kiro 会话正在 SDK 模式中运行，请先停止 SDK 会话再切换到 CLI 终端。",
-                    ));
-                }
-                let observed = super::runtime::observe(&state)
-                    .await?
-                    .ok_or_else(binding_unavailable)?;
-                let target = observed
-                    .hosts
-                    .iter()
-                    .filter_map(|host| host.bound_target())
-                    .find(|target| {
-                        target.name() == query.name
-                            && target.uid() == uid
-                            && target.instance_id() == instance
-                    })
-                    .ok_or_else(binding_unavailable)?;
-                authorize_native(&state, target).await
-            }
-            .await
+            resolve_bound_target(&state, &query.name, uid, instance)
+                .await
+                .map(|_| ())
         }
         (None, Some(instance), Some(record), Some(launch)) => {
             launch_target(&state, &query.name, record, launch, instance)
@@ -602,12 +561,12 @@ pub async fn send(
         }
         invalid_input("终端输入请求格式无效")
     })?;
-    let payload = match (body.data, body.paste, body.keys) {
-        (Some(data), None, None) => {
-            // The legacy page gates text writes on the served asset build so a
-            // tab that outlived a deployment cannot keep typing blindly.
-            if hub.is_none() && body._build != state.assets.build {
-                return Ok((
+    // The legacy page gates text/paste writes on the served asset build so a
+    // tab that outlived a deployment cannot keep typing blindly.
+    let validate_text_input = |text: &str, paste: bool| -> Result<Option<Response>, ApiError> {
+        if hub.is_none() && body._build != state.assets.build {
+            return Ok(Some(
+                (
                     StatusCode::CONFLICT,
                     [(header::CACHE_CONTROL, "no-store")],
                     Json(json!({
@@ -617,43 +576,42 @@ pub async fn send(
                         "build": state.assets.build,
                     })),
                 )
-                    .into_response());
-            }
-            if data.is_empty() {
-                return Err(invalid_input("终端输入为空"));
-            }
-            if data.len() > input::MAX_INPUT_BYTES {
-                return Err(ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "terminal_input_too_large",
-                    "单次终端输入不能超过 1 MiB",
-                ));
+                    .into_response(),
+            ));
+        }
+        if text.is_empty() {
+            return Err(invalid_input(if paste {
+                "终端粘贴内容为空"
+            } else {
+                "终端输入为空"
+            }));
+        }
+        if paste && text.len() > crate::terminal::MAX_PASTE_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "terminal_input_too_large",
+                "单次终端粘贴不能超过 1 MiB",
+            ));
+        }
+        if !paste && text.len() > input::MAX_INPUT_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "terminal_input_too_large",
+                "单次终端输入不能超过 1 MiB",
+            ));
+        }
+        Ok(None)
+    };
+    let payload = match (body.data, body.paste, body.keys) {
+        (Some(data), None, None) => {
+            if let Some(stale) = validate_text_input(&data, false)? {
+                return Ok(stale);
             }
             InputPayload::Text(data)
         }
         (None, Some(paste), None) => {
-            if hub.is_none() && body._build != state.assets.build {
-                return Ok((
-                    StatusCode::CONFLICT,
-                    [(header::CACHE_CONTROL, "no-store")],
-                    Json(json!({
-                        "error": "页面版本已过期，请重新加载整个网页后再输入",
-                        "code": "stale_build",
-                        "reload": true,
-                        "build": state.assets.build,
-                    })),
-                )
-                    .into_response());
-            }
-            if paste.is_empty() {
-                return Err(invalid_input("终端粘贴内容为空"));
-            }
-            if paste.len() > crate::terminal::MAX_PASTE_BYTES {
-                return Err(ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "terminal_input_too_large",
-                    "单次终端粘贴不能超过 1 MiB",
-                ));
+            if let Some(stale) = validate_text_input(&paste, true)? {
+                return Ok(stale);
             }
             InputPayload::Paste(paste)
         }
@@ -672,11 +630,7 @@ pub async fn send(
         }
         _ => return Err(invalid_input("必须且只能提供 data、paste 或 keys 之一")),
     };
-    let _kiro_mode = if let Some(uid) = body.uid.as_deref().filter(|uid| uid.starts_with("kiro:")) {
-        Some(state.native_sdks.kiro_mode_lock(uid).lock_owned().await)
-    } else {
-        None
-    };
+    let _kiro_mode = kiro_mode_guard(&state, body.uid.as_deref()).await;
     let expected = match (
         &body.uid,
         &body.instance_id,
@@ -685,13 +639,7 @@ pub async fn send(
     ) {
         (None, None, None, None) => ExpectedTarget::Raw,
         (Some(uid), Some(instance), None, None) => {
-            if uid.starts_with("kiro:") && state.native_sdks.loaded_uids().contains(uid) {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "sdk_session_busy",
-                    "该 Kiro 会话正在 SDK 模式中运行，请先停止 SDK 会话再切换到 CLI 终端。",
-                ));
-            }
+            check_kiro_sdk_busy(&state, uid)?;
             ExpectedTarget::Native { uid, instance }
         }
         (None, Some(instance), Some(record), Some(launch)) => {
@@ -718,12 +666,8 @@ pub async fn send(
             // then applies the ordinary-claimant rule under the per-name gate.
             match (&body.uid, &body.instance_id, &body.record_id, &body.launch_id) {
                 (Some(uid), Some(instance), None, None) => {
-                    let observed = super::runtime::observe(&state).await?.ok_or_else(binding_unavailable)?;
-                    let target = observed.hosts.iter().filter_map(|host| host.bound_target()).find(|target|
-                        target.name() == body.name && target.uid() == uid && target.instance_id() == instance
-                    ).ok_or_else(binding_unavailable)?;
-                    authorize_native(&state, target).await?;
-                    service.send_input_unleased(UnleasedTarget::Native(target), payload).await.map_err(ApiError::from)
+                    let target = resolve_bound_target(&state, &body.name, uid, instance).await?;
+                    service.send_input_unleased(UnleasedTarget::Native(&target), payload).await.map_err(ApiError::from)
                 }
                 (None, Some(instance), Some(record), Some(launch)) => {
                     let target = launch_target(&state, &body.name, record, launch, instance).await?;
@@ -799,22 +743,51 @@ pub async fn scroll(
     )
         .into_response())
 }
-async fn authorize_native(
-    state: &AppState,
-    target: &ptyhost_client::BoundTarget,
-) -> Result<(), ApiError> {
-    if target.source().as_str() == "kiro"
-        && state
-            .native_sdks
-            .loaded_uids()
-            .iter()
-            .any(|uid| uid == target.uid())
-    {
+async fn kiro_mode_guard(state: &AppState, uid: Option<&str>) -> Option<impl Drop + use<>> {
+    let uid = uid.filter(|uid| uid.starts_with("kiro:"))?;
+    Some(state.native_sdks.kiro_mode_lock(uid).lock_owned().await)
+}
+
+fn check_kiro_sdk_busy(state: &AppState, uid: &str) -> Result<(), ApiError> {
+    if uid.starts_with("kiro:") && state.native_sdks.loaded_uids().iter().any(|u| u == uid) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "sdk_session_busy",
             "该 Kiro 会话正在 SDK 模式中运行，请先停止 SDK 会话再切换到 CLI 终端。",
         ));
+    }
+    Ok(())
+}
+
+async fn resolve_bound_target(
+    state: &AppState,
+    name: &str,
+    uid: &str,
+    instance: &str,
+) -> Result<ptyhost_client::BoundTarget, ApiError> {
+    check_kiro_sdk_busy(state, uid)?;
+    let observed = super::runtime::observe(state)
+        .await?
+        .ok_or_else(binding_unavailable)?;
+    let target = observed
+        .hosts
+        .iter()
+        .filter_map(|host| host.bound_target())
+        .find(|target| {
+            target.name() == name && target.uid() == uid && target.instance_id() == instance
+        })
+        .cloned()
+        .ok_or_else(binding_unavailable)?;
+    authorize_native(state, &target).await?;
+    Ok(target)
+}
+
+async fn authorize_native(
+    state: &AppState,
+    target: &ptyhost_client::BoundTarget,
+) -> Result<(), ApiError> {
+    if target.source().as_str() == "kiro" {
+        check_kiro_sdk_busy(state, target.uid())?;
     }
     if target.origin_launch_id().is_some() {
         super::lifecycle::enabled(state)?
@@ -1230,18 +1203,7 @@ async fn build_list_value(
                 }
             }
         }
-        let sources = [
-            crate::lifecycle::model::Source::Claude,
-            crate::lifecycle::model::Source::Codex,
-            crate::lifecycle::model::Source::Grok,
-            crate::lifecycle::model::Source::Opencode,
-            crate::lifecycle::model::Source::Agy,
-            crate::lifecycle::model::Source::Kiro,
-            crate::lifecycle::model::Source::Codebuddy,
-            crate::lifecycle::model::Source::Droid,
-            crate::lifecycle::model::Source::Shell,
-        ];
-        for source in sources {
+        for source in crate::lifecycle::model::Source::ALL {
             let key = serde_json::to_value(source).expect("source enum");
             let key = key.as_str().expect("source string");
             // A configured CLI that this machine does not have installed

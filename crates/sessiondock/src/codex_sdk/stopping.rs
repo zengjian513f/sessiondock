@@ -79,10 +79,10 @@ impl CodexSdk {
                 stopped.insert(id);
             }
         }
-        if stopped.len() > 1 {
-            if let Err(error) = self.stop_one(&connection, thread_id).await {
-                errors.push(format!("{thread_id}: {error}"));
-            }
+        if stopped.len() > 1
+            && let Err(error) = self.stop_one(&connection, thread_id).await
+        {
+            errors.push(format!("{thread_id}: {error}"));
         }
         if errors.is_empty() {
             return Ok(());

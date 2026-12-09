@@ -7,27 +7,29 @@ mod hosted;
 mod protocol;
 mod transport;
 mod usage;
-use crate::sdk_common::{hosted_error_kind, save_atomic};
+use crate::sdk_common::hosted::{
+    ControlReply, HostedLive, StderrRing, check_settings_action, discard_idle_session,
+    impl_hosted_live, publish_live, respond_stream_request, send_control, stop_session,
+};
+use crate::sdk_common::{
+    canonical_create_cwd, check_create_request, hosted_error_kind, native_projects_home,
+    pending_session_value, probe_models_cwd, resolve_project_transcript,
+};
 
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
 };
 
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, RwLock, broadcast, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::lifecycle::{
-    launcher::{self, CliProfile},
-    model::Source,
-};
+use crate::lifecycle::{launcher::CliProfile, model::Source};
 
 type StaticErrorKind = Option<&'static str>;
-type ControlReply = oneshot::Sender<Result<Value, String>>;
 
 pub struct Bridge {
     root: PathBuf,
@@ -86,7 +88,7 @@ struct Live {
     actions: BTreeMap<String, Value>,
     turns: VecDeque<String>,
     #[serde(skip)]
-    outbound: Option<transport::Outbound>,
+    outbound: Option<crate::sdk_common::outbox::Sender>,
     ready: bool,
     native_running: bool,
     state_observed: bool,
@@ -125,7 +127,7 @@ struct Live {
     #[serde(deserialize_with = "hosted_error_kind")]
     error_kind: StaticErrorKind,
     // Diagnostic tail is private and redacted, never returned in snapshots.
-    stderr: VecDeque<String>,
+    stderr: StderrRing,
     streaming_message: String,
     streaming_blocks: BTreeMap<u64, Value>,
     #[serde(skip)]
@@ -141,28 +143,12 @@ pub fn new(
     let (Some(root), Some(path)) = (&config.roots.claude, &config.launcher_config) else {
         return Ok(None);
     };
-    let launcher = launcher::read_config(path).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "claude_sdk: launcher configuration unavailable",
-        )
-    })?;
-    let profiles: Vec<_> = launcher
-        .profiles
-        .into_iter()
-        .filter(|p| p.source == Source::Claude)
-        .collect();
-    let mut profiles = profiles.into_iter();
-    let Some(profile) = profiles.next() else {
+    let Some(profile) =
+        crate::sdk_common::host::single_profile(path, Source::Claude, "claude_sdk", "Claude")?
+    else {
         return Ok(None);
     };
-    if profiles.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "claude_sdk: ambiguous Claude launcher profiles",
-        ));
-    }
-    let bridge = Arc::new(Bridge {
+    Ok(Some(Arc::new(Bridge {
         root: root.clone(),
         state_dir: Some(crate::sdk_common::host::state_dir(
             config.state_dir.as_deref(),
@@ -171,8 +157,7 @@ pub fn new(
         proc_root: config.proc_root.clone(),
         shutdown,
         state: Mutex::default(),
-    });
-    Ok(Some(bridge))
+    })))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -292,7 +277,7 @@ impl Session {
                 last_turn: Value::Null,
                 interrupt_requested: false,
                 error_kind: None,
-                stderr: VecDeque::new(),
+                stderr: StderrRing::default(),
                 streaming_message: String::new(),
                 streaming_blocks: BTreeMap::new(),
                 streaming_rows: BTreeMap::new(),
@@ -332,26 +317,8 @@ impl Session {
     }
 
     fn publish_with(&self, live: &mut Live, force_checkpoint: bool) {
-        live.seq += 1;
-        let res = if force_checkpoint {
-            live.save_checkpoint()
-        } else {
-            live.save_checkpoint_throttled()
-        };
-        if let Err(error) = res {
-            let msg = format!("claude_sdk_checkpoint: {error}");
-            live.last_checkpoint_error = Some(msg.clone());
-            live.error = Some(msg);
-            live.error_kind = Some("transport");
-        } else {
-            live.last_checkpoint_error = None;
-        }
-        let edits = live.items.take_edits();
-        live.events.publish("claude", edits, || {
-            (
-                self.snapshot_header(live),
-                live.items.iter().enumerate().collect(),
-            )
+        publish_live("claude", live, force_checkpoint, |live| {
+            self.snapshot_header(live)
         });
     }
 
@@ -362,36 +329,14 @@ impl Session {
     }
 
     async fn control(&self, request: Value) -> Result<Value, String> {
-        let id = uuid()?;
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut live = lock(&self.live);
-            let outbound = live
-                .outbound
-                .clone()
-                .ok_or("claude_sdk: native transport disconnected")?;
-            live.controls.insert(id.clone(), tx);
-            live.control_requests.insert(id.clone(), request.clone());
-            live.save_checkpoint()
-                .map_err(|e| format!("claude_sdk_checkpoint: {e}"))?;
-            if outbound
-                .send(json!({"type":"control_request","request_id":id,"request":request}))
-                .is_err()
-            {
-                live.controls.remove(&id);
-                return Err("claude_sdk: native transport disconnected".into());
-            }
-        }
-        match tokio::time::timeout(Duration::from_secs(60), rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => {
-                Err("claude_sdk: native transport disconnected; request outcome unknown".into())
-            }
-            Err(_) => {
-                lock(&self.live).controls.remove(&id);
-                Err("claude_sdk: native control response timed out; request outcome unknown".into())
-            }
-        }
+        send_control(
+            "claude",
+            &self.live,
+            request,
+            60,
+            |id, req| json!({"type":"control_request","request_id":id,"request":req}),
+        )
+        .await
     }
 }
 
@@ -413,28 +358,10 @@ impl Bridge {
     }
 
     pub async fn stop(&self, uid: &str) -> Result<bool, String> {
-        let session = lock(&self.state).sessions.remove(uid);
-        let Some(session) = session else {
+        let Some(session) = lock(&self.state).sessions.remove(uid) else {
             return Ok(false);
         };
-        let mut done = {
-            let live = lock(&session.live);
-            let _ = live
-                .events
-                .send(Arc::from(json!({"method":"bridge/stopped"}).to_string()));
-            live.runtime_done.clone()
-        };
-        session.stop.cancel();
-        if let Some(done) = done.as_mut() {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                done.wait_for(|done| *done),
-            )
-            .await
-            .map_err(|_| "Claude SDK 停止尚未确认")?
-            .map_err(|_| "Claude SDK 停止确认通道已关闭")?;
-        }
-        Ok(true)
+        stop_session("Claude", &session.live, &session.stop).await
     }
 
     pub(crate) fn discard_released_creation(&self, uid: &str) -> Result<Value, String> {
@@ -495,35 +422,7 @@ impl Bridge {
     }
 
     fn native_home(&self) -> Result<PathBuf, String> {
-        let home = self
-            .profile
-            .env
-            .get("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                (self.root.file_name().is_some_and(|name| name == "projects"))
-                    .then(|| self.root.parent().map(Path::to_path_buf))
-                    .flatten()
-            })
-            .ok_or(
-                "claude_sdk: configure the native CLAUDE_CONFIG_DIR/projects root, not a mirror",
-            )?;
-        let expected = home.join("projects");
-        let actual = expected
-            .canonicalize()
-            .or_else(|_| std::path::absolute(&expected))
-            .map_err(|_| "claude_sdk: native config directory unavailable")?;
-        let root = self
-            .root
-            .canonicalize()
-            .unwrap_or_else(|_| self.root.clone());
-        if actual != root {
-            return Err(
-                "claude_sdk: launcher CLAUDE_CONFIG_DIR does not match the configured native root"
-                    .into(),
-            );
-        }
-        Ok(home)
+        native_projects_home(&self.profile, &self.root, "CLAUDE_CONFIG_DIR", "claude_sdk")
     }
 
     fn select(&self, target: &Value) -> Result<Arc<Session>, String> {
@@ -557,22 +456,7 @@ impl Bridge {
             state.sessions.insert(uid.into(), session.clone());
             return Ok(session);
         }
-        // Resolve the inventory UID, never reinterpret an arbitrary SID as a path.
-        let mut path = None;
-        for entry in std::fs::read_dir(&self.root)
-            .map_err(|e| format!("claude_sdk: native root unavailable ({})", e.kind()))?
-        {
-            let entry = entry
-                .map_err(|e| format!("claude_sdk: native project unavailable ({})", e.kind()))?;
-            let candidate = entry.path().join(format!("{sid}.jsonl"));
-            if crate::sessions::uid_for("claude", &candidate) == uid && candidate.is_file() {
-                path = Some(candidate);
-                break;
-            }
-        }
-        let path = path.ok_or(
-            "claude_sdk: inventory identity no longer exists under the configured native root",
-        )?;
+        let path = resolve_project_transcript(&self.root, "claude", uid, sid, None)?;
         let mut session = Session::new(uid.into(), sid.into(), cwd, path, &Value::Null);
         // Historical evidence is display-only until stream-json reports the
         // runtime's model. Never turn a resumed transcript into a CLI override.
@@ -587,33 +471,13 @@ impl Bridge {
 
     fn create(&self, target: &Value, input: &Value) -> Result<Value, String> {
         self.native_home()?;
-        let request = input["request_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or("claude_sdk: create request_id is required")?;
-        let identity = json!({"target":target,"model":input["model"],"effort":input["effort"]});
         let mut state = lock(&self.state);
-        if let Some((previous, receipt)) = state.creates.get(request) {
-            return if *previous == identity {
-                Ok(receipt.clone())
-            } else {
-                Err("claude_sdk: create request_id already used with different input".into())
-            };
+        let (request, identity, cached) =
+            check_create_request(&state.creates, target, input, "claude_sdk")?;
+        if let Some(receipt) = cached {
+            return Ok(receipt);
         }
-        let cwd = PathBuf::from(
-            target["cwd"]
-                .as_str()
-                .ok_or("claude_sdk: create cwd is required")?,
-        );
-        if !cwd.is_absolute() {
-            return Err("claude_sdk: cwd must be an absolute native working directory".into());
-        }
-        let cwd = cwd
-            .canonicalize()
-            .map_err(|e| format!("claude_sdk: cwd unavailable ({})", e.kind()))?;
-        if !cwd.is_dir() {
-            return Err("claude_sdk: cwd is not a directory".into());
-        }
+        let cwd = canonical_create_cwd(target, "claude_sdk")?;
         let sid = uuid()?;
         let path = self
             .root
@@ -628,11 +492,7 @@ impl Bridge {
             input,
         ));
         let mut receipt = session.receipt();
-        receipt["session"] = json!({"uid":uid,"source":"claude","session_id":sid,"cwd":cwd,
-            "title":"新会话","model":input["model"],"started":chrono::DateTime::from_timestamp(
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64,0)
-                .unwrap_or_default().to_rfc3339(),
-            "pending":true});
+        receipt["session"] = pending_session_value(&uid, "claude", &sid, &cwd, &input["model"]);
         state.sessions.insert(uid, session);
         state
             .creates
@@ -666,11 +526,7 @@ impl Bridge {
                 }
             }
             self.native_home()?;
-            let cwd = target["cwd"]
-                .as_str()
-                .map(PathBuf::from)
-                .or_else(|| self.profile.env.get("HOME").map(PathBuf::from))
-                .unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
+            let cwd = probe_models_cwd(&target, &self.profile)?;
             let sid = uuid()?;
             let session = Arc::new(Session::new(
                 String::new(),
@@ -716,23 +572,18 @@ impl Bridge {
             "fork" => self.fork_session(&session, &input).await,
             "revert" => self.revert_session(&session, &input).await,
             "discard" => {
-                let active = {
-                    let live = lock(&session.live);
-                    !live.turns.is_empty() || live.native_running
-                };
-                if active {
-                    return Err(
-                        "claude_sdk: active work must be explicitly interrupted before discard"
-                            .into(),
-                    );
-                }
-                session.stop.cancel();
                 let mut state = lock(&self.state);
-                state.sessions.remove(&session.uid);
-                state
-                    .creates
-                    .retain(|_, (_, receipt)| receipt["uid"] != session.uid);
-                Ok(json!({"discarded":true,"native_history_preserved":true}))
+                let BridgeState {
+                    sessions, creates, ..
+                } = &mut *state;
+                discard_idle_session(
+                    "claude",
+                    &session.uid,
+                    &session.live,
+                    &session.stop,
+                    sessions,
+                    creates,
+                )
             }
             "open" | "models" | "recover" | "reattach" => {
                 if method == "reattach" {
@@ -756,29 +607,18 @@ impl Bridge {
                 Ok(session.receipt())
             }
             "settings" => {
-                let request_id = input["request_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("claude_sdk: settings request_id is required")?;
-                {
+                let request_id = {
                     let live = lock(&session.live);
-                    if let Some(previous) = live.actions.get(request_id) {
-                        if previous["input"] != input {
-                            return Err(
-                                "claude_sdk: settings request_id already used with different input"
-                                    .into(),
-                            );
-                        }
-                        return previous.get("receipt").cloned().ok_or_else(||
-                            "claude_sdk: settings already attempted; native outcome may be unknown, inspect current settings before retrying".into());
+                    let (id, cached) = check_settings_action("claude", &live.actions, &input)?;
+                    if let Some(receipt) = cached {
+                        return Ok(receipt);
                     }
-                }
+                    id.to_owned()
+                };
                 self.ensure(&session).await?;
-                // Reserve before the first native write. A failed or uncertain
-                // control must not be replayed by an HTTP retry.
                 lock(&session.live)
                     .actions
-                    .insert(request_id.into(), json!({"input":input}));
+                    .insert(request_id.clone(), json!({"input":input}));
                 if let Some(mode) = input["permission_mode"].as_str() {
                     session
                         .control(json!({"subtype":"set_permission_mode","mode":mode}))
@@ -817,7 +657,7 @@ impl Bridge {
                 }
                 let receipt = json!({"configured":true,"request_id":request_id,"session_id":session.sid,
                     "settings":lock(&session.live).settings});
-                lock(&session.live).actions.get_mut(request_id).unwrap()["receipt"] =
+                lock(&session.live).actions.get_mut(&request_id).unwrap()["receipt"] =
                     receipt.clone();
                 Ok(receipt)
             }
@@ -908,49 +748,21 @@ impl Bridge {
     }
 
     fn respond(&self, session: &Session, input: &Value) -> Result<Value, String> {
-        let key = input["key"]
-            .as_str()
-            .ok_or("claude_sdk: response key is required")?;
-        let mut live = lock(&session.live);
-        let card = live
-            .requests
-            .get(key)
-            .ok_or("claude_sdk_request_gone: request no longer pending")?;
-        let result = protocol::permission_result(card, &input["result"])?;
-        let sender = live
-            .outbound
-            .as_ref()
-            .ok_or("claude_sdk: native transport disconnected")?;
-        sender.send(json!({"type":"control_response","response":{"subtype":"success","request_id":key,"response":result}}))
-            .map_err(|_| "claude_sdk: native transport disconnected")?;
-        let card = card.clone();
-        protocol::retire_dialog(&mut live, &card);
-        live.requests.remove(key);
-        session.publish(&mut live);
-        Ok(json!({"responded":true,"key":key}))
+        respond_stream_request(
+            "claude",
+            &session.live,
+            input,
+            protocol::permission_result,
+            |live| session.publish(live),
+        )
     }
 }
 
 fn live_events() -> crate::sdk_frames::Frames {
     crate::sdk_frames::Frames::new(128)
 }
-impl Live {
-    fn save_checkpoint(&mut self) -> io::Result<()> {
-        let Some(path) = &self.checkpoint else {
-            return Ok(());
-        };
-        save_atomic(path, self)?;
-        self.last_checkpoint = Some(std::time::Instant::now());
-        Ok(())
-    }
 
-    fn save_checkpoint_throttled(&mut self) -> io::Result<()> {
-        if self
-            .last_checkpoint
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
-        {
-            self.save_checkpoint()?;
-        }
-        Ok(())
-    }
-}
+impl_hosted_live!(Live, |s| {
+    s.background_level_seen = false;
+    s.background_starts.clear();
+});

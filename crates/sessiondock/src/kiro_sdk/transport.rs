@@ -3,7 +3,6 @@ use super::checkpoint::{self, Rpc};
 use super::live::{self, LiveState};
 use sdkhost_client::{Client, Stream};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,18 +40,13 @@ fn is_pure_stream_notification(method: &str, params: &Value) -> bool {
     )
 }
 
-enum Transport {
-    Host { client: Client },
-}
-
 pub(crate) struct Session {
     uid: Mutex<String>,
     pub(super) session_id: Mutex<String>,
     pub(super) cwd: String,
     pub(super) pid: u32,
-    transport: Transport,
+    client: Client,
     pub(super) state: Mutex<LiveState>,
-    pub(super) stderr: Mutex<VecDeque<String>>,
     pub(super) dead: AtomicBool,
     pub(super) unavailable: AtomicBool,
     pub(super) prompt_starting: AtomicBool,
@@ -106,10 +100,6 @@ impl Session {
     pub(super) fn uid(&self) -> String {
         self.uid.lock().unwrap().clone()
     }
-    /// Whether the native process lives in sdkhost and survives a service restart.
-    pub(super) fn hosted(&self) -> bool {
-        matches!(self.transport, Transport::Host { .. })
-    }
     pub(super) fn bind_identity(&self, uid: &str, sid: &str) -> Result<(), String> {
         let mut st = self.state.lock().unwrap();
         if !st.session_id.is_empty() && st.session_id != sid {
@@ -160,15 +150,15 @@ impl Session {
             st.runtime_error = Some(error);
             return;
         }
-        if let Some(catalog) = self.projection.lock().unwrap().as_ref() {
-            if !st.uid.is_empty() {
-                if let Err(error) =
-                    catalog.project(&st.uid, &st.snapshot(&st.uid, &st.cwd, false)["raw"])
-                {
-                    st.runtime_error = Some(format!("kiro_sdk_projection: {error}"));
-                } else {
-                    checkpoint::projected(st);
-                }
+        if let Some(catalog) = self.projection.lock().unwrap().as_ref()
+            && !st.uid.is_empty()
+        {
+            if let Err(error) =
+                catalog.project(&st.uid, &st.snapshot(&st.uid, &st.cwd, false)["raw"])
+            {
+                st.runtime_error = Some(format!("kiro_sdk_projection: {error}"));
+            } else {
+                checkpoint::projected(st);
             }
         }
     }
@@ -252,14 +242,13 @@ impl Session {
         Self::from_host_client(client, state, shutdown).await
     }
 
-    fn make(state: LiveState, pid: u32, transport: Transport) -> Arc<Self> {
+    fn make(state: LiveState, pid: u32, client: Client) -> Arc<Self> {
         Arc::new(Self {
             uid: Mutex::new(state.uid.clone()),
             session_id: Mutex::new(state.session_id.clone()),
             cwd: state.cwd.clone(),
             pid,
-            transport,
-            stderr: Mutex::new(state.stderr_tail.iter().cloned().collect()),
+            client,
             state: Mutex::new(state),
             dead: AtomicBool::new(false),
             unavailable: AtomicBool::new(false),
@@ -282,13 +271,7 @@ impl Session {
             .await
             .map_err(|e| format!("kiro_sdk_host_status: {e}"))?;
         let target = status.stdout_len;
-        let session = Self::make(
-            state,
-            status.pid,
-            Transport::Host {
-                client: client.clone(),
-            },
-        );
+        let session = Self::make(state, status.pid, client.clone());
         let (caught_tx, caught_rx) = oneshot::channel();
         let s = session.clone();
         tokio::spawn(async move {
@@ -461,27 +444,26 @@ impl Session {
                     err_buffer.clear();
                 }
             }
-            if let Some(exit) = status.exit.as_ref() {
-                if out.eof
-                    && err_eof
-                    && out_pos >= status.stdout_len
-                    && err_pos >= status.stderr_len
-                {
-                    self.flush_dirty().await?;
-                    self.dead.store(true, Ordering::Release);
-                    let session = self.clone();
-                    let reason = self.exit_error(&format!(
-                        "kiro process exited (code={:?}, signal={:?})",
-                        exit.code, exit.signal
-                    ));
-                    tokio::task::spawn_blocking(move || live::mark_exit(&session, &reason))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    if let Some(tx) = caught.take() {
-                        let _ = tx.send(Ok(()));
-                    }
-                    return Ok(());
+            if let Some(exit) = status.exit.as_ref()
+                && out.eof
+                && err_eof
+                && out_pos >= status.stdout_len
+                && err_pos >= status.stderr_len
+            {
+                self.flush_dirty().await?;
+                self.dead.store(true, Ordering::Release);
+                let session = self.clone();
+                let reason = self.exit_error(&format!(
+                    "kiro process exited (code={:?}, signal={:?})",
+                    exit.code, exit.signal
+                ));
+                tokio::task::spawn_blocking(move || live::mark_exit(&session, &reason))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(tx) = caught.take() {
+                    let _ = tx.send(Ok(()));
                 }
+                return Ok(());
             }
             if out_pos >= target && out_buffer.is_empty() && caught.is_some() {
                 self.flush_dirty().await?;
@@ -561,7 +543,6 @@ impl Session {
             if st.deferred_projection {
                 session.project(&mut st);
             }
-            *session.stderr.lock().unwrap() = st.stderr_tail.iter().cloned().collect();
             Ok(())
         })
         .await
@@ -617,79 +598,68 @@ impl Session {
                 if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
                     if value.get("method").is_none() {
                         pure_stream = false;
-                        if let Some(id) = value["id"].as_u64() {
-                            if let Some(index) = st.journal.iter().position(|r| r.id == Some(id)) {
-                                if st.journal[index].response.is_none() {
-                                    let rpc = st.journal[index].clone();
-                                    st.journal[index].response = Some(value.clone());
-                                    match response(&value) {
-                                        Ok(result) => {
-                                            match rpc.frame["method"].as_str().unwrap_or("") {
-                                                "initialize" => st.apply_initialize_result(&result),
-                                                "session/new" | "session/load" => {
-                                                    let resolved = result["sessionId"]
-                                                        .as_str()
-                                                        .or_else(|| {
-                                                            rpc.frame["params"]["sessionId"]
-                                                                .as_str()
-                                                        })
-                                                        .unwrap_or("");
-                                                    if !resolved.is_empty() {
-                                                        st.apply_open_result(resolved, &result);
-                                                        sid = Some(resolved.to_string());
-                                                    }
-                                                    st.loading = false;
-                                                }
-                                                "session/prompt"
-                                                    if st.active_prompt == Some(id) =>
-                                                {
-                                                    st.finish_turn(&result);
-                                                    st.active_prompt = None;
-                                                    st.requests.clear();
-                                                }
-                                                "_session/steer" if result["queued"] == true => {
-                                                    if let (Some(id), Some(text)) = (
-                                                        result["messageId"].as_str(),
-                                                        rpc.frame["params"]["message"].as_str(),
-                                                    ) {
-                                                        st.update_steer(id, Some(text), "queued");
-                                                    }
-                                                }
-                                                "session/set_config_option"
-                                                | "session/set_model"
-                                                | "session/set_mode" => {
-                                                    if super::effort::changes_selection(&rpc.frame)
-                                                    {
-                                                        st.catalog_effort = None;
-                                                    }
-                                                    if let Some(opts) =
-                                                        result["configOptions"].as_array()
-                                                    {
-                                                        st.apply_config_options(opts);
-                                                    }
-                                                    st.apply_metadata(&result);
-                                                }
-                                                _ => {}
-                                            }
+                        if let Some(id) = value["id"].as_u64()
+                            && let Some(index) = st.journal.iter().position(|r| r.id == Some(id))
+                            && st.journal[index].response.is_none()
+                        {
+                            let rpc = st.journal[index].clone();
+                            st.journal[index].response = Some(value.clone());
+                            match response(&value) {
+                                Ok(result) => match rpc.frame["method"].as_str().unwrap_or("") {
+                                    "initialize" => st.apply_initialize_result(&result),
+                                    "session/new" | "session/load" => {
+                                        let resolved = result["sessionId"]
+                                            .as_str()
+                                            .or_else(|| rpc.frame["params"]["sessionId"].as_str())
+                                            .unwrap_or("");
+                                        if !resolved.is_empty() {
+                                            st.apply_open_result(resolved, &result);
+                                            sid = Some(resolved.to_string());
                                         }
-                                        Err(error) => {
-                                            if rpc.frame["method"] == "session/prompt"
-                                                && st.active_prompt == Some(id)
-                                            {
-                                                st.fail_turn(&error);
-                                                if let Some(turn) = st.last_turn.as_mut() {
-                                                    turn["native_error"] = value["error"].clone();
-                                                }
-                                                st.schedule_model_retry(&value["error"]);
-                                                st.active_prompt = None;
-                                                st.requests.clear();
-                                            } else {
-                                                st.runtime_error = Some(error);
-                                            }
-                                            if rpc.frame["method"] == "session/load" {
-                                                st.loading = false;
-                                            }
+                                        st.loading = false;
+                                    }
+                                    "session/prompt" if st.active_prompt == Some(id) => {
+                                        st.finish_turn(&result);
+                                        st.active_prompt = None;
+                                        st.requests.clear();
+                                    }
+                                    "_session/steer" if result["queued"] == true => {
+                                        if let (Some(id), Some(text)) = (
+                                            result["messageId"].as_str(),
+                                            rpc.frame["params"]["message"].as_str(),
+                                        ) {
+                                            st.update_steer(id, Some(text), "queued");
                                         }
+                                    }
+                                    "session/set_config_option"
+                                    | "session/set_model"
+                                    | "session/set_mode" => {
+                                        if super::effort::changes_selection(&rpc.frame) {
+                                            st.catalog_effort = None;
+                                        }
+                                        if let Some(opts) = result["configOptions"].as_array() {
+                                            st.apply_config_options(opts);
+                                        }
+                                        st.apply_metadata(&result);
+                                    }
+                                    _ => {}
+                                },
+                                Err(error) => {
+                                    if rpc.frame["method"] == "session/prompt"
+                                        && st.active_prompt == Some(id)
+                                    {
+                                        st.fail_turn(&error);
+                                        if let Some(turn) = st.last_turn.as_mut() {
+                                            turn["native_error"] = value["error"].clone();
+                                        }
+                                        st.schedule_model_retry(&value["error"]);
+                                        st.active_prompt = None;
+                                        st.requests.clear();
+                                    } else {
+                                        st.runtime_error = Some(error);
+                                    }
+                                    if rpc.frame["method"] == "session/load" {
+                                        st.loading = false;
                                     }
                                 }
                             }
@@ -813,23 +783,21 @@ impl Session {
 
         let mut bytes = serde_json::to_vec(&rpc.frame).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
-        let result: Result<String, String> = match &self.transport {
-            Transport::Host { client } => match client.receipt(&rpc.write_id).await {
-                Ok(Some(receipt)) => Ok(receipt.state),
-                Ok(None)
-                    if rpc.delivery.is_none()
-                        && !self.dead.load(Ordering::Acquire)
-                        && !self.unavailable.load(Ordering::Acquire) =>
-                {
-                    client
-                        .write(&rpc.write_id, &bytes)
-                        .await
-                        .map(|r| r.state)
-                        .map_err(|e| e.to_string())
-                }
-                Ok(None) => Err("original write outcome unknown; will not resend".into()),
-                Err(error) => Err(error.to_string()),
-            },
+        let result: Result<String, String> = match self.client.receipt(&rpc.write_id).await {
+            Ok(Some(receipt)) => Ok(receipt.state),
+            Ok(None)
+                if rpc.delivery.is_none()
+                    && !self.dead.load(Ordering::Acquire)
+                    && !self.unavailable.load(Ordering::Acquire) =>
+            {
+                self.client
+                    .write(&rpc.write_id, &bytes)
+                    .await
+                    .map(|r| r.state)
+                    .map_err(|e| e.to_string())
+            }
+            Ok(None) => Err("original write outcome unknown; will not resend".into()),
+            Err(error) => Err(error.to_string()),
         };
         let delivery = result.unwrap_or_else(|error| format!("unknown: {error}"));
         let mut st = self.state.lock().unwrap();
@@ -967,7 +935,7 @@ impl Session {
         self.deliver(&key).await?;
         let mut snap = self.snapshot();
         snap["accepted"] = json!(true);
-        snap["sdkhost"] = json!(self.hosted());
+        snap["sdkhost"] = json!(true);
         if let Some(id) = delivery_id {
             snap["request_id"] = json!(id);
         }
@@ -1036,7 +1004,7 @@ impl Session {
         }
         let mut snap = st.snapshot(&st.uid, &st.cwd, true);
         snap["accepted"] = json!(true);
-        snap["sdkhost"] = json!(self.hosted());
+        snap["sdkhost"] = json!(true);
         snap["request_id"] = json!(id);
         Ok(snap)
     }
@@ -1079,34 +1047,31 @@ impl Session {
         let operation = format!("answer:{key}");
         {
             let mut st = self.state.lock().unwrap();
-            if !st.requests.contains_key(key) {
-                if let Some(prior) = st.journal.iter().find(|rpc| rpc.key == operation) {
-                    if st
-                        .requests
-                        .values()
-                        .any(|pending| pending.rpc_id == prior.frame["id"])
-                        || (st.active_prompt.is_some() && prior.turn != st.active_prompt)
-                    {
-                        return Err(
-                            "kiro_sdk_request_expired: request belongs to an earlier turn".into(),
-                        );
-                    }
-                }
+            if !st.requests.contains_key(key)
+                && let Some(prior) = st.journal.iter().find(|rpc| rpc.key == operation)
+                && (st
+                    .requests
+                    .values()
+                    .any(|pending| pending.rpc_id == prior.frame["id"])
+                    || (st.active_prompt.is_some() && prior.turn != st.active_prompt))
+            {
+                return Err("kiro_sdk_request_expired: request belongs to an earlier turn".into());
             }
-            if let Some(pending) = st.requests.get(key) {
-                if key.starts_with("perm-") && result["outcome"]["outcome"] == "selected" {
-                    let option = result["outcome"]["optionId"]
-                        .as_str()
-                        .ok_or("Kiro permission response requires a native optionId")?;
-                    if !pending.card["options"].as_array().is_some_and(|options| {
-                        options
-                            .iter()
-                            .any(|entry| entry["optionId"].as_str() == Some(option))
-                    }) {
-                        return Err(
-                            "Kiro permission option was not offered by the native request".into(),
-                        );
-                    }
+            if let Some(pending) = st.requests.get(key)
+                && key.starts_with("perm-")
+                && result["outcome"]["outcome"] == "selected"
+            {
+                let option = result["outcome"]["optionId"]
+                    .as_str()
+                    .ok_or("Kiro permission response requires a native optionId")?;
+                if !pending.card["options"].as_array().is_some_and(|options| {
+                    options
+                        .iter()
+                        .any(|entry| entry["optionId"].as_str() == Some(option))
+                }) {
+                    return Err(
+                        "Kiro permission option was not offered by the native request".into(),
+                    );
                 }
             }
             let rpc_id = st
@@ -1133,7 +1098,7 @@ impl Session {
         self.deliver(&operation).await
     }
     pub(super) fn exit_error(&self, prefix: &str) -> String {
-        let tail: Vec<_> = self.stderr.lock().unwrap().iter().cloned().collect();
+        let tail = self.state.lock().unwrap().stderr_tail.clone();
         if tail.is_empty() {
             prefix.into()
         } else {
@@ -1148,28 +1113,21 @@ impl Session {
     pub(super) async fn kill(self: &Arc<Self>) -> Result<(), String> {
         self.cancel_model_retry();
         if !self.dead.load(Ordering::Acquire) {
-            match &self.transport {
-                Transport::Host { client } => {
-                    client
-                        .signal(9)
-                        .await
-                        .map_err(|e| format!("kiro_sdk_stop: {e}"))?;
-                    client
-                        .wait()
-                        .await
-                        .map_err(|e| format!("kiro_sdk_stop_wait: {e}"))?;
-                }
-            }
+            self.client
+                .signal(9)
+                .await
+                .map_err(|e| format!("kiro_sdk_stop: {e}"))?;
+            self.client
+                .wait()
+                .await
+                .map_err(|e| format!("kiro_sdk_stop_wait: {e}"))?;
         }
         if self.unavailable.load(Ordering::Acquire) {
-            {
-                let Transport::Host { client } = &self.transport;
-                // A stopped reader must still drain the exact host after stop.
-                let mut caught = None;
-                self.read_host(client, 0, &mut caught, CancellationToken::new())
-                    .await?;
-                self.unavailable.store(false, Ordering::Release);
-            }
+            // A stopped reader must still drain the exact host after stop.
+            let mut caught = None;
+            self.read_host(&self.client, 0, &mut caught, CancellationToken::new())
+                .await?;
+            self.unavailable.store(false, Ordering::Release);
         }
         tokio::time::timeout(Duration::from_secs(15), self.done.cancelled())
             .await

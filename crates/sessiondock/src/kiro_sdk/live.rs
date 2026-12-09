@@ -368,12 +368,12 @@ impl LiveState {
         if let Some(error) = self.checkpoint_error.clone() {
             return Err(error);
         }
-        if let Some(path) = self.checkpoint.clone() {
-            if let Err(error) = checkpoint::save(&path, self) {
-                self.checkpoint_error = Some(error.clone());
-                self.runtime_error = Some(error.clone());
-                return Err(error);
-            }
+        if let Some(path) = self.checkpoint.clone()
+            && let Err(error) = checkpoint::save(&path, self)
+        {
+            self.checkpoint_error = Some(error.clone());
+            self.runtime_error = Some(error.clone());
+            return Err(error);
         }
         self.checkpoint_error = None;
         self.checkpoint_dirty = false;
@@ -409,10 +409,10 @@ impl LiveState {
     }
 
     pub(super) fn supports_method(&self, method: &str) -> bool {
-        if let Some(name) = method.strip_prefix("session/") {
-            if matches!(name, "list" | "fork" | "delete" | "rename") {
-                return self.agent_capabilities["sessionCapabilities"][name].is_object();
-            }
+        if let Some(name) = method.strip_prefix("session/")
+            && matches!(name, "list" | "fork" | "delete" | "rename")
+        {
+            return self.agent_capabilities["sessionCapabilities"][name].is_object();
         }
         self.agent_capabilities
             .pointer("/_meta/kiro/extensionMethods")
@@ -955,10 +955,9 @@ impl LiveState {
                 if let Some(title) = u["rawInput"]["explanation"]
                     .as_str()
                     .or_else(|| u["title"].as_str())
+                    && (task.title.is_empty() || u["rawInput"]["explanation"].is_string())
                 {
-                    if task.title.is_empty() || u["rawInput"]["explanation"].is_string() {
-                        task.title = title.into();
-                    }
+                    task.title = title.into();
                 }
                 if let Some(status) = u["status"].as_str() {
                     task.status = status.into();
@@ -1019,7 +1018,6 @@ impl LiveState {
                         self.publish();
                     }
                 }
-                return;
             }
             "agent_message_chunk" => {
                 let text = extract_chunk_text(u);
@@ -1027,7 +1025,6 @@ impl LiveState {
                     self.append_chunk("assistant", &text, msg_id.as_deref());
                     self.publish();
                 }
-                return;
             }
             "agent_thought_chunk" => {
                 let text = extract_chunk_text(u);
@@ -1035,17 +1032,14 @@ impl LiveState {
                     self.append_chunk("thinking", &text, msg_id.as_deref());
                     self.publish();
                 }
-                return;
             }
             "tool_call" | "tool_call_update" => {
                 self.upsert_tool(u);
                 self.publish();
-                return;
             }
             "plan" => {
                 self.upsert_plan(u);
                 self.publish();
-                return;
             }
             "current_mode_update" => {
                 if let Some(m) = u["currentModeId"]
@@ -2125,12 +2119,10 @@ fn format_reset_remaining(raw: Option<&Value>) -> Option<String> {
         } else {
             n as i64
         }
-    } else if let Some(s) = val.as_str() {
-        chrono::DateTime::parse_from_rfc3339(s.trim())
+    } else {
+        chrono::DateTime::parse_from_rfc3339(val.as_str()?.trim())
             .ok()
             .map(|dt| dt.timestamp())?
-    } else {
-        return None;
     };
     let now = now_secs() as i64;
     let rem = target_secs - now;

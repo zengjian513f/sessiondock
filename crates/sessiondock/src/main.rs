@@ -19,21 +19,7 @@ use sessiondock::operator_cli;
 /// The reactor's thread count comes from `SESSIONDOCK_ASYNC_WORKERS`,
 /// so the runtime is built after the environment is read.
 fn main() -> Result<(), Box<dyn Error>> {
-    let workers = match std::env::var_os("SESSIONDOCK_ASYNC_WORKERS") {
-        // Validated again by Config::from_env; an invalid value fails there
-        // with its precise message instead of here.
-        Some(value) => value
-            .to_str()
-            .and_then(|text| text.trim().parse::<usize>().ok())
-            .filter(|n| *n >= 1)
-            .unwrap_or_else(sessiondock::config::Pools::default_async_workers),
-        None => sessiondock::config::Pools::default_async_workers(),
-    };
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .enable_all()
-        .build()?
-        .block_on(run())
+    sessiondock::config::Pools::build_runtime()?.block_on(run())
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
@@ -153,7 +139,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     );
     let signal_shutdown = shutdown.clone();
     tokio::spawn(async move {
-        shutdown_signal().await;
+        sessiondock::shutdown_signal().await;
         signal_shutdown.cancel();
     });
     let stop = shutdown.clone();
@@ -246,23 +232,6 @@ fn write_bridge_settings(path: PathBuf) -> Result<(), Box<dyn Error>> {
         path.display()
     );
     Ok(())
-}
-
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = terminate.recv() => {},
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 /// One `key=value` line per setting so an operator or preflight script can

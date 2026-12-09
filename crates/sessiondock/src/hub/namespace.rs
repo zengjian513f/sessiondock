@@ -91,17 +91,153 @@ pub fn split(value: &str, uid: bool) -> Result<(String, String), NamespaceError>
 }
 
 /// `federation.public_payload`: scope the protocol fields of a node answer
-/// for `path`. Signature of `registry::PublicPayload`, so it can be
-/// installed with `Registry::with_public_payload`. A reference the node
-/// itself could not scope (a uid without `<source>:`) is left as it is;
-/// `try_public_payload` reports it.
-pub fn public_payload(data: Value, node: &Node, path: &str) -> Value {
-    rewrite(data, node, path, false).unwrap_or_else(|_| unreachable!("lenient rewrite never fails"))
-}
-
-/// `public_payload` that refuses a payload with an unscopable reference.
-pub fn try_public_payload(data: Value, node: &Node, path: &str) -> Result<Value, NamespaceError> {
-    rewrite(data, node, path, true)
+/// for `path`. A reference the node itself could not scope (a uid without
+/// `<source>:`) is left as it is.
+pub fn public_payload(mut data: Value, node: &Node, path: &str) -> Value {
+    let nid = node.id.as_str();
+    walk_in_place(&mut data, nid);
+    let Value::Object(result) = &mut data else {
+        return data;
+    };
+    if path == "/api/sessions" || path == "/api/search" {
+        // `sessions` if present, otherwise `results`.
+        let key = if result.contains_key("sessions") {
+            "sessions"
+        } else {
+            "results"
+        };
+        if let Some(rows) = result.get_mut(key).and_then(Value::as_array_mut) {
+            decorate_rows(rows, node, false, false);
+        }
+    }
+    if path == "/api/live"
+        && result
+            .get("identity")
+            .is_none_or(|identity| identity != "sid")
+    {
+        for key in [
+            "uids",
+            "tmux_uids",
+            "sdk_uids",
+            "sdk_child_uids",
+            "retained_sdk_uids",
+            "external_sdk_uids",
+            "working_uids",
+        ] {
+            match result.get_mut(key) {
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        if let Value::String(text) = item
+                            && !text.is_empty()
+                            && let Ok(scoped) = qualify(nid, text, true)
+                        {
+                            *text = scoped;
+                        }
+                    }
+                }
+                Some(slot) => *slot = Value::Array(Vec::new()),
+                None => {
+                    result.insert(key.to_string(), Value::Array(Vec::new()));
+                }
+            }
+        }
+        match result.get_mut("started_at") {
+            Some(Value::Object(entries)) => {
+                if !entries.is_empty() {
+                    let cap = entries.len();
+                    let previous = std::mem::replace(entries, Map::with_capacity(cap));
+                    for (uid, value) in previous {
+                        let key = qualify(nid, &uid, true).unwrap_or(uid);
+                        entries.insert(key, value);
+                    }
+                }
+            }
+            Some(slot) => *slot = Value::Object(Map::new()),
+            None => {
+                result.insert("started_at".to_string(), Value::Object(Map::new()));
+            }
+        }
+    }
+    if path == "/api/term/list" {
+        for key in ["sessions", "pending"] {
+            if let Some(rows) = result.get_mut(key).and_then(Value::as_array_mut) {
+                decorate_rows(rows, node, true, false);
+            }
+        }
+        if let Some(rows) = result.get_mut("sdk_sessions").and_then(Value::as_array_mut) {
+            decorate_rows(rows, node, false, false);
+        }
+    }
+    if matches!(
+        path,
+        "/api/codex-sdk/create"
+            | "/api/codex-sdk/fork"
+            | "/api/native-sdk/create"
+            | "/api/native-sdk/fork"
+    ) && let Some(row) = result.get_mut("session").and_then(Value::as_object_mut)
+    {
+        decorate_row(row, node, false, false);
+    }
+    if matches!(path, "/api/term/create" | "/api/term/takeover") {
+        decorate_row(result, node, true, false);
+        if let Some(session) = result
+            .get_mut("session")
+            .filter(|session| truthy(session))
+            .and_then(Value::as_object_mut)
+        {
+            decorate_row(session, node, false, false);
+        }
+    }
+    if path == "/api/session/conversation/restart" {
+        decorate_row(result, node, true, false);
+    }
+    if path == "/api/bug-report"
+        && let Some(worker) = result
+            .get_mut("worker")
+            .filter(|worker| truthy(worker))
+            .and_then(Value::as_object_mut)
+    {
+        decorate_row(worker, node, true, false);
+        if let Some(session) = worker.get_mut("session").and_then(Value::as_object_mut) {
+            decorate_row(session, node, false, false);
+        }
+    }
+    if path.starts_with("/api/session/conversation") {
+        if let Some(session) = result
+            .get_mut("draft")
+            .and_then(|d| d.get_mut("value"))
+            .and_then(|v| v.get_mut("session"))
+            .and_then(Value::as_object_mut)
+        {
+            decorate_row(session, node, true, false);
+        }
+        if let Some(drafts) = result.get_mut("drafts").and_then(Value::as_array_mut) {
+            for draft in drafts {
+                if let Some(session) = draft
+                    .get_mut("draft")
+                    .and_then(|d| d.get_mut("value"))
+                    .and_then(|v| v.get_mut("session"))
+                    .and_then(Value::as_object_mut)
+                {
+                    decorate_row(session, node, true, false);
+                }
+            }
+        }
+    }
+    if path == "/api/trash"
+        && let Some(items) = result.get_mut("items").and_then(Value::as_array_mut)
+    {
+        decorate_rows(items, node, false, true);
+    }
+    if (path.starts_with("/api/messages/") || path == "/api/watch")
+        && let Some(meta) = result
+            .get_mut("meta")
+            .filter(|meta| truthy(meta))
+            .and_then(Value::as_object_mut)
+    {
+        decorate_row(meta, node, false, false);
+    }
+    data
 }
 
 /// Incremental lenient `public_payload` for `"/api/sessions"` and `"/api/term/list"`
@@ -177,9 +313,9 @@ pub(super) fn public_payload_incremental_with_rows(
                     }
                     crate::list_sync::RowOrigin::Changed => {
                         let mut row = base_rows[idx].clone();
-                        walk_in_place(&mut row, nid, false).ok()?;
+                        walk_in_place(&mut row, nid);
                         if decorate && let Some(obj) = row.as_object_mut() {
-                            decorate_row(obj, node, terminal, false).ok()?;
+                            decorate_row(obj, node, terminal, false);
                         }
                         if let Some(hr) = &mut hub_rows {
                             hr.push(std::sync::Arc::new(
@@ -196,12 +332,12 @@ pub(super) fn public_payload_incremental_with_rows(
             out_map.insert(key.clone(), Value::Array(rows));
         } else {
             let mut val = value.clone();
-            walk_entry_in_place(key.as_str(), &mut val, nid, false).ok()?;
+            walk_entry_in_place(key.as_str(), &mut val, nid);
             if path == "/api/term/list"
                 && key == "sdk_sessions"
                 && let Some(rows) = val.as_array_mut()
             {
-                decorate_rows(rows, node, false, false).ok()?;
+                decorate_rows(rows, node, false, false);
             }
             out_map.insert(key.clone(), val);
         }
@@ -213,187 +349,25 @@ pub(super) fn public_payload_incremental_with_rows(
     Some((out_val, out_session_rows))
 }
 
-fn rewrite(
-    mut data: Value,
-    node: &Node,
-    path: &str,
-    strict: bool,
-) -> Result<Value, NamespaceError> {
-    let nid = node.id.as_str();
-    walk_in_place(&mut data, nid, strict)?;
-    let Value::Object(result) = &mut data else {
-        return Ok(data);
-    };
-    if path == "/api/sessions" || path == "/api/search" {
-        // `sessions` if present, otherwise `results`.
-        let key = if result.contains_key("sessions") {
-            "sessions"
-        } else {
-            "results"
-        };
-        if let Some(rows) = result.get_mut(key).and_then(Value::as_array_mut) {
-            decorate_rows(rows, node, false, false)?;
-        }
-    }
-    if path == "/api/live"
-        && result
-            .get("identity")
-            .is_none_or(|identity| identity != "sid")
-    {
-        for key in [
-            "uids",
-            "tmux_uids",
-            "sdk_uids",
-            "sdk_child_uids",
-            "retained_sdk_uids",
-            "external_sdk_uids",
-            "working_uids",
-        ] {
-            match result.get_mut(key) {
-                Some(Value::Array(items)) => {
-                    for item in items {
-                        if let Value::String(text) = item
-                            && !text.is_empty()
-                            && let Some(scoped) = lenient_opt(qualify(nid, text, true), strict)?
-                        {
-                            *text = scoped;
-                        }
-                    }
-                }
-                Some(slot) => *slot = Value::Array(Vec::new()),
-                None => {
-                    result.insert(key.to_string(), Value::Array(Vec::new()));
-                }
-            }
-        }
-        match result.get_mut("started_at") {
-            Some(Value::Object(entries)) => {
-                if !entries.is_empty() {
-                    let cap = entries.len();
-                    let previous = std::mem::replace(entries, Map::with_capacity(cap));
-                    for (uid, value) in previous {
-                        let key = match lenient_opt(qualify(nid, &uid, true), strict)? {
-                            Some(scoped) => scoped,
-                            None => uid,
-                        };
-                        entries.insert(key, value);
-                    }
-                }
-            }
-            Some(slot) => *slot = Value::Object(Map::new()),
-            None => {
-                result.insert("started_at".to_string(), Value::Object(Map::new()));
-            }
-        }
-    }
-    if path == "/api/term/list" {
-        for key in ["sessions", "pending"] {
-            if let Some(rows) = result.get_mut(key).and_then(Value::as_array_mut) {
-                decorate_rows(rows, node, true, false)?;
-            }
-        }
-        if let Some(rows) = result.get_mut("sdk_sessions").and_then(Value::as_array_mut) {
-            decorate_rows(rows, node, false, false)?;
-        }
-    }
-    if matches!(
-        path,
-        "/api/codex-sdk/create"
-            | "/api/codex-sdk/fork"
-            | "/api/native-sdk/create"
-            | "/api/native-sdk/fork"
-    ) && let Some(row) = result.get_mut("session").and_then(Value::as_object_mut)
-    {
-        decorate_row(row, node, false, false)?;
-    }
-    if matches!(path, "/api/term/create" | "/api/term/takeover") {
-        decorate_row(result, node, true, false)?;
-        if let Some(session) = result
-            .get_mut("session")
-            .filter(|session| truthy(session))
-            .and_then(Value::as_object_mut)
-        {
-            decorate_row(session, node, false, false)?;
-        }
-    }
-    if path == "/api/session/conversation/restart" {
-        decorate_row(result, node, true, false)?;
-    }
-    if path == "/api/bug-report"
-        && let Some(worker) = result
-            .get_mut("worker")
-            .filter(|worker| truthy(worker))
-            .and_then(Value::as_object_mut)
-    {
-        decorate_row(worker, node, true, false)?;
-        if let Some(session) = worker.get_mut("session").and_then(Value::as_object_mut) {
-            decorate_row(session, node, false, false)?;
-        }
-    }
-    if path.starts_with("/api/session/conversation") {
-        if let Some(session) = result
-            .get_mut("draft")
-            .and_then(|d| d.get_mut("value"))
-            .and_then(|v| v.get_mut("session"))
-            .and_then(Value::as_object_mut)
-        {
-            decorate_row(session, node, true, false)?;
-        }
-        if let Some(drafts) = result.get_mut("drafts").and_then(Value::as_array_mut) {
-            for draft in drafts {
-                if let Some(session) = draft
-                    .get_mut("draft")
-                    .and_then(|d| d.get_mut("value"))
-                    .and_then(|v| v.get_mut("session"))
-                    .and_then(Value::as_object_mut)
-                {
-                    decorate_row(session, node, true, false)?;
-                }
-            }
-        }
-    }
-    if path == "/api/trash"
-        && let Some(items) = result.get_mut("items").and_then(Value::as_array_mut)
-    {
-        decorate_rows(items, node, false, true)?;
-    }
-    if (path.starts_with("/api/messages/") || path == "/api/watch")
-        && let Some(meta) = result
-            .get_mut("meta")
-            .filter(|meta| truthy(meta))
-            .and_then(Value::as_object_mut)
-    {
-        decorate_row(meta, node, false, false)?;
-    }
-    Ok(data)
-}
-
 /// Scope reference keys, media `src` and `epoch` in place everywhere
 /// except inside opaque subtrees.
-fn walk_in_place(value: &mut Value, nid: &str, strict: bool) -> Result<(), NamespaceError> {
+fn walk_in_place(value: &mut Value, nid: &str) {
     match value {
         Value::Array(items) => {
             for item in items {
-                walk_in_place(item, nid, strict)?;
+                walk_in_place(item, nid);
             }
-            Ok(())
         }
         Value::Object(map) => {
             for (key, value) in map.iter_mut() {
-                walk_entry_in_place(key.as_str(), value, nid, strict)?;
+                walk_entry_in_place(key.as_str(), value, nid);
             }
-            Ok(())
         }
-        _ => Ok(()),
+        _ => {}
     }
 }
 
-fn walk_entry_in_place(
-    key: &str,
-    value: &mut Value,
-    nid: &str,
-    strict: bool,
-) -> Result<(), NamespaceError> {
+fn walk_entry_in_place(key: &str, value: &mut Value, nid: &str) {
     match (key, value) {
         ("required_uids", Value::Array(items)) => {
             for item in items {
@@ -406,42 +380,25 @@ fn walk_entry_in_place(
             }
         }
         (key, Value::String(text)) if REFERENCE_KEYS.contains(&key) && !text.is_empty() => {
-            if let Some(scoped) = lenient_opt(qualify(nid, text, true), strict)? {
+            if let Ok(scoped) = qualify(nid, text, true) {
                 *text = scoped;
             }
         }
         ("src", Value::String(text)) if text.starts_with(MEDIA_PREFIX) => {
             *text = format!("/api/nodes/{nid}{text}");
         }
-        ("epoch", Value::String(text)) => {
-            *text = qualify(nid, text, false)?;
+        ("epoch", Value::String(text)) if !text.is_empty() => {
+            *text = format!("{nid}~{text}");
         }
+        ("epoch", Value::String(_)) => {}
         (key, _) if OPAQUE_KEYS.contains(&key) => {}
-        (_, other) => walk_in_place(other, nid, strict)?,
-    }
-    Ok(())
-}
-
-/// In lenient mode an unscopable reference stays as the node sent it.
-fn lenient_opt(
-    scoped: Result<String, NamespaceError>,
-    strict: bool,
-) -> Result<Option<String>, NamespaceError> {
-    match scoped {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if strict => Err(error),
-        Err(_) => Ok(None),
+        (_, other) => walk_in_place(other, nid),
     }
 }
 
 /// Stamp `node_id`/`node_name` on a row; a terminal row's
 /// `name` and a trash row's `id` are scoped as well.
-pub fn decorate_row(
-    row: &mut Map<String, Value>,
-    node: &Node,
-    terminal: bool,
-    trash: bool,
-) -> Result<(), NamespaceError> {
+fn decorate_row(row: &mut Map<String, Value>, node: &Node, terminal: bool, trash: bool) {
     row.insert("node_id".to_string(), Value::String(node.id.clone()));
     row.insert("node_name".to_string(), Value::String(node.name.clone()));
     if terminal
@@ -450,7 +407,7 @@ pub fn decorate_row(
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
     {
-        let scoped = qualify(&node.id, name, false)?;
+        let scoped = format!("{}~{name}", node.id);
         row.insert("name".to_string(), Value::String(scoped));
     }
     if trash
@@ -459,23 +416,16 @@ pub fn decorate_row(
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
     {
-        let scoped = qualify(&node.id, id, false)?;
+        let scoped = format!("{}~{id}", node.id);
         row.insert("id".to_string(), Value::String(scoped));
     }
-    Ok(())
 }
 
 /// `decorate_row` over every object in `rows`; other elements are skipped.
-pub fn decorate_rows(
-    rows: &mut [Value],
-    node: &Node,
-    terminal: bool,
-    trash: bool,
-) -> Result<(), NamespaceError> {
+fn decorate_rows(rows: &mut [Value], node: &Node, terminal: bool, trash: bool) {
     for row in rows.iter_mut().filter_map(Value::as_object_mut) {
-        decorate_row(row, node, terminal, trash)?;
+        decorate_row(row, node, terminal, trash);
     }
-    Ok(())
 }
 
 /// Truthiness of a JSON value.

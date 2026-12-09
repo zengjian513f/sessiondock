@@ -1,18 +1,15 @@
 /* Shared session card skin. The sidebar is the visual authority. */
 .sd-session-card > .ico {
   position: relative; width: 30px; height: 30px; display: grid; place-items: center;
+  flex: none; margin-top: 1px;
 }
-
-.sd-session-card > .ico { flex: none; margin-top: 1px; }
 
 .sd-session-card > .ico > .ico { width: 26px; height: 26px; }
 
-.sd-session-card { -webkit-touch-callout: none; }
-
 .sd-session-card {
-  position: relative;
-  display: flex; gap: 8px; padding: 7px 11px 7px 13px;
-  cursor: pointer; border-left: 3px solid transparent;
+  position: relative; display: flex; gap: 8px; padding: 7px 11px 7px 13px;
+  cursor: pointer; border-left: 3px solid transparent; -webkit-touch-callout: none;
+  color: var(--text); font-family: inherit; font-weight: 400; text-align: left;
 }
 
 .sd-session-card:hover { background: var(--hover); }
@@ -24,6 +21,7 @@
 .sd-session-card .t {
   font-size: 13px; line-height: 1.4; overflow: hidden; overflow-wrap: anywhere;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  color: var(--text); font-weight: 400; text-decoration: none;
 }
 
 .sd-session-card .m, .sd-session-card .nest-inactive {
@@ -44,8 +42,6 @@
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
 }
 
-.sd-session-card { color: var(--text); font-family: inherit; font-weight: 400; text-align: left; }
-.sd-session-card .t { color: var(--text); font-weight: 400; text-decoration: none; }
 .sd-session-card a.t { display: -webkit-box; }
 .sd-session-card a.t:hover { color: var(--text); text-decoration: underline; }
 .sd-session-card .card-meta { white-space: normal; overflow-wrap: anywhere; }
@@ -60,10 +56,10 @@
 .sd-session-card [data-source="agy"] { color: var(--agy, #2563eb); }
 .sd-session-card [data-source="kiro"] { color: var(--kiro, #7c3aed); }
 .sd-session-card [data-source="codebuddy"] { color: var(--codebuddy, #0d9488); }
+.sd-session-card [data-source="droid"] { color: var(--droid, #c66b32); }
 
-.sd-session-card .t .session-title { color: var(--text); font-size: inherit; font-weight: inherit; }
 /* Labdesk keeps its live-title marker inside the title link. Place it over the icon. */
-.sd-session-card .t .session-title { position: static; padding-inline-start: 0; }
+.sd-session-card .t .session-title { position: static; padding-inline-start: 0; color: var(--text); font-size: inherit; font-weight: inherit; }
 /* Icon status matches the sidebar; only text-aligned markers retain idle placeholders. */
 .sd-session-card .session-title > .session-activity {
   display: none; box-sizing: border-box; left: 42px; inset-inline-start: 42px; top: 4px;
@@ -93,5 +89,3 @@
 /* Canonical status palette for all agent icons, including dark mode. */
 :root { --live-direct: #22c55e; --live-tmux: #0ea5e9; --turn-waiting: #d97706; }
 :root[data-theme="dark"] { --live-direct: #4ade80; --live-tmux: #38bdf8; --turn-waiting: #fbbf24; }
-
-.sd-session-card [data-source="droid"] { color: var(--droid, #c66b32); }

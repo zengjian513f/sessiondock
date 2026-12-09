@@ -109,9 +109,9 @@ pub(super) fn invalid(error: JsonRejection) -> ApiError {
     )
 }
 
-pub(super) async fn write(
+pub(super) async fn run_blocking_bytes(
     state: AppState,
-    work: impl FnOnce(&SessionStore, &EventBus) -> Result<Value, ApiError> + Send + 'static,
+    work: impl FnOnce(&SessionStore, &EventBus) -> Result<JsonBytes, ApiError> + Send + 'static,
 ) -> Result<JsonBytes, ApiError> {
     if state.shutdown.is_cancelled() {
         return Err(ApiError::new(
@@ -127,7 +127,7 @@ pub(super) async fn write(
     // release capacity before the blocking job has actually finished.
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        work(&store, &events).map(|value| JsonBytes::new(&value))
+        work(&store, &events)
     })
     .await
     .map_err(|_| {
@@ -137,6 +137,16 @@ pub(super) async fn write(
             "偏好工作异常退出，请重新读取状态确认结果",
         )
     })?
+}
+
+pub(super) async fn write(
+    state: AppState,
+    work: impl FnOnce(&SessionStore, &EventBus) -> Result<Value, ApiError> + Send + 'static,
+) -> Result<JsonBytes, ApiError> {
+    run_blocking_bytes(state, move |store, events| {
+        work(store, events).map(|value| JsonBytes::new(&value))
+    })
+    .await
 }
 
 pub(super) fn update(

@@ -150,36 +150,6 @@ pub(crate) fn normalize_row_ui(mut row: Value, uid_hint: Option<&Arc<str>>) -> N
 }
 
 impl SessionsSnapshot {
-    #[allow(dead_code)]
-    pub fn new(mut sessions: Value) -> Self {
-        let raw_rows = sessions.as_object_mut().and_then(|object| {
-            if object.get("sessions").is_some_and(Value::is_array) {
-                object.remove("sessions")
-            } else {
-                None
-            }
-        });
-        let has_sessions_array = raw_rows.is_some();
-        let items = match raw_rows {
-            Some(Value::Array(rows)) => rows
-                .into_iter()
-                .map(|row| normalize_row_ui(row, None))
-                .collect(),
-            _ => Vec::new(),
-        };
-        if let Some(object) = sessions.as_object_mut() {
-            for key in DIAGNOSTIC_KEYS {
-                object.remove(key);
-            }
-            for value in object.values_mut() {
-                stable(value);
-            }
-        } else {
-            stable(&mut sessions);
-        }
-        Self::assemble(sessions, has_sessions_array, items)
-    }
-
     pub(crate) fn from_node_rows(items: Vec<NormalizedRowUi>) -> Self {
         Self::assemble(Value::Object(serde_json::Map::new()), true, items)
     }

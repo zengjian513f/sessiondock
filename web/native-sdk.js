@@ -3,24 +3,11 @@
 // Native providers share the SDK surface, draft/upload store and history
 // renderer. Protocol translation and process ownership stay on the node.
 const NATIVE_SDK_SOURCES = Object.freeze({
-  claude: {source: 'claude', title: 'Claude', emptyTitle: '新建 Claude 会话', busyCode: 'native_sdk_session_busy'},
-  grok: {source: 'grok', title: 'Grok', emptyTitle: '新建 Grok 会话', busyCode: 'native_sdk_session_busy'},
-  opencode: {source: 'opencode', title: 'OpenCode', emptyTitle: '新建 OpenCode 会话', busyCode: 'native_sdk_session_busy'},
-  agy: {source: 'agy', title: 'Agy', emptyTitle: '新建 Agy 会话', busyCode: 'native_sdk_session_busy'},
-  kiro: {source: 'kiro', title: 'Kiro', emptyTitle: '新建 Kiro 会话', busyCode: 'kiro_sdk_session_busy'},
-  codebuddy: {source: 'codebuddy', title: 'CodeBuddy', emptyTitle: '新建 CodeBuddy 会话', busyCode: 'native_sdk_session_busy'},
-  droid: {source: 'droid', title: 'Droid', emptyTitle: '新建 Droid 会话', busyCode: 'native_sdk_session_busy'},
+  claude: {source: 'claude', title: 'Claude'}, grok: {source: 'grok', title: 'Grok'},
+  opencode: {source: 'opencode', title: 'OpenCode'}, agy: {source: 'agy', title: 'Agy'},
+  kiro: {source: 'kiro', title: 'Kiro'}, codebuddy: {source: 'codebuddy', title: 'CodeBuddy'},
+  droid: {source: 'droid', title: 'Droid'},
 });
-const NATIVE_SDK_STREAM_STALL_MS = 30000;
-
-// Copy JSON containers without copying immutable strings. UI-local queue or
-// setting updates must not mutate the wire baseline used by the next delta.
-function nativeSdkSnapshotCopy(value) {
-  if (Array.isArray(value)) return value.map(nativeSdkSnapshotCopy);
-  if (value && typeof value === 'object') return Object.fromEntries(
-    Object.entries(value).map(([key, child]) => [key, nativeSdkSnapshotCopy(child)]));
-  return value;
-}
 
 // Shallowly isolate top-level snapshot containers mutated by UI state while
 // preserving === object identity for unchanged raw.items[i] entries across deltas.
@@ -350,17 +337,6 @@ function paintAgentHistoryStatus(notice, uid, agent, item, reason) {
 
 const NativeSdkView = {
   ...SdkUI.methods,
-  sources: NATIVE_SDK_SOURCES,
-  create(source) {
-    const spec = NATIVE_SDK_SOURCES[source] || {
-      source,
-      title: (typeof SOURCES !== 'undefined' && SOURCES[source]?.name) || source,
-      emptyTitle: `新建 ${(typeof SOURCES !== 'undefined' && SOURCES[source]?.name) || source} 会话`,
-      busyCode: source === 'kiro' ? 'kiro_sdk_session_busy' : 'native_sdk_session_busy',
-    };
-    const cli = typeof SESSIONDOCK_CLIS !== 'undefined' ? SESSIONDOCK_CLIS[source] : null;
-    return cli ? Object.assign(cli, spec) : spec;
-  },
   uid: '', agent: null, pane: null, generation: 0, connected: false,
   available(uid, agent) {
     const source = String(uid || '').split(':')[0];
@@ -370,30 +346,20 @@ const NativeSdkView = {
   layoutToolbar() { NativeSdkControls.layout(this); },
 
   open(uid, pane, agent = null, {historyReady = null, readOnly = false, observing = false} = {}) {
-    this.close();
-    this.uid = uid; this.agent = agent; this.pane = pane;
-    this.historyReady = historyReady;
-    this.readOnly = readOnly;
-    this.pendingAtOpen = !agent && !!this.pending(uid);
+    const generation = this.openBase(uid, pane, agent, {historyReady, readOnly});
     this.items = []; this.requests = new Map(); this.nodes = new Map();
     this.liveTurns = new Map(); this.itemCache = new WeakMap();
-    this.renderedItemIds = null; this.renderedTailComplete = null; this.renderedCompactTurns = null; this.historyMessageTimeRefreshed = null;
+    this.renderedItemIds = this.renderedTailComplete = this.renderedCompactTurns = this.historyMessageTimeRefreshed = null;
     this.liveIndexByRawIndex = null; this.rawItemsLength = 0;
     this.lastSnapshotAt = 0; this.clearPendingSnapshot();
     this.nativeAgents = null; this.loadingUsage = false; this.raw = {}; this.usageData = {}; this.usageError = null;
     this.models = []; this.capabilities = {}; this.running = false; this.seq = -1;
     this.stopRequest = null;
-    this.historyActionReason = '';
-    this.historyRevertReason = '';
-    this.initialLastTurn = undefined;
-    this.historyRenderedData = null; this.historyCut = null; this.historyTailComplete = null;
-    this.historyNotices = null;
+    this.historyActionReason = this.historyRevertReason = '';
+    this.initialLastTurn = this.usageHistoryModel = undefined;
+    this.historyRenderedData = this.historyCut = this.historyTailComplete = this.historyNotices = null;
     this.agyHistoryTools = []; this.historyRenderedTools = [];
-    this.agyReplayTailComplete = null;
-    this.agyAnswer = null;
-    this.nativeModel = this.nativeEffort = null;
-    this.usageHistoryModel = undefined;
-    const generation = ++this.generation;
+    this.agyReplayTailComplete = this.agyAnswer = this.nativeModel = this.nativeEffort = null;
     const source = String(uid).split(':')[0];
     const name = SOURCES[source]?.name || NATIVE_SDK_SOURCES[source]?.title || 'Agent';
     pane.classList.add('native-sdk-pane');
@@ -430,34 +396,13 @@ const NativeSdkView = {
   },
 
   close() {
-    this.sdkCursor = null;
     this.wireSnapshot = null;
     this.externalObserved = false;
-    this.setConnected(false);
-    CodexSdkCompose.close(this);
-    if (this.input) PathCompletion.close(this.input);
-    NativeSdkControls.close(this);
-    SdkUI.closeToolbar(this);
-    this.generation++;
-    this.es?.close(); this.es = null;
-    this.openRead?.abort(); this.openRead = null;
     this.clearPendingSnapshot();
-    this.cancelSnapshotBuild();
-    clearTimeout(this.reconnectTimer); clearTimeout(this.historyTimer);
-    clearTimeout(this.streamWatchdog);
     this.clearInputReceipt();
-    disposeMessageObservers(this.box);
-    this.uid = ''; this.agent = null;
-    this.pane = this.box = this.history = this.live = this.notice = this.input = null;
-    this.historyReady = this.historyData = this.historyEntry = null;
-    this.renderedItemIds = null; this.renderedTailComplete = null; this.renderedCompactTurns = null; this.historyMessageTimeRefreshed = null;
+    this.closeBase(() => NativeSdkControls.close(this));
+    this.renderedItemIds = this.renderedTailComplete = this.renderedCompactTurns = this.historyMessageTimeRefreshed = null;
     this.liveIndexByRawIndex = null; this.rawItemsLength = 0;
-    this.historyFailed = this.openFailed = false;
-  },
-
-  cancelSnapshotBuild() {
-    clearTimeout(this.snapshotBuild?.timer);
-    this.snapshotBuild = null;
   },
 
   clearPendingSnapshot() {
@@ -537,108 +482,84 @@ const NativeSdkView = {
 
   connectEvents(generation) {
     if (this.es || this.readOnly) return;
-    const query = new URLSearchParams({uid:this.uid,agent:this.agent || ''});
-    query.set('snapshot_delta', '1');
-    query.set('resume', '1');
-    if (this.sdkCursor) query.set('cursor', this.sdkCursor);
-    identifySdkStream(query, this.uid);
-    const es = new EventSource(appUrl(`api/native-sdk/events?${query}`));
     let {raw: snapshotRaw, version: snapshotVersion} = this.wireSnapshot || {};
-    this.es = es;
-    es.addEventListener('resumed', () => {
-      if (!this.current(generation) || this.es !== es) return;
-      this.setConnected(true);
-      this.paintStatus();
-    });
-    const activity = () => {
-      if (!this.current(generation) || this.es !== es) return;
-      clearTimeout(this.streamWatchdog);
-      this.streamWatchdog = setTimeout(() => {
-        browserAuditEvent('sdk.stream.reconnect', {reason:'heartbeat_timeout'}, {uid:this.uid});
-        this.reconnect(true);
-      }, NATIVE_SDK_STREAM_STALL_MS);
-    };
-    activity();
-    es.addEventListener('heartbeat', activity);
-    es.addEventListener('sdk', event => {
-      if (!this.current(generation) || this.es !== es) return;
-      let packet;
-      try { packet = JSON.parse(event.data); } catch { return; }
-      activity();
-      if (packet.method === 'bridge/stopped') {
-        this.flushPendingSnapshot();
-        SdkView.stopped(this.uid, this.agent);
-        return;
-      }
-      if (packet.method === 'bridge/reset') { this.sdkCursor = null; this.reconnect(true); return; }
-      if (packet.type === 'input_queue') {
-        this.sdkCursor = event.lastEventId || null;
-        this.observeInputReceipt(packet.raw);
-        this.flushPendingSnapshot();
-        const stick = this.nearBottom();
-        this.raw.input_queue = packet.raw?.input_queue || [];
-        if (this.snapshotBuild) {
-          this.snapshotBuild.raw.input_queue = this.raw.input_queue;
-          if (this.snapshotBuild.latest) this.snapshotBuild.latest.input_queue = this.raw.input_queue;
-        }
-        NativeSdkControls.paintQueue(this);
-        this.paintStatus();
-        if (stick) this.scrollBottom();
-        return;
-      }
-      if (packet.type === 'snapshot_delta') {
-        try {
-          if (snapshotRaw === undefined || packet.snapshot_base !== snapshotVersion) throw Error('SDK delta version');
-          packet.itemChanges = nativeSdkItemDelta(snapshotRaw, packet.raw);
-          if (!packet.itemChanges) snapshotRaw = nativeSdkSnapshotDelta(snapshotRaw, packet.raw);
-          snapshotVersion = packet.snapshot_version;
-          packet.raw = packet.itemChanges ? null : nativeSdkIsolateRaw(snapshotRaw);
-          packet.type = 'snapshot';
-        } catch {
-          this.sdkCursor = null;
-          this.reconnect(true);
+    this.openSdkEventStream(generation, 'api/native-sdk/events', {snapshot_delta: '1'}, {
+      onStall: () => this.reconnect(true),
+      onPacket: (packet, event) => {
+        if (packet.method === 'bridge/stopped') {
+          this.flushPendingSnapshot();
+          SdkView.stopped(this.uid, this.agent);
           return;
         }
-      } else if (packet.type === 'snapshot') {
-        // Old nodes ignore the opt-in query and keep sending full snapshots.
-        snapshotRaw = packet.snapshot_version === undefined ? undefined : packet.raw;
-        snapshotVersion = packet.snapshot_version;
-        if (snapshotRaw !== undefined) packet.raw = nativeSdkIsolateRaw(snapshotRaw);
-      }
-      if (packet.type === 'snapshot' || packet.method === 'snapshot') {
-        this.wireSnapshot = {raw:snapshotRaw, version:snapshotVersion};
-        this.sdkCursor = event.lastEventId || null;
-        const nextRaw = packet.raw || null;
-        if (packet.itemChanges) {
-          if (this.pendingInputReceipt) this.observeInputReceipt(snapshotRaw);
-          const pending = this.pendingSnapshot ||= {generation, raw: null, itemChanges: new Map()};
-          pending.itemChanges ||= new Map();
-          for (const [index, item] of packet.itemChanges) pending.itemChanges.set(index, item);
-          pending.seq = packet.seq;
-        } else {
-          this.observeInputReceipt(nextRaw);
-          this.pendingSnapshot = {generation, seq: packet.seq, raw: nextRaw || {}};
-        }
-        const now = performance.now();
-        if (!(nextRaw || snapshotRaw)?.running || (!this.snapshotTimer && now - (this.lastSnapshotAt || 0) >= 16)) {
+        if (packet.method === 'bridge/reset') { this.sdkCursor = null; this.reconnect(true); return; }
+        if (packet.type === 'input_queue') {
+          this.sdkCursor = event.lastEventId || null;
+          this.observeInputReceipt(packet.raw);
           this.flushPendingSnapshot();
-        } else if (!this.snapshotTimer) {
-          const delay = Math.max(1, Math.ceil(16 - (now - (this.lastSnapshotAt || 0))));
-          this.snapshotTimer = setTimeout(() => this.flushPendingSnapshot(), delay);
+          const stick = this.nearBottom();
+          this.raw.input_queue = packet.raw?.input_queue || [];
+          if (this.snapshotBuild) {
+            this.snapshotBuild.raw.input_queue = this.raw.input_queue;
+            if (this.snapshotBuild.latest) this.snapshotBuild.latest.input_queue = this.raw.input_queue;
+          }
+          NativeSdkControls.paintQueue(this);
+          this.paintStatus();
+          if (stick) this.scrollBottom();
+          return;
         }
-      }
+        if (packet.type === 'snapshot_delta') {
+          try {
+            if (snapshotRaw === undefined || packet.snapshot_base !== snapshotVersion) throw Error('SDK delta version');
+            packet.itemChanges = nativeSdkItemDelta(snapshotRaw, packet.raw);
+            if (!packet.itemChanges) snapshotRaw = nativeSdkSnapshotDelta(snapshotRaw, packet.raw);
+            snapshotVersion = packet.snapshot_version;
+            packet.raw = packet.itemChanges ? null : nativeSdkIsolateRaw(snapshotRaw);
+            packet.type = 'snapshot';
+          } catch {
+            this.sdkCursor = null;
+            this.reconnect(true);
+            return;
+          }
+        } else if (packet.type === 'snapshot') {
+          // Old nodes ignore the opt-in query and keep sending full snapshots.
+          snapshotRaw = packet.snapshot_version === undefined ? undefined : packet.raw;
+          snapshotVersion = packet.snapshot_version;
+          if (snapshotRaw !== undefined) packet.raw = nativeSdkIsolateRaw(snapshotRaw);
+        }
+        if (packet.type === 'snapshot' || packet.method === 'snapshot') {
+          this.wireSnapshot = {raw:snapshotRaw, version:snapshotVersion};
+          this.sdkCursor = event.lastEventId || null;
+          const nextRaw = packet.raw || null;
+          if (packet.itemChanges) {
+            if (this.pendingInputReceipt) this.observeInputReceipt(snapshotRaw);
+            const pending = this.pendingSnapshot ||= {generation, raw: null, itemChanges: new Map()};
+            pending.itemChanges ||= new Map();
+            for (const [index, item] of packet.itemChanges) pending.itemChanges.set(index, item);
+            pending.seq = packet.seq;
+          } else {
+            this.observeInputReceipt(nextRaw);
+            this.pendingSnapshot = {generation, seq: packet.seq, raw: nextRaw || {}};
+          }
+          const now = performance.now();
+          if (!(nextRaw || snapshotRaw)?.running || (!this.snapshotTimer && now - (this.lastSnapshotAt || 0) >= 16)) {
+            this.flushPendingSnapshot();
+          } else if (!this.snapshotTimer) {
+            const delay = Math.max(1, Math.ceil(16 - (now - (this.lastSnapshotAt || 0))));
+            this.snapshotTimer = setTimeout(() => this.flushPendingSnapshot(), delay);
+          }
+        }
+      },
+      onError: (es, query) => {
+        if (this.snapshotBuild) {
+          this.sdkCursor = null;
+          this.clearPendingSnapshot();
+        }
+        this.cancelSnapshotBuild();
+        this.reconnecting ||= this.connected;
+        this.setConnected(false); this.setNotice(this.reconnecting ? '重连中' : '载入中', 'connecting');
+        if (this.sdkCursor || query.has('cursor') || es.readyState === EventSource.CLOSED) this.reconnect(true);
+      },
     });
-    es.onerror = () => {
-      if (!this.current(generation) || this.es !== es) return;
-      if (this.snapshotBuild) {
-        this.sdkCursor = null;
-        this.clearPendingSnapshot();
-      }
-      this.cancelSnapshotBuild();
-      this.reconnecting ||= this.connected;
-      this.setConnected(false); this.setNotice(this.reconnecting ? '重连中' : '载入中', 'connecting');
-      if (this.sdkCursor || query.has('cursor') || es.readyState === EventSource.CLOSED) this.reconnect(true);
-    };
   },
 
   retryOpen() { if (this.openFailed) { this.clearPendingSnapshot(); this.es?.close(); this.es = null; void this.start(this.generation); } },
@@ -871,31 +792,24 @@ const NativeSdkView = {
       && !this.nodes.has(String(item?.id))
       && !(source === 'droid' && isGroupableTool(display.messages[index])));
     if (missing.length < 80) { this.applySnapshotNow(raw, null, display); return; }
-    const job = {generation: this.generation, raw, latest: null, nodes: new Map(), index: 0, timer: 0};
-    this.snapshotBuild = job;
-    const prepare = () => {
-      if (this.snapshotBuild !== job || !this.current(job.generation)) return;
-      measureBrowserWork('native.prepare', () => {
-        const start = performance.now();
-        do {
-          const rawItem = missing[job.index++];
-          const item = this.mapSnapshotItem(rawItem, source);
-          job.nodes.set(rawItem, {node: msgNode(item), ts: item.ts});
-        } while (job.index < missing.length && performance.now() - start < 8);
-      }, {source});
-      if (job.index < missing.length) { job.timer = setTimeout(prepare, 0); return; }
-      this.snapshotBuild = null;
-      measureBrowserWork('native.commit', () => this.applySnapshotNow(job.raw, job.nodes, display), {source});
-      this.lastSnapshotAt = performance.now();
-      if (job.latest) {
-        if (this.pendingSnapshot) this.pendingSnapshot.raw ||= job.latest;
-        else {
-          this.pendingSnapshot = {generation:job.generation, raw:job.latest};
-          this.snapshotTimer = setTimeout(() => this.flushPendingSnapshot(), 16);
+    this.scheduleSnapshotPrepare(missing, {
+      workName: 'native.prepare', workMeta: {source}, jobExtra: {raw, latest: null},
+      buildItem: (rawItem, nodes) => {
+        const item = this.mapSnapshotItem(rawItem, source);
+        nodes.set(rawItem, {node: msgNode(item), ts: item.ts});
+      },
+      onCommit: job => {
+        measureBrowserWork('native.commit', () => this.applySnapshotNow(job.raw, job.nodes, display), {source});
+        this.lastSnapshotAt = performance.now();
+        if (job.latest) {
+          if (this.pendingSnapshot) this.pendingSnapshot.raw ||= job.latest;
+          else {
+            this.pendingSnapshot = {generation: job.generation, raw: job.latest};
+            this.snapshotTimer = setTimeout(() => this.flushPendingSnapshot(), 16);
+          }
         }
-      }
-    };
-    job.timer = setTimeout(prepare, 0);
+      },
+    });
   },
 
   applySnapshotItemChanges(changes) {
@@ -1488,66 +1402,45 @@ const NativeSdkView = {
     body.append(actions); return card;
   },
 
-  async answer(request, result, card) {
-    if (request.type === 'user_dialog' && typeof result === 'string') result={behavior:'completed',result};
-    const generation = this.generation;
-    card.querySelectorAll('button,input,textarea').forEach(control => { control.disabled = true; });
-    try {
-      await this.request('api/native-sdk/respond', {uid:this.uid,key:request.key,result});
-      card.classList.add('sdk-answered');
-    }
-    catch (error) {
-      if (this.current(generation)) {
-        card.querySelectorAll('button,input,textarea').forEach(control => { control.disabled = false; });
-        this.setFeedback(`回答失败：${error.message}`, true);
-      }
-    }
+  answer(request, result, card) {
+    if (request.type === 'user_dialog' && typeof result === 'string') result = {behavior: 'completed', result};
+    return this.answerRequest('api/native-sdk/respond', request, result, card);
   },
 
   async send(operation = 'turn') {
     if (!this.input || !this.pane) return;
-    const source=this.uid.split(':')[0], composerSteer=['kiro','droid','agy'].includes(source);
+    const source = this.uid.split(':')[0], composerSteer = ['kiro', 'droid', 'agy'].includes(source);
     if (operation === 'steer' && composerSteer && (!this.running || SdkUI.agySteerBlocked(this))) operation = 'turn';
-    const steer = operation === 'steer';
+    const steer = operation === 'steer', auditUid = this.uid;
     if (steer && (!composerSteer || !this.running || !this.capabilities.steer)) {
       this.setFeedback('当前没有可引导的运行中任务；请用 Enter 开始新回合。', true); return;
     }
-    const generation = this.generation, button = this.pane.querySelector('#sdk-send');
-    if (button.disabled) { this.setFeedback(SdkUI.sendUnavailable(this), false, true); return; }
-    this.setFeedback('');
-    button.disabled = true;
-    button.setAttribute('aria-busy','true');
-    let request_id;
-    const auditUid=this.uid;
-    try {
-      if (!steer && await NativeSdkControls.command(this, this.input.value)) return;
-      const payload = await CodexSdkCompose.collect(this);
-      if (!payload || !this.current(generation)) return;
-      if (steer && source==='kiro' && payload.attachments.length) throw new Error('Kiro 原生引导只支持文字；请移除附件或使用普通排队发送。');
-      request_id = await CodexSdkCompose.submission(payload,null,null,this.agent,steer ? 'steer' : undefined);
-      if (!this.current(generation)) return;
-      if (!steer) {
-        this.clearInputReceipt();
-        this.pendingInputReceipt = request_id;
+    await this.runSend(async generation => {
+      let request_id;
+      try {
+        if (!steer && await NativeSdkControls.command(this, this.input.value)) return;
+        const payload = await CodexSdkCompose.collect(this);
+        if (!payload || !this.current(generation)) return;
+        if (steer && source === 'kiro' && payload.attachments.length) throw new Error('Kiro 原生引导只支持文字；请移除附件或使用普通排队发送。');
+        request_id = await CodexSdkCompose.submission(payload, null, null, this.agent, steer ? 'steer' : undefined);
+        if (!this.current(generation)) return;
+        if (!steer) { this.clearInputReceipt(); this.pendingInputReceipt = request_id; }
+        else browserAuditEvent('sdk.steer.requested', {source}, {uid: payload.uid, requestId: request_id});
+        const response = await this.request(`api/native-sdk/${operation}`, {uid: payload.uid, text: payload.text,
+          attachments: payload.attachments, quotes: payload.quotes, request_id, draft_revision: payload.draft_revision});
+        if (!steer && this.current(generation)) this.followInputReceipt(response.raw || response, request_id);
+        if (!await CodexSdkCompose.accepted(this, payload, {raw: response.raw || response}, request_id)) return;
+        if ((response.accepted ?? response.raw?.accepted) === false)
+          throw new Error(response.error || response.raw?.error || '这次提交未进入发送队列，请查看队列记录');
+        if (this.current(generation)) this.paintPickers();
+        await CodexSdkCompose.sent(this, payload);
+        if (steer) browserAuditEvent('sdk.steer.finished', {source, outcome: response.state === 'queued' ? 'queued' : 'native_queued'}, {uid: auditUid, requestId: request_id});
+      } catch (error) {
+        if (steer) browserAuditEvent('sdk.steer.finished', {source, outcome: 'failed'}, {uid: auditUid, requestId: request_id});
+        if (!steer && this.current(generation) && this.pendingInputReceipt === request_id) this.clearInputReceipt();
+        throw error;
       }
-      if(steer)browserAuditEvent('sdk.steer.requested',{source},{uid:payload.uid,requestId:request_id});
-      const response = await this.request(`api/native-sdk/${operation}`,  {uid:payload.uid,text:payload.text,attachments:payload.attachments,quotes:payload.quotes,
-        request_id,draft_revision:payload.draft_revision});
-      if (!steer && this.current(generation)) this.followInputReceipt(response.raw || response, request_id);
-      if (!await CodexSdkCompose.accepted(this,payload,{raw:response.raw || response},request_id)) return;
-      if ((response.accepted ?? response.raw?.accepted) === false)
-        throw new Error(response.error || response.raw?.error || '这次提交未进入发送队列，请查看队列记录');
-      if(this.current(generation))this.paintPickers();
-      await CodexSdkCompose.sent(this,payload);
-      if(steer)browserAuditEvent('sdk.steer.finished',{source,outcome:response.state === 'queued' ? 'queued' : 'native_queued'},{uid:auditUid,requestId:request_id});
-    } catch (error) {
-      if(steer)browserAuditEvent('sdk.steer.finished',{source,outcome:'failed'},{uid:auditUid,requestId:request_id});
-      if (this.current(generation)) {
-        if (!steer && this.pendingInputReceipt === request_id) this.clearInputReceipt();
-        this.setFeedback(`发送失败：${error.message}`, true);
-      }
-    }
-    finally { if (this.current(generation)) CodexSdkCompose.failed(this); button.disabled = false;button.removeAttribute('aria-busy');if(this.current(generation))sdkSyncSettings(this); }
+    });
   },
   async interrupt() {
     const generation = this.generation;
@@ -2074,27 +1967,4 @@ const SdkView = new Proxy({
   },
 });
 
-const _sessionViewMode = new Proxy({}, {
-  get(_target, prop) {
-    if (typeof prop !== 'string') return undefined;
-    const key = typeof viewKey === 'function' ? viewKey(prop, null) : prop;
-    return SdkView.views.get(key) || savedSessionView(prop, null) || undefined;
-  },
-  set(_target, prop, value) {
-    if (typeof prop === 'string') {
-      if (value == null) SdkView.views.delete(typeof viewKey === 'function' ? viewKey(prop, null) : prop);
-      else SdkView.selectMode(prop, null, value);
-    }
-    return true;
-  },
-  deleteProperty(_target, prop) {
-    if (typeof prop === 'string') SdkView.views.delete(typeof viewKey === 'function' ? viewKey(prop, null) : prop);
-    return true;
-  },
-});
-Object.assign(globalThis, {
-  NATIVE_SDK_SOURCES, NativeSdkView, SdkView, defaultSessionView, _sessionViewMode,
-  KiroCli: NativeSdkView.create('kiro'),
-  CodebuddyCli: NativeSdkView.create('codebuddy'),
-  DroidCli: NativeSdkView.create('droid'),
-});
+Object.assign(globalThis, {NATIVE_SDK_SOURCES, NativeSdkView, SdkView, defaultSessionView});

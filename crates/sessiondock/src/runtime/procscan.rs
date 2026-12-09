@@ -1818,20 +1818,11 @@ pub struct ProcScanner {
 
 impl ProcScanner {
     pub fn new(root: PathBuf, grok_active: Option<PathBuf>, roots: SessionRoots) -> Self {
-        Self::with_ttl(root, grok_active, roots, TTL)
-    }
-
-    pub fn with_ttl(
-        root: PathBuf,
-        grok_active: Option<PathBuf>,
-        roots: SessionRoots,
-        ttl: Duration,
-    ) -> Self {
         Self {
             root,
             grok_active,
             roots,
-            ttl,
+            ttl: TTL,
             cached: Mutex::new(None),
             shared_memo: Arc::new(Mutex::new(SharedScanMemo::default())),
             refresh: tokio::sync::Mutex::new(None),

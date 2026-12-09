@@ -406,6 +406,7 @@ impl CodexSdk {
 
     /// The HTTP turn admission holds the thread input lock from replay lookup
     /// through attachment publication and the first durable queue write.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send(
         &self,
         thread: &str,

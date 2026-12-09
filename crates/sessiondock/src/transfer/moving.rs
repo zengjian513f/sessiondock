@@ -279,24 +279,7 @@ impl TransferService {
                 "目标历史尚未验证完成",
             ));
         }
-        if let (Some(selection), Some(metadata)) = (&op.selection, &self.metadata) {
-            let identities = op
-                .group()
-                .members
-                .iter()
-                .map(|member| (member.source.clone(), member.sid.clone()))
-                .collect();
-            metadata
-                .relocate_nest_parents(
-                    &selection.source_node,
-                    &selection.target_node,
-                    &selection.target_node,
-                    &op.id,
-                    &identities,
-                    &BTreeSet::new(),
-                )
-                .map_err(|error| TransferError::new(error.code, error.message))?;
-        }
+        self.relocate_selection_nest(&op, true)?;
         op.phase = "complete".into();
         op.ownership_sequence = self.next_ownership_sequence()?;
         self.save(&op)?;
@@ -304,6 +287,38 @@ impl TransferService {
         self.reclaim_prior_moves(&op)?;
         self.compact_after_finish(&mut op);
         Ok(op)
+    }
+
+    fn relocate_selection_nest(
+        &self,
+        op: &Operation,
+        at_target: bool,
+    ) -> Result<(), TransferError> {
+        if let (Some(selection), Some(metadata)) = (&op.selection, &self.metadata) {
+            let identities = op
+                .group()
+                .members
+                .iter()
+                .map(|member| (member.source.clone(), member.sid.clone()))
+                .collect();
+            let empty = BTreeSet::new();
+            let (node, moved) = if at_target {
+                (&selection.target_node, &empty)
+            } else {
+                (&selection.source_node, &selection.uids)
+            };
+            metadata
+                .relocate_nest_parents(
+                    &selection.source_node,
+                    &selection.target_node,
+                    node,
+                    &op.id,
+                    &identities,
+                    moved,
+                )
+                .map_err(|error| TransferError::new(error.code, error.message))?;
+        }
+        Ok(())
     }
     /// Recognize delayed native index writes only under an unreclaimed retirement.
     pub(super) fn returning_placeholders(
@@ -528,24 +543,7 @@ impl TransferService {
             self.recheck_in(&op, snapshot)?;
         }
         self.outside_references(&op, snapshot)?;
-        if let (Some(selection), Some(metadata)) = (&op.selection, &self.metadata) {
-            let identities = op
-                .group()
-                .members
-                .iter()
-                .map(|member| (member.source.clone(), member.sid.clone()))
-                .collect();
-            metadata
-                .relocate_nest_parents(
-                    &selection.source_node,
-                    &selection.target_node,
-                    &selection.source_node,
-                    &op.id,
-                    &identities,
-                    &selection.uids,
-                )
-                .map_err(|error| TransferError::new(error.code, error.message))?;
-        }
+        self.relocate_selection_nest(&op, false)?;
         super::native::retire(&op.native, false)?;
         op.phase = "retiring".into();
         self.save(&op)?;

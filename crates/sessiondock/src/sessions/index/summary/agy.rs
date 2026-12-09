@@ -2,11 +2,9 @@
 //! the session row in `summary.json`, plus the message file's stamp. Head
 //! records only supply a title for a session Agy has not titled yet.
 
-use serde_json::Value;
-
 use super::{
-    AgentMeta, CLAUDE_HEAD_LINES, Input, Records, RowSummary, SidecarBytes, clip, committed_end,
-    cursor_head, iso_seconds, native_identity, norm_ts, skipped_warnings, text_if_truthy,
+    AgentMeta, CLAUDE_HEAD_LINES, Input, Records, RowSummary, clip, declared_single_id,
+    decode_sidecar_json, fallback_iso, norm_ts, skipped_warnings, text_if_truthy,
 };
 
 pub const UNTITLED: &str = "Agy 会话";
@@ -17,35 +15,18 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut hard_error = None;
-    let mut summary_stamp = None;
-    let info = match &input.sidecar {
-        Some(SidecarBytes::Bytes { bytes, stamp }) => {
-            summary_stamp = Some(*stamp);
-            match serde_json::from_slice::<Value>(bytes) {
-                Ok(value) if value["format"] == crate::sessions::agy::FORMAT => value,
-                Ok(value) => {
-                    hard_error = Some("Agy summary.json 格式未知".to_owned());
-                    value
-                }
-                Err(_) => {
-                    hard_error = Some("Agy summary.json 不是完整有效的 JSON".to_owned());
-                    Value::Null
-                }
-            }
-        }
-        Some(SidecarBytes::Failed { stamp, reason }) => {
-            summary_stamp = *stamp;
-            hard_error = Some(reason.clone());
-            Value::Null
-        }
-        None => {
-            hard_error = Some("Agy summary.json 暂时不可读取".to_owned());
-            Value::Null
-        }
-    };
+    let (info, summary_stamp, hard_error) = decode_sidecar_json(
+        &input.sidecar,
+        "Agy summary.json 暂时不可读取",
+        "Agy summary.json 不是完整有效的 JSON",
+        |value| {
+            (value["format"] == crate::sessions::agy::FORMAT)
+                .then_some(())
+                .ok_or_else(|| "Agy summary.json 格式未知".to_owned())
+        },
+    );
     let session = &info["session"];
-    let sid = text_if_truthy(&session["id"]).unwrap_or_else(|| directory.clone());
+    let sid = text_if_truthy(&session["id"]).unwrap_or(directory);
     let records = match &input.data {
         Some(data) => Records::parse(data, CLAUDE_HEAD_LINES),
         None => Records::empty(),
@@ -62,17 +43,12 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
                 })
         })
         .unwrap_or_else(|| UNTITLED.to_owned());
-    let fallback_mtime = input
-        .data
-        .as_ref()
-        .map(|data| data.stamp.mtime_ns)
-        .or(summary_stamp.map(|stamp| stamp.mtime_ns))
-        .unwrap_or(0);
-    let created = norm_ts(&session["time_created"]).unwrap_or_else(|| iso_seconds(fallback_mtime));
+    let fallback = fallback_iso(input.data.as_ref(), summary_stamp);
+    let created = norm_ts(&session["time_created"]).unwrap_or_else(|| fallback.clone());
     // The native catalog can regress while its conversation still has newer steps.
     let updated = norm_ts(&session["time_updated"])
         .max(norm_ts(&session["transcript_updated"]))
-        .unwrap_or_else(|| iso_seconds(fallback_mtime));
+        .unwrap_or(fallback);
     let mut warnings = if hard_error.is_some() {
         Vec::new()
     } else {
@@ -83,12 +59,7 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
     {
         warnings.push(warning.to_owned());
     }
-    let (native_id, declared_ids) = if hard_error.is_none() {
-        native_identity(session.get("id").into_iter())
-    } else {
-        native_identity(std::iter::empty::<&Value>())
-    };
-    let committed = input.data.as_ref().and_then(committed_end);
+    let (native_id, declared_ids) = declared_single_id(hard_error.is_none(), session.get("id"));
     let agent = text_if_truthy(&session["parent_id"]).map(|parent_sid| AgentMeta {
         id: sid.clone(),
         parent_sid: Some(parent_sid),
@@ -102,35 +73,27 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
                 .is_some_and(|count| count > 0),
         turn_at: None,
     });
-    RowSummary {
-        forked_from_id: None,
+    let mut row = RowSummary::base(
         sid,
-        title: clip(title.trim(), 110),
-        cwd: text_if_truthy(&session["directory"]).unwrap_or_default(),
+        clip(title.trim(), 110),
+        text_if_truthy(&session["directory"]).unwrap_or_default(),
         created,
         updated,
-        size: input.data.as_ref().map_or(0, |data| data.stamp.size)
-            + summary_stamp.map_or(0, |stamp| stamp.size),
-        model: session["model"]["id"].clone(),
-        branch: session["agent"].clone(),
-        codex: None,
-        agent,
-        grok: None,
-        continued_in_sid: None,
-        native_id,
-        declared_ids,
-        unsupported: hard_error,
-        warnings,
-        committed,
-        cursor_head: committed
-            .and_then(|end| input.data.as_ref().and_then(|data| cursor_head(data, end))),
-        background: 0,
-        background_commands: session["background_commands"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default(),
-        background_timers: serde_json::from_value(session["background_timers"].clone())
-            .unwrap_or_default(),
-        turn: None,
-    }
+        input.data.as_ref(),
+        summary_stamp,
+    );
+    row.model = session["model"]["id"].clone();
+    row.branch = session["agent"].clone();
+    row.agent = agent;
+    row.native_id = native_id;
+    row.declared_ids = declared_ids;
+    row.unsupported = hard_error;
+    row.warnings = warnings;
+    row.background_commands = session["background_commands"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    row.background_timers =
+        serde_json::from_value(session["background_timers"].clone()).unwrap_or_default();
+    row
 }

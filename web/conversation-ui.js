@@ -273,37 +273,25 @@ const ConversationUI = {
     } catch {}
   },
 
-  collectVoiceContext() {
+  activeConversationTitle() {
+    return document.querySelector('#new-session-dialog[open] #continue-session-reference:not([hidden])')?.textContent?.trim()
+      || document.querySelector('#a-session-title')?.textContent?.trim() || '';
+  },
+
+  collectVisibleTurnMessages({limit = 6, dedupe = false, mapEntry = null} = {}) {
     const sdkActive = typeof SessionContentView === 'object'
       && SessionContentView?.kind === 'sdk'
       && typeof SdkView === 'object'
       && SdkView?.box?.isConnected;
     const box = sdkActive ? SdkView.box : document.querySelector('#msgs');
     const boxVisible = Boolean(box && box.isConnected && !box.hidden && !box.classList.contains('hidden'));
-    const messages = [];
-    const normalizeMessage = (role, rawText) => {
-      const normRole = role === 'user' ? 'user' : 'assistant';
-      const trimmed = String(rawText || '').trim();
-      if (!trimmed) return null;
-      if (normRole === 'user' && trimmed.startsWith('<user_shell_command>')) return null;
-      const clipped = trimmed.length > 600 ? trimmed.slice(-600) : trimmed;
-      return { role: normRole, text: clipped };
-    };
-    const pushMessage = (role, rawText) => {
-      const entry = normalizeMessage(role, rawText);
-      if (!entry) return;
-      const prev = messages[messages.length - 1];
-      if (prev && prev.role === entry.role && prev.text === entry.text) return;
-      messages.push(entry);
-    };
+    const reversed = [];
     if (boxVisible) {
       const rawContainers = sdkActive
         ? [SdkView.live, SdkView.history].filter(c => c && c.isConnected && !c.hidden && !c.classList.contains('hidden'))
         : [box];
-      const containers = rawContainers.length ? rawContainers : [box];
-      const reversed = [];
-      for (const container of containers) {
-        for (let node = container.lastElementChild; node && reversed.length < 6; node = node.previousElementSibling) {
+      for (const container of (rawContainers.length ? rawContainers : [box])) {
+        for (let node = container.lastElementChild; node && reversed.length < limit; node = node.previousElementSibling) {
           if (!node.classList.contains('msg')) continue;
           const role = node.dataset.role || '';
           if (role !== 'user' && role !== 'assistant' && role !== 'assistant·subagent') continue;
@@ -317,16 +305,37 @@ const ConversationUI = {
             : (typeof node._sdkMessage?.text === 'string'
               ? node._sdkMessage.text
               : (node.querySelector('.mb')?.textContent || ''));
-          const entry = normalizeMessage(role, raw);
+          const normRole = role === 'user' ? 'user' : 'assistant';
+          const trimmed = String(raw || '').trim();
+          const entry = mapEntry ? mapEntry(normRole, trimmed) : (trimmed ? {role: normRole, text: trimmed} : null);
           if (!entry) continue;
           const prev = reversed[reversed.length - 1];
-          if (prev && prev.role === entry.role && prev.text === entry.text) continue;
+          if (dedupe && prev && prev.role === entry.role && prev.text === entry.text) continue;
           reversed.push(entry);
         }
-        if (reversed.length >= 6) break;
+        if (reversed.length >= limit) break;
       }
-      for (let i = reversed.length - 1; i >= 0; i -= 1) messages.push(reversed[i]);
     }
+    return {sdkActive, boxVisible, messages: reversed.reverse()};
+  },
+
+  collectVoiceContext() {
+    const normalizeMessage = (role, rawText) => {
+      const normRole = role === 'user' ? 'user' : 'assistant';
+      const trimmed = String(rawText || '').trim();
+      if (!trimmed || (normRole === 'user' && trimmed.startsWith('<user_shell_command>'))) return null;
+      return {role: normRole, text: trimmed.length > 600 ? trimmed.slice(-600) : trimmed};
+    };
+    const {sdkActive, boxVisible, messages} = this.collectVisibleTurnMessages({
+      limit: 6, dedupe: true, mapEntry: normalizeMessage,
+    });
+    const pushMessage = (role, rawText) => {
+      const entry = normalizeMessage(role, rawText);
+      if (!entry) return;
+      const prev = messages[messages.length - 1];
+      if (prev && prev.role === entry.role && prev.text === entry.text) return;
+      messages.push(entry);
+    };
     if (messages.length === 0 && boxVisible) {
       const appendStructured = list => {
         if (!Array.isArray(list)) return;
@@ -364,12 +373,7 @@ const ConversationUI = {
         appendStructured(cache.get(viewKey(S.sel, S.agent))?.msgs);
       }
     }
-    const continueRef = document.querySelector('#new-session-dialog[open] #continue-session-reference:not([hidden])')?.textContent?.trim() || '';
-    const sessionTitle = document.querySelector('#a-session-title')?.textContent?.trim() || '';
-    return {
-      title: continueRef || sessionTitle,
-      messages: messages.slice(-6),
-    };
+    return {title: this.activeConversationTitle(), messages: messages.slice(-6)};
   },
 
   mountVoiceInput(input, buttonHost, {beforeElement = null, getUid = null} = {}) {

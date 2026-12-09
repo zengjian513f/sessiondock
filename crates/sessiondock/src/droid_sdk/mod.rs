@@ -7,7 +7,14 @@ mod hosted;
 mod protocol;
 mod transport;
 mod writers;
-use crate::sdk_common::{hosted_error_kind, save_atomic};
+use crate::sdk_common::hosted::{
+    ControlReply, HostedLive, StderrRing, check_settings_action, discard_idle_session,
+    impl_hosted_live, publish_live, send_control,
+};
+use crate::sdk_common::{
+    canonical_create_cwd, check_create_request, hosted_error_kind, pending_session_value,
+    probe_models_cwd, resolve_project_transcript,
+};
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -21,13 +28,9 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, broadcast, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::lifecycle::{
-    launcher::{self, CliProfile},
-    model::Source,
-};
+use crate::lifecycle::{launcher::CliProfile, model::Source};
 
 type StaticErrorKind = Option<&'static str>;
-type ControlReply = oneshot::Sender<Result<Value, String>>;
 
 pub struct Bridge {
     writer_admission: AsyncMutex<()>,
@@ -87,7 +90,7 @@ struct Live {
     actions: BTreeMap<String, Value>,
     turns: VecDeque<String>,
     #[serde(skip)]
-    outbound: Option<transport::Outbound>,
+    outbound: Option<crate::sdk_common::outbox::Sender>,
     ready: bool,
     native_running: bool,
     state_observed: bool,
@@ -125,7 +128,7 @@ struct Live {
     #[serde(deserialize_with = "hosted_error_kind")]
     error_kind: StaticErrorKind,
     // Diagnostic tail is private and redacted, never returned in snapshots.
-    stderr: VecDeque<String>,
+    stderr: StderrRing,
     streaming_message: String,
     streaming_blocks: BTreeMap<u64, Value>,
     #[serde(skip)]
@@ -141,28 +144,12 @@ pub fn new(
     let (Some(root), Some(path)) = (&config.roots.droid, &config.launcher_config) else {
         return Ok(None);
     };
-    let launcher = launcher::read_config(path).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "droid_sdk: launcher configuration unavailable",
-        )
-    })?;
-    let profiles: Vec<_> = launcher
-        .profiles
-        .into_iter()
-        .filter(|p| p.source == Source::Droid)
-        .collect();
-    let mut profiles = profiles.into_iter();
-    let Some(profile) = profiles.next() else {
+    let Some(profile) =
+        crate::sdk_common::host::single_profile(path, Source::Droid, "droid_sdk", "Droid")?
+    else {
         return Ok(None);
     };
-    if profiles.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "droid_sdk: ambiguous Droid launcher profiles",
-        ));
-    }
-    let bridge = Arc::new(Bridge {
+    Ok(Some(Arc::new(Bridge {
         writer_admission: AsyncMutex::new(()),
         root: root.clone(),
         state_dir: Some(crate::sdk_common::host::state_dir(
@@ -172,8 +159,7 @@ pub fn new(
         proc_root: config.proc_root.clone(),
         shutdown,
         state: Mutex::default(),
-    });
-    Ok(Some(bridge))
+    })))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -284,7 +270,7 @@ impl Session {
                 interrupt_requested: false,
                 replaying: false,
                 error_kind: None,
-                stderr: VecDeque::new(),
+                stderr: StderrRing::default(),
                 streaming_message: String::new(),
                 streaming_blocks: BTreeMap::new(),
                 streaming_rows: BTreeMap::new(),
@@ -324,26 +310,8 @@ impl Session {
     }
 
     fn publish_with(&self, live: &mut Live, force_checkpoint: bool) {
-        live.seq += 1;
-        let res = if force_checkpoint {
-            live.save_checkpoint()
-        } else {
-            live.save_checkpoint_throttled()
-        };
-        if let Err(error) = res {
-            let msg = format!("droid_sdk_checkpoint: {error}");
-            live.last_checkpoint_error = Some(msg.clone());
-            live.error = Some(msg);
-            live.error_kind = Some("transport");
-        } else {
-            live.last_checkpoint_error = None;
-        }
-        let edits = live.items.take_edits();
-        live.events.publish("droid", edits, || {
-            (
-                self.snapshot_header(live),
-                live.items.iter().enumerate().collect(),
-            )
+        publish_live("droid", live, force_checkpoint, |live| {
+            self.snapshot_header(live)
         });
     }
 
@@ -354,38 +322,12 @@ impl Session {
     }
 
     async fn control(&self, request: Value) -> Result<Value, String> {
-        let id = uuid()?;
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut live = lock(&self.live);
-            let outbound = live
-                .outbound
-                .clone()
-                .ok_or("droid_sdk: native transport disconnected")?;
-            live.controls.insert(id.clone(), tx);
-            live.control_requests.insert(id.clone(), request.clone());
-            live.save_checkpoint()
-                .map_err(|e| format!("droid_sdk_checkpoint: {e}"))?;
-            if outbound.send(protocol::request(&id, &request)).is_err() {
-                live.controls.remove(&id);
-                return Err("droid_sdk: native transport disconnected".into());
-            }
-        }
         let timeout = if request["method"] == "droid.compact_session" {
             240
         } else {
             60
         };
-        match tokio::time::timeout(Duration::from_secs(timeout), rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => {
-                Err("droid_sdk: native transport disconnected; request outcome unknown".into())
-            }
-            Err(_) => {
-                lock(&self.live).controls.remove(&id);
-                Err("droid_sdk: native control response timed out; request outcome unknown".into())
-            }
-        }
+        send_control("droid", &self.live, request, timeout, protocol::request).await
     }
 }
 
@@ -706,24 +648,8 @@ impl Bridge {
             return Ok(session.clone());
         }
         self.native_home()?;
-        // Resolve the inventory UID, never reinterpret an arbitrary SID as a path.
         let legacy = self.root.join(format!("{sid}.jsonl"));
-        let mut path = (crate::sessions::uid_for("droid", &legacy) == uid && legacy.is_file())
-            .then_some(legacy);
-        for entry in std::fs::read_dir(&self.root)
-            .map_err(|e| format!("droid_sdk: native root unavailable ({})", e.kind()))?
-        {
-            let entry = entry
-                .map_err(|e| format!("droid_sdk: native project unavailable ({})", e.kind()))?;
-            let candidate = entry.path().join(format!("{sid}.jsonl"));
-            if crate::sessions::uid_for("droid", &candidate) == uid && candidate.is_file() {
-                path = Some(candidate);
-                break;
-            }
-        }
-        let path = path.ok_or(
-            "droid_sdk: inventory identity no longer exists under the configured native root",
-        )?;
+        let path = resolve_project_transcript(&self.root, "droid", uid, sid, Some(legacy))?;
         let mut session = Session::new(uid.into(), sid.into(), cwd, path, &Value::Null);
         // Historical evidence is display-only until JSON-RPC reports the
         // runtime's model. Never turn a resumed transcript into a CLI override.
@@ -738,33 +664,13 @@ impl Bridge {
 
     fn create(&self, target: &Value, input: &Value) -> Result<Value, String> {
         self.native_home()?;
-        let request = input["request_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or("droid_sdk: create request_id is required")?;
-        let identity = json!({"target":target,"model":input["model"],"effort":input["effort"]});
         let mut state = lock(&self.state);
-        if let Some((previous, receipt)) = state.creates.get(request) {
-            return if *previous == identity {
-                Ok(receipt.clone())
-            } else {
-                Err("droid_sdk: create request_id already used with different input".into())
-            };
+        let (request, identity, cached) =
+            check_create_request(&state.creates, target, input, "droid_sdk")?;
+        if let Some(receipt) = cached {
+            return Ok(receipt);
         }
-        let cwd = PathBuf::from(
-            target["cwd"]
-                .as_str()
-                .ok_or("droid_sdk: create cwd is required")?,
-        );
-        if !cwd.is_absolute() {
-            return Err("droid_sdk: cwd must be an absolute native working directory".into());
-        }
-        let cwd = cwd
-            .canonicalize()
-            .map_err(|e| format!("droid_sdk: cwd unavailable ({})", e.kind()))?;
-        if !cwd.is_dir() {
-            return Err("droid_sdk: cwd is not a directory".into());
-        }
+        let cwd = canonical_create_cwd(target, "droid_sdk")?;
         let sid = uuid()?;
         let path = self
             .root
@@ -779,11 +685,7 @@ impl Bridge {
             input,
         ));
         let mut receipt = session.receipt();
-        receipt["session"] = json!({"uid":uid,"source":"droid","session_id":sid,"cwd":cwd,
-            "title":"新会话","model":input["model"],"started":chrono::DateTime::from_timestamp(
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64,0)
-                .unwrap_or_default().to_rfc3339(),
-            "pending":true});
+        receipt["session"] = pending_session_value(&uid, "droid", &sid, &cwd, &input["model"]);
         state.sessions.insert(uid, session);
         state
             .creates
@@ -821,11 +723,7 @@ impl Bridge {
                 }
             }
             self.native_home()?;
-            let cwd = target["cwd"]
-                .as_str()
-                .map(PathBuf::from)
-                .or_else(|| self.profile.env.get("HOME").map(PathBuf::from))
-                .unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
+            let cwd = probe_models_cwd(&target, &self.profile)?;
             let sid = uuid()?;
             let session = Arc::new(Session::new(
                 String::new(),
@@ -909,23 +807,18 @@ impl Bridge {
                 )
             }
             "discard" => {
-                let active = {
-                    let live = lock(&session.live);
-                    !live.turns.is_empty() || live.native_running
-                };
-                if active {
-                    return Err(
-                        "droid_sdk: active work must be explicitly interrupted before discard"
-                            .into(),
-                    );
-                }
-                session.stop.cancel();
                 let mut state = lock(&self.state);
-                state.sessions.remove(&session.uid);
-                state
-                    .creates
-                    .retain(|_, (_, receipt)| receipt["uid"] != session.uid);
-                Ok(json!({"discarded":true,"native_history_preserved":true}))
+                let BridgeState {
+                    sessions, creates, ..
+                } = &mut *state;
+                discard_idle_session(
+                    "droid",
+                    &session.uid,
+                    &session.live,
+                    &session.stop,
+                    sessions,
+                    creates,
+                )
             }
             "open" | "models" | "recover" | "reattach" => {
                 if method == "reattach" {
@@ -944,29 +837,18 @@ impl Bridge {
             }
             "settings" => {
                 self.ensure(&session).await?;
-                let request_id = input["request_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("droid_sdk: settings request_id is required")?;
-                {
+                let request_id = {
                     let live = lock(&session.live);
-                    if let Some(previous) = live.actions.get(request_id) {
-                        if previous["input"] != input {
-                            return Err(
-                                "droid_sdk: settings request_id already used with different input"
-                                    .into(),
-                            );
-                        }
-                        return previous.get("receipt").cloned().ok_or_else(||
-                            "droid_sdk: settings already attempted; native outcome may be unknown, inspect current settings before retrying".into());
+                    let (id, cached) = check_settings_action("droid", &live.actions, &input)?;
+                    if let Some(receipt) = cached {
+                        return Ok(receipt);
                     }
-                }
+                    id.to_owned()
+                };
                 self.ensure(&session).await?;
-                // Reserve before the first native write. A failed or uncertain
-                // control must not be replayed by an HTTP retry.
                 lock(&session.live)
                     .actions
-                    .insert(request_id.into(), json!({"input":input}));
+                    .insert(request_id.clone(), json!({"input":input}));
                 let mut params = json!({});
                 if let Some(model) = input["model"].as_str() {
                     params["modelId"] = json!(model);
@@ -992,7 +874,7 @@ impl Bridge {
                 let receipt = json!({"configured":true,"request_id":request_id,"session_id":session.sid,
                     "settings":lock(&session.live).settings});
                 let mut live = lock(&session.live);
-                live.actions.get_mut(request_id).unwrap()["receipt"] = receipt.clone();
+                live.actions.get_mut(&request_id).unwrap()["receipt"] = receipt.clone();
                 live.save_checkpoint()
                     .map_err(|e| format!("droid_sdk_checkpoint: {e}"))?;
                 Ok(receipt)
@@ -1117,23 +999,5 @@ impl Bridge {
 fn live_events() -> crate::sdk_frames::Frames {
     crate::sdk_frames::Frames::new(128)
 }
-impl Live {
-    fn save_checkpoint(&mut self) -> io::Result<()> {
-        let Some(path) = &self.checkpoint else {
-            return Ok(());
-        };
-        save_atomic(path, self)?;
-        self.last_checkpoint = Some(std::time::Instant::now());
-        Ok(())
-    }
 
-    fn save_checkpoint_throttled(&mut self) -> io::Result<()> {
-        if self
-            .last_checkpoint
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
-        {
-            self.save_checkpoint()?;
-        }
-        Ok(())
-    }
-}
+impl_hosted_live!(Live);

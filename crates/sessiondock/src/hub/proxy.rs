@@ -802,23 +802,6 @@ fn rewrite_sse_payload(
     Ok(out)
 }
 
-/// One SSE line as the browser sees it: `data:` payloads pass through the
-/// wire namespace, everything else (comments, blank lines, ids) is verbatim.
-pub fn rewrite_sse_line(
-    line: Vec<u8>,
-    node: &Node,
-    path: &str,
-    registry: &super::Registry,
-) -> Result<Vec<u8>, ProxyError> {
-    let Some(payload) = line.strip_prefix(b"data: ") else {
-        return Ok(line);
-    };
-    if let Some(out) = try_passthrough_sse_data(payload, path)? {
-        return Ok(out);
-    }
-    rewrite_sse_payload(payload, node, path, registry)
-}
-
 fn json_bytes_response(status: StatusCode, bytes: Vec<u8>) -> Response {
     let length = bytes.len();
     let mut response = (status, Body::from(bytes)).into_response();

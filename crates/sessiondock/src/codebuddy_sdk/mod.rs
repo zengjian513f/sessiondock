@@ -7,7 +7,14 @@ mod hosted;
 mod protocol;
 mod transport;
 mod usage;
-use crate::sdk_common::{hosted_error_kind, save_atomic};
+use crate::sdk_common::hosted::{
+    ControlReply, HostedLive, StderrRing, check_settings_action, discard_idle_session,
+    impl_hosted_live, publish_live, respond_stream_request, send_control, stop_session,
+};
+use crate::sdk_common::{
+    canonical_create_cwd, check_create_request, hosted_error_kind, native_projects_home,
+    pending_session_value, probe_models_cwd, resolve_project_transcript,
+};
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -18,16 +25,12 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, RwLock, broadcast, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::lifecycle::{
-    launcher::{self, CliProfile},
-    model::Source,
-};
+use crate::lifecycle::{launcher::CliProfile, model::Source};
 
 type StaticErrorKind = Option<&'static str>;
-type ControlReply = oneshot::Sender<Result<Value, String>>;
 
 pub struct Bridge {
     root: PathBuf,
@@ -85,7 +88,7 @@ struct Live {
     actions: BTreeMap<String, Value>,
     turns: VecDeque<String>,
     #[serde(skip)]
-    outbound: Option<transport::Outbound>,
+    outbound: Option<crate::sdk_common::outbox::Sender>,
     ready: bool,
     /// Missing in legacy checkpoints that may have passed the parent init.
     #[serde(default)]
@@ -125,7 +128,7 @@ struct Live {
     #[serde(deserialize_with = "hosted_error_kind")]
     error_kind: StaticErrorKind,
     // Diagnostic tail is private and redacted, never returned in snapshots.
-    stderr: VecDeque<String>,
+    stderr: StderrRing,
     streaming_message: String,
     streaming_blocks: BTreeMap<u64, Value>,
     #[serde(skip)]
@@ -141,28 +144,16 @@ pub fn new(
     let (Some(root), Some(path)) = (&config.roots.codebuddy, &config.launcher_config) else {
         return Ok(None);
     };
-    let launcher = launcher::read_config(path).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "codebuddy_sdk: launcher configuration unavailable",
-        )
-    })?;
-    let profiles: Vec<_> = launcher
-        .profiles
-        .into_iter()
-        .filter(|p| p.source == Source::Codebuddy)
-        .collect();
-    let mut profiles = profiles.into_iter();
-    let Some(profile) = profiles.next() else {
+    let Some(profile) = crate::sdk_common::host::single_profile(
+        path,
+        Source::Codebuddy,
+        "codebuddy_sdk",
+        "CodeBuddy",
+    )?
+    else {
         return Ok(None);
     };
-    if profiles.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "codebuddy_sdk: ambiguous CodeBuddy launcher profiles",
-        ));
-    }
-    let bridge = Arc::new(Bridge {
+    Ok(Some(Arc::new(Bridge {
         root: root.clone(),
         state_dir: Some(crate::sdk_common::host::state_dir(
             config.state_dir.as_deref(),
@@ -171,16 +162,11 @@ pub fn new(
         proc_root: config.proc_root.clone(),
         shutdown,
         state: Mutex::default(),
-    });
-    Ok(Some(bridge))
+    })))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn parse_json(text: &str) -> Result<Value, String> {
-    crate::sdk_common::parse_json(text).map_err(|_| "codebuddy_sdk: invalid native JSON".into())
 }
 
 fn capabilities() -> Value {
@@ -200,22 +186,7 @@ const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 /// Normalize the `initialize` model list to the shared picker shape. The
 /// response also holds the account token elsewhere; only `models` is read.
 fn normalize_models(models: &mut Value) {
-    let Some(models) = models.as_array_mut() else {
-        return;
-    };
-    for model in models {
-        for (native, normalized) in [("value", "id"), ("displayName", "name")] {
-            if model[normalized].is_null() {
-                model[normalized] = model[native].clone();
-            }
-        }
-        if model["name"].is_null() {
-            model["name"] = model["id"].clone();
-        }
-        if model["efforts"].is_null() {
-            model["efforts"] = json!(EFFORTS);
-        }
-    }
+    crate::sdk_common::projection::normalize_stream_models(models, true, Some(&EFFORTS));
 }
 
 fn uuid() -> Result<String, String> {
@@ -299,7 +270,7 @@ impl Session {
                 interrupt_requested: false,
                 replaying: false,
                 error_kind: None,
-                stderr: VecDeque::new(),
+                stderr: StderrRing::default(),
                 streaming_message: String::new(),
                 streaming_blocks: BTreeMap::new(),
                 streaming_rows: BTreeMap::new(),
@@ -339,26 +310,8 @@ impl Session {
     }
 
     fn publish_with(&self, live: &mut Live, force_checkpoint: bool) {
-        live.seq += 1;
-        let res = if force_checkpoint {
-            live.save_checkpoint()
-        } else {
-            live.save_checkpoint_throttled()
-        };
-        if let Err(error) = res {
-            let msg = format!("codebuddy_sdk_checkpoint: {error}");
-            live.last_checkpoint_error = Some(msg.clone());
-            live.error = Some(msg);
-            live.error_kind = Some("transport");
-        } else {
-            live.last_checkpoint_error = None;
-        }
-        let edits = live.items.take_edits();
-        live.events.publish("codebuddy", edits, || {
-            (
-                self.snapshot_header(live),
-                live.items.iter().enumerate().collect(),
-            )
+        publish_live("codebuddy", live, force_checkpoint, |live| {
+            self.snapshot_header(live)
         });
     }
 
@@ -369,39 +322,14 @@ impl Session {
     }
 
     async fn control(&self, request: Value) -> Result<Value, String> {
-        let id = uuid()?;
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut live = lock(&self.live);
-            let outbound = live
-                .outbound
-                .clone()
-                .ok_or("codebuddy_sdk: native transport disconnected")?;
-            live.controls.insert(id.clone(), tx);
-            live.control_requests.insert(id.clone(), request.clone());
-            live.save_checkpoint()
-                .map_err(|e| format!("codebuddy_sdk_checkpoint: {e}"))?;
-            if outbound
-                .send(json!({"type":"control_request","request_id":id,"request":request}))
-                .is_err()
-            {
-                live.controls.remove(&id);
-                return Err("codebuddy_sdk: native transport disconnected".into());
-            }
-        }
-        match tokio::time::timeout(Duration::from_secs(60), rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => {
-                Err("codebuddy_sdk: native transport disconnected; request outcome unknown".into())
-            }
-            Err(_) => {
-                lock(&self.live).controls.remove(&id);
-                Err(
-                    "codebuddy_sdk: native control response timed out; request outcome unknown"
-                        .into(),
-                )
-            }
-        }
+        send_control(
+            "codebuddy",
+            &self.live,
+            request,
+            60,
+            |id, req| json!({"type":"control_request","request_id":id,"request":req}),
+        )
+        .await
     }
 }
 
@@ -423,28 +351,10 @@ impl Bridge {
     }
 
     pub async fn stop(&self, uid: &str) -> Result<bool, String> {
-        let session = lock(&self.state).sessions.remove(uid);
-        let Some(session) = session else {
+        let Some(session) = lock(&self.state).sessions.remove(uid) else {
             return Ok(false);
         };
-        let mut done = {
-            let live = lock(&session.live);
-            let _ = live
-                .events
-                .send(Arc::from(json!({"method":"bridge/stopped"}).to_string()));
-            live.runtime_done.clone()
-        };
-        session.stop.cancel();
-        if let Some(done) = done.as_mut() {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                done.wait_for(|done| *done),
-            )
-            .await
-            .map_err(|_| "CodeBuddy SDK 停止尚未确认")?
-            .map_err(|_| "CodeBuddy SDK 停止确认通道已关闭")?;
-        }
-        Ok(true)
+        stop_session("CodeBuddy", &session.live, &session.stop).await
     }
 
     pub fn loaded_uids(&self) -> Vec<String> {
@@ -479,35 +389,12 @@ impl Bridge {
     }
 
     fn native_home(&self) -> Result<PathBuf, String> {
-        let home = self
-            .profile
-            .env
-            .get("CODEBUDDY_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(|| {
-                (self.root.file_name().is_some_and(|name| name == "projects"))
-                    .then(|| self.root.parent().map(Path::to_path_buf))
-                    .flatten()
-            })
-            .ok_or(
-                "codebuddy_sdk: configure the native CODEBUDDY_CONFIG_DIR/projects root, not a mirror",
-            )?;
-        let expected = home.join("projects");
-        let actual = expected
-            .canonicalize()
-            .or_else(|_| std::path::absolute(&expected))
-            .map_err(|_| "codebuddy_sdk: native config directory unavailable")?;
-        let root = self
-            .root
-            .canonicalize()
-            .unwrap_or_else(|_| self.root.clone());
-        if actual != root {
-            return Err(
-                "codebuddy_sdk: launcher CODEBUDDY_CONFIG_DIR does not match the configured native root"
-                    .into(),
-            );
-        }
-        Ok(home)
+        native_projects_home(
+            &self.profile,
+            &self.root,
+            "CODEBUDDY_CONFIG_DIR",
+            "codebuddy_sdk",
+        )
     }
 
     fn select(&self, target: &Value) -> Result<Arc<Session>, String> {
@@ -536,22 +423,7 @@ impl Bridge {
             return Ok(session.clone());
         }
         self.native_home()?;
-        // Resolve the inventory UID, never reinterpret an arbitrary SID as a path.
-        let mut path = None;
-        for entry in std::fs::read_dir(&self.root)
-            .map_err(|e| format!("codebuddy_sdk: native root unavailable ({})", e.kind()))?
-        {
-            let entry = entry
-                .map_err(|e| format!("codebuddy_sdk: native project unavailable ({})", e.kind()))?;
-            let candidate = entry.path().join(format!("{sid}.jsonl"));
-            if crate::sessions::uid_for("codebuddy", &candidate) == uid && candidate.is_file() {
-                path = Some(candidate);
-                break;
-            }
-        }
-        let path = path.ok_or(
-            "codebuddy_sdk: inventory identity no longer exists under the configured native root",
-        )?;
+        let path = resolve_project_transcript(&self.root, "codebuddy", uid, sid, None)?;
         let mut session = Session::new(
             uid.into(),
             sid.into(),
@@ -573,33 +445,13 @@ impl Bridge {
 
     fn create(&self, target: &Value, input: &Value) -> Result<Value, String> {
         self.native_home()?;
-        let request = input["request_id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or("codebuddy_sdk: create request_id is required")?;
-        let identity = json!({"target":target,"model":input["model"],"effort":input["effort"]});
         let mut state = lock(&self.state);
-        if let Some((previous, receipt)) = state.creates.get(request) {
-            return if *previous == identity {
-                Ok(receipt.clone())
-            } else {
-                Err("codebuddy_sdk: create request_id already used with different input".into())
-            };
+        let (request, identity, cached) =
+            check_create_request(&state.creates, target, input, "codebuddy_sdk")?;
+        if let Some(receipt) = cached {
+            return Ok(receipt);
         }
-        let cwd = PathBuf::from(
-            target["cwd"]
-                .as_str()
-                .ok_or("codebuddy_sdk: create cwd is required")?,
-        );
-        if !cwd.is_absolute() {
-            return Err("codebuddy_sdk: cwd must be an absolute native working directory".into());
-        }
-        let cwd = cwd
-            .canonicalize()
-            .map_err(|e| format!("codebuddy_sdk: cwd unavailable ({})", e.kind()))?;
-        if !cwd.is_dir() {
-            return Err("codebuddy_sdk: cwd is not a directory".into());
-        }
+        let cwd = canonical_create_cwd(target, "codebuddy_sdk")?;
         let sid = uuid()?;
         let path = self
             .root
@@ -615,11 +467,7 @@ impl Bridge {
             &self.profile,
         ));
         let mut receipt = session.receipt();
-        receipt["session"] = json!({"uid":uid,"source":"codebuddy","session_id":sid,"cwd":cwd,
-            "title":"新会话","model":input["model"],"started":chrono::DateTime::from_timestamp(
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64,0)
-                .unwrap_or_default().to_rfc3339(),
-            "pending":true});
+        receipt["session"] = pending_session_value(&uid, "codebuddy", &sid, &cwd, &input["model"]);
         state.sessions.insert(uid, session);
         state
             .creates
@@ -672,11 +520,7 @@ impl Bridge {
                 }
             }
             self.native_home()?;
-            let cwd = target["cwd"]
-                .as_str()
-                .map(PathBuf::from)
-                .or_else(|| self.profile.env.get("HOME").map(PathBuf::from))
-                .unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
+            let cwd = probe_models_cwd(&target, &self.profile)?;
             let sid = uuid()?;
             let session = Arc::new(Session::new(
                 String::new(),
@@ -719,23 +563,16 @@ impl Bridge {
         match method {
             "fork" | "revert" => self.history_action(&session, method, &input).await,
             "discard" => {
-                let active = {
-                    let live = lock(&session.live);
-                    !live.turns.is_empty() || live.native_running
-                };
-                if active {
-                    return Err(
-                        "codebuddy_sdk: active work must be explicitly interrupted before discard"
-                            .into(),
-                    );
-                }
-                session.stop.cancel();
                 let mut state = lock(&self.state);
-                state.sessions.remove(&session.uid);
-                state
-                    .creates
-                    .retain(|_, (_, receipt)| receipt["uid"] != session.uid);
-                Ok(json!({"discarded":true,"native_history_preserved":true}))
+                let BridgeState { sessions, creates } = &mut *state;
+                discard_idle_session(
+                    "codebuddy",
+                    &session.uid,
+                    &session.live,
+                    &session.stop,
+                    sessions,
+                    creates,
+                )
             }
             "open" | "models" | "recover" | "reattach" => {
                 if method == "reattach" {
@@ -753,29 +590,18 @@ impl Bridge {
                 Ok(session.receipt())
             }
             "settings" => {
-                let request_id = input["request_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("codebuddy_sdk: settings request_id is required")?;
-                {
+                let request_id = {
                     let live = lock(&session.live);
-                    if let Some(previous) = live.actions.get(request_id) {
-                        if previous["input"] != input {
-                            return Err(
-                                "codebuddy_sdk: settings request_id already used with different input"
-                                    .into(),
-                            );
-                        }
-                        return previous.get("receipt").cloned().ok_or_else(||
-                            "codebuddy_sdk: settings already attempted; native outcome may be unknown, inspect current settings before retrying".into());
+                    let (id, cached) = check_settings_action("codebuddy", &live.actions, &input)?;
+                    if let Some(receipt) = cached {
+                        return Ok(receipt);
                     }
-                }
+                    id.to_owned()
+                };
                 self.ensure(&session).await?;
-                // Reserve before the first native write. A failed or uncertain
-                // control must not be replayed by an HTTP retry.
                 lock(&session.live)
                     .actions
-                    .insert(request_id.into(), json!({"input":input}));
+                    .insert(request_id.clone(), json!({"input":input}));
                 if let Some(mode) = input["permission_mode"].as_str() {
                     session
                         .control(json!({"subtype":"set_permission_mode","session_id":session.sid,"mode":mode}))
@@ -805,7 +631,7 @@ impl Bridge {
                 }
                 let receipt = json!({"configured":true,"request_id":request_id,"session_id":session.sid,
                     "settings":lock(&session.live).settings});
-                lock(&session.live).actions.get_mut(request_id).unwrap()["receipt"] =
+                lock(&session.live).actions.get_mut(&request_id).unwrap()["receipt"] =
                     receipt.clone();
                 Ok(receipt)
             }
@@ -887,49 +713,18 @@ impl Bridge {
     }
 
     fn respond(&self, session: &Session, input: &Value) -> Result<Value, String> {
-        let key = input["key"]
-            .as_str()
-            .ok_or("codebuddy_sdk: response key is required")?;
-        let mut live = lock(&session.live);
-        let card = live
-            .requests
-            .get(key)
-            .ok_or("codebuddy_sdk_request_gone: request no longer pending")?;
-        let result = protocol::permission_result(card, &input["result"])?;
-        let sender = live
-            .outbound
-            .as_ref()
-            .ok_or("codebuddy_sdk: native transport disconnected")?;
-        sender.send(json!({"type":"control_response","response":{"subtype":"success","request_id":key,"response":result}}))
-            .map_err(|_| "codebuddy_sdk: native transport disconnected")?;
-        let card = card.clone();
-        protocol::retire_dialog(&mut live, &card);
-        live.requests.remove(key);
-        session.publish(&mut live);
-        Ok(json!({"responded":true,"key":key}))
+        respond_stream_request(
+            "codebuddy",
+            &session.live,
+            input,
+            protocol::permission_result,
+            |live| session.publish(live),
+        )
     }
 }
 
 fn live_events() -> crate::sdk_frames::Frames {
     crate::sdk_frames::Frames::new(128)
 }
-impl Live {
-    fn save_checkpoint(&mut self) -> io::Result<()> {
-        let Some(path) = &self.checkpoint else {
-            return Ok(());
-        };
-        save_atomic(path, self)?;
-        self.last_checkpoint = Some(std::time::Instant::now());
-        Ok(())
-    }
 
-    fn save_checkpoint_throttled(&mut self) -> io::Result<()> {
-        if self
-            .last_checkpoint
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
-        {
-            self.save_checkpoint()?;
-        }
-        Ok(())
-    }
-}
+impl_hosted_live!(Live);

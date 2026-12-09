@@ -20,6 +20,34 @@ pub(crate) fn state_dir(configured: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| TEMP.clone())
 }
 
+pub(crate) fn single_profile(
+    path: &Path,
+    source: crate::lifecycle::model::Source,
+    sdk: &str,
+    label: &str,
+) -> io::Result<Option<crate::lifecycle::launcher::CliProfile>> {
+    let launcher = crate::lifecycle::launcher::read_config(path).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{sdk}: launcher configuration unavailable"),
+        )
+    })?;
+    let mut profiles = launcher
+        .profiles
+        .into_iter()
+        .filter(|profile| profile.source == source);
+    let Some(profile) = profiles.next() else {
+        return Ok(None);
+    };
+    if profiles.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{sdk}: ambiguous {label} launcher profiles"),
+        ));
+    }
+    Ok(Some(profile))
+}
+
 pub(crate) fn command(profile: &crate::lifecycle::launcher::CliProfile) -> Command {
     let mut command = Command::new(&profile.executable);
     command.args(&profile.args);

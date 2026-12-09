@@ -2,8 +2,7 @@
 use serde_json::Value;
 
 use super::{
-    AgentMeta, CLAUDE_HEAD_LINES, Input, Records, RowSummary, clip, committed_end, cursor_head,
-    iso_seconds, native_identity,
+    AgentMeta, CLAUDE_HEAD_LINES, Input, Records, RowSummary, clip, iso_seconds, native_identity,
 };
 
 pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
@@ -13,20 +12,9 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut row = RowSummary::blank(
-            stem.clone(),
-            clip(
-                &format!("(无标题) {}", stem.chars().take(8).collect::<String>()),
-                110,
-            ),
-            "(未知)".to_owned(),
-            iso_seconds(0),
-        );
-        row.unsupported = Some("会话文件暂时不可读取".to_owned());
-        return row;
+        return RowSummary::unreadable(&stem, None);
     };
     let records = Records::parse(data, CLAUDE_HEAD_LINES);
-    let hard_error = None;
     let head = records
         .all()
         .find(|record| record.value["type"] == "session_start")
@@ -76,8 +64,6 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
             .filter(|r| r.value["type"] == "session_start")
             .filter_map(|r| r.value.get("id").or_else(|| r.value.get("sessionId"))),
     );
-    let warnings = Vec::new();
-    let committed = committed_end(data);
     // Native calling metadata identifies a delegated child. `parent` instead
     // identifies a fork, which remains an independently listed conversation.
     let agent = head
@@ -92,33 +78,22 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
             open_turn: false,
             turn_at: None,
         });
-    let forked_from_id = head
-        .and_then(|head| head["parent"].as_str())
-        .filter(|parent| !parent.is_empty())
-        .map(str::to_owned);
-    RowSummary {
-        forked_from_id,
+    let mut row = RowSummary::base(
         sid,
-        title: clip(&title, 110),
+        clip(&title, 110),
         cwd,
         created,
         updated,
-        size: data.stamp.size,
-        model,
-        branch: Value::Null,
-        codex: None,
-        agent,
-        grok: None,
-        continued_in_sid: None,
-        native_id,
-        declared_ids,
-        unsupported: hard_error,
-        warnings,
-        committed,
-        cursor_head: committed.and_then(|end| cursor_head(data, end)),
-        background: 0,
-        background_timers: Vec::new(),
-        background_commands: Vec::new(),
-        turn: None,
-    }
+        Some(data),
+        None,
+    );
+    row.forked_from_id = head
+        .and_then(|head| head["parent"].as_str())
+        .filter(|parent| !parent.is_empty())
+        .map(str::to_owned);
+    row.model = model;
+    row.agent = agent;
+    row.native_id = native_id;
+    row.declared_ids = declared_ids;
+    row
 }

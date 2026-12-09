@@ -844,11 +844,6 @@ impl ManagedRuntime {
         })
     }
 
-    /// Drop the shared observation: the next display request probes again.
-    pub fn invalidate(&self) {
-        *lock(&self.cached) = None;
-    }
-
     /// Single-flight shared observation: concurrent callers wait for one
     /// refresh and reuse it; `force` bypasses the TTL but still serializes,
     /// and a cached observation of another `generation` is never reused.

@@ -106,6 +106,16 @@ pub(super) async fn thread_id(
     Ok(scope.session_id)
 }
 
+pub(super) async fn resolve_thread(
+    state: &AppState,
+    uid: &str,
+    agent: &str,
+) -> Result<(Arc<CodexSdk>, String), ApiError> {
+    let sdk = service(state)?;
+    let thread = thread_id(state, uid, agent).await?;
+    Ok((sdk, thread))
+}
+
 #[derive(Deserialize)]
 pub struct Target {
     resume: Option<String>,
@@ -446,8 +456,7 @@ pub async fn queue_action(
     State(state): State<AppState>,
     Json(body): Json<QueueInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let thread = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, thread) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let action = match body.action {
         QueueAction::Dismiss => "dismiss",
         QueueAction::Cancel => "cancel",
@@ -465,8 +474,7 @@ pub async fn stop(
     State(state): State<AppState>,
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let thread = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, thread) = resolve_thread(&state, &body.uid, &body.agent).await?;
     sdk.stop_thread(&thread).await.map_err(rpc)?;
     Ok(Json(json!({"ok":true,"stopped":true})))
 }
@@ -475,8 +483,7 @@ pub async fn interrupt(
     State(state): State<AppState>,
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let thread = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, thread) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let result = sdk.interrupt(&thread).await.map_err(rpc)?;
     Ok(Json(json!({"ok": true, "raw": result})))
 }
@@ -494,8 +501,7 @@ pub async fn respond(
     State(state): State<AppState>,
     Json(body): Json<Answer>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let thread = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, thread) = resolve_thread(&state, &body.uid, &body.agent).await?;
     sdk.respond(&thread, &body.key, body.result)
         .await
         .map_err(rpc)?;
@@ -561,7 +567,6 @@ pub async fn limits(
 
 #[derive(Deserialize)]
 pub struct Redeem {
-    #[allow(dead_code)]
     uid: String,
     #[serde(default)]
     credit_id: Option<String>,
@@ -573,6 +578,7 @@ pub async fn reset_credit(
     Json(body): Json<Redeem>,
 ) -> Result<Json<Value>, ApiError> {
     let sdk = service(&state)?;
+    let _ = &body.uid;
     if body.idempotency_key.trim().is_empty() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,

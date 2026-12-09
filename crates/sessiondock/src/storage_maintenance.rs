@@ -62,25 +62,26 @@ fn collect(root: PathBuf, stop: CancellationToken) {
             .join("sdk-adapters/kiro")
             .join(entry.file_name())
             .with_extension("json");
-        if checkpoint.is_file() {
-            if let Err(error) = crate::kiro_sdk::migrate_checkpoint(&checkpoint) {
-                crate::log::warn(
-                    "storage.checkpoint_migration_failed",
-                    serde_json::json!({"error":error}),
-                );
-                continue;
-            }
+        if checkpoint.is_file()
+            && let Err(error) = crate::kiro_sdk::migrate_checkpoint(&checkpoint)
+        {
+            crate::log::warn(
+                "storage.checkpoint_migration_failed",
+                serde_json::json!({"error":error}),
+            );
+            continue;
         }
         #[cfg(unix)]
         for name in ["stdout", "stderr"] {
             let path = dir.join(name);
-            if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() >= 65536) && old(&path) {
-                if let Err(error) = sdkhost_client::cold::archive(&path) {
-                    crate::log::warn(
-                        "storage.archive_failed",
-                        serde_json::json!({"stream":name,"error":error.to_string()}),
-                    );
-                }
+            if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() >= 65536)
+                && old(&path)
+                && let Err(error) = sdkhost_client::cold::archive(&path)
+            {
+                crate::log::warn(
+                    "storage.archive_failed",
+                    serde_json::json!({"stream":name,"error":error.to_string()}),
+                );
             }
         }
     }

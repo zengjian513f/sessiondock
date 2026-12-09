@@ -170,17 +170,6 @@ pub struct PublicOwner {
     pub since: f64,
 }
 
-impl PublicOwner {
-    /// `"<label>，<ip>"` / `"<ip>"` for messages that name the holder.
-    pub fn describe(&self) -> String {
-        if self.label.is_empty() {
-            self.ip.to_string()
-        } else {
-            format!("{}，{}", self.label, self.ip)
-        }
-    }
-}
-
 // Intentionally not Debug or Serialize. The only string exposure is in an
 // explicit successful ClaimResponse::into_api_json call for the claimant.
 #[derive(Clone)]

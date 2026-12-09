@@ -25,7 +25,6 @@ pub use pages::PageStore;
 pub use views::ViewSnapshot;
 pub(crate) use views::{
     Dependencies, Event, MessageBody, Parsed, Selected, ViewRequest, Views, search_text,
-    validate_message_query,
 };
 mod providers;
 pub(crate) use providers::claude_active_records;
@@ -191,10 +190,6 @@ pub struct SessionRoots {
 }
 
 impl SessionRoots {
-    pub fn from_config(config: &crate::config::Config) -> Self {
-        config.roots.clone()
-    }
-
     pub(crate) fn grok_home(&self) -> Option<&Path> {
         self.grok
             .as_deref()
@@ -472,27 +467,6 @@ impl Published {
 /// published `updated` order plus the index they came from so each view can
 /// be built on demand. Views are not retained by the pool; a cached one is
 /// borrowed, a miss is streamed and dropped (docs/read-model.md "搜索").
-pub struct SearchPool {
-    /// Shared with the store's row cache: the same rows serve every search
-    /// over the same published list and registry.
-    pub rows: Arc<Vec<Value>>,
-    published: Arc<Published>,
-}
-
-impl SearchPool {
-    pub fn row(&self, uid: &str) -> Option<&Value> {
-        self.published.row(uid)
-    }
-
-    pub fn agent_uid(&self, owner: &str, id: &str) -> Result<&str, SessionError> {
-        self.published
-            .index
-            .agent(owner, id)
-            .map(|entry| entry.uid.as_str())
-            .ok_or_else(|| SessionError::new(404, "子代理不存在或不属于此主会话"))
-    }
-}
-
 pub struct SearchArcPool {
     /// Shared row `Arc`s from the published list: zero `Value` deep-clones
     /// until a search candidate actually matches.
@@ -529,13 +503,7 @@ impl SearchArcPool {
 }
 
 /// The candidate rows of the last search pool, reused while the published
-/// list is the same (a search that parsed
-/// nothing then allocates no rows).
-struct SearchRows {
-    published: Arc<Published>,
-    rows: Arc<Vec<Value>>,
-}
-
+/// list is the same (a search that parsed nothing then allocates no rows).
 struct SearchArcRows {
     published: Arc<Published>,
     rows: Arc<Vec<Arc<Value>>>,
@@ -741,7 +709,6 @@ struct ListState {
     /// Owner uids that vanished from the index since the views were last
     /// touched; applied before the next use of the view cache.
     evictions: Vec<String>,
-    search_rows: Option<SearchRows>,
     search_arc_rows: Option<SearchArcRows>,
 }
 
@@ -815,11 +782,7 @@ pub struct SessionStore {
 
 impl SessionStore {
     pub fn new(roots: SessionRoots) -> Self {
-        Self::with_metadata(roots, None)
-    }
-
-    pub fn with_metadata(roots: SessionRoots, metadata: Option<Arc<MetadataStore>>) -> Self {
-        Self::with_metadata_and_names(roots, metadata, None)
+        Self::with_metadata_and_names(roots, None, None)
     }
 
     /// The optional Codex name index is an explicit file, never inferred from
@@ -844,7 +807,6 @@ impl SessionStore {
                 prepared_epoch: 0,
                 prepared_signature: None,
                 evictions: Vec::new(),
-                search_rows: None,
                 search_arc_rows: None,
             }),
             views: Mutex::new(views),
@@ -1197,16 +1159,19 @@ impl SessionStore {
         self.index.codex_name(sid)
     }
 
-    pub fn list(&self, force: bool) -> Result<Value, SessionError> {
-        let published = self.publish(force)?;
+    fn list_within(&self, force: bool, ttl: std::time::Duration) -> Result<Value, SessionError> {
+        let published = self.publish_within(force, ttl)?;
         let mut document = (**published.document()).clone();
         // Never wait for an open in progress: a list is independent of the
         // sessions being parsed; their anchors simply stay absent.
-        let decorations = self.views.try_lock().ok().map(|views| views.decorations());
-        if let Some(views) = decorations {
-            view_decorations(&mut document, &views, &published);
+        if let Ok(views) = self.views.try_lock() {
+            view_decorations(&mut document, &views.decorations(), &published);
         }
         Ok(document)
+    }
+
+    pub fn list(&self, force: bool) -> Result<Value, SessionError> {
+        self.list_within(force, index::CHECK_TTL)
     }
 
     /// The same membership as the forced session list, without cloning or
@@ -1333,13 +1298,7 @@ impl SessionStore {
     /// so the 3 s poll shares one walk with the SSE publisher instead of
     /// forcing its own every time the roots changed.
     pub fn list_recent(&self) -> Result<Value, SessionError> {
-        let published = self.publish_within(false, OPEN_TTL)?;
-        let mut document = (**published.document()).clone();
-        let decorations = self.views.try_lock().ok().map(|views| views.decorations());
-        if let Some(views) = decorations {
-            view_decorations(&mut document, &views, &published);
-        }
-        Ok(document)
+        self.list_within(false, OPEN_TTL)
     }
 
     /// `list_recent` without the clone and the view decorations: the
@@ -1353,7 +1312,8 @@ impl SessionStore {
 
     /// The published list with cached cursor decorations and wire warnings.
     pub fn list_view(&self, force: bool) -> Result<Value, SessionError> {
-        self.list_view_unless(force, "")
+        let published = self.publish(force)?;
+        Ok(self.render_wire_value(&published))
     }
 
     /// Normalized session-list and cursor snapshot for `/api/events`, cached
@@ -1402,19 +1362,6 @@ impl SessionStore {
             });
         }
         Ok(snapshot)
-    }
-
-    /// `list_view`, except that when the view's signature equals `sig` the
-    /// caller gets `{"unchanged": true, "sig": …}` without the document being
-    /// cloned, decorated or serialized (the legacy page polls
-    /// `/api/sessions?sig=` every 8 s from every tab; the signature covers
-    /// rows and metadata only, never view decorations).
-    pub fn list_view_unless(&self, force: bool, sig: &str) -> Result<Value, SessionError> {
-        let published = self.publish(force)?;
-        if !force && !sig.is_empty() && published.sig == sig {
-            return Ok(json!({"unchanged": true, "sig": sig}));
-        }
-        Ok(self.render_wire_value(&published).0)
     }
 
     /// Run topology preparation once per newly listed native identity, before
@@ -1620,18 +1567,14 @@ impl SessionStore {
 
     /// The published list rendered for the wire: assembled from pre-stripped
     /// `wire_row`s, decorated from the view cache when its lock is free (an
-    /// open in progress is never waited for; anchors then stay absent and
-    /// `None` says so).
-    fn render_wire_value(&self, published: &Published) -> (Value, Option<u64>) {
-        let cached = self
+    /// open in progress is never waited for; anchors then stay absent).
+    fn render_wire_value(&self, published: &Published) -> Value {
+        let mut patched = self
             .views
             .try_lock()
             .ok()
-            .map(|views| (views.decorations(), views.revision()));
-        let (mut patched, revision) = match cached {
-            Some((views, revision)) => (decorated_wire_rows(published, &views), Some(revision)),
-            None => (HashMap::new(), None),
-        };
+            .map(|views| decorated_wire_rows(published, &views.decorations()))
+            .unwrap_or_default();
         let mut sessions = Vec::with_capacity(published.rows.len());
         for (pos, row) in published.rows.iter().enumerate() {
             if let Some(decorated) = patched.remove(&pos) {
@@ -1640,15 +1583,7 @@ impl SessionStore {
                 sessions.push((*row.wire_row).clone());
             }
         }
-        (
-            index::list_document_at(sessions, published.sig.clone(), published.built_at),
-            revision,
-        )
-    }
-
-    pub fn messages(&self, uid: &str, query: &MessageQuery) -> Result<Value, SessionError> {
-        validate_message_query(query)?;
-        self.snapshot(uid, &query.agent)?.messages(query)
+        index::list_document_at(sessions, published.sig.clone(), published.built_at)
     }
 
     /// Rows and the verified native catalog from one fresh index snapshot.
@@ -1659,32 +1594,6 @@ impl SessionStore {
             list: (**published.document()).clone(),
             index: published.index.clone(),
         })
-    }
-
-    /// Freeze the candidate list for callers expecting owned `Vec<Value>` rows.
-    /// Run on the blocking reader.
-    pub fn search_pool(&self) -> Result<SearchPool, SessionError> {
-        let published = self.publish(false)?;
-        if let Some(cached) = &self.list_state()?.search_rows
-            && Arc::ptr_eq(&cached.published, &published)
-        {
-            return Ok(SearchPool {
-                rows: cached.rows.clone(),
-                published,
-            });
-        }
-        let rows: Arc<Vec<Value>> = Arc::new(
-            published
-                .rows
-                .iter()
-                .map(|row| (*row.wire_row).clone())
-                .collect(),
-        );
-        self.list_state()?.search_rows = Some(SearchRows {
-            published: published.clone(),
-            rows: rows.clone(),
-        });
-        Ok(SearchPool { rows, published })
     }
 
     /// Freeze the candidate list for one search without deep-cloning rows.
@@ -2266,6 +2175,43 @@ fn decorated_wire_rows(
     decorated_rows(published, views, false)
 }
 
+fn can_decorate_view(published: &Published, uid: &str, agent: &str, view: &ViewSnapshot) -> bool {
+    if agent.is_empty() {
+        published
+            .index
+            .candidate(uid)
+            .is_some_and(|entry| view.view.parsed.candidate.is_version_of(entry))
+            && view.view.parsed.pin
+                == pin_for(
+                    published.metadata.as_ref(),
+                    &view.view.parsed.candidate,
+                    uid,
+                )
+    } else {
+        published
+            .index
+            .agent(uid, agent)
+            .is_some_and(|entry| view.view.parsed.candidate.is_version_of(entry))
+    }
+}
+
+fn apply_view_decoration(row: &mut Value, agent: &str, view: &ViewSnapshot) {
+    if agent.is_empty() {
+        if row["cursor"].is_object() {
+            row["cursor"]["anchor"] = json!(view.anchor);
+        }
+        if row["timeline_pin"].is_object() && view.view.meta["timeline_pin"].is_object() {
+            row["timeline_pin"] = view.view.meta["timeline_pin"].clone();
+        }
+    } else if let Some(items) = row.get_mut("agent_items").and_then(Value::as_array_mut) {
+        for item in items {
+            if item["id"].as_str() == Some(agent) && item["cursor"].is_object() {
+                item["cursor"]["anchor"] = json!(view.anchor);
+            }
+        }
+    }
+}
+
 fn decorated_rows(
     published: &Published,
     views: &BTreeMap<(String, String), Arc<ViewSnapshot>>,
@@ -2275,7 +2221,6 @@ fn decorated_rows(
     if views.is_empty() {
         return patched;
     }
-    let index = &published.index;
     for ((uid, agent), view) in views {
         let Some(&pos) = published.positions.get(uid.as_str()) else {
             continue;
@@ -2292,37 +2237,13 @@ fn decorated_rows(
         } else {
             &base.wire_row
         };
-        if agent.is_empty() {
-            if let Some(entry) = index.candidate(uid)
-                && view.view.parsed.candidate.is_version_of(entry)
-                && view.view.parsed.pin
-                    == pin_for(
-                        published.metadata.as_ref(),
-                        &view.view.parsed.candidate,
-                        uid,
-                    )
-            {
-                let row = patched.entry(pos).or_insert_with(|| (**source_row).clone());
-                if row["cursor"].is_object() {
-                    row["cursor"]["anchor"] = json!(view.anchor);
-                }
-                if row["timeline_pin"].is_object() && view.view.meta["timeline_pin"].is_object() {
-                    row["timeline_pin"] = view.view.meta["timeline_pin"].clone();
-                }
-            }
-        } else if let Some(entry) = index.agent(uid, agent)
-            && view.view.parsed.candidate.is_version_of(entry)
-            && source_row.get("agent_items").is_some_and(Value::is_array)
+        if !can_decorate_view(published, uid, agent, view)
+            || (!agent.is_empty() && !source_row.get("agent_items").is_some_and(Value::is_array))
         {
-            let row = patched.entry(pos).or_insert_with(|| (**source_row).clone());
-            if let Some(items) = row.get_mut("agent_items").and_then(Value::as_array_mut) {
-                for item in items {
-                    if item["id"].as_str() == Some(agent.as_str()) && item["cursor"].is_object() {
-                        item["cursor"]["anchor"] = json!(view.anchor);
-                    }
-                }
-            }
+            continue;
         }
+        let row = patched.entry(pos).or_insert_with(|| (**source_row).clone());
+        apply_view_decoration(row, agent, view);
     }
     patched
 }
@@ -2338,7 +2259,6 @@ fn view_decorations(
     if views.is_empty() {
         return;
     }
-    let index = &published.index;
     let Some(rows) = document["sessions"].as_array_mut() else {
         return;
     };
@@ -2352,32 +2272,8 @@ fn view_decorations(
         else {
             continue;
         };
-        if agent.is_empty() {
-            if let Some(entry) = index.candidate(uid)
-                && view.view.parsed.candidate.is_version_of(entry)
-                && view.view.parsed.pin
-                    == pin_for(
-                        published.metadata.as_ref(),
-                        &view.view.parsed.candidate,
-                        uid,
-                    )
-            {
-                if row["cursor"].is_object() {
-                    row["cursor"]["anchor"] = json!(view.anchor);
-                }
-                if row["timeline_pin"].is_object() && view.view.meta["timeline_pin"].is_object() {
-                    row["timeline_pin"] = view.view.meta["timeline_pin"].clone();
-                }
-            }
-        } else if let Some(entry) = index.agent(uid, agent)
-            && view.view.parsed.candidate.is_version_of(entry)
-            && let Some(items) = row.get_mut("agent_items").and_then(Value::as_array_mut)
-        {
-            for item in items {
-                if item["id"].as_str() == Some(agent.as_str()) && item["cursor"].is_object() {
-                    item["cursor"]["anchor"] = json!(view.anchor);
-                }
-            }
+        if can_decorate_view(published, uid, agent, view) {
+            apply_view_decoration(row, agent, view);
         }
     }
 }
@@ -2502,78 +2398,84 @@ pub(crate) fn trusted_path(root: &Path, path: &Path) -> Result<(), SessionError>
     Ok(())
 }
 
-pub(crate) fn restamp(candidate: &Candidate) -> Result<Candidate, SessionError> {
-    let mut next = candidate.clone();
-    next.stamps.clear();
-    let has_data = if matches!(candidate.source, "grok" | "opencode" | "agy" | "kiro") {
-        trusted_path(&candidate.root, &candidate.path)?;
-        fs::metadata(&candidate.data).is_ok_and(|metadata| metadata.is_file())
+fn stamp_candidate_files(
+    source: &str,
+    root: &Path,
+    path: &Path,
+    data: &Path,
+    summary: Option<&Path>,
+) -> Result<(Option<FileStamp>, Option<FileStamp>), SessionError> {
+    let has_data = if matches!(source, "grok" | "opencode" | "agy" | "kiro") {
+        trusted_path(root, path)?;
+        fs::metadata(data).is_ok_and(|metadata| metadata.is_file())
     } else {
         true
     };
-    if has_data {
-        trusted_path(&candidate.root, &candidate.data)?;
-        next.stamps.push(stamp(&candidate.data)?);
-    }
-    if let Some(summary) = &candidate.summary {
-        trusted_path(&candidate.root, summary)?;
-        let summary_stamp = stamp(summary)?;
-        next.stamps.push(summary_stamp);
-    }
+    let data_stamp = if has_data {
+        trusted_path(root, data)?;
+        Some(stamp(data)?)
+    } else {
+        None
+    };
+    let summary_stamp = match summary {
+        Some(summary) => {
+            trusted_path(root, summary)?;
+            Some(stamp(summary)?)
+        }
+        None => None,
+    };
+    Ok((data_stamp, summary_stamp))
+}
+
+pub(crate) fn restamp(candidate: &Candidate) -> Result<Candidate, SessionError> {
+    let mut next = candidate.clone();
+    next.stamps.clear();
+    let (data_stamp, summary_stamp) = stamp_candidate_files(
+        candidate.source,
+        &candidate.root,
+        &candidate.path,
+        &candidate.data,
+        candidate.summary.as_deref(),
+    )?;
+    next.stamps.extend(data_stamp);
+    next.stamps.extend(summary_stamp);
     Ok(next)
 }
 
 fn search_data_stamp(entry: &CandidateRef) -> Result<Option<FileStamp>, SessionError> {
-    let has_data = if matches!(entry.source, "grok" | "opencode" | "agy" | "kiro") {
-        trusted_path(&entry.root, &entry.path)?;
-        fs::metadata(&entry.data).is_ok_and(|metadata| metadata.is_file())
-    } else {
-        true
-    };
-    let data = if has_data {
-        trusted_path(&entry.root, &entry.data)?;
-        Some(stamp(&entry.data)?)
-    } else {
-        None
-    };
-    if let Some(summary) = &entry.summary_path {
-        trusted_path(&entry.root, summary)?;
-        let _ = stamp(summary)?;
-    }
-    Ok(data)
+    Ok(stamp_candidate_files(
+        entry.source,
+        &entry.root,
+        &entry.path,
+        &entry.data,
+        entry.summary_path.as_deref(),
+    )?
+    .0)
+}
+
+fn claude_subagent_id<'a>(source: &str, data: &'a Path) -> Option<&'a str> {
+    (source == "claude"
+        && data
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "subagents"))
+    .then(|| {
+        data.file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("agent-"))
+            .filter(|agent| !agent.is_empty())
+    })
+    .flatten()
 }
 
 fn is_claude_subagent_path(source: &str, data: &Path) -> bool {
-    source == "claude"
-        && data
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == "subagents")
-        && data
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("agent-"))
-            .is_some_and(|agent| !agent.is_empty())
+    claude_subagent_id(source, data).is_some()
 }
 
 fn claude_agent_of(candidate: &Candidate) -> String {
-    if candidate.source == "claude"
-        && candidate
-            .data
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == "subagents")
-    {
-        candidate
-            .data
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("agent-"))
-            .unwrap_or("")
-    } else {
-        ""
-    }
-    .to_owned()
+    claude_subagent_id(candidate.source, &candidate.data)
+        .unwrap_or("")
+        .to_owned()
 }
 
 /// The persisted display pin that applies to this physical entry: Claude main

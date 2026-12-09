@@ -448,159 +448,45 @@ fn filter_and_relocate_sessions_answers(
     }
 }
 
-pub async fn observed_sessions(
-    registry: &Registry,
-    client: &Client,
-    query: &Params,
-    observation: Option<&Observation>,
-) -> Result<Value, AggregateError> {
-    let PreparedSessions {
-        answers,
-        upstream_query,
-        project,
-        nesting_rev,
-        move_records,
-        nodes,
-        known,
-    } = prepare_sessions(registry, client, query, observation).await?;
-
-    if let Some(node_gens) = answers
-        .iter()
-        .map(|a| a.cache_gen)
-        .collect::<Option<Vec<u64>>>()
-    {
-        let slot_key = SessionsSlotKey {
-            node_ids: answers.iter().map(|a| a.node.id.clone()).collect(),
-            upstream_query: upstream_query
-                .iter()
-                .filter(|(k, _)| k != "force")
-                .cloned()
-                .collect(),
-        };
-        let errors: Vec<Value> = answers
-            .iter()
-            .filter_map(|answer| answer.failure.clone())
-            .collect();
-        let reduced_nodes = reduce_nodes(&nodes);
-        match registry.lookup_sessions_agg(
-            &slot_key,
-            &node_gens,
-            nesting_rev,
-            &reduced_nodes,
-            &errors,
-        ) {
-            SessionsAggLookup::Full { merged, sig, .. } => {
-                if known == sig {
-                    return Ok(json!({
-                        "unchanged": true, "sig": sig,
-                        "nodes": nodes, "errors": errors,
-                    }));
-                }
-                return client
-                    .work(move || full_sessions_value(nodes, errors, &merged, sig))
-                    .await
-                    .map_err(|_| invalid("Hub 聚合任务失败"));
-            }
-            SessionsAggLookup::MergedOnly(merged) => {
-                let reduced_for_sig = reduced_nodes.clone();
-                let errors_for_cache = errors.clone();
-                let (body, sig) = client
-                    .work(move || {
-                        let sig = sessions_signature(&reduced_for_sig, &errors, &merged);
-                        let body = if known == sig {
-                            json!({
-                                "unchanged": true, "sig": sig,
-                                "nodes": nodes, "errors": errors,
-                            })
-                        } else {
-                            full_sessions_value(nodes, errors, &merged, sig.clone())
-                        };
-                        (body, sig)
-                    })
-                    .await
-                    .map_err(|_| invalid("Hub 聚合任务失败"))?;
-                registry.store_sessions_agg_sig(
-                    &slot_key,
-                    &node_gens,
-                    nesting_rev,
-                    reduced_nodes,
-                    errors_for_cache,
-                    sig,
-                    None,
-                );
-                return Ok(body);
-            }
-            SessionsAggLookup::Miss => {
-                let reduced_for_sig = reduced_nodes.clone();
-                let errors_for_cache = errors.clone();
-                let (body, merged, sig) = client
-                    .work(move || {
-                        let mut answers = answers;
-                        filter_and_relocate_sessions_answers(
-                            &mut answers,
-                            project.as_ref(),
-                            move_records.as_deref(),
-                        );
-                        let merged = Arc::new(build_merged_sessions(&answers));
-                        let sig = sessions_signature(&reduced_for_sig, &errors, &merged);
-                        let body = if known == sig {
-                            json!({
-                                "unchanged": true, "sig": sig,
-                                "nodes": nodes, "errors": errors,
-                            })
-                        } else {
-                            full_sessions_value(nodes, errors, &merged, sig.clone())
-                        };
-                        (body, merged, sig)
-                    })
-                    .await
-                    .map_err(|_| invalid("Hub 聚合任务失败"))?;
-                registry.store_sessions_agg(
-                    slot_key,
-                    node_gens,
-                    nesting_rev,
-                    merged,
-                    reduced_nodes,
-                    errors_for_cache,
-                    sig,
-                    None,
-                );
-                return Ok(body);
-            }
-        }
-    }
-
-    client
-        .work(move || {
-            let mut answers = answers;
-            filter_and_relocate_sessions_answers(
-                &mut answers,
-                project.as_ref(),
-                move_records.as_deref(),
-            );
-            sessions_body(nodes, &answers, &known)
-        })
-        .await
-        .map_err(|_| invalid("Hub 聚合任务失败"))
+enum FullHit<R> {
+    Immediate(R),
+    Blocking(Box<dyn FnOnce() -> R + Send>),
 }
 
-pub async fn observed_sessions_bytes(
-    registry: &Registry,
-    client: &Client,
-    query: &Params,
-    observation: Option<&Observation>,
-) -> Result<axum::body::Bytes, AggregateError> {
-    observed_sessions_prepared(registry, client, query, observation)
-        .await
-        .map(|(bytes, _)| bytes)
+struct FullSessionsHit<'a> {
+    registry: &'a Registry,
+    slot_key: &'a SessionsSlotKey,
+    node_gens: &'a [u64],
+    nesting_rev: u64,
+    nodes: Vec<Value>,
+    errors: Vec<Value>,
+    merged: Arc<MergedSessions>,
+    sig: String,
+    full_bytes: Option<(Vec<Value>, axum::body::Bytes)>,
+    known: &'a str,
 }
 
-pub(crate) async fn observed_sessions_prepared(
+async fn resolve_sessions<R, OnFull, Finish>(
     registry: &Registry,
     client: &Client,
     query: &Params,
     observation: Option<&Observation>,
-) -> Result<(axum::body::Bytes, Option<crate::list_sync::PreparedArcList>), AggregateError> {
+    on_full: OnFull,
+    finish: Finish,
+) -> Result<R, AggregateError>
+where
+    R: Send + 'static,
+    OnFull: FnOnce(FullSessionsHit<'_>) -> FullHit<R>,
+    Finish: FnOnce(
+            Vec<Value>,
+            Vec<Value>,
+            &MergedSessions,
+            &str,
+            &str,
+        ) -> (R, Option<(Vec<Value>, axum::body::Bytes)>)
+        + Send
+        + 'static,
+{
     let PreparedSessions {
         answers,
         upstream_query,
@@ -641,211 +527,33 @@ pub(crate) async fn observed_sessions_prepared(
                 sig,
                 full_bytes,
             } => {
-                if known == sig {
-                    return Ok((encode_unchanged_envelope(&sig, &nodes, &errors), None));
-                }
-                let prepared = sessions_prepared_list(&nodes, &errors, &merged, &sig);
-                if let Some((cached_nodes, cached_bytes)) = full_bytes
-                    && cached_nodes == nodes
-                {
-                    return Ok((cached_bytes, Some(prepared)));
-                }
-                let bytes = encode_sessions_envelope(&nodes, &errors, &merged, &sig);
-                registry.store_sessions_agg_bytes(
-                    &slot_key,
-                    &node_gens,
+                return match on_full(FullSessionsHit {
+                    registry,
+                    slot_key: &slot_key,
+                    node_gens: &node_gens,
                     nesting_rev,
-                    &errors,
-                    &sig,
                     nodes,
-                    bytes.clone(),
-                );
-                return Ok((bytes, Some(prepared)));
-            }
-            SessionsAggLookup::MergedOnly(merged) => {
-                let reduced_for_sig = reduced_nodes.clone();
-                let errors_for_cache = errors.clone();
-                let (bytes, prepared, sig, cached) = client
-                    .work(move || {
-                        let sig = sessions_signature(&reduced_for_sig, &errors, &merged);
-                        if known == sig {
-                            (
-                                encode_unchanged_envelope(&sig, &nodes, &errors),
-                                None,
-                                sig,
-                                None,
-                            )
-                        } else {
-                            let prepared = sessions_prepared_list(&nodes, &errors, &merged, &sig);
-                            let bytes = encode_sessions_envelope(&nodes, &errors, &merged, &sig);
-                            let cached = Some((nodes, bytes.clone()));
-                            (bytes, Some(prepared), sig, cached)
-                        }
-                    })
-                    .await
-                    .map_err(|_| invalid("Hub 聚合任务失败"))?;
-                registry.store_sessions_agg_sig(
-                    &slot_key,
-                    &node_gens,
-                    nesting_rev,
-                    reduced_nodes,
-                    errors_for_cache,
-                    sig,
-                    cached,
-                );
-                return Ok((bytes, prepared));
-            }
-            SessionsAggLookup::Miss => {
-                let reduced_for_sig = reduced_nodes.clone();
-                let errors_for_cache = errors.clone();
-                let (bytes, prepared, merged, sig, cached) = client
-                    .work(move || {
-                        let mut answers = answers;
-                        filter_and_relocate_sessions_answers(
-                            &mut answers,
-                            project.as_ref(),
-                            move_records.as_deref(),
-                        );
-                        let merged = Arc::new(build_merged_sessions(&answers));
-                        let sig = sessions_signature(&reduced_for_sig, &errors, &merged);
-                        if known == sig {
-                            (
-                                encode_unchanged_envelope(&sig, &nodes, &errors),
-                                None,
-                                merged,
-                                sig,
-                                None,
-                            )
-                        } else {
-                            let prepared = sessions_prepared_list(&nodes, &errors, &merged, &sig);
-                            let bytes = encode_sessions_envelope(&nodes, &errors, &merged, &sig);
-                            let cached = Some((nodes, bytes.clone()));
-                            (bytes, Some(prepared), merged, sig, cached)
-                        }
-                    })
-                    .await
-                    .map_err(|_| invalid("Hub 聚合任务失败"))?;
-                registry.store_sessions_agg(
-                    slot_key,
-                    node_gens,
-                    nesting_rev,
+                    errors,
                     merged,
-                    reduced_nodes,
-                    errors_for_cache,
                     sig,
-                    cached,
-                );
-                return Ok((bytes, prepared));
-            }
-        }
-    }
-
-    client
-        .work(move || {
-            let mut answers = answers;
-            filter_and_relocate_sessions_answers(
-                &mut answers,
-                project.as_ref(),
-                move_records.as_deref(),
-            );
-            sessions_bytes_body_prepared(&nodes, &answers, &known)
-        })
-        .await
-        .map_err(|_| invalid("Hub 聚合任务失败"))
-}
-
-pub(crate) async fn observed_ui_sessions(
-    registry: &Registry,
-    client: &Client,
-    prev: Option<&(String, Arc<crate::ui_events::SessionsSnapshot>)>,
-    observation: Option<&Observation>,
-) -> Result<(String, Arc<crate::ui_events::SessionsSnapshot>), AggregateError> {
-    let PreparedSessions {
-        answers,
-        upstream_query,
-        project,
-        nesting_rev,
-        move_records,
-        nodes,
-        known: _,
-    } = prepare_sessions(registry, client, &[], observation).await?;
-    let prev = prev.cloned();
-
-    if let Some(node_gens) = answers
-        .iter()
-        .map(|a| a.cache_gen)
-        .collect::<Option<Vec<u64>>>()
-    {
-        let slot_key = SessionsSlotKey {
-            node_ids: answers.iter().map(|a| a.node.id.clone()).collect(),
-            upstream_query: upstream_query
-                .iter()
-                .filter(|(k, _)| k != "force")
-                .cloned()
-                .collect(),
-        };
-        let errors: Vec<Value> = answers
-            .iter()
-            .filter_map(|answer| answer.failure.clone())
-            .collect();
-        let reduced_nodes = reduce_nodes(&nodes);
-        match registry.lookup_sessions_agg(
-            &slot_key,
-            &node_gens,
-            nesting_rev,
-            &reduced_nodes,
-            &errors,
-        ) {
-            SessionsAggLookup::Full { merged, sig, .. } => {
-                if let Some((prev_sig, prev_snap)) = &prev
-                    && prev_sig == &sig
-                {
-                    let nodes_val = Value::Array(nodes);
-                    let errors_val = Value::Array(errors);
-                    let (norm_nodes, norm_errors) =
-                        crate::ui_events::SessionsSnapshot::normalized_node_envelope(
-                            &nodes_val,
-                            &errors_val,
-                        );
-                    if prev_snap.nodes() == &norm_nodes && prev_snap.errors() == &norm_errors {
-                        return Ok((sig, prev_snap.clone()));
-                    }
-                    return client
-                        .work(move || {
-                            let snap = Arc::new(build_ui_sessions_snapshot_from_values(
-                                nodes_val, errors_val, &merged,
-                            ));
-                            (sig, snap)
-                        })
+                    full_bytes,
+                    known: &known,
+                }) {
+                    FullHit::Immediate(value) => Ok(value),
+                    FullHit::Blocking(work) => client
+                        .work(work)
                         .await
-                        .map_err(|_| invalid("Hub 聚合任务失败"));
-                }
-                return client
-                    .work(move || {
-                        let snap = Arc::new(build_ui_sessions_snapshot_from_values(
-                            Value::Array(nodes),
-                            Value::Array(errors),
-                            &merged,
-                        ));
-                        (sig, snap)
-                    })
-                    .await
-                    .map_err(|_| invalid("Hub 聚合任务失败"));
+                        .map_err(|_| invalid("Hub 聚合任务失败")),
+                };
             }
             SessionsAggLookup::MergedOnly(merged) => {
                 let reduced_for_sig = reduced_nodes.clone();
                 let errors_for_cache = errors.clone();
-                let (sig, snap) = client
+                let (out, sig, cached) = client
                     .work(move || {
                         let sig = sessions_signature(&reduced_for_sig, &errors, &merged);
-                        let snap = resolve_ui_sessions_snapshot(
-                            prev.as_ref(),
-                            &sig,
-                            nodes,
-                            errors,
-                            &merged,
-                        );
-                        (sig, snap)
+                        let (out, cached) = finish(nodes, errors, &merged, &sig, &known);
+                        (out, sig, cached)
                     })
                     .await
                     .map_err(|_| invalid("Hub 聚合任务失败"))?;
@@ -855,15 +563,15 @@ pub(crate) async fn observed_ui_sessions(
                     nesting_rev,
                     reduced_nodes,
                     errors_for_cache,
-                    sig.clone(),
-                    None,
+                    sig,
+                    cached,
                 );
-                return Ok((sig, snap));
+                return Ok(out);
             }
             SessionsAggLookup::Miss => {
                 let reduced_for_sig = reduced_nodes.clone();
                 let errors_for_cache = errors.clone();
-                let (sig, snap, merged) = client
+                let (out, merged, sig, cached) = client
                     .work(move || {
                         let mut answers = answers;
                         filter_and_relocate_sessions_answers(
@@ -873,14 +581,8 @@ pub(crate) async fn observed_ui_sessions(
                         );
                         let merged = Arc::new(build_merged_sessions(&answers));
                         let sig = sessions_signature(&reduced_for_sig, &errors, &merged);
-                        let snap = resolve_ui_sessions_snapshot(
-                            prev.as_ref(),
-                            &sig,
-                            nodes,
-                            errors,
-                            &merged,
-                        );
-                        (sig, snap, merged)
+                        let (out, cached) = finish(nodes, errors, &merged, &sig, &known);
+                        (out, merged, sig, cached)
                     })
                     .await
                     .map_err(|_| invalid("Hub 聚合任务失败"))?;
@@ -891,10 +593,10 @@ pub(crate) async fn observed_ui_sessions(
                     merged,
                     reduced_nodes,
                     errors_for_cache,
-                    sig.clone(),
-                    None,
+                    sig,
+                    cached,
                 );
-                return Ok((sig, snap));
+                return Ok(out);
             }
         }
     }
@@ -914,11 +616,160 @@ pub(crate) async fn observed_ui_sessions(
             let reduced_nodes = reduce_nodes(&nodes);
             let merged = build_merged_sessions(&answers);
             let sig = sessions_signature(&reduced_nodes, &errors, &merged);
-            let snap = resolve_ui_sessions_snapshot(prev.as_ref(), &sig, nodes, errors, &merged);
-            (sig, snap)
+            finish(nodes, errors, &merged, &sig, &known).0
         })
         .await
         .map_err(|_| invalid("Hub 聚合任务失败"))
+}
+
+pub async fn observed_sessions(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<Value, AggregateError> {
+    resolve_sessions(
+        registry,
+        client,
+        query,
+        observation,
+        |hit| {
+            let FullSessionsHit {
+                nodes,
+                errors,
+                merged,
+                sig,
+                known,
+                ..
+            } = hit;
+            if known == sig {
+                FullHit::Immediate(json!({
+                    "unchanged": true, "sig": sig,
+                    "nodes": nodes, "errors": errors,
+                }))
+            } else {
+                FullHit::Blocking(Box::new(move || {
+                    full_sessions_value(nodes, errors, &merged, sig)
+                }))
+            }
+        },
+        |nodes, errors, merged, sig, known| {
+            let body = if known == sig {
+                json!({
+                    "unchanged": true, "sig": sig,
+                    "nodes": nodes, "errors": errors,
+                })
+            } else {
+                full_sessions_value(nodes, errors, merged, sig.to_owned())
+            };
+            (body, None)
+        },
+    )
+    .await
+}
+
+pub(crate) async fn observed_sessions_prepared(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<(axum::body::Bytes, Option<crate::list_sync::PreparedArcList>), AggregateError> {
+    resolve_sessions(
+        registry,
+        client,
+        query,
+        observation,
+        |hit| {
+            if hit.known == hit.sig {
+                return FullHit::Immediate((
+                    encode_unchanged_envelope(&hit.sig, &hit.nodes, &hit.errors),
+                    None,
+                ));
+            }
+            let prepared = sessions_prepared_list(&hit.nodes, &hit.errors, &hit.merged, &hit.sig);
+            if let Some((cached_nodes, cached_bytes)) = hit.full_bytes
+                && cached_nodes == hit.nodes
+            {
+                return FullHit::Immediate((cached_bytes, Some(prepared)));
+            }
+            let bytes = encode_sessions_envelope(&hit.nodes, &hit.errors, &hit.merged, &hit.sig);
+            hit.registry.store_sessions_agg_bytes(
+                hit.slot_key,
+                hit.node_gens,
+                hit.nesting_rev,
+                &hit.errors,
+                &hit.sig,
+                hit.nodes,
+                bytes.clone(),
+            );
+            FullHit::Immediate((bytes, Some(prepared)))
+        },
+        |nodes, errors, merged, sig, known| {
+            if known == sig {
+                (
+                    (encode_unchanged_envelope(sig, &nodes, &errors), None),
+                    None,
+                )
+            } else {
+                let prepared = sessions_prepared_list(&nodes, &errors, merged, sig);
+                let bytes = encode_sessions_envelope(&nodes, &errors, merged, sig);
+                let cached = Some((nodes, bytes.clone()));
+                ((bytes, Some(prepared)), cached)
+            }
+        },
+    )
+    .await
+}
+
+pub(crate) async fn observed_ui_sessions(
+    registry: &Registry,
+    client: &Client,
+    prev: Option<&(String, Arc<crate::ui_events::SessionsSnapshot>)>,
+    observation: Option<&Observation>,
+) -> Result<(String, Arc<crate::ui_events::SessionsSnapshot>), AggregateError> {
+    let prev_full = prev.cloned();
+    let prev_finish = prev.cloned();
+    resolve_sessions(
+        registry,
+        client,
+        &[],
+        observation,
+        move |hit| {
+            let FullSessionsHit {
+                nodes,
+                errors,
+                merged,
+                sig,
+                ..
+            } = hit;
+            let nodes_val = Value::Array(nodes);
+            let errors_val = Value::Array(errors);
+            if let Some((prev_sig, prev_snap)) = &prev_full
+                && prev_sig == &sig
+            {
+                let (norm_nodes, norm_errors) =
+                    crate::ui_events::SessionsSnapshot::normalized_node_envelope(
+                        &nodes_val,
+                        &errors_val,
+                    );
+                if prev_snap.nodes() == &norm_nodes && prev_snap.errors() == &norm_errors {
+                    return FullHit::Immediate((sig, prev_snap.clone()));
+                }
+            }
+            FullHit::Blocking(Box::new(move || {
+                let snap = Arc::new(build_ui_sessions_snapshot_from_values(
+                    nodes_val, errors_val, &merged,
+                ));
+                (sig, snap)
+            }))
+        },
+        move |nodes, errors, merged, sig, _| {
+            let snap =
+                resolve_ui_sessions_snapshot(prev_finish.as_ref(), sig, nodes, errors, merged);
+            ((sig.to_owned(), snap), None)
+        },
+    )
+    .await
 }
 
 fn resolve_ui_sessions_snapshot(
@@ -1408,52 +1259,11 @@ fn encode_sessions_envelope(
     axum::body::Bytes::from(out)
 }
 
-fn sessions_body(nodes: Vec<Value>, answers: &[Answer], known: &str) -> Value {
-    let errors: Vec<Value> = answers
-        .iter()
-        .filter_map(|answer| answer.failure.clone())
-        .collect();
-    let reduced_nodes = reduce_nodes(&nodes);
-    let merged = build_merged_sessions(answers);
-    let sig = sessions_signature(&reduced_nodes, &errors, &merged);
-    if known == sig {
-        return json!({
-            "unchanged": true, "sig": sig,
-            "nodes": nodes, "errors": errors,
-        });
-    }
-    full_sessions_value(nodes, errors, &merged, sig)
-}
-
-fn sessions_bytes_body_prepared(
-    nodes: &[Value],
-    answers: &[Answer],
-    known: &str,
-) -> (axum::body::Bytes, Option<crate::list_sync::PreparedArcList>) {
-    let errors: Vec<Value> = answers
-        .iter()
-        .filter_map(|answer| answer.failure.clone())
-        .collect();
-    let reduced_nodes = reduce_nodes(nodes);
-    let merged = build_merged_sessions(answers);
-    let sig = sessions_signature(&reduced_nodes, &errors, &merged);
-    if known == sig {
-        return (encode_unchanged_envelope(&sig, nodes, &errors), None);
-    }
-    let prepared = sessions_prepared_list(nodes, &errors, &merged, &sig);
-    (
-        encode_sessions_envelope(nodes, &errors, &merged, &sig),
-        Some(prepared),
-    )
-}
-
-/// `GET /api/search` without `progress=1`: one JSON body like `sessions`
-/// (unsigned).
-pub async fn search(
+async fn prepare_search(
     registry: &Registry,
     client: &Client,
     query: &Params,
-) -> Result<Value, AggregateError> {
+) -> Result<(Vec<Value>, Vec<Answer>), AggregateError> {
     let nodes = selected(registry, query)?;
     let (_, move_records) = registry.nesting_snapshot();
     let mut answers = gather(registry, client, nodes, "/api/search", &upstream(query)).await;
@@ -1464,7 +1274,17 @@ pub async fn search(
             move_records.as_deref(),
         );
     }
-    let nodes = registry.public();
+    Ok((registry.public(), answers))
+}
+
+/// `GET /api/search` without `progress=1`: one JSON body like `sessions`
+/// (unsigned).
+pub async fn search(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+) -> Result<Value, AggregateError> {
+    let (nodes, answers) = prepare_search(registry, client, query).await?;
     client
         .work(move || Value::Object(search_body(nodes, &answers)))
         .await
@@ -1476,17 +1296,7 @@ pub async fn search_bytes(
     client: &Client,
     query: &Params,
 ) -> Result<axum::body::Bytes, AggregateError> {
-    let nodes = selected(registry, query)?;
-    let (_, move_records) = registry.nesting_snapshot();
-    let mut answers = gather(registry, client, nodes, "/api/search", &upstream(query)).await;
-    for answer in &mut answers {
-        Registry::relocate_nesting_with_records(
-            &mut answer.data,
-            &answer.node.id,
-            move_records.as_deref(),
-        );
-    }
-    let nodes = registry.public();
+    let (nodes, answers) = prepare_search(registry, client, query).await?;
     client
         .work(move || {
             let body = Value::Object(search_body(nodes, &answers));
@@ -1511,12 +1321,12 @@ pub async fn live(
     observed_live(registry, client, query, None).await
 }
 
-pub async fn observed_live(
+async fn prepare_live(
     registry: &Registry,
     client: &Client,
     query: &Params,
     observation: Option<&Observation>,
-) -> Result<Value, AggregateError> {
+) -> Result<(Vec<Value>, Vec<Answer>), AggregateError> {
     let nodes = selected(registry, query)?;
     let answers = observed_gather(
         registry,
@@ -1527,7 +1337,16 @@ pub async fn observed_live(
         observation,
     )
     .await;
-    let nodes = registry.public();
+    Ok((registry.public(), answers))
+}
+
+pub async fn observed_live(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<Value, AggregateError> {
+    let (nodes, answers) = prepare_live(registry, client, query, observation).await?;
     client
         .work(move || live_body(nodes, &answers))
         .await
@@ -1613,17 +1432,7 @@ pub async fn observed_live_bytes(
     query: &Params,
     observation: Option<&Observation>,
 ) -> Result<axum::body::Bytes, AggregateError> {
-    let nodes = selected(registry, query)?;
-    let answers = observed_gather(
-        registry,
-        client,
-        nodes,
-        "/api/live",
-        &upstream(query),
-        observation,
-    )
-    .await;
-    let nodes = registry.public();
+    let (nodes, answers) = prepare_live(registry, client, query, observation).await?;
     client
         .work(move || {
             let body = live_body(nodes, &answers);
@@ -1680,67 +1489,12 @@ fn live_body(nodes: Vec<Value>, answers: &[Answer]) -> Value {
 /// `GET /api/term/list`: rows of every node (stale ones included) plus a
 /// per-machine `capabilities` map; `sources` is the union of the reachable
 /// nodes' sources.
-pub async fn term_list(
-    registry: &Registry,
-    client: &Client,
-    query: &Params,
-) -> Result<Value, AggregateError> {
-    observed_term_list(registry, client, query, None).await
-}
-
-pub async fn observed_term_list(
+async fn resolve_term_list(
     registry: &Registry,
     client: &Client,
     query: &Params,
     observation: Option<&Observation>,
-) -> Result<Value, AggregateError> {
-    let nodes = selected(registry, query)?;
-    let answers = observed_gather(
-        registry,
-        client,
-        nodes,
-        "/api/term/list",
-        &upstream(query),
-        observation,
-    )
-    .await;
-    let nodes = registry.public();
-    let project = first(query, "project").and_then(crate::project_scope::ProjectScope::parse);
-    client
-        .work(move || {
-            let mut answers = answers;
-            if let Some(project) = project {
-                for answer in &mut answers {
-                    if let Some(filtered) = project
-                        .filtered_reply(&answer.data, &["sessions", "pending", "sdk_sessions"])
-                    {
-                        answer.data = Arc::new(filtered);
-                    }
-                }
-            }
-            term_list_body(nodes, &answers)
-        })
-        .await
-        .map_err(|_| invalid("Hub 聚合任务失败"))
-}
-
-pub async fn observed_term_list_bytes(
-    registry: &Registry,
-    client: &Client,
-    query: &Params,
-    observation: Option<&Observation>,
-) -> Result<axum::body::Bytes, AggregateError> {
-    observed_term_list_prepared(registry, client, query, observation)
-        .await
-        .map(|(bytes, _)| bytes)
-}
-
-pub(crate) async fn observed_term_list_prepared(
-    registry: &Registry,
-    client: &Client,
-    query: &Params,
-    observation: Option<&Observation>,
-) -> Result<(axum::body::Bytes, Option<crate::list_sync::PreparedList>), AggregateError> {
+) -> Result<(Vec<Value>, Arc<MergedTermList>, axum::body::Bytes), AggregateError> {
     let selected_nodes = selected(registry, query)?;
     let node_ids: Vec<String> = selected_nodes.iter().map(|node| node.id.clone()).collect();
     let upstream_query = upstream(query);
@@ -1772,23 +1526,26 @@ pub(crate) async fn observed_term_list_prepared(
     if !force {
         match registry.lookup_term_list_agg(&slot_key, &answer_keys, &nodes) {
             TermListAggLookup::Full { merged, bytes } => {
-                let prepared = term_list_prepared_list(&nodes, &merged);
-                return Ok((bytes, Some(prepared)));
+                return Ok((nodes, merged, bytes));
             }
             TermListAggLookup::MergedOnly(merged) => {
-                let prepared = term_list_prepared_list(&nodes, &merged);
                 let body = assemble_term_list_value(nodes.clone(), &merged);
                 let bytes =
                     axum::body::Bytes::from(serde_json::to_vec(&body).expect("JSON serializes"));
-                registry.store_term_list_agg_bytes(&slot_key, &answer_keys, nodes, bytes.clone());
-                return Ok((bytes, Some(prepared)));
+                registry.store_term_list_agg_bytes(
+                    &slot_key,
+                    &answer_keys,
+                    nodes.clone(),
+                    bytes.clone(),
+                );
+                return Ok((nodes, merged, bytes));
             }
             TermListAggLookup::Miss => {}
         }
     }
     let project = first(query, "project").and_then(crate::project_scope::ProjectScope::parse);
-    let nodes_for_cache = nodes.clone();
-    let (bytes, merged, prepared) = client
+    let nodes_for_work = nodes.clone();
+    let (bytes, merged) = client
         .work(move || {
             let mut answers = answers;
             if let Some(project) = project {
@@ -1801,22 +1558,44 @@ pub(crate) async fn observed_term_list_prepared(
                 }
             }
             let merged = Arc::new(build_merged_term_list(&answers));
-            let prepared = term_list_prepared_list(&nodes, &merged);
-            let body = assemble_term_list_value(nodes, &merged);
+            let body = assemble_term_list_value(nodes_for_work, &merged);
             let bytes =
                 axum::body::Bytes::from(serde_json::to_vec(&body).expect("JSON serializes"));
-            (bytes, merged, prepared)
+            (bytes, merged)
         })
         .await
         .map_err(|_| invalid("Hub 聚合任务失败"))?;
     registry.store_term_list_agg(
         slot_key,
         answer_keys,
-        merged,
-        nodes_for_cache,
+        merged.clone(),
+        nodes.clone(),
         bytes.clone(),
     );
-    Ok((bytes, Some(prepared)))
+    Ok((nodes, merged, bytes))
+}
+
+pub async fn observed_term_list(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<Value, AggregateError> {
+    let (nodes, merged, _) = resolve_term_list(registry, client, query, observation).await?;
+    client
+        .work(move || assemble_term_list_value(nodes, &merged))
+        .await
+        .map_err(|_| invalid("Hub 聚合任务失败"))
+}
+
+pub(crate) async fn observed_term_list_prepared(
+    registry: &Registry,
+    client: &Client,
+    query: &Params,
+    observation: Option<&Observation>,
+) -> Result<(axum::body::Bytes, Option<crate::list_sync::PreparedArcList>), AggregateError> {
+    let (nodes, merged, bytes) = resolve_term_list(registry, client, query, observation).await?;
+    Ok((bytes, Some(term_list_prepared_list(&nodes, &merged))))
 }
 
 fn build_merged_term_list(answers: &[Answer]) -> MergedTermList {
@@ -1825,13 +1604,15 @@ fn build_merged_term_list(answers: &[Answer]) -> MergedTermList {
         .filter_map(|answer| answer.failure.clone())
         .collect();
     let enabled = answers.iter().any(|answer| answer.flag("enabled"));
-    let sessions: Vec<Value> = answers
+    let sessions: Vec<Arc<Value>> = answers
         .iter()
         .flat_map(|answer| answer.rows("sessions"))
+        .map(Arc::new)
         .collect();
-    let pending: Vec<Value> = answers
+    let pending: Vec<Arc<Value>> = answers
         .iter()
         .flat_map(|answer| answer.rows("pending"))
+        .map(Arc::new)
         .collect();
     let sdk_sessions: Vec<Value> = answers
         .iter()
@@ -1889,7 +1670,7 @@ fn build_merged_term_list(answers: &[Answer]) -> MergedTermList {
 fn term_list_prepared_list(
     nodes: &[Value],
     merged: &MergedTermList,
-) -> crate::list_sync::PreparedList {
+) -> crate::list_sync::PreparedArcList {
     let mut envelope = Map::with_capacity(8);
     envelope.insert("errors".into(), Value::Array(merged.errors.clone()));
     envelope.insert("partial".into(), Value::Bool(!merged.errors.is_empty()));
@@ -1905,13 +1686,13 @@ fn term_list_prepared_list(
         "capabilities".into(),
         Value::Object(merged.capabilities.clone()),
     );
-    crate::list_sync::PreparedList {
+    crate::list_sync::PreparedArcList {
         rows_token: merged.rows_token.clone(),
         envelope,
-        collections: Some(vec![
+        collections: vec![
             ("sessions", "name", merged.sessions.clone()),
             ("pending", "record_id", merged.pending.clone()),
-        ]),
+        ],
     }
 }
 
@@ -1923,8 +1704,14 @@ fn assemble_term_list_value(nodes: Vec<Value>, merged: &MergedTermList) -> Value
     result.insert("enabled".into(), Value::Bool(merged.enabled));
     result.insert("home".into(), Value::String(String::new()));
     result.insert("sources".into(), Value::Object(merged.sources.clone()));
-    result.insert("sessions".into(), Value::Array((*merged.sessions).clone()));
-    result.insert("pending".into(), Value::Array((*merged.pending).clone()));
+    result.insert(
+        "sessions".into(),
+        Value::Array(merged.sessions.iter().map(|row| (**row).clone()).collect()),
+    );
+    result.insert(
+        "pending".into(),
+        Value::Array(merged.pending.iter().map(|row| (**row).clone()).collect()),
+    );
     result.insert(
         "sdk_sessions".into(),
         Value::Array(merged.sdk_sessions.clone()),
@@ -1936,26 +1723,7 @@ fn assemble_term_list_value(nodes: Vec<Value>, merged: &MergedTermList) -> Value
     Value::Object(result)
 }
 
-fn term_list_body(nodes: Vec<Value>, answers: &[Answer]) -> Value {
-    let merged = build_merged_term_list(answers);
-    assemble_term_list_value(nodes, &merged)
-}
-
 /// `GET /api/trash`: items of every node with their sizes summed.
-pub async fn trash(
-    registry: &Registry,
-    client: &Client,
-    query: &Params,
-) -> Result<Value, AggregateError> {
-    let nodes = selected(registry, query)?;
-    let answers = gather(registry, client, nodes, "/api/trash", &upstream(query)).await;
-    let nodes = registry.public();
-    client
-        .work(move || trash_body(nodes, &answers))
-        .await
-        .map_err(|_| invalid("Hub 聚合任务失败"))
-}
-
 pub async fn trash_bytes(
     registry: &Registry,
     client: &Client,
@@ -2252,6 +2020,38 @@ fn failed(result: &mut Map<String, Value>, nid: &str, uids: &[String]) {
     }
 }
 
+async fn write_grouped_uids(
+    registry: &Registry,
+    client: &Client,
+    groups: IndexMap<String, Vec<String>>,
+    path: &str,
+    extra: (&str, Value),
+    keys: &[&str],
+) -> Value {
+    let mut result = Map::with_capacity(keys.len() + 1);
+    result.insert("ok".to_string(), Value::Bool(true));
+    for key in keys {
+        result.insert((*key).to_string(), json!([]));
+    }
+    for (nid, uids) in &groups {
+        let mut payload = json!({"uids": uids});
+        payload[extra.0] = extra.1.clone();
+        let answer = match registry.get(nid) {
+            Some(node) => write(registry, client, &node, path, payload).await,
+            None => None,
+        };
+        match answer {
+            Some(data) => {
+                for key in keys {
+                    extend(&mut result, key, &data);
+                }
+            }
+            None => failed(&mut result, nid, uids),
+        }
+    }
+    Value::Object(result)
+}
+
 /// `POST /api/sessions/delete` `{uids}`: one request per machine, its
 /// `deleted`/`errors` merged; a machine that fails or is unknown reports
 /// every one of its uids as an error.
@@ -2265,38 +2065,15 @@ pub async fn delete(
         None => false,
         Some(value) => value.as_bool().ok_or_else(|| invalid("需要布尔值 force"))?,
     };
-    let mut result = Map::from_iter([
-        ("ok".to_string(), Value::Bool(true)),
-        ("deleted".to_string(), json!([])),
-        ("skipped".to_string(), json!([])),
-        ("failed".to_string(), json!([])),
-        ("errors".to_string(), json!([])),
-    ]);
-    for (nid, uids) in &groups {
-        let answer = match registry.get(nid) {
-            Some(node) => {
-                write(
-                    registry,
-                    client,
-                    &node,
-                    "/api/sessions/delete",
-                    json!({"uids": uids, "force": force}),
-                )
-                .await
-            }
-            None => None,
-        };
-        match answer {
-            Some(data) => {
-                extend(&mut result, "deleted", &data);
-                extend(&mut result, "skipped", &data);
-                extend(&mut result, "failed", &data);
-                extend(&mut result, "errors", &data);
-            }
-            None => failed(&mut result, nid, uids),
-        }
-    }
-    Ok(Value::Object(result))
+    Ok(write_grouped_uids(
+        registry,
+        client,
+        groups,
+        "/api/sessions/delete",
+        ("force", Value::Bool(force)),
+        &["deleted", "skipped", "failed", "errors"],
+    )
+    .await)
 }
 
 /// `POST /api/sessions/fork-visibility` `{uids, visible}` split per machine.
@@ -2309,34 +2086,15 @@ pub async fn fork_visibility(
         return Err(invalid("需要布尔值 visible"));
     };
     let groups = group_uids(body, "没有选中任何父会话")?;
-    let mut result = Map::from_iter([
-        ("ok".to_string(), Value::Bool(true)),
-        ("updated".to_string(), json!([])),
-        ("errors".to_string(), json!([])),
-    ]);
-    for (nid, uids) in &groups {
-        let answer = match registry.get(nid) {
-            Some(node) => {
-                write(
-                    registry,
-                    client,
-                    &node,
-                    "/api/sessions/fork-visibility",
-                    json!({"uids": uids, "visible": visible}),
-                )
-                .await
-            }
-            None => None,
-        };
-        match answer {
-            Some(data) => {
-                extend(&mut result, "updated", &data);
-                extend(&mut result, "errors", &data);
-            }
-            None => failed(&mut result, nid, uids),
-        }
-    }
-    Ok(Value::Object(result))
+    Ok(write_grouped_uids(
+        registry,
+        client,
+        groups,
+        "/api/sessions/fork-visibility",
+        ("visible", Value::Bool(visible)),
+        &["updated", "errors"],
+    )
+    .await)
 }
 
 /// `POST /api/trash/purge` `{all:true}` on every selected machine, totals

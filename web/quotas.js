@@ -83,14 +83,8 @@ async function initQuotas(container) {
     if(!value) return 'N/A';
     const d=new Date(value);return Number.isFinite(d.getTime()) ? timeFmt.format(d) : 'N/A';
   }
-  function windowName(value) {
-    return value == null || value === '' ? 'N/A' : UsageUI.window(value);
-  }
-  function countdown(value) {
-    return UsageUI.countdown(value);
-  }
   function deadline(value, expiry=false) {
-    const label=countdown(value);
+    const label=UsageUI.countdown(value);
     const cell=el('td','quota-time',label);
     if (value) {
       const localTime=formatLocalTime(value);
@@ -104,7 +98,7 @@ async function initQuotas(container) {
   function tick() {
     if (document.hidden || globalThis.SessionDockSleep?.sleeping) return;
     for (const cell of root.querySelectorAll('[data-deadline]')) {
-      const value=cell.dataset.deadline,label=countdown(value);
+      const value=cell.dataset.deadline,label=UsageUI.countdown(value);
       if(cell.textContent===label)continue;
       cell.textContent=label;
       const localTime=cell.dataset.localTime || (cell.dataset.localTime=formatLocalTime(value));
@@ -156,7 +150,7 @@ async function initQuotas(container) {
             const machine=el('th','quota-machine-name',node.name);machine.scope='rowgroup';machine.rowSpan=rows.length;row.append(machine);
           }
           if (grouped) row.append(el('td','',bucket?.group || 'N/A'));
-          let window=windowName(bucket?.window);
+          let window=bucket?.window == null || bucket.window === '' ? 'N/A' : UsageUI.window(bucket.window);
           if (codex && bucket?.group && bucket.group.toLowerCase()!=='codex') window=bucket.group+' · '+window;
           row.append(el('td','',window));
           const remaining=el('td','quota-remaining');

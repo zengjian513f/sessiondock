@@ -134,52 +134,15 @@ class CodexCli extends SessionDockCli {
   // 当前回合；服务端回执继续等待对应的原生用户记录。
 }
 
-class GrokCli extends SessionDockCli {
-  constructor() {
-    super('grok', 'Grok', 'i-grok', 'var(--grok)');
-  }
-
-}
-
-// OpenCode 的会话由服务端从它的 SQLite 镜像成原生记录；按键行为沿用基类。
-class OpencodeCli extends SessionDockCli {
-  constructor() {
-    super('opencode', 'OpenCode', 'i-opencode', 'var(--opencode)');
-  }
-}
-
-// Agy 的原生完整 transcript 由服务端只读投影，交互按键沿用基类。
-class AgyCli extends SessionDockCli {
-  constructor() {
-    super('agy', 'Agy', 'i-agy', 'var(--agy)');
-  }
-}
-
-class KiroCli extends SessionDockCli {
-  constructor() {
-    super('kiro', 'Kiro', 'i-kiro', 'var(--kiro)');
-  }
-}
-
-class CodebuddyCli extends SessionDockCli {
-  constructor() {
-    super('codebuddy', 'CodeBuddy', 'i-codebuddy', 'var(--codebuddy)');
-  }
-}
-
-class DroidCli extends SessionDockCli {
-  constructor() { super('droid', 'Droid', 'i-droid', 'var(--droid)'); }
-}
-
 const SESSIONDOCK_CLIS = Object.freeze({
   codex: new CodexCli(),
-  kiro: new KiroCli(),
-  codebuddy: new CodebuddyCli(),
-  droid: new DroidCli(),
-  agy: new AgyCli(),
-  grok: new GrokCli(),
+  kiro: new SessionDockCli('kiro', 'Kiro', 'i-kiro', 'var(--kiro)'),
+  codebuddy: new SessionDockCli('codebuddy', 'CodeBuddy', 'i-codebuddy', 'var(--codebuddy)'),
+  droid: new SessionDockCli('droid', 'Droid', 'i-droid', 'var(--droid)'),
+  agy: new SessionDockCli('agy', 'Agy', 'i-agy', 'var(--agy)'),
+  grok: new SessionDockCli('grok', 'Grok', 'i-grok', 'var(--grok)'),
   claude: new ClaudeCli(),
-  opencode: new OpencodeCli(),
+  opencode: new SessionDockCli('opencode', 'OpenCode', 'i-opencode', 'var(--opencode)'),
 });
 
 function sessionSourceOf(sourceOrUid) {
@@ -218,16 +181,6 @@ function sessiondockCli(sourceOrUid) {
 
 // 供 app.js、term.js 以及 headless 回归共同使用。
 Object.assign(globalThis, {
-  SessionDockCli, ClaudeCli, CodexCli, GrokCli, OpencodeCli, AgyCli, KiroCli, CodebuddyCli, DroidCli,
+  SessionDockCli, ClaudeCli, CodexCli,
   SESSIONDOCK_CLIS, sessionSourceOf, sessionHasChatView, sessiondockCli,
 });
-if (typeof window !== 'undefined') {
-  window.KiroCli = typeof NativeSdkView !== 'undefined' && typeof NativeSdkView.create === 'function'
-    ? NativeSdkView.create('kiro') : SESSIONDOCK_CLIS.kiro;
-}
-if (typeof window !== 'undefined') {
-  window.CodebuddyCli = typeof NativeSdkView !== 'undefined' && typeof NativeSdkView.create === 'function'
-    ? NativeSdkView.create('codebuddy') : SESSIONDOCK_CLIS.codebuddy;
-}
-
-if (typeof window !== 'undefined') window.DroidCli = typeof NativeSdkView !== 'undefined' ? NativeSdkView.create('droid') : SESSIONDOCK_CLIS.droid;

@@ -922,6 +922,19 @@ const htmlEl = (tag, cls, markup) => {
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const icon = src => `<svg class="ico source-icon" data-source="${src}" aria-hidden="true" style="color:${SOURCES[src].color}"><use href="#${SOURCES[src].icon}"/></svg>`;
 const uiIcon = name => `<svg class="ui-icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+async function postJson(path, body, {signal, headers, fallback, checkError = false} = {}) {
+  const response = await fetch(appUrl(path), {
+    method: 'POST', signal, headers: {'Content-Type': 'application/json', ...headers},
+    body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || (checkError && data.error)) {
+    const message = data?.error?.message || data?.error
+      || (typeof fallback === 'function' ? fallback(response.status) : fallback || `HTTP ${response.status}`);
+    throw Object.assign(new Error(message), {status: response.status, ...(data?.code ? {code: data.code} : {})});
+  }
+  return data;
+}
 
 let staleBuildShown = false;
 function markStaleBuild(serverBuild = '') {
@@ -4139,12 +4152,7 @@ async function deleteSessions(uids) {
     }
     if (recorded.length) {
       try {
-        const r = await fetch(appUrl('api/sessions/delete'), {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ uids: recorded }),
-        });
-        const result = await r.json();
-        if (!r.ok || result.error) throw new Error(result.error || `HTTP ${r.status}`);
+        const result = await postJson('api/sessions/delete', { uids: recorded }, { checkError: true });
         d.deleted.push(...(result.deleted || []));
         d.errors.push(...(result.errors || []));
       } catch (e) {
@@ -4938,12 +4946,7 @@ async function setForkParentVisibility(uids, visible, button = null) {
   if (!unique.length) return {updated: [], errors: []};
   if (button) button.disabled = true;
   try {
-    const response = await fetch(appUrl('api/sessions/fork-visibility'), {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({uids: unique, visible}),
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    const data = await postJson('api/sessions/fork-visibility', {uids: unique, visible});
     for (const row of data.updated || []) {
       applyForkParentVisibility(row.uid, !!row.fork_parent_visible);
     }
@@ -4982,12 +4985,7 @@ async function toggleSessionStar(uid) {
   applySessionStar(uid, wanted);
   refreshStarPresentation(uid);
   try {
-    const response = await fetch(appUrl('api/session/star'), {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({uid, starred: wanted}),
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    const data = await postJson('api/session/star', {uid, starred: wanted});
     applySessionStar(uid, !!data.starred, data.starred_at || null);
   } catch (error) {
     applySessionStar(uid, before);
@@ -5309,12 +5307,7 @@ function setNestAttach(value) {
 
 async function setSessionNest(uid, {parent_uid = null} = {}) {
   try {
-    const response = await fetch(appUrl('api/session/nest'), {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({uid, parent_uid}),
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    const data = await postJson('api/session/nest', {uid, parent_uid});
     applySessionNest(uid, data.nest_parent || null);
     if (data.nest_parent && !S.nest) {
       setChildMode('nested');
@@ -7786,6 +7779,30 @@ function validateHistoryPage(data, partial, cursor, backward = false) {
   return page;
 }
 
+async function readStreamedPageResponse(response, maxBytes = Infinity) {
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null);
+    throw Object.assign(new Error(detail?.error || `HTTP ${response.status}`), {status: response.status});
+  }
+  const reader = response.body.getReader(), chunks = [];
+  let bytes = 0;
+  try {
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      bytes += value.length;
+      if (bytes > maxBytes) throw new Error('图片分页响应超过浏览器读取预算。');
+      chunks.push(value);
+    }
+  } catch (error) { await reader.cancel().catch(() => {}); throw error; }
+  const buffer = new Uint8Array(bytes);
+  let offset = 0;
+  for (const chunk of chunks) { buffer.set(chunk, offset); offset += chunk.length; }
+  const data = JSON.parse(new TextDecoder().decode(buffer));
+  rememberPresentation(data.messages, data.presentation);
+  return {data, bytes};
+}
+
 async function fetchHistoryPage(uid, agent, cursor, signal, partial, mode = 'all') {
   const query = new URLSearchParams({cursor});
   if (mode !== 'all') {
@@ -7813,28 +7830,7 @@ async function fetchHistoryPage(uid, agent, cursor, signal, partial, mode = 'all
   }
   browserAuditEvent('http.response.received', {url, status: response.status, ok: response.ok},
     {uid, traceId, severity: response.ok ? 'info' : 'warning'});
-  if (!response.ok) {
-    const detail = await response.json().catch(() => null);
-    const error = new Error(detail?.error || `HTTP ${response.status}`);
-    error.status = response.status;
-    throw error;
-  }
-  const reader = response.body.getReader(), chunks = [];
-  let bytes = 0;
-  try {
-    for (;;) {
-      const {done, value} = await reader.read();
-      if (done) break;
-      bytes += value.length;
-      chunks.push(value);
-    }
-  } catch (error) { await reader.cancel().catch(() => {}); throw error; }
-  const buffer = new Uint8Array(bytes);
-  let offset = 0;
-  for (const chunk of chunks) { buffer.set(chunk, offset); offset += chunk.length; }
-  const data = JSON.parse(new TextDecoder().decode(buffer));
-  rememberPresentation(data.messages, data.presentation);
-  return {data, bytes};
+  return readStreamedPageResponse(response);
 }
 
 function historyPageFailure(request, button, error) {
@@ -9525,12 +9521,7 @@ async function requestSessionStop(m, mode = null) {
   if (sessionStopCapable()) body.request_id = requestId();
   const endpoint = !sdk ? 'api/session/stop' : !String(m.uid).startsWith('codex:') ? 'api/native-sdk/stop'
     : mode === 'sdk' || m.agent_id || SdkView.pending(m.uid) ? 'api/codex-sdk/stop' : 'api/session/stop';
-  const response = await fetch(appUrl(endpoint), {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  const result = await response.json();
-  if (!response.ok || result.error) throw new Error(result.error || response.status);
+  const result = await postJson(endpoint, body, {checkError: true, fallback: String});
   if (sessionStopCapable() && result.stopped && !m.agent_id) {
     S.live.delete(stopUid);
     S.live.delete(m.uid);
@@ -10853,8 +10844,6 @@ function turnProcessNode(turn, initiallyOpen = false, buildGroup = groupNode) {
   n._open = open;
   const foldAtAnchor = () => mutateKeepingMessageAnchor(toolbar, fold);
   const openAtAnchor = () => mutateKeepingMessageAnchor(toolbar, open);
-  n._foldAtAnchor = foldAtAnchor;
-  n._openAtAnchor = openAtAnchor;
   toggle.onclick = () => {
     const expanded = n.classList.contains('folded');
     n._onFoldChoice?.(expanded);
@@ -11423,29 +11412,7 @@ async function fetchMediaPage(uid, agent, cursor, signal) {
   if (agent) query.set('agent', agent);
   const response = await fetch(appUrl(`api/messages/${encodeURIComponent(uid)}/media-page?${query}`),
     {signal, cache: 'no-store'});
-  if (!response.ok) {
-    const detail = await response.json().catch(() => null);
-    const error = new Error(detail?.error || `HTTP ${response.status}`);
-    error.status = response.status;
-    throw error;
-  }
-  const reader = response.body.getReader(), chunks = [];
-  let bytes = 0;
-  try {
-    for (;;) {
-      const {done, value} = await reader.read();
-      if (done) break;
-      bytes += value.length;
-      if (bytes > 1024 * 1024) throw new Error('图片分页响应超过浏览器读取预算。');
-      chunks.push(value);
-    }
-  } catch (error) { await reader.cancel().catch(() => {}); throw error; }
-  const buffer = new Uint8Array(bytes);
-  let offset = 0;
-  for (const chunk of chunks) { buffer.set(chunk, offset); offset += chunk.length; }
-  const data = JSON.parse(new TextDecoder().decode(buffer));
-  rememberPresentation(data.messages, data.presentation);
-  return {data, bytes};
+  return readStreamedPageResponse(response, 1024 * 1024);
 }
 
 function mediaPageFailure(request, button, error) {
@@ -12188,12 +12155,8 @@ function backgroundCommandNames(entry) {
 }
 
 async function readBackgroundTaskData(operation, body, signal) {
-  const response = await fetch(appUrl('api/native-sdk/' + operation), {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(body), signal,
-  });
-  const result = await response.json().catch(() => null);
-  if (!response.ok || !result?.ok) throw new Error(result?.error || '无法读取后台任务');
+  const result = await postJson('api/native-sdk/' + operation, body, {signal, fallback: '无法读取后台任务'});
+  if (!result.ok) throw new Error(result.error || '无法读取后台任务');
   return result.raw;
 }
 
@@ -13445,12 +13408,8 @@ document.addEventListener('contextmenu', async event => {
     try {
       if (!SessionDockCapabilities.allows('files')) throw new Error('Rust 后端尚未实现文件解析与文件操作。');
       const query = new URL(target.href).searchParams, ref = query.get('ref');
-      const response = await fetch(appUrl('/api/session/resolve-files'), {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({uid:query.get('uid'), agent:query.get('agent') || '', refs:[ref]}),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || '无法读取文件信息');
+      const data = await postJson('/api/session/resolve-files',
+        {uid:query.get('uid'), agent:query.get('agent') || '', refs:[ref]}, {fallback: '无法读取文件信息'});
       const detail = data.targets?.find(item => item.ref === ref);
       const path = detail?.path || data.resolved?.[ref];
       if (typeof path !== 'string' || !(path.startsWith('/') || path.startsWith('\\\\') || isWindowsDrivePath(path))) {
@@ -14085,15 +14044,9 @@ async function trashPost(path, body, btn) {
   trashBusy = true;
   if (btn) btn.disabled = true;
   try {
-    const r = await fetch(appUrl(path), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const d = await r.json().catch(() => ({}));
-    if (!r.ok) { setTrashNote(d.error || `请求失败: ${r.status}`, true); return null; }
-    return d;
+    return await postJson(path, body, {fallback: s => `请求失败: ${s}`});
   } catch (e) {
-    setTrashNote('请求失败: ' + e.message, true);
+    setTrashNote(e.status ? e.message : '请求失败: ' + e.message, true);
     return null;
   } finally {
     trashBusy = false;
@@ -14576,20 +14529,15 @@ async function updateMachineClient(target, client) {
 // 两类请求的路径不同：展示属性是中央自己的接口，终端后端要转发给那台机器。
 async function machineSettingsRequest(url, body) {
   const traceId = requestId(), started = performance.now();
-  let status = null;
   try {
-    const response = await fetch(appUrl(url), {
-      method: 'POST', headers: {'Content-Type': 'application/json',
-        'X-SessionDock-Page': AUDIT_PAGE_ID, 'X-SessionDock-Trace': traceId},
-      body: JSON.stringify(body),
+    const data = await postJson(url, body, {
+      checkError: true, fallback: s => `请求失败（HTTP ${s}）`,
+      headers: {'X-SessionDock-Page': AUDIT_PAGE_ID, 'X-SessionDock-Trace': traceId},
     });
-    status = response.status;
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || data.error) throw new Error(data.error || `请求失败（HTTP ${status}）`);
-    browserAuditEvent('settings.saved', {url, status, duration_ms: performance.now() - started}, {traceId});
+    browserAuditEvent('settings.saved', {url, status: 200, duration_ms: performance.now() - started}, {traceId});
     return data;
   } catch (error) {
-    browserAuditEvent('settings.save_failed', {url, status, duration_ms: performance.now() - started},
+    browserAuditEvent('settings.save_failed', {url, status: error.status ?? null, duration_ms: performance.now() - started},
       {traceId, severity: 'error'});
     throw error;
   }
@@ -15023,12 +14971,7 @@ async function openExternalSession(spec, historyMode = 'replace', node = deepNod
   if (HUB_MODE && !SessionDockCapabilities.config.session_link_lineage) return false;
   let result;
   try {
-    const response = await fetch(appUrl('api/sessions/resolve'), {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({links:[{sid:spec, node}], record}),
-    });
-    if (!response.ok) throw new Error('链接解析暂时不可用');
-    result = (await response.json()).results[0];
+    result = (await postJson('api/sessions/resolve', {links:[{sid:spec, node}], record}, {fallback:'链接解析暂时不可用'})).results[0];
   } catch { result = {status:'unavailable', alternatives:[]}; }
   if (sequence !== deepLinkSequence || href !== location.href || selected !== S.sel) return true;
   if (PROJECT_VIEW.cwd) {
@@ -15370,12 +15313,7 @@ async function cloneSessionGroup(uid, resumed = null) {
   $d('.transfer-close').onclick = cancelAndClose; $d('.clone-cancel').onclick = cancelAndClose;
   dialog.addEventListener('cancel', e => {e.preventDefault(); cancelAndClose();});
   document.body.appendChild(dialog); renderSelection(); dialog.showModal(); target.focus();
-  const request = async (path, body, signal) => {
-    const response = await fetch(appUrl(path), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal});
-    const data = await response.json();
-    if (!response.ok) throw Object.assign(new Error(data.error?.message || data.error || '操作失败'), {code:data.code});
-    return data;
-  };
+  const request = (path, body, signal) => postJson(path, body, {signal, fallback:'操作失败'});
   const finishTransfer = async result => {
     if (!dialog.isConnected || !operationStarted || result.phase !== 'complete' || !result.target_uid) return;
     // Either the execution response or a durable progress receipt can finish

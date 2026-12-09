@@ -47,12 +47,12 @@ impl CodexSdk {
                 let result =
                     tokio::time::timeout(TTL, connection.request("thread/loaded/list", json!({})))
                         .await;
-                if let Ok(Ok(result)) = result {
-                    if let Some(ids) = result["data"].as_array() {
-                        sample
-                            .ids
-                            .extend(ids.iter().filter_map(|v| v.as_str().map(str::to_owned)));
-                    }
+                if let Ok(Ok(result)) = result
+                    && let Some(ids) = result["data"].as_array()
+                {
+                    sample
+                        .ids
+                        .extend(ids.iter().filter_map(|v| v.as_str().map(str::to_owned)));
                 }
             }
             sample.at = Some(Instant::now());

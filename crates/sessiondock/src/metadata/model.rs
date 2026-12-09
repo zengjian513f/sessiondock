@@ -5,6 +5,7 @@ pub(super) mod launches;
 #[path = "transfer.rs"]
 mod transfer;
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -319,15 +320,6 @@ impl MetadataSnapshot {
 
     pub fn revision(&self) -> u64 {
         self.document.revision
-    }
-    pub fn schema_version(&self) -> u32 {
-        self.document.schema_version
-    }
-    pub fn len(&self) -> usize {
-        self.document.sessions.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.document.sessions.is_empty()
     }
 
     /// Missing/cleared fields are absent.
@@ -658,13 +650,6 @@ impl MetadataSnapshot {
         })
     }
 
-    pub fn attachments(&self, uid: &str) -> &[Attachment] {
-        self.document
-            .sessions
-            .get(uid)
-            .map_or(&[], |row| row.attachments.as_slice())
-    }
-
     pub fn with_initial_continuation(
         &self,
         uid: &str,
@@ -903,54 +888,37 @@ impl MetadataSnapshot {
             .as_ref()
             .filter(|pin| pin.cli)
     }
-    pub fn timeline_revision(&self, uid: &str) -> u64 {
-        self.document
-            .sessions
-            .get(uid)
-            .map_or(0, |row| row.timeline_revision)
-    }
 
     pub fn enrich(&self, rows: &mut [Value]) {
-        self.enrich_catalog(rows, |_| None);
-    }
-
-    pub fn enrich_catalog<'a>(
-        &self,
-        rows: &mut [Value],
-        native_created: impl Fn(&str) -> Option<&'a str>,
-    ) {
-        let parents = fork_parent_uids(rows);
-        // A validated Codex continuation names the current physical rollout.
-        // Use the newest saved decision, including a deliberate empty parent.
-        let mut previous_decisions = HashMap::new();
-        for row in rows.iter() {
-            let uid = row["uid"].as_str().unwrap_or_default();
-            let current = nest_uid(row);
-            if current != uid
-                && let Some(saved) = self.nest_decision(uid)
-                && let Some(created) = native_created(uid)
-            {
-                let decision = previous_decisions
-                    .entry(current.to_owned())
-                    .or_insert((created, saved));
-                if created > decision.0 {
-                    *decision = (created, saved);
-                }
-            }
-        }
+        let parents: HashSet<String> = fork_parent_uid_refs(rows)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         for row in rows.iter_mut() {
-            let current = nest_uid(row);
+            let is_fork_parent = {
+                let uid = row["uid"].as_str().unwrap_or("");
+                !parents.is_empty() && parents.contains(uid)
+            };
             let parent = self
-                .nest_decision(current)
-                .or_else(|| previous_decisions.get(current).map(|(_, saved)| *saved))
+                .nest_decision(nest_uid(row))
                 .and_then(|saved| saved.nest_parent.as_ref());
-            self.decorate(row, &parents, parent);
+            self.decorate_flag(row, is_fork_parent, parent);
         }
         // A saved attachment may predate the native continued-in marker.
         // Resolving its parent to this very continuation would nest the view
         // under itself and hide it from the compact catalog. Project that edge
         // away without changing the user's saved metadata.
-        let self_parents = continued_self_parents(rows);
+        let self_parents: HashSet<String> = continued_self_parent_refs(rows, |_, row| {
+            let parent = &row["nest_parent"];
+            Some((
+                parent["source"].as_str()?,
+                parent["sid"].as_str()?,
+                parent["node_id"].as_str(),
+            ))
+        })
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
         if !self_parents.is_empty() {
             for row in rows.iter_mut() {
                 if self_parents.contains(row["uid"].as_str().unwrap_or_default()) {
@@ -979,36 +947,7 @@ impl MetadataSnapshot {
         Option<String>,
         Vec<Predecessor>,
     )> {
-        let edges: HashSet<(&str, &str, &str)> = rows
-            .iter()
-            .filter(|row| row["supported"] != false && row["agent_id"].is_null())
-            .filter_map(|row| {
-                row["forked_from_id"]
-                    .as_str()
-                    .filter(|sid| !sid.is_empty())
-                    .map(|sid| {
-                        (
-                            row["source"].as_str().unwrap_or(""),
-                            row["node_id"].as_str().unwrap_or(""),
-                            sid,
-                        )
-                    })
-            })
-            .collect();
-        let fork_parents: HashSet<&str> = if edges.is_empty() {
-            HashSet::new()
-        } else {
-            rows.iter()
-                .filter(|row| {
-                    edges.contains(&(
-                        row["source"].as_str().unwrap_or(""),
-                        row["node_id"].as_str().unwrap_or(""),
-                        row["sid"].as_str().unwrap_or(""),
-                    ))
-                })
-                .filter_map(|row| row["uid"].as_str().filter(|uid| !uid.is_empty()))
-                .collect()
-        };
+        let fork_parents = fork_parent_uid_refs(rows);
 
         let mut previous_decisions: HashMap<&str, (&str, &Row)> = HashMap::new();
         for row in rows {
@@ -1040,61 +979,9 @@ impl MetadataSnapshot {
             })
             .collect();
 
-        let has_nested = raw_parents.iter().any(Option::is_some);
-        let has_continued = rows
-            .iter()
-            .any(|row| row["continued_in"].as_str().is_some());
-        let self_parents: HashSet<&str> = if has_nested && has_continued {
-            fn identity(row: &Value) -> (&str, &str, &str) {
-                (
-                    row["node_id"].as_str().unwrap_or_default(),
-                    row["source"].as_str().unwrap_or_default(),
-                    row["sid"].as_str().unwrap_or_default(),
-                )
-            }
-            let by_identity: HashMap<_, &Value> = rows
-                .iter()
-                .map(|row| (identity(row), row.as_ref()))
-                .collect();
-            let by_uid: HashMap<&str, &Value> = rows
-                .iter()
-                .filter_map(|row| row["uid"].as_str().map(|uid| (uid, row.as_ref())))
-                .collect();
-            rows.iter()
-                .zip(&raw_parents)
-                .filter_map(|(row, parent)| {
-                    let parent = (*parent)?;
-                    let uid = row["uid"].as_str()?;
-                    let (node, source, _) = identity(row);
-                    let parent_node = parent
-                        .node_id
-                        .as_deref()
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or(node);
-                    let mut current = *by_identity.get(&(
-                        parent_node,
-                        parent.source.as_str(),
-                        parent.sid.as_str(),
-                    ))?;
-                    let mut seen = HashSet::new();
-                    while current["source"] == source
-                        && current["node_id"].as_str().unwrap_or_default() == node
-                    {
-                        let next = current["continued_in"].as_str()?;
-                        if next == uid {
-                            return Some(uid);
-                        }
-                        if !seen.insert(next) {
-                            break;
-                        }
-                        current = *by_uid.get(next)?;
-                    }
-                    None
-                })
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        let self_parents = continued_self_parent_refs(rows, |idx, _| {
+            raw_parents[idx].map(|p| (p.source.as_str(), p.sid.as_str(), p.node_id.as_deref()))
+        });
 
         type RewindTargets<'r> = HashMap<&'r str, Option<&'r str>>;
         type SourceRewinds<'r> = HashMap<&'r str, RewindTargets<'r>>;
@@ -1255,19 +1142,6 @@ impl MetadataSnapshot {
             .filter(|row| row.nest_initialized == Some(true) || row.nest_parent.is_some())
     }
 
-    fn decorate(
-        &self,
-        row: &mut Value,
-        parents: &BTreeSet<String>,
-        nest_parent: Option<&NestParent>,
-    ) {
-        let is_fork_parent = {
-            let uid = row["uid"].as_str().unwrap_or("");
-            !parents.is_empty() && parents.contains(uid)
-        };
-        self.decorate_flag(row, is_fork_parent, nest_parent);
-    }
-
     fn decorate_flag(
         &self,
         row: &mut Value,
@@ -1414,11 +1288,15 @@ pub(crate) fn nest_row<'a>(rows: &'a [Value], original: &'a Value) -> Option<&'a
     candidates.next().is_none().then_some(row)
 }
 
-fn continued_self_parents(rows: &[Value]) -> BTreeSet<String> {
+fn continued_self_parent_refs<'a, R: Borrow<Value>>(
+    rows: &'a [R],
+    parent_of: impl Fn(usize, &'a Value) -> Option<(&'a str, &'a str, Option<&'a str>)>,
+) -> HashSet<&'a str> {
     let mut has_nested = false;
     let mut has_continued = false;
-    for row in rows {
-        if !has_nested && row["nest_parent"]["sid"].as_str().is_some() {
+    for (idx, item) in rows.iter().enumerate() {
+        let row = item.borrow();
+        if !has_nested && parent_of(idx, row).is_some() {
             has_nested = true;
         }
         if !has_continued && row["continued_in"].as_str().is_some() {
@@ -1429,7 +1307,7 @@ fn continued_self_parents(rows: &[Value]) -> BTreeSet<String> {
         }
     }
     if !has_nested || !has_continued {
-        return BTreeSet::new();
+        return HashSet::new();
     }
     fn identity(row: &Value) -> (&str, &str, &str) {
         (
@@ -1438,32 +1316,36 @@ fn continued_self_parents(rows: &[Value]) -> BTreeSet<String> {
             row["sid"].as_str().unwrap_or_default(),
         )
     }
-    let by_identity: HashMap<_, _> = rows.iter().map(|row| (identity(row), row)).collect();
-    let by_uid: HashMap<_, _> = rows
+    let by_identity: HashMap<_, &Value> = rows
         .iter()
-        .filter_map(|row| row["uid"].as_str().map(|uid| (uid, row)))
+        .map(|item| {
+            let row = item.borrow();
+            (identity(row), row)
+        })
+        .collect();
+    let by_uid: HashMap<&str, &Value> = rows
+        .iter()
+        .filter_map(|item| {
+            let row = item.borrow();
+            row["uid"].as_str().map(|uid| (uid, row))
+        })
         .collect();
     rows.iter()
-        .filter_map(|row| {
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let row = item.borrow();
+            let (parent_source, parent_sid, parent_node) = parent_of(idx, row)?;
             let uid = row["uid"].as_str()?;
             let (node, source, _) = identity(row);
-            let parent = &row["nest_parent"];
-            let parent_node = parent["node_id"]
-                .as_str()
-                .filter(|n| !n.is_empty())
-                .unwrap_or(node);
-            let mut current = *by_identity.get(&(
-                parent_node,
-                parent["source"].as_str()?,
-                parent["sid"].as_str()?,
-            ))?;
+            let parent_node = parent_node.filter(|n| !n.is_empty()).unwrap_or(node);
+            let mut current = *by_identity.get(&(parent_node, parent_source, parent_sid))?;
             let mut seen = HashSet::new();
             while current["source"] == source
                 && current["node_id"].as_str().unwrap_or_default() == node
             {
                 let next = current["continued_in"].as_str()?;
                 if next == uid {
-                    return Some(uid.to_owned());
+                    return Some(uid);
                 }
                 if !seen.insert(next) {
                     break;
@@ -1475,11 +1357,10 @@ fn continued_self_parents(rows: &[Value]) -> BTreeSet<String> {
         .collect()
 }
 
-/// Source and optional node identity both constrain SID relationships. Invalid
-/// unsupported rows cannot assert a reliable fork edge that hides another row.
-pub fn fork_parent_uids(rows: &[Value]) -> BTreeSet<String> {
-    let edges: HashSet<_> = rows
+fn fork_parent_uid_refs<R: Borrow<Value>>(rows: &[R]) -> HashSet<&str> {
+    let edges: HashSet<(&str, &str, &str)> = rows
         .iter()
+        .map(Borrow::borrow)
         .filter(|row| row["supported"] != false && row["agent_id"].is_null())
         .filter_map(|row| {
             row["forked_from_id"]
@@ -1495,9 +1376,10 @@ pub fn fork_parent_uids(rows: &[Value]) -> BTreeSet<String> {
         })
         .collect();
     if edges.is_empty() {
-        return BTreeSet::new();
+        return HashSet::new();
     }
     rows.iter()
+        .map(Borrow::borrow)
         .filter(|row| {
             edges.contains(&(
                 row["source"].as_str().unwrap_or(""),
@@ -1505,12 +1387,16 @@ pub fn fork_parent_uids(rows: &[Value]) -> BTreeSet<String> {
                 row["sid"].as_str().unwrap_or(""),
             ))
         })
-        .filter_map(|row| {
-            row["uid"]
-                .as_str()
-                .filter(|uid| !uid.is_empty())
-                .map(str::to_owned)
-        })
+        .filter_map(|row| row["uid"].as_str().filter(|uid| !uid.is_empty()))
+        .collect()
+}
+
+/// Source and optional node identity both constrain SID relationships. Invalid
+/// unsupported rows cannot assert a reliable fork edge that hides another row.
+pub fn fork_parent_uids(rows: &[Value]) -> BTreeSet<String> {
+    fork_parent_uid_refs(rows)
+        .into_iter()
+        .map(str::to_owned)
         .collect()
 }
 

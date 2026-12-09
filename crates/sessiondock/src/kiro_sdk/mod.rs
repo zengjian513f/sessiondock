@@ -204,10 +204,10 @@ impl Bridge {
             .unwrap_or_default()
     }
     fn resolve_cwd(&self, target: &Value) -> String {
-        if let Some(uid) = target["uid"].as_str() {
-            if let Ok(entry) = self.catalog.resolve_uid(uid) {
-                return entry.cwd;
-            }
+        if let Some(uid) = target["uid"].as_str()
+            && let Ok(entry) = self.catalog.resolve_uid(uid)
+        {
+            return entry.cwd;
         }
         target["cwd"]
             .as_str()
@@ -418,10 +418,10 @@ impl Bridge {
         {
             return Err("Kiro mutation request reused with different arguments".into());
         }
-        if intent["stopped"] == true {
-            if let Some(result) = intent.get("result") {
-                return Ok(result.clone());
-            }
+        if intent["stopped"] == true
+            && let Some(result) = intent.get("result")
+        {
+            return Ok(result.clone());
         }
         if fresh {
             save(&path, &intent)?;

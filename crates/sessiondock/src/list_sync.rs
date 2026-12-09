@@ -38,50 +38,17 @@ impl PartialEq for Rows {
     }
 }
 
-pub(crate) type PreparedCollection = (&'static str, &'static str, Arc<Vec<Value>>);
-pub(crate) type PreparedCollections = Vec<PreparedCollection>;
 pub(crate) type PreparedArcCollection = (&'static str, &'static str, Arc<Vec<Arc<Value>>>);
 pub(crate) type PreparedArcCollections = Vec<PreparedArcCollection>;
 
-/// Optional row-collection identity and pre-parsed envelope attached by Hub
-/// list aggregation so `middleware` skips full JSON re-parsing and `Rows::new`
-/// when only envelope health timestamps changed.
-#[derive(Clone)]
-pub(crate) struct PreparedList {
-    pub rows_token: Arc<()>,
-    pub envelope: serde_json::Map<String, Value>,
-    pub collections: Option<PreparedCollections>,
-}
-
-/// Pre-shared `Arc<Value>` row collections attached by node list reads so
-/// `middleware` skips JSON re-parsing and deep `Value` comparisons on
+/// Pre-shared `Arc<Value>` row collections attached by node and Hub list reads
+/// so `middleware` skips JSON re-parsing and deep `Value` comparisons on
 /// unchanged rows.
 #[derive(Clone)]
 pub(crate) struct PreparedArcList {
     pub rows_token: Arc<()>,
     pub envelope: serde_json::Map<String, Value>,
     pub collections: PreparedArcCollections,
-}
-
-enum PreparedPayload {
-    Owned(PreparedList),
-    Shared(PreparedArcList),
-}
-
-impl PreparedPayload {
-    fn rows_token(&self) -> &Arc<()> {
-        match self {
-            Self::Owned(prepared) => &prepared.rows_token,
-            Self::Shared(prepared) => &prepared.rows_token,
-        }
-    }
-
-    fn envelope(&self) -> &serde_json::Map<String, Value> {
-        match self {
-            Self::Owned(prepared) => &prepared.envelope,
-            Self::Shared(prepared) => &prepared.envelope,
-        }
-    }
 }
 
 fn write_key(out: &mut String, row: &Value, field: &str) -> bool {
@@ -435,7 +402,7 @@ impl Store {
         scope: &str,
         known: &str,
         bytes: &axum::body::Bytes,
-        prepared: Option<&PreparedPayload>,
+        prepared: Option<&PreparedArcList>,
     ) -> Option<axum::body::Bytes> {
         let wire = {
             let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
@@ -454,15 +421,15 @@ impl Store {
                 }
                 wire
             } else if let Some(prepared) = prepared
-                && !prepared.envelope().contains_key("list_version")
+                && !prepared.envelope.contains_key("list_version")
                 && cache[prev_idx]
                     .rows_token
                     .as_ref()
-                    .is_some_and(|tok| Arc::ptr_eq(tok, prepared.rows_token()))
+                    .is_some_and(|tok| Arc::ptr_eq(tok, &prepared.rows_token))
             {
                 let new_wire = CachedWire::from_envelope(
                     bytes.clone(),
-                    prepared.envelope().clone(),
+                    prepared.envelope.clone(),
                     &cache[prev_idx].rows,
                     &cache[prev_idx].version,
                 );
@@ -486,7 +453,7 @@ impl Store {
         scope: &str,
         known: &str,
         input: axum::body::Bytes,
-        prepared: Option<PreparedPayload>,
+        prepared: Option<PreparedArcList>,
     ) -> Option<axum::body::Bytes> {
         let hit = {
             let cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
@@ -525,48 +492,24 @@ impl Store {
         if let Some(wire) = hit {
             return Some(wire.complete());
         }
-        match prepared {
-            Some(PreparedPayload::Owned(prepared))
-                if !prepared.envelope.contains_key("list_version") =>
-            {
-                if let Some(collections) = prepared.collections {
-                    return self.reply_from_prepared(
-                        scope,
-                        known,
-                        input,
-                        (prepared.rows_token, prepared.envelope),
-                        |prev| {
-                            let mut rows = BTreeMap::new();
-                            for (name, field, items) in &collections {
-                                let prev_rows = prev.and_then(|s| s.rows.get(*name));
-                                let list = Rows::from_slice(items, field, prev_rows)?;
-                                rows.insert((*name).to_owned(), list);
-                            }
-                            Some(rows)
-                        },
-                    );
-                }
-            }
-            Some(PreparedPayload::Shared(prepared))
-                if !prepared.envelope.contains_key("list_version") =>
-            {
-                return self.reply_from_prepared(
-                    scope,
-                    known,
-                    input,
-                    (prepared.rows_token, prepared.envelope),
-                    |prev| {
-                        let mut rows = BTreeMap::new();
-                        for (name, field, items) in &prepared.collections {
-                            let prev_rows = prev.and_then(|s| s.rows.get(*name));
-                            let list = Rows::from_arc_slice(items, field, prev_rows)?;
-                            rows.insert((*name).to_owned(), list);
-                        }
-                        Some(rows)
-                    },
-                );
-            }
-            _ => {}
+        if let Some(prepared) = prepared
+            && !prepared.envelope.contains_key("list_version")
+        {
+            return self.reply_from_prepared(
+                scope,
+                known,
+                input,
+                (prepared.rows_token, prepared.envelope),
+                |prev| {
+                    let mut rows = BTreeMap::new();
+                    for (name, field, items) in &prepared.collections {
+                        let prev_rows = prev.and_then(|s| s.rows.get(*name));
+                        let list = Rows::from_arc_slice(items, field, prev_rows)?;
+                        rows.insert((*name).to_owned(), list);
+                    }
+                    Some(rows)
+                },
+            );
         }
         let mut data = serde_json::from_slice::<Value>(&input).ok()?;
         let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
@@ -876,37 +819,67 @@ fn expand_rows_with_origins(baseline: &Value, patch: &Value) -> Option<(Value, V
                     .contains('\n')
         });
     if borrow_pairs {
-        expand_rows_borrowed(baseline, patch, field, upsert)
+        expand_rows_with_key::<BorrowedPairKey>(baseline, patch, field, upsert)
     } else {
-        expand_rows_owned(baseline, patch, field, upsert)
+        expand_rows_with_key::<OwnedStringKey>(baseline, patch, field, upsert)
     }
 }
 
-fn expand_rows_borrowed(
-    baseline: &[Value],
-    patch: &Value,
+trait ExpandKey {
+    type Key<'a>: Eq + std::hash::Hash;
+    fn parse_id(raw: &str) -> Option<Self::Key<'_>>;
+    fn key_of<'a>(row: &'a Value, field: &str) -> Option<Self::Key<'a>>;
+}
+
+struct BorrowedPairKey;
+
+impl ExpandKey for BorrowedPairKey {
+    type Key<'a> = (&'a str, &'a str);
+    fn parse_id(raw: &str) -> Option<Self::Key<'_>> {
+        raw.split_once('\n')
+    }
+    fn key_of<'a>(row: &'a Value, field: &str) -> Option<Self::Key<'a>> {
+        pair_key(row, field)
+    }
+}
+
+struct OwnedStringKey;
+
+impl ExpandKey for OwnedStringKey {
+    type Key<'a> = String;
+    fn parse_id(raw: &str) -> Option<Self::Key<'_>> {
+        Some(raw.to_owned())
+    }
+    fn key_of<'a>(row: &'a Value, field: &str) -> Option<Self::Key<'a>> {
+        key(row, field)
+    }
+}
+
+fn expand_rows_with_key<'a, M: ExpandKey>(
+    baseline: &'a [Value],
+    patch: &'a Value,
     field: &str,
-    upsert: &[Value],
+    upsert: &'a [Value],
 ) -> Option<(Value, Vec<RowOrigin>)> {
-    let mut removed: HashSet<(&str, &str)> = HashSet::new();
+    let mut removed: HashSet<M::Key<'a>> = HashSet::new();
     for entry in patch["remove"].as_array()? {
         let raw = entry.as_str()?;
-        if let Some(pair) = raw.split_once('\n') {
-            removed.insert(pair);
+        if let Some(id) = M::parse_id(raw) {
+            removed.insert(id);
         }
     }
-    let mut replaced: HashSet<(&str, &str)> = HashSet::with_capacity(upsert.len());
+    let mut replaced: HashSet<M::Key<'a>> = HashSet::with_capacity(upsert.len());
     for item in upsert {
-        let pair = match item["id"].as_str() {
-            Some(raw) => raw.split_once('\n')?,
-            None => pair_key(&item["row"], field)?,
+        let id = match item["id"].as_str() {
+            Some(raw) => M::parse_id(raw)?,
+            None => M::key_of(&item["row"], field)?,
         };
-        replaced.insert(pair);
+        replaced.insert(id);
     }
-    let mut old: HashMap<(&str, &str), &Value> = HashMap::with_capacity(replaced.len());
-    let mut retained: Vec<(usize, &Value)> = Vec::with_capacity(baseline.len());
+    let mut old: HashMap<M::Key<'a>, &'a Value> = HashMap::with_capacity(replaced.len());
+    let mut retained: Vec<(usize, &'a Value)> = Vec::with_capacity(baseline.len());
     for (old_idx, row) in baseline.iter().enumerate() {
-        let id = pair_key(row, field)?;
+        let id = M::key_of(row, field)?;
         if replaced.contains(&id) {
             old.insert(id, row);
         } else if !removed.contains(&id) {
@@ -925,9 +898,8 @@ fn expand_rows_borrowed(
             monotonic = false;
         }
         prev_index = Some(index);
-        let row = if let Some(id) = item["id"].as_str() {
-            let pair = id.split_once('\n')?;
-            let mut row = (*old.get(&pair)?).clone();
+        let row = if let Some(raw) = item["id"].as_str() {
+            let mut row = (*old.get(&M::parse_id(raw)?)?).clone();
             let object = row.as_object_mut()?;
             for field_name in item["unset"].as_array()? {
                 object.remove(field_name.as_str()?);
@@ -946,14 +918,13 @@ fn expand_rows_borrowed(
     if let Some(order) = patch.get("order") {
         let order = order.as_array()?;
         let indices = {
-            let mut by_id: HashMap<(&str, &str), usize> = HashMap::with_capacity(rows.len());
+            let mut by_id: HashMap<M::Key<'_>, usize> = HashMap::with_capacity(rows.len());
             for (idx, v) in rows.iter().enumerate() {
-                by_id.insert(pair_key(v, field)?, idx);
+                by_id.insert(M::key_of(v, field)?, idx);
             }
             let mut indices = Vec::with_capacity(order.len());
             for id in order {
-                let pair = id.as_str()?.split_once('\n')?;
-                indices.push(by_id.remove(&pair)?);
+                indices.push(by_id.remove(&M::parse_id(id.as_str()?)?)?);
             }
             if !by_id.is_empty() {
                 return None;
@@ -966,89 +937,6 @@ fn expand_rows_borrowed(
         let mut reordered_origins = Vec::with_capacity(indices.len());
         for idx in indices {
             let (v, orig) = slots[idx].take()?;
-            reordered_rows.push(v);
-            reordered_origins.push(orig);
-        }
-        rows = reordered_rows;
-        origins = reordered_origins;
-    }
-    Some((Value::Array(rows), origins))
-}
-
-fn expand_rows_owned(
-    baseline: &[Value],
-    patch: &Value,
-    field: &str,
-    upsert: &[Value],
-) -> Option<(Value, Vec<RowOrigin>)> {
-    let removed: HashSet<&str> = patch["remove"]
-        .as_array()?
-        .iter()
-        .map(Value::as_str)
-        .collect::<Option<_>>()?;
-    let mut replaced: HashSet<String> = HashSet::with_capacity(upsert.len());
-    for item in upsert {
-        let id = item["id"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| key(&item["row"], field))?;
-        replaced.insert(id);
-    }
-    let mut old: HashMap<String, &Value> = HashMap::with_capacity(replaced.len());
-    let mut retained: Vec<(usize, &Value)> = Vec::with_capacity(baseline.len());
-    for (old_idx, row) in baseline.iter().enumerate() {
-        let id = key(row, field)?;
-        if replaced.contains(&id) {
-            old.insert(id, row);
-        } else if !removed.contains(id.as_str()) {
-            retained.push((old_idx, row));
-        }
-    }
-    let mut resolved = Vec::with_capacity(upsert.len());
-    let mut monotonic = true;
-    let mut prev_index = None;
-    for (step, item) in upsert.iter().enumerate() {
-        let index = usize::try_from(item["index"].as_u64()?).ok()?;
-        if index > retained.len() + step {
-            return None;
-        }
-        if prev_index.is_some_and(|prev| index <= prev) {
-            monotonic = false;
-        }
-        prev_index = Some(index);
-        let row = if let Some(id) = item["id"].as_str() {
-            let mut row = (*old.get(id)?).clone();
-            let object = row.as_object_mut()?;
-            for field_name in item["unset"].as_array()? {
-                object.remove(field_name.as_str()?);
-            }
-            object.extend(item["set"].as_object()?.clone());
-            if let Some(agents) = item.get("agents") {
-                row["agent_items"] = expand_rows_with_origins(&row["agent_items"], agents)?.0;
-            }
-            row
-        } else {
-            item["row"].clone()
-        };
-        resolved.push((index, row));
-    }
-    let (mut rows, mut origins) = merge_retained_and_resolved(retained, resolved, monotonic)?;
-    if let Some(order) = patch.get("order") {
-        let mut by_id: HashMap<String, (Value, RowOrigin)> = HashMap::with_capacity(rows.len());
-        for (v, orig) in rows.into_iter().zip(origins) {
-            by_id.insert(key(&v, field)?, (v, orig));
-        }
-        let pairs: Vec<(Value, RowOrigin)> = order
-            .as_array()?
-            .iter()
-            .map(|id| by_id.remove(id.as_str()?))
-            .collect::<Option<_>>()?;
-        if !by_id.is_empty() {
-            return None;
-        }
-        let mut reordered_rows = Vec::with_capacity(pairs.len());
-        let mut reordered_origins = Vec::with_capacity(pairs.len());
-        for (v, orig) in pairs {
             reordered_rows.push(v);
             reordered_origins.push(orig);
         }
@@ -1120,16 +1008,7 @@ pub async fn middleware(State(store): State<Arc<Store>>, request: Request, next:
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    let prepared = parts
-        .extensions
-        .remove::<PreparedList>()
-        .map(PreparedPayload::Owned)
-        .or_else(|| {
-            parts
-                .extensions
-                .remove::<PreparedArcList>()
-                .map(PreparedPayload::Shared)
-        });
+    let prepared = parts.extensions.remove::<PreparedArcList>();
     let bytes = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(bytes) => bytes,
         Err(error) => {

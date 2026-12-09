@@ -112,11 +112,175 @@ pub(crate) fn save_atomic(path: &Path, value: &impl serde::Serialize) -> io::Res
     }
     result
 }
+
+pub(crate) fn save_atomic_sync_dir(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    save_atomic(path, value)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn native_projects_home(
+    profile: &CliProfile,
+    root: &Path,
+    env_var: &str,
+    sdk: &str,
+) -> Result<std::path::PathBuf, String> {
+    let home = profile
+        .env
+        .get(env_var)
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            (root.file_name().is_some_and(|name| name == "projects"))
+                .then(|| root.parent().map(Path::to_path_buf))
+                .flatten()
+        })
+        .ok_or_else(|| {
+            format!("{sdk}: configure the native {env_var}/projects root, not a mirror")
+        })?;
+    let expected = home.join("projects");
+    let actual = expected
+        .canonicalize()
+        .or_else(|_| std::path::absolute(&expected))
+        .map_err(|_| format!("{sdk}: native config directory unavailable"))?;
+    let resolved_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if actual != resolved_root {
+        return Err(format!(
+            "{sdk}: launcher {env_var} does not match the configured native root"
+        ));
+    }
+    Ok(home)
+}
+
+pub(crate) fn canonical_create_cwd(
+    target: &serde_json::Value,
+    sdk: &str,
+) -> Result<std::path::PathBuf, String> {
+    let cwd = std::path::PathBuf::from(
+        target["cwd"]
+            .as_str()
+            .ok_or_else(|| format!("{sdk}: create cwd is required"))?,
+    );
+    if !cwd.is_absolute() {
+        return Err(format!(
+            "{sdk}: cwd must be an absolute native working directory"
+        ));
+    }
+    let cwd = cwd
+        .canonicalize()
+        .map_err(|e| format!("{sdk}: cwd unavailable ({})", e.kind()))?;
+    if !cwd.is_dir() {
+        return Err(format!("{sdk}: cwd is not a directory"));
+    }
+    Ok(cwd)
+}
+
+pub(crate) fn check_create_request<'a>(
+    creates: &std::collections::BTreeMap<String, (serde_json::Value, serde_json::Value)>,
+    target: &serde_json::Value,
+    input: &'a serde_json::Value,
+    sdk: &str,
+) -> Result<(&'a str, serde_json::Value, Option<serde_json::Value>), String> {
+    let request = input["request_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{sdk}: create request_id is required"))?;
+    let identity = serde_json::json!({
+        "target": target,
+        "model": input["model"],
+        "effort": input["effort"],
+    });
+    if let Some((previous, receipt)) = creates.get(request) {
+        return if *previous == identity {
+            Ok((request, identity, Some(receipt.clone())))
+        } else {
+            Err(format!(
+                "{sdk}: create request_id already used with different input"
+            ))
+        };
+    }
+    Ok((request, identity, None))
+}
+
+pub(crate) fn probe_models_cwd(
+    target: &serde_json::Value,
+    profile: &CliProfile,
+) -> Result<std::path::PathBuf, String> {
+    match target["cwd"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+        .or_else(|| profile.env.get("HOME").map(std::path::PathBuf::from))
+    {
+        Some(cwd) => Ok(cwd),
+        None => std::env::current_dir().map_err(|e| e.to_string()),
+    }
+}
+
+pub(crate) fn resolve_project_transcript(
+    root: &Path,
+    source: &str,
+    uid: &str,
+    sid: &str,
+    initial: Option<std::path::PathBuf>,
+) -> Result<std::path::PathBuf, String> {
+    if let Some(candidate) = initial
+        && crate::sessions::uid_for(source, &candidate) == uid
+        && candidate.is_file()
+    {
+        return Ok(candidate);
+    }
+    for entry in std::fs::read_dir(root)
+        .map_err(|e| format!("{source}_sdk: native root unavailable ({})", e.kind()))?
+    {
+        let entry = entry
+            .map_err(|e| format!("{source}_sdk: native project unavailable ({})", e.kind()))?;
+        let candidate = entry.path().join(format!("{sid}.jsonl"));
+        if crate::sessions::uid_for(source, &candidate) == uid && candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "{source}_sdk: inventory identity no longer exists under the configured native root"
+    ))
+}
+
+pub(crate) fn pending_session_value(
+    uid: &str,
+    source: &str,
+    sid: &str,
+    cwd: &Path,
+    model: &serde_json::Value,
+) -> serde_json::Value {
+    let started = chrono::DateTime::from_timestamp(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64,
+        0,
+    )
+    .unwrap_or_default()
+    .to_rfc3339();
+    serde_json::json!({
+        "uid": uid,
+        "source": source,
+        "session_id": sid,
+        "cwd": cwd,
+        "title": "新会话",
+        "model": model,
+        "started": started,
+        "pending": true,
+    })
+}
+
 static REDACT_PATTERNS: std::sync::LazyLock<Vec<regex::Regex>> = std::sync::LazyLock::new(|| {
     [
-        r#"(?i)\bBearer\s+[^\s"']+"#,
-        r"\bsk-[A-Za-z0-9_-]+",
-        r"(?i)(?:api[_-]?key|token|password|secret)\s*[:=]\s*[^\s,;]+",
+        r#"(?i)(\bBearer\s+)[^\s"']+"#,
+        r"(?i)(\bBasic\s+)[A-Za-z0-9+/=]+",
+        r"()\bsk-[A-Za-z0-9_-]+",
+        r#"(?i)((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret|authorization)\s*[:=]\s*["']?)[^\s,;"'}]+"#,
+        r"(https?://)[^/\s:@]+:[^/\s@]+@",
     ]
     .into_iter()
     .map(|pattern| regex::Regex::new(pattern).expect("valid SDK redaction regex"))
@@ -146,7 +310,7 @@ pub(crate) fn redact(mut text: String, secrets: &[String]) -> String {
     }
     // Unknown secret-shaped values in SDK/HTTP diagnostics are redacted too.
     for regex in &*REDACT_PATTERNS {
-        text = regex.replace_all(&text, "[redacted]").into_owned();
+        text = regex.replace_all(&text, "${1}[redacted]").into_owned();
     }
     text
 }

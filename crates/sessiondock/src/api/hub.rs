@@ -322,8 +322,7 @@ pub fn open_registry(config: &HubConfig) -> std::io::Result<Registry> {
         config.networks.clone(),
         &config.cache_dir,
     )?
-    .with_snapshot_interval(config.snapshot_interval)
-    .with_standard_public_payload())
+    .with_snapshot_interval(config.snapshot_interval))
 }
 
 /// Everything the `sessiondock-hub` binary serves and drives.
@@ -679,12 +678,17 @@ fn select_voice_node(
         .map(str::to_string)
 }
 
-async fn upgrade_local_realtime_ws(
-    voice: Arc<crate::voice::VoiceService>,
-    shutdown: CancellationToken,
+async fn upgrade_local_ws<F, Fut>(
     mut request: Request,
     upgrade: Option<hyper::upgrade::OnUpgrade>,
-) -> Result<Response, Reply> {
+    code: &'static str,
+    error: &'static str,
+    on_socket: F,
+) -> Result<Response, Reply>
+where
+    F: FnOnce(axum::extract::ws::WebSocket) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
     if let Some(up) = upgrade {
         request.extensions_mut().insert(up);
     }
@@ -695,36 +699,47 @@ async fn upgrade_local_realtime_ws(
     )
     .await
     {
-        Ok(ws) => Ok(ws.on_upgrade(move |socket| voice.handle_realtime_ws(socket, shutdown))),
-        Err(_) => status(
-            StatusCode::BAD_REQUEST,
-            json!({"error": "实时语音连接需使用 WebSocket 升级", "code": "invalid_voice_ws"}),
-        ),
+        Ok(ws) => Ok(ws.on_upgrade(on_socket)),
+        Err(_) => status(StatusCode::BAD_REQUEST, json!({"error": error, "code": code})),
     }
 }
 
-async fn upgrade_local_ime_ws(
-    ime: Arc<crate::ime::ImeService>,
-    shutdown: CancellationToken,
-    mut request: Request,
+async fn forward_selected_node(
+    state: &HubState,
+    nid: &str,
+    (method, path, query, body): (&Method, &str, &proxy::Query, Option<&Map<String, Value>>),
+    headers: &axum::http::HeaderMap,
+    peer: Option<SocketAddr>,
     upgrade: Option<hyper::upgrade::OnUpgrade>,
 ) -> Result<Response, Reply> {
-    if let Some(up) = upgrade {
-        request.extensions_mut().insert(up);
-    }
-    let (mut parts, _) = request.into_parts();
-    match <axum::extract::ws::WebSocketUpgrade as axum::extract::FromRequestParts<()>>::from_request_parts(
-        &mut parts,
-        &(),
+    let node = state
+        .registry
+        .find(nid)
+        .ok_or_else(|| Reply::Invalid(NOT_REGISTERED.into()))?;
+    let target = state
+        .registry
+        .target(&node)
+        .map_err(|_| Reply::Invalid(NOT_REGISTERED.into()))?;
+    let display_ip = proxy::display_ip(headers, peer.map(|address| address.ip()));
+    Ok(proxy::proxy(
+        &state.client,
+        &target,
+        &node,
+        state.shutdown.clone(),
+        Forward {
+            nest_registry: state.registry.clone(),
+            method: method.as_str(),
+            path,
+            query,
+            body,
+            upload: None,
+            browser: headers,
+            display_ip: &display_ip,
+            upgrade,
+            terminal_observer: None,
+        },
     )
-    .await
-    {
-        Ok(ws) => Ok(ws.on_upgrade(move |socket| ime.handle_ws(socket, shutdown))),
-        Err(_) => status(
-            StatusCode::BAD_REQUEST,
-            json!({"error": "输入法实时连接需使用 WebSocket 升级", "code": "invalid_ime_ws"}),
-        ),
-    }
+    .await?)
 }
 
 async fn handle(
@@ -963,48 +978,27 @@ async fn handle(
             .voice
             .as_ref()
             .is_some_and(|v| v.has_explicit_url_override());
-        if local_override && let Some(voice) = &state.voice {
-            return match voice.list_models(refresh, state.shutdown.clone()).await {
-                Ok(payload) => ok(&payload),
-                Err(error) => Ok(error.into_response()),
-            };
-        }
         let scoped_uid = query.get("uid").and_then(|v| v.first()).map(String::as_str);
         let node_param = query
             .get("node")
             .and_then(|v| v.first())
             .map(String::as_str);
-        if let Some(nid) = select_voice_node(registry, explicit.as_deref(), scoped_uid, node_param)
+        if !local_override
+            && let Some(nid) =
+                select_voice_node(registry, explicit.as_deref(), scoped_uid, node_param)
         {
             let mut forward_query = query.clone();
             forward_query.shift_remove("uid");
             forward_query.shift_remove("node");
-            let node = registry
-                .find(&nid)
-                .ok_or_else(|| Reply::Invalid(NOT_REGISTERED.into()))?;
-            let target = registry
-                .target(&node)
-                .map_err(|_| Reply::Invalid(NOT_REGISTERED.into()))?;
-            let display_ip = proxy::display_ip(&headers, peer.map(|address| address.ip()));
-            return Ok(proxy::proxy(
-                client,
-                &target,
-                &node,
-                state.shutdown.clone(),
-                Forward {
-                    nest_registry: state.registry.clone(),
-                    method: method.as_str(),
-                    path: "/api/voice/models",
-                    query: &forward_query,
-                    body: None,
-                    upload: None,
-                    browser: &headers,
-                    display_ip: &display_ip,
-                    upgrade: None,
-                    terminal_observer: None,
-                },
+            return forward_selected_node(
+                &state,
+                &nid,
+                (&method, "/api/voice/models", &forward_query, None),
+                &headers,
+                peer,
+                None,
             )
-            .await?);
+            .await;
         }
         if let Some(voice) = &state.voice {
             return match voice.list_models(refresh, state.shutdown.clone()).await {
@@ -1023,48 +1017,30 @@ async fn handle(
             .voice
             .as_ref()
             .is_some_and(|v| v.has_explicit_url_override());
-        if local_override && let Some(voice) = &state.voice {
-            let req: crate::voice::TranscribeRequest = serde_json::from_value(Value::Object(body))
-                .map_err(|_| Reply::Invalid("无效的语音识别请求".into()))?;
-            return match voice.transcribe(req, state.shutdown.clone()).await {
-                Ok(response) => Ok(response),
-                Err(error) => Ok(error.into_response()),
-            };
-        }
         let scoped_uid = body.get("uid").and_then(Value::as_str);
         let node_param = query
             .get("node")
             .and_then(|v| v.first())
             .map(String::as_str);
-        if let Some(nid) = select_voice_node(registry, explicit.as_deref(), scoped_uid, node_param)
+        if !local_override
+            && let Some(nid) =
+                select_voice_node(registry, explicit.as_deref(), scoped_uid, node_param)
         {
             body.remove("uid");
-            let node = registry
-                .find(&nid)
-                .ok_or_else(|| Reply::Invalid(NOT_REGISTERED.into()))?;
-            let target = registry
-                .target(&node)
-                .map_err(|_| Reply::Invalid(NOT_REGISTERED.into()))?;
-            let display_ip = proxy::display_ip(&headers, peer.map(|address| address.ip()));
-            return Ok(proxy::proxy(
-                client,
-                &target,
-                &node,
-                state.shutdown.clone(),
-                Forward {
-                    nest_registry: state.registry.clone(),
-                    method: method.as_str(),
-                    path: "/api/voice/transcribe",
-                    query: &proxy::Query::new(),
-                    body: Some(&body),
-                    upload: None,
-                    browser: &headers,
-                    display_ip: &display_ip,
-                    upgrade: None,
-                    terminal_observer: None,
-                },
+            return forward_selected_node(
+                &state,
+                &nid,
+                (
+                    &method,
+                    "/api/voice/transcribe",
+                    &proxy::Query::new(),
+                    Some(&body),
+                ),
+                &headers,
+                peer,
+                None,
             )
-            .await?);
+            .await;
         }
         if let Some(voice) = &state.voice {
             let req: crate::voice::TranscribeRequest = serde_json::from_value(Value::Object(body))
@@ -1084,50 +1060,38 @@ async fn handle(
             .voice
             .as_ref()
             .is_some_and(|v| v.has_explicit_url_override());
-        if local_override && let Some(voice) = state.voice.clone() {
-            return upgrade_local_realtime_ws(voice, state.shutdown.clone(), request, upgrade)
-                .await;
-        }
         let scoped_uid = query.get("uid").and_then(|v| v.first()).map(String::as_str);
         let node_param = query
             .get("node")
             .and_then(|v| v.first())
             .map(String::as_str);
-        if let Some(nid) = select_voice_node(registry, explicit.as_deref(), scoped_uid, node_param)
+        if !local_override
+            && let Some(nid) =
+                select_voice_node(registry, explicit.as_deref(), scoped_uid, node_param)
         {
             let mut forward_query = query.clone();
             forward_query.shift_remove("uid");
             forward_query.shift_remove("node");
-            let node = registry
-                .find(&nid)
-                .ok_or_else(|| Reply::Invalid(NOT_REGISTERED.into()))?;
-            let target = registry
-                .target(&node)
-                .map_err(|_| Reply::Invalid(NOT_REGISTERED.into()))?;
-            let display_ip = proxy::display_ip(&headers, peer.map(|address| address.ip()));
-            return Ok(proxy::proxy(
-                client,
-                &target,
-                &node,
-                state.shutdown.clone(),
-                Forward {
-                    nest_registry: state.registry.clone(),
-                    method: method.as_str(),
-                    path: "/api/voice/realtime",
-                    query: &forward_query,
-                    body: None,
-                    upload: None,
-                    browser: &headers,
-                    display_ip: &display_ip,
-                    upgrade,
-                    terminal_observer: None,
-                },
+            return forward_selected_node(
+                &state,
+                &nid,
+                (&method, "/api/voice/realtime", &forward_query, None),
+                &headers,
+                peer,
+                upgrade,
             )
-            .await?);
+            .await;
         }
         if let Some(voice) = state.voice.clone() {
-            return upgrade_local_realtime_ws(voice, state.shutdown.clone(), request, upgrade)
-                .await;
+            let shutdown = state.shutdown.clone();
+            return upgrade_local_ws(
+                request,
+                upgrade,
+                "invalid_voice_ws",
+                "实时语音连接需使用 WebSocket 升级",
+                move |socket| voice.handle_realtime_ws(socket, shutdown),
+            )
+            .await;
         }
         return status(
             StatusCode::NOT_IMPLEMENTED,
@@ -1136,35 +1100,26 @@ async fn handle(
     }
     if method == Method::GET && path == "/api/ime/ws" {
         if let Some(ime) = state.ime.clone() {
-            return upgrade_local_ime_ws(ime, state.shutdown.clone(), request, upgrade).await;
+            let shutdown = state.shutdown.clone();
+            return upgrade_local_ws(
+                request,
+                upgrade,
+                "invalid_ime_ws",
+                "输入法实时连接需使用 WebSocket 升级",
+                move |socket| ime.handle_ws(socket, shutdown),
+            )
+            .await;
         }
         if let Some(nid) = select_voice_node(registry, explicit.as_deref(), None, None) {
-            let node = registry
-                .find(&nid)
-                .ok_or_else(|| Reply::Invalid(NOT_REGISTERED.into()))?;
-            let target = registry
-                .target(&node)
-                .map_err(|_| Reply::Invalid(NOT_REGISTERED.into()))?;
-            let display_ip = proxy::display_ip(&headers, peer.map(|address| address.ip()));
-            return Ok(proxy::proxy(
-                client,
-                &target,
-                &node,
-                state.shutdown.clone(),
-                Forward {
-                    nest_registry: state.registry.clone(),
-                    method: method.as_str(),
-                    path: "/api/ime/ws",
-                    query: &query,
-                    body: None,
-                    upload: None,
-                    browser: &headers,
-                    display_ip: &display_ip,
-                    upgrade,
-                    terminal_observer: None,
-                },
+            return forward_selected_node(
+                &state,
+                &nid,
+                (&method, "/api/ime/ws", &query, None),
+                &headers,
+                peer,
+                upgrade,
             )
-            .await?);
+            .await;
         }
         return status(
             StatusCode::NOT_IMPLEMENTED,
@@ -1202,32 +1157,15 @@ async fn handle(
             } else {
                 None
             };
-            let node = registry
-                .find(&nid)
-                .ok_or_else(|| Reply::Invalid(NOT_REGISTERED.into()))?;
-            let target = registry
-                .target(&node)
-                .map_err(|_| Reply::Invalid(NOT_REGISTERED.into()))?;
-            let display_ip = proxy::display_ip(&headers, peer.map(|address| address.ip()));
-            return Ok(proxy::proxy(
-                client,
-                &target,
-                &node,
-                state.shutdown.clone(),
-                Forward {
-                    nest_registry: state.registry.clone(),
-                    method: method.as_str(),
-                    path: &path,
-                    query: &query,
-                    body: body_obj.as_ref(),
-                    upload: None,
-                    browser: &headers,
-                    display_ip: &display_ip,
-                    upgrade: None,
-                    terminal_observer: None,
-                },
+            return forward_selected_node(
+                &state,
+                &nid,
+                (&method, &path, &query, body_obj.as_ref()),
+                &headers,
+                peer,
+                None,
             )
-            .await?);
+            .await;
         }
         return status(
             StatusCode::NOT_IMPLEMENTED,

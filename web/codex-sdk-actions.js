@@ -2,7 +2,8 @@
 
 // Native conversation actions share the SDK composer and existing dialogs.
 const CodexSdkActions = {
-  dialog: null, pending: false,
+  pending: false,
+  restoreInput: (...a) => SdkUI.restoreInput(...a),
 
   mount(view) {
     const holder = view.pane?.querySelector('#sdk-more-menu');
@@ -31,9 +32,7 @@ const CodexSdkActions = {
   },
 
   close() {
-    this.dialog?.close();
-    this.dialog?.remove();
-    this.dialog = null;
+    SdkUI.closeActionDialog();
     this.pending = false;
   },
 
@@ -56,9 +55,6 @@ const CodexSdkActions = {
     this.pending = operation;
     this.paint(view);
     let succeeded = false;
-    const requestId = crypto.randomUUID();
-    const renameAudit = (phase,data={}) => { if(action==='rename') browserAuditEvent('sdk.rename.'+phase,{source:'codex',...data},{uid,requestId}); };
-    renameAudit('invoked',{dialog:!argument});
     try {
       if (action === 'fork') {
         if (!await appConfirm(argument ? '从指定轮次创建分支？原会话保持不变。' : '创建当前会话的分支？将在新会话中继续，原会话保持不变。', {ok:'分支'})) return true;
@@ -70,34 +66,24 @@ const CodexSdkActions = {
           input.value = ''; view.fitInput();
           if (typeof CodexSdkCompose !== 'undefined') CodexSdkCompose.input(view);
         }
-        await this.openFork(view, response);
+        await SdkUI.openFork(view, response);
         return true;
       }
       if (action === 'rename') {
-        let name = argument;
-        if (!name) {
-          const modal = this.form('重命名会话', '输入此 Codex 会话的新名称。', '保存');
-          const field = document.createElement('input');
-          field.className = 'new-model-search'; field.setAttribute('aria-label', '会话名称'); field.required = true;
-          field.value = view.summary?.resume?.thread?.name || S.sessions.find(session => session.uid === uid)?.title || '';
-          modal.fields.append(field);
-          modal.form.onsubmit = event => { event.preventDefault(); if (field.value.trim()) modal.finish(field.value.trim()); };
-          field.focus(); field.select();
-          name = await modal.answer;
-        }
-        if (!name || !current()) { renameAudit('finished',{outcome:name?'session_changed':'cancelled'}); return true; }
-        renameAudit('requested',{title_length:name.length});
-        await view.request('api/codex-sdk/rename', {uid, name, request_id:requestId});
-        renameAudit('finished',{outcome:'succeeded'});
+        const renamed = await SdkUI.renameSession(view, {
+          argument, source: 'codex', promptNote: '输入此 Codex 会话的新名称。', rethrow: true,
+          initialTitle: view.summary?.resume?.thread?.name || S.sessions.find(session => session.uid === uid)?.title || '',
+          send: (name, request_id) => view.request('api/codex-sdk/rename', {uid, name, request_id}),
+          afterRefresh: isCurrent => {
+            const pending = view.pending(uid);
+            if (isCurrent() && !view.agent && pending) {
+              document.querySelector('#detail > .dhead')?.replaceWith(head(pending, 0));
+              layoutSessionHead();
+            }
+          },
+        });
+        if (!renamed) return true;
         succeeded = true;
-        if (current()) SdkUI.logOperation(view, '会话已重命名。');
-        await loadTermList(true);
-        await loadSessions(true, true);
-        const pending = view.pending(uid);
-        if (current() && !view.agent && pending) {
-          document.querySelector('#detail > .dhead')?.replaceWith(head(pending, 0));
-          layoutSessionHead();
-        }
       } else if (action === 'revert') {
         const turn = argument || await this.chooseRevert(view);
         if (!turn || !current()) return true;
@@ -131,7 +117,6 @@ const CodexSdkActions = {
         if (typeof CodexSdkCompose !== 'undefined') CodexSdkCompose.input(view);
       }
     } catch (error) {
-      renameAudit('finished',{outcome:'failed'});
       if (current()) view.setFeedback(`会话操作失败：${error.message}`, true);
     } finally {
       if (this.pending === operation) this.pending = false;
@@ -139,21 +124,6 @@ const CodexSdkActions = {
       if (operation.timelineUid) void followSelectedTimeline(false);
     }
     return true;
-  },
-
-  async openFork(view, response) {
-    const sourceUid = view.uid, sourceAgent = view.agent;
-    if (response.session) T.sdkSessions = [...T.sdkSessions.filter(row => row.uid !== response.uid), response.session];
-    SdkView.selectMode(response.uid, null, 'sdk');
-    // Native forks are normally persisted immediately, so hydrate their
-    // inventory before opening instead of treating them as empty starts.
-    if (!response.session?.sdk_pending || sourceUid.startsWith('kiro:')) await loadSessions(true, true);
-    // An explicit fork keeps both branches available. Reuse the durable
-    // parent visibility preference; child views must not reveal their owner.
-    if (!sourceAgent && S.sessions.some(row => row.uid === sourceUid && row.fork_parent))
-      await setForkParentVisibility([sourceUid], true);
-    await loadSessions(true, true);
-    await openSession(response.uid);
   },
 
   decorate(view, node, message) {
@@ -175,22 +145,16 @@ const CodexSdkActions = {
 
   async assistantFork(view, node) {
     if (this.pending) return;
-    const {nextUser, hasGap} = SdkUI.nextUserBubble(view, node);
-    if (hasGap) {
-      view.setFeedback('此回复后存在折叠的历史缺口；请先展开紧随其后的历史记录再创建分支。', true);
-      return;
-    }
+    const target = SdkUI.assistantForkTarget(view, node, !!view.turn);
+    if (!target) return;
     let beforeTurn = null;
-    if (nextUser) {
-      const message = nextUser._sdkMessage;
+    if (target.nextUser) {
+      const message = target.nextUser._sdkMessage;
       beforeTurn = message?.turn_id;
       if (message?.codex_turn_start !== true || !beforeTurn || beforeTurn === node._sdkMessage?.turn_id) {
         view.setFeedback('此处没有可用的轮次分界，请在完整轮次的最终回复上创建分支。', true);
         return;
       }
-    } else if (view.turn) {
-      view.setFeedback('当前回合尚未结束；请等待回复完成后再创建分支。', true);
-      return;
     }
     const generation = view.generation, uid = view.uid, operation = {};
     const current = () => view.current(generation) && view.uid === uid;
@@ -204,25 +168,13 @@ const CodexSdkActions = {
       const body = beforeTurn ? {uid, last_turn_id: beforeTurn, before_turn_id: beforeTurn} : {uid, last_turn_id: null};
       const response = await view.request('api/codex-sdk/fork', body);
       if (!current()) return;
-      await this.openFork(view, response);
+      await SdkUI.openFork(view, response);
     } catch (error) {
       if (current()) view.setFeedback(`消息操作失败：${error.message}`, true);
     } finally {
       if (this.pending === operation) this.pending = false;
       if (current()) this.paint(view);
     }
-  },
-
-  async restoreInput(view, text) {
-    const generation = view.generation;
-    await CodexSdkCompose.states.get(view)?.ready;
-    if (!view.current(generation)) return;
-    const input = view.input;
-    if (!input) return;
-    if (input.value.trim() && input.value !== text) input.value += '\n\n' + text;
-    else input.value = text;
-    view.fitInput(); CodexSdkCompose.input(view); input.focus();
-    if (CodexSdkCompose.states.get(view)?.draft) await persistComposerDraft(view.uid);
   },
 
   async finishRevert(view, generation, operation) {
@@ -262,7 +214,7 @@ const CodexSdkActions = {
         if (!current()) return;
         if (await this.finishRevert(view, generation, operation)) {
           const resultUid = view.uid, resultGeneration = view.generation;
-          await this.restoreInput(view, String(message.text || ''));
+          await SdkUI.restoreInput(view, String(message.text || ''));
           if (view.current(resultGeneration) && view.uid === resultUid) SdkUI.logOperation(view, '回退完成。', false, boundary);
         }
       } else {
@@ -270,8 +222,8 @@ const CodexSdkActions = {
         if (!current()) return;
         const response = await view.request('api/codex-sdk/fork', {uid, last_turn_id:message.turn_id, before_turn_id:message.turn_id});
         if (!current()) return;
-        await this.openFork(view, response);
-        if (view.uid === response.uid) await this.restoreInput(view, String(message.text || ''));
+        await SdkUI.openFork(view, response);
+        if (view.uid === response.uid) await SdkUI.restoreInput(view, String(message.text || ''));
       }
     } catch (error) { if (current()) view.setFeedback(`消息操作失败：${error.message}`, true); }
     finally {
@@ -291,36 +243,8 @@ const CodexSdkActions = {
     throw new Error('用法：/review uncommitted，或 /review branch 分支，/review commit SHA，/review custom 审查要求');
   },
 
-  form(title, note, ok) {
-    this.dialog?.remove();
-    const dialog = document.createElement('dialog');
-    dialog.className = 'app-dialog';
-    dialog.id = 'sdk-action-dialog';
-    const form = document.createElement('form');
-    form.className = 'report-form';
-    form.innerHTML = '<div class="modal-head"><div><h2></h2></div><button type="button" class="modal-close" aria-label="关闭">×</button></div>'
-      + '<p class="continue-session-reference"></p><div class="sdk-action-fields"></div>'
-      + '<div class="app-popup-message" role="status"></div><div class="modal-actions">'
-      + '<button type="button" class="btn" data-action="cancel">取消</button>'
-      + '<button type="submit" class="btn primary" data-action="submit"></button></div>';
-    form.querySelector('h2').textContent = title;
-    form.querySelector('p').textContent = note;
-    form.querySelector('[data-action="submit"]').textContent = ok;
-    dialog.setAttribute('aria-label', title);
-    dialog.append(form);
-    document.body.append(dialog);
-    this.dialog = dialog;
-    dialog.showModal();
-    let finish;
-    const answer = new Promise(resolve => { finish = resolve; });
-    dialog.addEventListener('close', () => { finish(null); dialog.remove(); if (this.dialog === dialog) this.dialog = null; });
-    form.querySelector('.modal-close').onclick = form.querySelector('[data-action="cancel"]').onclick = () => dialog.close();
-    return {dialog, form, fields:form.querySelector('.sdk-action-fields'), error:form.querySelector('[role="status"]'),
-      answer, finish: value => { finish(value); dialog.close(); }};
-  },
-
   async chooseRevert(view) {
-    const modal = this.form('回退对话', '选择要移除的首轮，该轮及之后的对话会被移除。仅回退会话历史，不回滚工作区文件。', '回退');
+    const modal = SdkUI.form('回退对话', '选择要移除的首轮，该轮及之后的对话会被移除。仅回退会话历史，不回滚工作区文件。', '回退');
     const label = document.createElement('label');
     label.className = 'new-effort';
     const select = document.createElement('select');
@@ -389,7 +313,7 @@ const CodexSdkActions = {
   },
 
   async chooseReview() {
-    const modal = this.form('代码审查', '选择审查范围，审查结果会显示在当前会话中。', '开始审查');
+    const modal = SdkUI.form('代码审查', '选择审查范围，审查结果会显示在当前会话中。', '开始审查');
     modal.fields.innerHTML = '<label class="new-effort"><select id="sdk-review-target" aria-label="审查范围">'
       + '<option value="uncommitted">未提交的更改</option><option value="branch">与基准分支比较</option>'
       + '<option value="commit">指定提交</option><option value="custom">自定义审查要求</option></select></label>'

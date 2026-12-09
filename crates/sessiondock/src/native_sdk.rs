@@ -12,7 +12,7 @@ use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Write},
+    io,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -592,24 +592,8 @@ impl NativeSdks {
         let Some(path) = path else {
             return Ok(());
         };
-        let temporary = path.with_extension("tmp");
-        let result = (|| -> io::Result<()> {
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).truncate(true).write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&temporary)?;
-            file.write_all(&serde_json::to_vec(rows)?)?;
-            file.sync_all()?;
-            std::fs::rename(&temporary, path)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result.map_err(|error| format!("SDK 创建回执保存失败：{error}"))
+        crate::sdk_common::save_atomic(path, rows)
+            .map_err(|error| format!("SDK 创建回执保存失败：{error}"))
     }
 
     fn remember_binding(&self, target: &Value, active: bool) -> Result<(), String> {

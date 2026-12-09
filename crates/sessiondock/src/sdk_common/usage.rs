@@ -52,7 +52,7 @@ impl Usage<'_> {
 
     pub(crate) fn result(&mut self, frame: &Value) {
         let known = number(&self.usage["tokens"], "total_tokens") > 0.0
-            || number(&self.usage, "cost_usd") > 0.0;
+            || number(self.usage, "cost_usd") > 0.0;
         let zeroed = frame["modelUsage"].as_object().is_some_and(|models| {
             models.values().all(|model| {
                 [

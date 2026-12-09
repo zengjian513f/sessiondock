@@ -1,17 +1,4 @@
 use super::*;
-pub(super) use crate::sdk_common::diagnostic_secrets;
-
-#[derive(Clone)]
-pub(super) enum Outbound {
-    Hosted(crate::sdk_common::outbox::Sender),
-}
-impl Outbound {
-    pub fn send(&self, frame: Value) -> Result<(), String> {
-        match self {
-            Self::Hosted(sender) => sender.send(frame),
-        }
-    }
-}
 
 impl Bridge {
     pub(super) async fn ensure(self: &Arc<Self>, session: &Arc<Session>) -> Result<(), String> {
@@ -57,19 +44,11 @@ impl Bridge {
                 session.publish(&mut live);
                 Ok(())
             }
-            Err(error) => {
-                // A startup failure must not leave a headless runtime orphaned.
-                // Cancel this runtime rather than session.stop, so a
-                // later open may retry this same selected session.
-                let mut live = lock(&session.live);
-                live.error = Some(error.clone());
-                live.error_kind = Some("transport");
-                if let Some(stop) = &live.runtime_stop {
-                    stop.cancel();
-                }
-                session.publish(&mut live);
-                Err(error)
-            }
+            Err(error) => Err(crate::sdk_common::hosted::fail_initialize(
+                &session.live,
+                error,
+                |live| session.publish(live),
+            )),
         }
     }
 

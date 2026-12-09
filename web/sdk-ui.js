@@ -128,6 +128,113 @@ const SdkUI = {
       this.syncTitleRename();
     }
   },
+  actionDialog: null,
+  closeActionDialog() {
+    this.actionDialog?.close();
+    this.actionDialog?.remove();
+    this.actionDialog = null;
+  },
+  form(title, note, ok) {
+    this.actionDialog?.remove();
+    const dialog = document.createElement('dialog');
+    dialog.className = 'app-dialog';
+    dialog.id = 'sdk-action-dialog';
+    const form = document.createElement('form');
+    form.className = 'report-form';
+    form.innerHTML = '<div class="modal-head"><div><h2></h2></div><button type="button" class="modal-close" aria-label="关闭">×</button></div>'
+      + '<p class="continue-session-reference"></p><div class="sdk-action-fields"></div>'
+      + '<div class="app-popup-message" role="status"></div><div class="modal-actions">'
+      + '<button type="button" class="btn" data-action="cancel">取消</button>'
+      + '<button type="submit" class="btn primary" data-action="submit"></button></div>';
+    form.querySelector('h2').textContent = title;
+    form.querySelector('p').textContent = note;
+    form.querySelector('[data-action="submit"]').textContent = ok;
+    dialog.setAttribute('aria-label', title);
+    dialog.append(form);
+    document.body.append(dialog);
+    this.actionDialog = dialog;
+    dialog.showModal();
+    let finish;
+    const answer = new Promise(resolve => { finish = resolve; });
+    dialog.addEventListener('close', () => { finish(null); dialog.remove(); if (this.actionDialog === dialog) this.actionDialog = null; });
+    form.querySelector('.modal-close').onclick = form.querySelector('[data-action="cancel"]').onclick = () => dialog.close();
+    return {dialog, form, fields: form.querySelector('.sdk-action-fields'), error: form.querySelector('[role="status"]'),
+      answer, finish: value => { finish(value); dialog.close(); }};
+  },
+  async openFork(view, response) {
+    const sourceUid = view.uid, sourceAgent = view.agent;
+    if (response.session) T.sdkSessions = [...T.sdkSessions.filter(row => row.uid !== response.uid), response.session];
+    SdkView.selectMode(response.uid, null, 'sdk');
+    if (!response.session?.sdk_pending || sourceUid.startsWith('kiro:')) await loadSessions(true, true);
+    if (!sourceAgent && S.sessions.some(row => row.uid === sourceUid && row.fork_parent))
+      await setForkParentVisibility([sourceUid], true);
+    await loadSessions(true, true);
+    await openSession(response.uid);
+  },
+  async restoreInput(view, text) {
+    const generation = view.generation;
+    await CodexSdkCompose.states.get(view)?.ready;
+    if (!view.current(generation)) return;
+    const input = view.input;
+    if (!input) return;
+    if (input.value.trim() && input.value !== text) input.value += '\n\n' + text;
+    else input.value = text;
+    view.fitInput(); CodexSdkCompose.input(view); input.focus();
+    if (CodexSdkCompose.states.get(view)?.draft) await persistComposerDraft(view.uid);
+  },
+  assistantForkTarget(view, node, busy) {
+    const {nextUser, hasGap} = this.nextUserBubble(view, node);
+    if (hasGap) {
+      view.setFeedback('此回复后存在折叠的历史缺口；请先展开紧随其后的历史记录再创建分支。', true);
+      return null;
+    }
+    if (!nextUser && busy) {
+      view.setFeedback('当前回合尚未结束；请等待回复完成后再创建分支。', true);
+      return null;
+    }
+    return {nextUser};
+  },
+  async renameSession(view, {argument, source, promptNote, initialTitle, unsupported = false, send, beforeRefresh, afterRefresh, rethrow = false}) {
+    const uid = view.uid, generation = view.generation, requestId = crypto.randomUUID();
+    const current = () => view.current(generation) && view.uid === uid;
+    const audit = (phase, data = {}) => browserAuditEvent('sdk.rename.' + phase, {source, ...data}, {uid, requestId});
+    audit('invoked', {dialog: !argument});
+    if (unsupported) {
+      view.setFeedback('当前原生机器接口尚未提供改名；输入已保留。', true);
+      audit('finished', {outcome: 'unsupported'});
+      return false;
+    }
+    try {
+      let title = argument;
+      if (!title) {
+        const modal = this.form('重命名会话', promptNote, '保存');
+        const field = document.createElement('input');
+        field.className = 'new-model-search'; field.setAttribute('aria-label', '会话名称'); field.required = true;
+        field.value = initialTitle || '';
+        modal.fields.append(field);
+        modal.form.onsubmit = event => { event.preventDefault(); if (field.value.trim()) modal.finish(field.value.trim()); };
+        field.focus(); field.select();
+        title = await modal.answer;
+      }
+      if (!title || !current()) { audit('finished', {outcome: title ? 'session_changed' : 'cancelled'}); return false; }
+      audit('requested', {title_length: title.length});
+      await send(title, requestId);
+      audit('finished', {outcome: 'succeeded'});
+      if (current()) {
+        this.logOperation(view, '会话已重命名。');
+        await beforeRefresh?.();
+      }
+      await loadTermList(true);
+      await loadSessions(true, true);
+      afterRefresh?.(current);
+      return true;
+    } catch (error) {
+      audit('finished', {outcome: 'failed'});
+      if (rethrow) throw error;
+      if (current()) view.setFeedback(`改名失败：${error.message}`, true);
+      return false;
+    }
+  },
   mount(view, {name, readOnly, historyReady, settings}) {
     view.backgroundTasks = null;
     const pane = view.pane;
@@ -1370,6 +1477,124 @@ const SdkUI = {
       if (this.box) stickBottom(this.box, true);
     },
 
+    openBase(uid, pane, agent, {historyReady = null, readOnly = false} = {}) {
+      this.close();
+      this.uid = uid; this.agent = agent; this.pane = pane;
+      this.historyReady = historyReady; this.readOnly = readOnly;
+      this.pendingAtOpen = !agent && !!this.pending(uid);
+      return ++this.generation;
+    },
+
+    closeBase(closeControls) {
+      this.sdkCursor = null;
+      this.cancelSnapshotBuild();
+      this.setConnected(false);
+      if (this.input) PathCompletion.close(this.input);
+      CodexSdkCompose.close(this);
+      closeControls?.();
+      SdkUI.closeToolbar(this);
+      this.generation++;
+      this.es?.close(); this.es = null;
+      this.openRead?.abort(); this.openRead = null;
+      clearTimeout(this.historyTimer); clearTimeout(this.reconnectTimer); clearTimeout(this.streamWatchdog);
+      disposeMessageObservers(this.box);
+      this.pane = this.box = this.history = this.live = this.notice = this.input = null;
+      this.uid = ''; this.agent = null; this.historyData = this.historyEntry = this.historyReady = null;
+      this.historyFailed = this.openFailed = false;
+    },
+
+    async runSend(submit) {
+      const generation = this.generation, button = this.pane.querySelector('#sdk-send');
+      if (button.disabled) { this.setFeedback(SdkUI.sendUnavailable(this), false, true); return; }
+      this.setFeedback('');
+      button.disabled = true; button.setAttribute('aria-busy', 'true');
+      try { await submit(generation); }
+      catch (error) { if (this.current(generation)) this.setFeedback(`发送失败：${error.message}`, true); }
+      finally {
+        if (this.current(generation)) CodexSdkCompose.failed(this);
+        button.disabled = false; button.removeAttribute('aria-busy');
+        if (this.current(generation)) sdkSyncSettings(this);
+      }
+    },
+
+    cancelSnapshotBuild() {
+      clearTimeout(this.snapshotBuild?.timer);
+      clearTimeout(this.eventDrain?.timer);
+      this.snapshotBuild = null;
+      if (this.eventDrain !== undefined) this.eventDrain = null;
+    },
+
+    scheduleSnapshotPrepare(items, {workName, workMeta, jobExtra, buildItem, onCommit}) {
+      const job = {generation: this.generation, index: 0, nodes: new Map(), timer: 0, ...jobExtra};
+      this.snapshotBuild = job;
+      const prepare = () => {
+        if (this.snapshotBuild !== job || !this.current(job.generation)) return;
+        measureBrowserWork(workName, () => {
+          const start = performance.now();
+          do { buildItem(items[job.index++], job.nodes); }
+          while (job.index < items.length && performance.now() - start < 8);
+        }, workMeta);
+        if (job.index < items.length) { job.timer = setTimeout(prepare, 0); return; }
+        this.snapshotBuild = null;
+        onCommit(job);
+      };
+      job.timer = setTimeout(prepare, 0);
+    },
+
+    openSdkEventStream(generation, endpoint, params, {onResumed, onStall, onPacket, onError}) {
+      const uid = this.uid;
+      const query = new URLSearchParams({uid, agent: this.agent || '', ...params, resume: '1'});
+      if (this.sdkCursor) query.set('cursor', this.sdkCursor);
+      identifySdkStream(query, uid);
+      const es = new EventSource(appUrl(`${endpoint}?${query}`));
+      this.es = es;
+      const activity = () => {
+        if (!this.current(generation) || this.es !== es) return;
+        clearTimeout(this.streamWatchdog);
+        this.streamWatchdog = setTimeout(() => {
+          if (!this.current(generation) || this.es !== es) return;
+          browserAuditEvent('sdk.stream.reconnect', {reason: 'heartbeat_timeout'}, {uid});
+          onStall(es, query);
+        }, 30000);
+      };
+      es.addEventListener('resumed', () => {
+        if (!this.current(generation) || this.es !== es) return;
+        activity();
+        onResumed?.();
+        this.setConnected(true);
+        this.paintStatus();
+      });
+      es.addEventListener('heartbeat', activity);
+      es.addEventListener('sdk', event => {
+        if (!this.current(generation) || this.es !== es) return;
+        let packet;
+        try { packet = JSON.parse(event.data); } catch { return; }
+        activity();
+        onPacket(packet, event, es);
+      });
+      es.onerror = () => {
+        if (!this.current(generation) || this.es !== es) return;
+        onError(es, query);
+      };
+      activity();
+      return {es, query};
+    },
+
+    async answerRequest(endpoint, request, result, card) {
+      const generation = this.generation;
+      const controls = card.querySelectorAll('button, input, textarea');
+      controls.forEach(control => { control.disabled = true; });
+      try {
+        await this.request(endpoint, {uid: this.uid, key: request.key, result});
+        card.classList.add('sdk-answered');
+      } catch (error) {
+        if (this.current(generation)) {
+          controls.forEach(control => { control.disabled = false; });
+          this.setFeedback(`回答失败：${error.message}`, true);
+        }
+      }
+    },
+
   },
   appendQuestionFields(body, questions, {namePrefix, codex = false, formatAnswer}) {
     return questions.map((field, index) => {
@@ -1603,3 +1828,51 @@ const SdkUI = {
     row._footerState = {controlsMetaKey, nodes: list, keep, nextOverflowWidth, triggerReserve};
   },
 };
+
+function sdkSettingValue(view, key, current) {
+  view.nativeSettingValues.set(key, current);
+  const pending = view.settingChoices.get(key);
+  if (!pending) return current;
+  if (current === pending.value || (pending.original != null && pending.original !== '' && current !== pending.original)) pending.observed = true;
+  if (pending.accepted && pending.observed) { view.settingChoices.delete(key); return current; }
+  return pending.value;
+}
+
+async function sdkUpdateSettings(view, values, request, paint) {
+  if (view.settingChoices.size) throw new Error('设置正在等待原生确认，请稍后再修改');
+  const generation = view.generation, choices = view.settingChoices;
+  const updates = Object.entries(values).map(([key, value]) => {
+    const pending = {value, original: view.nativeSettingValues.get(key), accepted: false, observed: false};
+    choices.set(key, pending); return [key, pending];
+  });
+  paint();
+  try {
+    await request();
+    if (!view.current(generation)) return;
+    for (const [, pending] of updates) pending.accepted = true;
+  } catch (error) {
+    for (const [key, pending] of updates) if (choices.get(key) === pending) choices.delete(key);
+    throw error;
+  } finally { if (view.current(generation)) paint(); }
+}
+
+function sdkSyncSettings(view) {
+  SdkUI.syncTitleRename();
+  if (!view.pane) return;
+  const pending = view.settingChoices?.size > 0;
+  const unavailable = view.readOnly || !view.connected;
+  for (const select of view.pane.querySelectorAll('#sdk-model, #sdk-effort, #sdk-mode, #sdk-tier, #sdk-control-approval, #sdk-control-sandbox, select[id^="native-sdk-"]')) {
+    select.disabled = unavailable || pending;
+    if (pending) select.setAttribute('aria-busy', 'true'); else select.removeAttribute('aria-busy');
+  }
+  const button = view.pane.querySelector('#sdk-send');
+  button.disabled = unavailable || pending || !!view.stopped || !!CodexSdkCompose.states.get(view)?.sending
+    || button.hasAttribute('aria-busy');
+  const reason = button.disabled ? SdkUI.sendUnavailable(view) : '';
+  if (button.disabled) button.title = reason;
+  const feedback = view.pane.querySelector('.sdk-input-feedback[data-send-unavailable]');
+  if (feedback && feedback.textContent !== reason) view.setFeedback(reason, false, !!reason);
+  CodexSdkCompose.states.get(view)?.initialSendReady?.();
+}
+
+Object.assign(SdkUI, {sdkSettingValue, sdkUpdateSettings, sdkSyncSettings});

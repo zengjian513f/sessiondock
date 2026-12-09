@@ -87,22 +87,18 @@ fn agent_tool(name: &str) -> bool {
         "wait_agent" | "wait" | "send_input" | "close_agent" | "resume_agent" | "spawn_agent"
     )
 }
-pub(super) fn script(code: &str, map: &IdentityMap) -> Result<String, TransferError> {
-    if !map.threads.keys().any(|id| code.contains(id)) {
-        return Ok(code.into());
-    }
-    let ts = tokens(code);
-    let mut edits = Vec::new();
+fn walk_agent_targets(
+    ts: &[Token],
+    mut on_value: impl FnMut(&[Token], usize, bool) -> Result<(), TransferError>,
+) -> Result<(), TransferError> {
     for i in 2..ts.len().saturating_sub(2) {
         if ts[i].string
             || ts[i - 1].text != "."
             || ts[i - 2].text != "tools"
             || ts[i + 1].text != "("
             || ts[i + 2].text != "{"
+            || !agent_tool(&ts[i].text)
         {
-            continue;
-        }
-        if !agent_tool(&ts[i].text) {
             continue;
         }
         let mut depth = 1i32;
@@ -114,42 +110,56 @@ pub(super) fn script(code: &str, map: &IdentityMap) -> Result<String, TransferEr
             if !ts[j].string && ts[j].text == "}" {
                 depth -= 1;
             }
-            if depth == 1 && j + 2 < ts.len() && ts[j + 1].text == ":" {
-                let key = &ts[j].text;
-                if matches!(key.as_str(), "target" | "targets" | "id" | "ids") {
-                    let mut k = j + 2;
-                    let array = ts[k].text == "[";
-                    if array {
-                        k += 1;
-                    }
-                    while k < ts.len() {
-                        if array && ts[k].text == "]" {
-                            break;
-                        }
-                        if ts[k].string {
-                            if code.as_bytes()[ts[k].start] == b'`' && ts[k].text.contains("${") {
-                                return Err(failure());
-                            }
-                            if let Some(new) = map.threads.get(&ts[k].text) {
-                                edits.push((ts[k].start, ts[k].end, serde_json::to_string(new)?));
-                            }
-                            let next = ts.get(k + 1).map(|t| t.text.as_str());
-                            if !matches!(next, Some("," | "]" | "}")) {
-                                return Err(failure());
-                            }
-                            if !array {
-                                break;
-                            }
-                        } else if !array || ts[k].text != "," {
-                            return Err(failure());
-                        }
-                        k += 1;
-                    }
+            if depth == 1
+                && j + 2 < ts.len()
+                && ts[j + 1].text == ":"
+                && matches!(ts[j].text.as_str(), "target" | "targets" | "id" | "ids")
+            {
+                let mut k = j + 2;
+                let array = ts[k].text == "[";
+                if array {
+                    k += 1;
                 }
+                on_value(ts, k, array)?;
             }
             j += 1;
         }
     }
+    Ok(())
+}
+
+pub(super) fn script(code: &str, map: &IdentityMap) -> Result<String, TransferError> {
+    if !map.threads.keys().any(|id| code.contains(id)) {
+        return Ok(code.into());
+    }
+    let ts = tokens(code);
+    let mut edits = Vec::new();
+    walk_agent_targets(&ts, |ts, mut k, array| {
+        while k < ts.len() {
+            if array && ts[k].text == "]" {
+                break;
+            }
+            if ts[k].string {
+                if code.as_bytes()[ts[k].start] == b'`' && ts[k].text.contains("${") {
+                    return Err(failure());
+                }
+                if let Some(new) = map.threads.get(&ts[k].text) {
+                    edits.push((ts[k].start, ts[k].end, serde_json::to_string(new)?));
+                }
+                let next = ts.get(k + 1).map(|t| t.text.as_str());
+                if !matches!(next, Some("," | "]" | "}")) {
+                    return Err(failure());
+                }
+                if !array {
+                    break;
+                }
+            } else if !array || ts[k].text != "," {
+                return Err(failure());
+            }
+            k += 1;
+        }
+        Ok(())
+    })?;
     edits.sort_by_key(|(s, _, _)| *s);
     edits.dedup_by_key(|e| e.0);
     let mut result = code.to_owned();
@@ -234,54 +244,22 @@ pub(super) fn rewrite(row: &mut Value, map: &IdentityMap) -> Result<(), Transfer
 pub(super) fn references(code: &str) -> Vec<String> {
     let ts = tokens(code);
     let mut result = Vec::new();
-    for i in 2..ts.len().saturating_sub(2) {
-        if ts[i].string
-            || ts[i - 1].text != "."
-            || ts[i - 2].text != "tools"
-            || ts[i + 1].text != "("
-            || ts[i + 2].text != "{"
-        {
-            continue;
-        }
-        if !agent_tool(&ts[i].text) {
-            continue;
-        }
-        let mut depth = 1i32;
-        let mut j = i + 3;
-        while j < ts.len() && depth > 0 {
-            if !ts[j].string && ts[j].text == "{" {
-                depth += 1;
-            }
-            if !ts[j].string && ts[j].text == "}" {
-                depth -= 1;
-            }
-            if depth == 1
-                && j + 2 < ts.len()
-                && ts[j + 1].text == ":"
-                && matches!(ts[j].text.as_str(), "target" | "targets" | "id" | "ids")
-            {
-                let mut k = j + 2;
-                let array = ts[k].text == "[";
-                if array {
-                    k += 1;
+    let _ = walk_agent_targets(&ts, |ts, mut k, array| {
+        while k < ts.len() {
+            if ts[k].string {
+                if uuid(&ts[k].text) {
+                    result.push(ts[k].text.clone());
                 }
-                while k < ts.len() {
-                    if ts[k].string {
-                        if uuid(&ts[k].text) {
-                            result.push(ts[k].text.clone());
-                        }
-                        if !array {
-                            break;
-                        }
-                    } else if (array && matches!(ts[k].text.as_str(), "]" | "}")) || !array {
-                        break;
-                    }
-                    k += 1;
+                if !array {
+                    break;
                 }
+            } else if (array && matches!(ts[k].text.as_str(), "]" | "}")) || !array {
+                break;
             }
-            j += 1;
+            k += 1;
         }
-    }
+        Ok(())
+    });
     result
 }
 fn uuid(s: &str) -> bool {

@@ -199,10 +199,6 @@ static TIMELINE_PROTOCOL: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static regex")
 });
 
-static BASH_INPUT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)^\s*<bash-input>(.*?)</bash-input>\s*$").expect("static regex")
-});
-
 static PAIRED_TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"<(command-[a-z-]+|system-reminder|local-command[a-z-]*)>").expect("static regex")
 });
@@ -358,8 +354,20 @@ pub(in crate::sessions) fn visible_text(content: &Value) -> String {
 }
 
 pub fn claude_bash_input(text: &str) -> Option<String> {
-    let captures = BASH_INPUT.captures(text)?;
-    let decoded = html_escape::decode_html_entities(captures.get(1).map_or("", |m| m.as_str()));
+    const OPEN: &str = "<bash-input>";
+    const CLOSE: &str = "</bash-input>";
+    let text = py_strip(text);
+    if text.len() < OPEN.len() + CLOSE.len()
+        || !text
+            .get(..OPEN.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(OPEN))
+        || !text
+            .get(text.len() - CLOSE.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(CLOSE))
+    {
+        return None;
+    }
+    let decoded = html_escape::decode_html_entities(&text[OPEN.len()..text.len() - CLOSE.len()]);
     let command = py_strip(&decoded);
     if command.is_empty() {
         return None;

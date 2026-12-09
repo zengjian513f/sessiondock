@@ -125,10 +125,9 @@ pub(super) fn extract_models_from_config_options(
                         .or_else(|| item["id"].as_str())
                         .or_else(|| item.as_str())
                         .filter(|s| !s.trim().is_empty())
+                        && !efforts_list.contains(&val.to_string())
                     {
-                        if !efforts_list.contains(&val.to_string()) {
-                            efforts_list.push(val.to_string());
-                        }
+                        efforts_list.push(val.to_string());
                     }
                 }
             }

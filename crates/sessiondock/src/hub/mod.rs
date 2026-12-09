@@ -5,8 +5,7 @@
 //!
 //! Nothing here binds a listener or touches session roots. The node side
 //! (second listener, `node_auth`) and the hub binary (`api::hub`)
-//! wire these pieces: `Registry::open(path, networks, cache_dir)
-//! .with_public_payload(namespace::public_payload)` +
+//! wire these pieces: `Registry::open(path, networks, cache_dir)` +
 //! `Monitor::spawn(registry, client, shutdown)`, then `aggregate::*` for the
 //! merged routes and `proxy::*` for everything addressed to one machine.
 

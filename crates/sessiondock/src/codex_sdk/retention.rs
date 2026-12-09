@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::HashSet,
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -62,24 +61,8 @@ impl Retention {
             next.threads.remove(id);
         }
         if let Some(path) = &self.path {
-            let save = || -> io::Result<()> {
-                let temporary = path.with_extension("tmp");
-                let mut options = fs::OpenOptions::new();
-                options.create(true).truncate(true).write(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let mut file = options.open(&temporary)?;
-                file.write_all(&serde_json::to_vec(&next)?)?;
-                file.sync_all()?;
-                fs::rename(temporary, path)?;
-                #[cfg(unix)]
-                fs::File::open(path.parent().expect("subscription directory"))?.sync_all()?;
-                Ok(())
-            };
-            save().map_err(|error| RpcError::Storage(format!("Codex 订阅保存失败：{error}")))?;
+            crate::sdk_common::save_atomic_sync_dir(path, &next)
+                .map_err(|error| RpcError::Storage(format!("Codex 订阅保存失败：{error}")))?;
         }
         *record = next;
         Ok(())
@@ -121,12 +104,12 @@ impl Inner {
         let missing: Vec<_> = {
             let threads = self.threads.lock().expect("threads");
             ids.iter()
-                .cloned()
                 .filter(|id| {
                     !threads
-                        .get(id)
+                        .get(*id)
                         .is_some_and(|t| t.loaded_on() == Some(connection.generation()))
                 })
+                .cloned()
                 .collect()
         };
         if missing.is_empty() {
@@ -152,7 +135,7 @@ impl Inner {
                 continue;
             }
             // ensure restores metadata/receipts only; it never replays input.
-            if let Err(error) = self.ensure_on(&connection, &id).await {
+            if let Err(error) = self.ensure_on(connection, &id).await {
                 eprintln!("Codex subscription recovery: {error}");
             }
         }

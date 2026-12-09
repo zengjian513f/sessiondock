@@ -59,16 +59,6 @@ pub(crate) struct Selected<'a> {
 
 /// Media URLs are granted after selection; the planner only needs to know that
 /// an otherwise empty result carries an image and must remain visible.
-pub(crate) fn presentation_plan(selected: &[Selected<'_>], split: Option<usize>) -> Value {
-    crate::presentation::plans(
-        selected
-            .iter()
-            .map(|s| (&*s.event.message, !s.event.media.is_empty())),
-        split,
-        false,
-    )
-}
-
 pub(crate) fn write_presentation_plan(
     out: &mut Vec<u8>,
     selected: &[Selected<'_>],
@@ -588,23 +578,6 @@ impl ViewSnapshot {
         Ok(result)
     }
 
-    pub fn messages(&self, query: &MessageQuery) -> Result<Value, SessionError> {
-        validate_message_query(query)?;
-        let selection = select_batch(self, query, None)?;
-        let (mut response, tail) = batch_fields(self, &selection);
-        response["messages"] = Value::Array(
-            selection
-                .selected
-                .iter()
-                .map(|item| (*item.event.message).clone())
-                .collect(),
-        );
-        if let (Value::Object(fields), Value::Object(tail)) = (&mut response, tail) {
-            fields.extend(tail);
-        }
-        Ok(response)
-    }
-
     /// Same append selection as messages, without serializing message bodies or
     /// issuing media/file grants for conversations the browser has not opened.
     pub(crate) fn unread_summary(&self, query: &MessageQuery) -> Result<Value, SessionError> {
@@ -718,10 +691,6 @@ impl ViewSnapshot {
             "head": self.head})
     }
 
-    pub fn cursor(&self) -> Value {
-        json!({"end": self.view.parsed.committed, "head": self.head, "anchor": self.anchor})
-    }
-
     /// Searchable semantic body: `(role, text)` of every non-status event
     /// in timeline order, without media, cursors or private payloads. The
     /// inferred rename event is not searchable.
@@ -780,7 +749,7 @@ impl ViewSnapshot {
     }
 }
 
-pub(crate) fn validate_message_query(query: &MessageQuery) -> Result<(), SessionError> {
+fn validate_message_query(query: &MessageQuery) -> Result<(), SessionError> {
     if !["", "0", "1"].contains(&query.append.as_str())
         || !["", "0", "1"].contains(&query.window.as_str())
     {
@@ -1309,18 +1278,6 @@ pub(super) fn batch_fields_without_presentation(
     (head, split, tail)
 }
 
-/// The per-request fields before `messages` (`meta` … `anchor`) and after
-/// it (`presentation` … `activity`), exactly as `message_batch` orders them.
-pub(crate) fn batch_fields(snapshot: &ViewSnapshot, selection: &Selection<'_>) -> (Value, Value) {
-    let (head, split, after) = batch_fields_without_presentation(snapshot, selection);
-    let presentation = presentation_plan(&selection.selected, split);
-    let mut tail = json!({ "presentation": presentation });
-    if let (Value::Object(fields), Value::Object(after)) = (&mut tail, after) {
-        fields.extend(after);
-    }
-    (head, tail)
-}
-
 // ---------------------------------------------------------------------------
 // On-demand per-session view cache.
 // ---------------------------------------------------------------------------
@@ -1365,12 +1322,6 @@ pub(crate) trait Dependencies {
         _base: &Value,
     ) -> Result<Candidate, SessionError> {
         self.thread(source, thread_id)
-    }
-    /// A parse of exactly this candidate (same stamps) and pin the caller
-    /// already holds, so one file is never streamed twice for one change.
-    /// Optional; the lazy index has none.
-    fn parsed(&self, _candidate: &Candidate, _pin: Option<&TimelinePin>) -> Option<Arc<Parsed>> {
-        None
     }
 }
 
@@ -1638,7 +1589,6 @@ trait FileSource {
         &mut self,
         candidate: Candidate,
         pin: Pin<'_>,
-        deps: &dyn Dependencies,
     ) -> Result<(Arc<Parsed>, usize), SessionError>;
     /// Whether this build keeps serialized message bytes for hot reads.
     fn retains(&self) -> bool;
@@ -2081,7 +2031,6 @@ impl FileSource for CachedFiles<'_> {
         &mut self,
         candidate: Candidate,
         pin: Pin<'_>,
-        deps: &dyn Dependencies,
     ) -> Result<(Arc<Parsed>, usize), SessionError> {
         let id = candidate.uid.clone();
         let matches = |entry: &FileEntry| {
@@ -2107,32 +2056,26 @@ impl FileSource for CachedFiles<'_> {
             Pin::Exact(pin) => pin,
             Pin::Any => None,
         };
-        let parsed = match deps.parsed(&candidate, pin) {
-            Some(parsed) => parsed,
-            None => {
-                let previous_parsed = previous.as_ref().map(|entry| entry.parsed.as_ref());
-                self.trim = match (previous_parsed, self.trim) {
-                    (Some(_), Trim::None) => Trim::Soon,
-                    (Some(_), current) => current,
-                    (None, _) => Trim::Now,
-                };
-                let parsed = Arc::new(parse_candidate(
-                    candidate,
-                    previous_parsed,
-                    &mut records,
-                    pin.cloned(),
-                )?);
-                let small_append = previous_parsed.is_some_and(|old| {
-                    old.committed > 0
-                        && parsed.raw_index.probe_digest() == Some(old.raw_index.committed_digest())
-                        && parsed.committed.saturating_sub(old.committed) <= 256 * 1024
-                });
-                if !small_append {
-                    self.trim = Trim::Now;
-                }
-                parsed
-            }
+        let previous_parsed = previous.as_ref().map(|entry| entry.parsed.as_ref());
+        self.trim = match (previous_parsed, self.trim) {
+            (Some(_), Trim::None) => Trim::Soon,
+            (Some(_), current) => current,
+            (None, _) => Trim::Now,
         };
+        let parsed = Arc::new(parse_candidate(
+            candidate,
+            previous_parsed,
+            &mut records,
+            pin.cloned(),
+        )?);
+        let small_append = previous_parsed.is_some_and(|old| {
+            old.committed > 0
+                && parsed.raw_index.probe_digest() == Some(old.raw_index.committed_digest())
+                && parsed.committed.saturating_sub(old.committed) <= 256 * 1024
+        });
+        if !small_append {
+            self.trim = Trim::Now;
+        }
         let encoded = parsed.encoded_bytes();
         self.records.push(records);
         self.files.insert(
@@ -2159,22 +2102,18 @@ impl FileSource for ColdFiles {
         &mut self,
         candidate: Candidate,
         pin: Pin<'_>,
-        deps: &dyn Dependencies,
     ) -> Result<(Arc<Parsed>, usize), SessionError> {
         let pin = match pin {
             Pin::Exact(pin) => pin,
             Pin::Any => None,
         };
-        let parsed = match deps.parsed(&candidate, pin) {
-            Some(parsed) => parsed,
-            None => Arc::new(parse_candidate_retaining(
-                candidate,
-                None,
-                &mut self.records,
-                pin.cloned(),
-                false,
-            )?),
-        };
+        let parsed = Arc::new(parse_candidate_retaining(
+            candidate,
+            None,
+            &mut self.records,
+            pin.cloned(),
+            false,
+        )?);
         // Nothing will extend this parse: free the decoded records now, not
         // when the whole transient open ends (search cold paths run several
         // of these at once; the AST is the bulk of a projection's memory).
@@ -2359,9 +2298,9 @@ fn build(
     include_native_scope: bool,
 ) -> Result<Built, SessionError> {
     let leaf = selected.clone().unwrap_or_else(|| owner.clone());
-    let (parsed, _) = files.file(leaf, Pin::Exact(pin.as_ref()), deps)?;
+    let (parsed, _) = files.file(leaf, Pin::Exact(pin.as_ref()))?;
     let owner_parsed = match selected {
-        Some(_) if include_native_scope => Some(files.file(owner, Pin::Any, deps)?.0),
+        Some(_) if include_native_scope => Some(files.file(owner, Pin::Any)?.0),
         _ => None,
     };
     if let Some(error) = parsed.raw_error.as_ref().or(parsed.unsupported.as_ref()) {

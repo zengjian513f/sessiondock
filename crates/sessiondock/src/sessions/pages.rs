@@ -572,7 +572,7 @@ impl ViewSnapshot {
             let body = json!({
                 "messages": [],
                 "page": page,
-                "presentation": super::views::presentation_plan(&[], None),
+                "presentation": {"version": 1, "spans": []},
             });
             return Ok(serde_json::to_vec(&body).expect("JSON values serialize"));
         }

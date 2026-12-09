@@ -1,7 +1,6 @@
 //! Loopback development HTTP crate: config, router, and optional isolated services.
-//! `app` is synchronous and rejects lifecycle configuration; `prepare_app`
-//! opens existing private ledgers before publishing routes. Caller owns shutdown
-//! of lifecycle and audit. No home discovery, CLI launch, or ledger init.
+//! `prepare_app` opens existing private ledgers before publishing routes. Caller
+//! owns shutdown of lifecycle and audit. No home discovery, CLI launch, or ledger init.
 //! With a node identity configured the same state also backs a
 //! second router for the node listener (`node_auth` gate, no static page).
 //! The hub binary has its own configuration and router:
@@ -11,9 +10,9 @@ pub(crate) mod agent_usage;
 pub(crate) mod agy_sdk;
 mod api;
 mod assets;
-pub mod audit;
+pub(crate) mod audit;
 pub mod bridge;
-pub mod bug_report;
+pub(crate) mod bug_report;
 pub(crate) mod claude_sdk;
 mod cleanup;
 pub(crate) mod codebuddy_sdk;
@@ -29,7 +28,7 @@ pub(crate) mod fingerprint;
 pub(crate) mod grok_sdk;
 pub mod hub;
 pub mod hub_config;
-pub mod ime;
+pub(crate) mod ime;
 pub(crate) mod integrations;
 pub(crate) mod json_compat;
 pub(crate) mod kiro_sdk;
@@ -64,7 +63,7 @@ pub(crate) mod terminal;
 pub mod transfer;
 pub(crate) mod trash;
 pub(crate) mod ui_events;
-pub mod voice;
+pub(crate) mod voice;
 
 use std::{io, sync::Arc};
 
@@ -77,49 +76,22 @@ use state::{AppState, Reader};
 /// The hub's HTTP surface and constructors (`sessiondock-hub` binary).
 pub use api::hub as hub_api;
 
-pub fn app(config: Config) -> io::Result<Router> {
-    app_with_shutdown(config, tokio_util::sync::CancellationToken::new())
-}
-
-pub fn app_with_shutdown(
-    config: Config,
-    shutdown: tokio_util::sync::CancellationToken,
-) -> io::Result<Router> {
-    app_pair_with_shutdown(config, shutdown).map(|(router, _node)| router)
-}
-
-pub fn app_pair_with_shutdown(
-    config: Config,
-    shutdown: tokio_util::sync::CancellationToken,
-) -> io::Result<(Router, Option<Router>)> {
-    config.validate()?;
-    if config.lifecycle_dir.is_some() || config.launcher_config.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "configured lifecycle services require the asynchronous prepare_app factory",
-        ));
+/// Wait for `SIGINT` or (on Unix) `SIGTERM` so HTTP servers drain cleanly.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
     }
-    let terminal = prepare_terminal(&config)?;
-    let quotas = Arc::new(quotas::Quotas::new(
-        config.state_dir.as_deref(),
-        None,
-        config.kiro_native_root.as_deref(),
-    ));
-    let endpoint = codex_sdk::Endpoint::from_config(
-        config.codex_app_server.as_deref(),
-        config.roots.codex.as_deref(),
-        config.state_dir.as_deref(),
-    );
-    let built = build_app(
-        config,
-        shutdown.clone(),
-        None,
-        terminal,
-        None,
-        quotas,
-        endpoint,
-    )?;
-    Ok((built.router, built.node_router))
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// Startup ownership remains with the caller, which must await lifecycle
@@ -618,14 +590,9 @@ fn build_app(
         &lifecycle,
         config.ptyhost_dir.as_ref(),
     ) {
-        (
-            Some(directory),
-            Some(repository),
-            Some(audit),
-            Some(terminal),
-            Some(lifecycle),
-            Some(host),
-        ) if config.audit_dir.is_some() => {
+        (Some(directory), Some(repository), Some(audit), Some(_), Some(lifecycle), Some(host))
+            if config.audit_dir.is_some() =>
+        {
             let service = bug_report::BugReportService::open(
                 directory.clone(),
                 repository.clone(),
@@ -644,9 +611,7 @@ fn build_app(
             Some(Arc::new(bug_report::worker::WorkerContext {
                 service: Arc::new(service),
                 lifecycle: lifecycle.clone(),
-                terminal: terminal.clone(),
                 client: Arc::new(client),
-                reader: reader.clone(),
                 audit: audit.clone(),
                 shutdown: shutdown.clone(),
                 submissions: tokio_util::task::TaskTracker::new(),

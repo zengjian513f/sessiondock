@@ -125,10 +125,6 @@ impl TextReader {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// The whole body in memory (non-chunkable queries only).
     pub fn read_all(self) -> io::Result<Arc<String>> {
         match self.source {
@@ -381,19 +377,6 @@ pub struct SearchCache {
     inflight_free: Condvar,
 }
 
-/// Cache statistics for reports and tests.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CacheStats {
-    pub entries: usize,
-    pub bytes: u64,
-    pub limit: u64,
-    pub persistent: bool,
-    /// Resident folded copies and their accounted bytes.
-    pub folded_entries: usize,
-    pub folded_bytes: u64,
-    pub fold_limit: u64,
-}
-
 /// Search-text of one uid is produced by one thread at a time; the second
 /// producer waits and re-reads the cache instead of parsing the same bytes.
 pub struct InflightGuard<'a> {
@@ -488,7 +471,7 @@ impl SearchCache {
             }
             None => limit.min(MEMORY_ONLY_BYTES),
         };
-        let mut cache = Self {
+        let cache = Self {
             dir,
             limit,
             fold_limit,
@@ -502,25 +485,7 @@ impl SearchCache {
             inflight_free: Condvar::new(),
         };
         cache.evict(None);
-        Ok(std::mem::take(&mut cache))
-    }
-
-    pub fn persistent(&self) -> bool {
-        self.dir.is_some()
-    }
-
-    pub fn stats(&self) -> CacheStats {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let folded = self.folded.read().unwrap_or_else(|e| e.into_inner());
-        CacheStats {
-            entries: state.entries.len(),
-            bytes: state.total,
-            limit: self.limit,
-            persistent: self.dir.is_some(),
-            folded_entries: folded.entries.len(),
-            folded_bytes: folded.total,
-            fold_limit: self.fold_limit,
-        }
+        Ok(cache)
     }
 
     /// The resident folded copy of `uid` when it is of exactly `version`.
@@ -908,28 +873,6 @@ impl SearchCache {
     }
 }
 
-impl Default for SearchCache {
-    fn default() -> Self {
-        Self {
-            dir: None,
-            limit: MEMORY_ONLY_BYTES,
-            fold_limit: FOLD_BYTES,
-            state: Mutex::new(State {
-                entries: HashMap::new(),
-                total: 0,
-                clock: 0,
-            }),
-            folded: RwLock::new(FoldTier {
-                entries: HashMap::new(),
-                total: 0,
-            }),
-            fold_clock: AtomicU64::new(0),
-            inflight: Mutex::new(HashSet::new()),
-            inflight_free: Condvar::new(),
-        }
-    }
-}
-
 struct Slots {
     available: usize,
 }
@@ -973,10 +916,6 @@ impl ParseSlots {
             state: Mutex::new(Slots { available: total }),
             changed: Condvar::new(),
         }
-    }
-
-    pub fn total(&self) -> usize {
-        self.total
     }
 
     pub fn weight(&self, bytes: u64) -> usize {

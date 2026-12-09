@@ -15,7 +15,6 @@ use std::{
     sync::Arc,
 };
 
-pub use super::models::Catalog;
 use super::{
     model::{self, Launch, LaunchSpec, Record, Source, State},
     store::StartAuthority,

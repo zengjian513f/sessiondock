@@ -193,9 +193,17 @@ fn persist_record(
         Some("relationships-v1.json") => "保存关联清单",
         _ => "保存迁移记录",
     };
-    let readable = retain_readable.then(|| {
-        fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&temp).ok()
-    }).flatten();
+    let readable = retain_readable
+        .then(|| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temp)
+                .ok()
+        })
+        .flatten();
     let (file, readable) = match readable {
         Some(file) => (file, true),
         None => (fs::File::create(&temp)?, false),
@@ -243,13 +251,6 @@ impl TransferService {
             keys.push("droid-snapshots".into());
         }
         self.locks.acquire(keys).await
-    }
-    pub fn open(
-        directory: PathBuf,
-        roots: SessionRoots,
-        metadata: Option<Arc<MetadataStore>>,
-    ) -> Result<Self, TransferError> {
-        Self::open_with_names(directory, roots, metadata, None)
     }
     pub fn open_with_names(
         directory: PathBuf,

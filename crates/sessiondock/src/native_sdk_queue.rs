@@ -152,6 +152,7 @@ impl Journal {
             None => rusqlite::Connection::open_in_memory(),
         }
         .map_err(io::Error::other)?;
+        #[cfg_attr(not(unix), allow(unused_variables))]
         if let Some(directory) = directory {
             #[cfg(unix)]
             {

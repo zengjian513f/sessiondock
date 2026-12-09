@@ -201,21 +201,6 @@
     })(),
   });
 
-  globalThis.SessionDockIme = Object.freeze({
-    ime,
-    syncNow: force => syncSessionContext(force !== false),
-    getLastSync: () => lastSyncSummary,
-    setEnabled: flag => applyEnabled(flag),
-    openSettings: anchor => openPopover(anchor),
-    closeSettings: () => closePopover(),
-    setCustomHotwords: text => {
-      prefs.customHotwords = String(text || '');
-      savePrefs(prefs);
-      if (customHwEl) customHwEl.value = prefs.customHotwords;
-      return syncSessionContext(true);
-    },
-  });
-
   /* ---------- Dev Context & Hotword Sync ---------- */
 
   function cleanMessageForIme(raw, maxChars = 1000) {
@@ -289,57 +274,13 @@
   }
 
   function collectImeContext() {
-    const sdkActive = typeof SessionContentView === 'object'
-      && SessionContentView?.kind === 'sdk'
-      && typeof SdkView === 'object'
-      && SdkView?.box?.isConnected;
-    const box = sdkActive ? SdkView.box : document.querySelector('#msgs');
-    const reversedRaw = [];
-    if (box && box.isConnected && !box.hidden && !box.classList.contains('hidden')) {
-      const rawContainers = sdkActive
-        ? [SdkView.live, SdkView.history].filter(c => c && c.isConnected && !c.hidden && !c.classList.contains('hidden'))
-        : [box];
-      const containers = rawContainers.length ? rawContainers : [box];
-      for (const container of containers) {
-        for (let node = container.lastElementChild; node && reversedRaw.length < 8; node = node.previousElementSibling) {
-          if (!node.classList.contains('msg')) continue;
-          const role = node.dataset.role || '';
-          if (role !== 'user' && role !== 'assistant' && role !== 'assistant·subagent') continue;
-          if (node.hidden || node.hasAttribute('hidden') || node.classList.contains('hidden')
-              || node.classList.contains('tool-msg') || node.classList.contains('user-shell-command')
-              || node.classList.contains('silent-tool-result') || node.classList.contains('turn-process')
-              || node.classList.contains('turn-process-body') || node.classList.contains('grp')
-              || node.classList.contains('tool-group') || node.classList.contains('sdk-tool-group')) continue;
-          const raw = typeof node._messageData?.text === 'string'
-            ? node._messageData.text
-            : (typeof node._sdkMessage?.text === 'string'
-              ? node._sdkMessage.text
-              : (node.querySelector('.mb')?.textContent || ''));
-          const trimmed = String(raw || '').trim();
-          if (!trimmed) continue;
-          reversedRaw.push({
-            role: role === 'user' ? 'user' : 'assistant',
-            rawText: trimmed,
-          });
-        }
-        if (reversedRaw.length >= 8) break;
-      }
+    const rawMessages = ConversationUI.collectVisibleTurnMessages({limit: 8}).messages;
+    const messages = [];
+    for (const m of rawMessages) {
+      const cleaned = cleanMessageForIme(m.text, 1000);
+      if (cleaned) messages.push({role: m.role, text: cleaned});
     }
-    const recentRaw = reversedRaw.reverse();
-    const cleanedMessages = [];
-    for (const m of recentRaw) {
-      const cleaned = cleanMessageForIme(m.rawText, 1000);
-      if (cleaned) {
-        cleanedMessages.push({ role: m.role, text: cleaned });
-      }
-    }
-    const continueRef = document.querySelector('#new-session-dialog[open] #continue-session-reference:not([hidden])')?.textContent?.trim() || '';
-    const sessionTitle = document.querySelector('#a-session-title')?.textContent?.trim() || '';
-    return {
-      title: continueRef || sessionTitle,
-      rawMessages: recentRaw.map(m => ({ role: m.role, text: m.rawText })),
-      messages: cleanedMessages,
-    };
+    return {title: ConversationUI.activeConversationTitle(), rawMessages, messages};
   }
 
   async function syncSessionContext(force = false) {

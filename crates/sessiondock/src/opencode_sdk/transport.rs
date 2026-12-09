@@ -6,17 +6,6 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
-static REDACT_PATTERNS: std::sync::LazyLock<Vec<regex::Regex>> = std::sync::LazyLock::new(|| {
-    [
-        r#"(?i)(bearer\s+)[^\s"']+"#,
-        r"(?i)(basic\s+)[A-Za-z0-9+/=]+",
-        r"(https?://)[^/\s@]+:[^/\s@]+@",
-    ]
-    .into_iter()
-    .map(|pattern| regex::Regex::new(pattern).expect("valid opencode redaction regex"))
-    .collect()
-});
-
 pub(super) struct Transport {
     pub shutdown: CancellationToken,
     secrets: Vec<String>,
@@ -30,19 +19,7 @@ impl Transport {
         root: PathBuf,
         scope: &Path,
     ) -> std::io::Result<Self> {
-        let mut secrets: Vec<String> = std::env::vars()
-            .chain(profile.env.clone())
-            .filter_map(|(name, value)| {
-                let name = name.to_ascii_uppercase();
-                (!value.is_empty()
-                    && ["TOKEN", "SECRET", "PASSWORD", "API_KEY", "AUTH"]
-                        .iter()
-                        .any(|s| name.contains(s)))
-                .then_some(value)
-            })
-            .collect();
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        secrets.dedup();
+        let secrets = crate::sdk_common::diagnostic_secrets(&profile);
         Ok(Self {
             commands: crate::sdk_common::commands::Commands::new(
                 root,
@@ -163,15 +140,7 @@ impl Transport {
     }
 
     fn redact(&self, text: &str) -> String {
-        let mut result = text.to_owned();
-        for secret in &self.secrets {
-            result = result.replace(secret, "[redacted]");
-        }
-        // HTTP auth headers and URLs can also be supplied by a provider.
-        for regex in &*REDACT_PATTERNS {
-            result = regex.replace_all(&result, "${1}[redacted]").into_owned();
-        }
-        result
+        crate::sdk_common::redact(text.to_owned(), &self.secrets)
     }
 }
 

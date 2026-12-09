@@ -457,6 +457,7 @@ async fn remove_with_picker(
 ) -> Result<PickerOutcome, String> {
     let id = super::store::fresh_request_id().map_err(|_| "无法创建 Agy 删除任务")?;
     let directory = launcher.host_dir().join(format!(".agy-delete-{id}"));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

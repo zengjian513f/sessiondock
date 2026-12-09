@@ -60,25 +60,11 @@ pub fn new(config: &Config, shutdown: CancellationToken) -> io::Result<Option<Ar
     let (Some(root), Some(launcher_path)) = (&config.roots.grok, &config.launcher_config) else {
         return Ok(None);
     };
-    let launcher = crate::lifecycle::launcher::read_config(launcher_path).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "grok_sdk: launcher configuration unavailable",
-        )
-    })?;
-    let mut profiles = launcher
-        .profiles
-        .into_iter()
-        .filter(|p| p.source == Source::Grok);
-    let Some(profile) = profiles.next() else {
+    let Some(profile) =
+        crate::sdk_common::host::single_profile(launcher_path, Source::Grok, "grok_sdk", "Grok")?
+    else {
         return Ok(None);
     };
-    if profiles.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "grok_sdk: ambiguous Grok launcher profiles",
-        ));
-    }
     let absolute = |path: &Path| -> io::Result<PathBuf> {
         let path = if path.is_absolute() {
             path.to_path_buf()
@@ -875,7 +861,7 @@ impl Bridge {
                 return Err(error);
             }
             let mut state = session.live.lock().unwrap();
-            let receipt = json!({"accepted":true,"sdkhost":session.connection.hosted(),"request_id":request_id,"session_id":session.sid});
+            let receipt = json!({"accepted":true,"sdkhost":true,"request_id":request_id,"session_id":session.sid});
             state.receipts.insert(request_id.clone(), receipt.clone());
             state.turn += 1;
             state.error = Some(error);
@@ -903,7 +889,7 @@ impl Bridge {
             {
                 return Err("grok_sdk_disconnected".into());
             }
-            let receipt = json!({"accepted":true,"sdkhost":session.connection.hosted(),"request_id":request_id,"session_id":session.sid});
+            let receipt = json!({"accepted":true,"sdkhost":true,"request_id":request_id,"session_id":session.sid});
             state.receipts.insert(request_id.clone(), receipt.clone());
             state.setup_pending = false;
             if state.cancel_requested {
@@ -943,21 +929,6 @@ impl Bridge {
                 .unwrap_or_else(|_| Err("grok_sdk_disconnected".into()));
             if shutdown.is_cancelled() {
                 return;
-            }
-            if !session.connection.hosted() {
-                let mut state = session.live.lock().unwrap();
-                if state.generation == session.connection.generation {
-                    state.finish_prompt(&result);
-                    state.running = false;
-                    state.prompt_started = false;
-                    state.requests.clear();
-                    if let Ok(result) = &result
-                        && let Some(usage) = result["_meta"].get("usage")
-                    {
-                        state.usage["last_turn"] = live::scrub_usage(usage);
-                    }
-                    state.publish();
-                }
             }
             if let Err(error) = result {
                 let mut state = session.live.lock().unwrap();
@@ -1018,7 +989,7 @@ impl Bridge {
 
     fn receipt(&self, session: &Session) -> Value {
         let live = session.live.lock().unwrap();
-        json!({"sdkhost":session.connection.hosted(),"uid":session.uid,"session_id":session.sid,"cwd":session.cwd,
+        json!({"sdkhost":true,"uid":session.uid,"session_id":session.sid,"cwd":session.cwd,
             "capabilities":capabilities(&live),"raw":live.snapshot()["raw"]})
     }
 

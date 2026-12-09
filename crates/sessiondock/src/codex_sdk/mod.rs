@@ -399,12 +399,6 @@ impl CodexSdk {
         Ok(sdk)
     }
 
-    /// Keep an explicit create attempt alive across HTTP disconnects. Retrying
-    /// its request id returns the same result, including uncertain failures.
-    pub async fn create(&self, request_id: &str, params: Value) -> Result<Value, RpcError> {
-        self.create_attributed(request_id, params, None).await
-    }
-
     pub(crate) async fn create_attributed(
         &self,
         request_id: &str,
@@ -506,12 +500,22 @@ impl CodexSdk {
     }
 
     pub async fn attach_existing(&self, thread_id: &str) -> Result<Attached, RpcError> {
-        let stopped = self.inner.stopped.lock().expect("stopped").contains(thread_id);
+        let stopped = self
+            .inner
+            .stopped
+            .lock()
+            .expect("stopped")
+            .contains(thread_id);
         if stopped || !self.loaded_threads().await.iter().any(|id| id == thread_id) {
             return Err(RpcError::Unavailable("原生线程当前未连接".into()));
         }
-        let thread = self.inner.threads.lock().expect("threads")
-            .get(thread_id).cloned()
+        let thread = self
+            .inner
+            .threads
+            .lock()
+            .expect("threads")
+            .get(thread_id)
+            .cloned()
             .ok_or_else(|| RpcError::Unavailable("原生线程当前未连接".into()))?;
         self.inner.refresh_background(&thread).await;
         Ok(Self::observe(thread))
@@ -1147,8 +1151,7 @@ impl Inner {
             }
             if matches!(method, "item/started" | "item/completed")
                 && params["item"]["type"] == "userMessage"
-            {
-                if self
+                && self
                     .queue
                     .consumed(
                         &thread_id,
@@ -1156,9 +1159,8 @@ impl Inner {
                         &params["item"],
                     )
                     .is_ok()
-                {
-                    self.queue_event(&thread);
-                }
+            {
+                self.queue_event(&thread);
             }
         }
     }

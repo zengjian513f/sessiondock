@@ -3,7 +3,7 @@ use axum::{Json, extract::State};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::codex_sdk::{rpc, service, thread_id};
+use super::codex_sdk::{resolve_thread, rpc};
 use crate::{error::ApiError, state::AppState};
 
 #[derive(Deserialize)]
@@ -23,8 +23,7 @@ pub async fn settings(
     State(state): State<AppState>,
     Json(body): Json<Settings>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let thread = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, thread) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let raw = sdk
         .controls_settings(
             &thread,
@@ -51,8 +50,7 @@ pub async fn shell(
     State(state): State<AppState>,
     Json(body): Json<Shell>,
 ) -> Result<Json<Value>, ApiError> {
-    let sdk = service(&state)?;
-    let thread = thread_id(&state, &body.uid, &body.agent).await?;
+    let (sdk, thread) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let raw = sdk
         .controls_shell(&thread, &body.command)
         .await

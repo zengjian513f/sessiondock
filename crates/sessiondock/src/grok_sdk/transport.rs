@@ -29,31 +29,7 @@ struct Journal {
     next: u64,
     entries: Vec<Entry>,
 }
-pub(super) fn save(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let result = (|| -> io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        serde_json::to_writer(&mut file, value)?;
-        file.flush()?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-pub(super) fn private_dir(path: &Path) -> io::Result<()> {
-    crate::sdk_common::private_dir(path)
-}
+pub(super) use crate::sdk_common::{private_dir, save_atomic as save};
 pub(super) struct Connection {
     journal: Mutex<Journal>,
     journal_path: PathBuf,
@@ -69,10 +45,6 @@ pub(super) struct Connection {
     pub resumed: bool,
 }
 impl Connection {
-    pub fn hosted(&self) -> bool {
-        true
-    }
-
     pub async fn spawn(
         command: tokio::process::Command,
         live: Arc<Mutex<Live>>,

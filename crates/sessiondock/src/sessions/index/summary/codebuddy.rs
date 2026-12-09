@@ -7,9 +7,9 @@
 use serde_json::Value;
 
 use super::{
-    AgentMeta, CLAUDE_HEAD_LINES, Input, Records, RowSummary, clip, committed_end, cursor_head,
-    flatten_text, is_injected, iso_seconds, latest_timestamp, native_identity, norm_ts, py_strip,
-    skipped_warnings, text_if_truthy, title_from_text,
+    AgentMeta, CLAUDE_HEAD_LINES, Input, Records, RowSummary, clip, flatten_text, is_injected,
+    iso_seconds, latest_timestamp, native_identity, norm_ts, py_strip, skipped_warnings,
+    text_if_truthy, title_from_text,
 };
 use crate::sessions::text::is_timeline_protocol;
 
@@ -59,18 +59,7 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
         turn_at: None,
     });
     let Some(data) = &input.data else {
-        let mut row = RowSummary::blank(
-            stem.clone(),
-            clip(
-                &format!("(无标题) {}", stem.chars().take(8).collect::<String>()),
-                110,
-            ),
-            "(未知)".to_owned(),
-            iso_seconds(0),
-        );
-        row.agent = agent;
-        row.unsupported = Some("会话文件暂时不可读取".to_owned());
-        return row;
+        return RowSummary::unreadable(&stem, agent);
     };
     let records = Records::parse(data, CLAUDE_HEAD_LINES);
     let mut hard_error: Option<String> = None;
@@ -172,30 +161,12 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
     if hard_error.is_some() {
         warnings.clear();
     }
-    let committed = committed_end(data);
-    RowSummary {
-        forked_from_id: None,
-        sid,
-        title,
-        cwd,
-        created,
-        updated,
-        size: data.stamp.size,
-        model,
-        branch: Value::Null,
-        codex: None,
-        agent,
-        grok: None,
-        continued_in_sid: None,
-        native_id,
-        declared_ids,
-        unsupported: hard_error,
-        warnings,
-        committed,
-        cursor_head: committed.and_then(|end| cursor_head(data, end)),
-        background: 0,
-        background_timers: Vec::new(),
-        background_commands: Vec::new(),
-        turn: None,
-    }
+    let mut row = RowSummary::base(sid, title, cwd, created, updated, Some(data), None);
+    row.model = model;
+    row.agent = agent;
+    row.native_id = native_id;
+    row.declared_ids = declared_ids;
+    row.unsupported = hard_error;
+    row.warnings = warnings;
+    row
 }

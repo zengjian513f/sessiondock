@@ -140,16 +140,15 @@ impl Writer {
             Ok(()) => {
                 // Our append cannot introduce old records. Keep the cached deadline
                 // while accounting for the new suffix without reparsing the prefix.
-                if let Some(segment) = &self.segment {
-                    if let Some(cached) = self.retention_cache.get_mut(&segment.path)
-                        && let Ok(metadata) = segment.file.metadata()
-                        && appended_from == Some((cached.0, cached.1))
-                        && cached.0 + length == metadata.len()
-                    {
-                        cached.0 = metadata.len();
-                        cached.1 = metadata.modified().unwrap_or(SystemTime::now());
-                        cached.2 = cached.2.min(SystemTime::now() + RETENTION);
-                    }
+                if let Some(segment) = &self.segment
+                    && let Some(cached) = self.retention_cache.get_mut(&segment.path)
+                    && let Ok(metadata) = segment.file.metadata()
+                    && appended_from == Some((cached.0, cached.1))
+                    && cached.0 + length == metadata.len()
+                {
+                    cached.0 = metadata.len();
+                    cached.1 = metadata.modified().unwrap_or(SystemTime::now());
+                    cached.2 = cached.2.min(SystemTime::now() + RETENTION);
                 }
                 counters.written_bytes.fetch_add(length, Ordering::Relaxed);
                 counters

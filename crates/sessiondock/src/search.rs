@@ -249,15 +249,9 @@ fn whole_word(source: &str) -> String {
     format!(r"(?:(?<![\p{{L}}\p{{N}}_])|{split})(?:{source})(?:(?![\p{{L}}\p{{N}}_])|{split})")
 }
 
-/// The query's `fancy-regex` pattern: a regex query as written (with the
-/// whole-word wrapper), a literal query escaped.
-fn fancy_pattern(q: &str, word: bool, case: bool, regex: bool) -> Result<Regex, SearchError> {
-    let source = if regex {
-        q.to_owned()
-    } else {
-        regex::escape(q)
-    };
-    let source = if word { whole_word(&source) } else { source };
+/// The regex query's `fancy-regex` pattern (with optional whole-word wrapper).
+fn fancy_pattern(q: &str, word: bool, case: bool) -> Result<Regex, SearchError> {
+    let source = if word { whole_word(q) } else { q.to_owned() };
     RegexBuilder::new(&source)
         .case_insensitive(!case)
         .backtrack_limit(usize::MAX)
@@ -377,7 +371,7 @@ impl SearchQuery {
             (None, Prefilter::none())
         } else if regex {
             (
-                Some(Matcher::Regex(fancy_pattern(&q, word, case, true)?)),
+                Some(Matcher::Regex(fancy_pattern(&q, word, case)?)),
                 Prefilter::regex(&q, !case),
             )
         } else {

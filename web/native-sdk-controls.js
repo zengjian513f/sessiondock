@@ -2,8 +2,6 @@
 
 // Native capabilities share presentation, never another provider's wire semantics.
 const NativeSdkControls = {
-  labels: Object.freeze({claude:'Claude',codex:'Codex',grok:'Grok',opencode:'OpenCode',agy:'Agy',kiro:'Kiro',codebuddy:'CodeBuddy',droid:'Droid'}),
-  badgeClass(source) { return `b-${source || 'unknown'}`; },
   formatReset(value) {
     if (value == null || value === '') return '';
     if (typeof value === 'number' && Number.isFinite(value)) {
@@ -166,7 +164,7 @@ const NativeSdkControls = {
     view.quotaRead?.abort();view.quotaRead=null;
     clearTimeout(view.usageRetryTimer);view.usageRetryTimer=0;
     view.usageRead?.abort();view.usageRead=null;
-    CodexSdkActions.close();
+    SdkUI.closeActionDialog();
   },
   layout(view) {
     if (!view.pane) return;
@@ -496,7 +494,7 @@ const NativeSdkControls = {
   async droidRewind(view,body) {
     const generation=view.generation;
     if(!body.before){
-      const modal=CodexSdkActions.form('选择回退位置','将从所选消息之前创建新会话，原会话历史保留。','下一步');
+      const modal=SdkUI.form('选择回退位置','将从所选消息之前创建新会话，原会话历史保留。','下一步');
       const select=document.createElement('select');select.setAttribute('aria-label','回退消息');
       const seen=new Set();
       for(const item of [...(view.historyData?.messages || []),...view.items].filter(item=>item.role==='user')){
@@ -508,7 +506,7 @@ const NativeSdkControls = {
     const response=await view.request('api/native-sdk/rewind_points',{uid:view.uid,before:body.before});
     if(!view.current(generation))return null;
     const info=response.rewind_info || response.raw?.rewind_info || {};
-    const modal=CodexSdkActions.form('回退对话与文件','从该消息之前创建新会话。勾选要恢复或删除的工作区文件；未勾选的文件保持现状，原会话历史保留。','创建回退分支');
+    const modal=SdkUI.form('回退对话与文件','从该消息之前创建新会话。勾选要恢复或删除的工作区文件；未勾选的文件保持现状，原会话历史保留。','创建回退分支');
     const selected=[];
     for(const [key,rows,label] of [['files_to_restore',info.availableFiles,'恢复'],['files_to_delete',info.createdFiles,'删除']]){
       for(const file of rows || []){
@@ -591,20 +589,20 @@ const NativeSdkControls = {
       }
       if(!view.current(generation))return false;
       if(method==='steer'){
-        const modal=CodexSdkActions.form('引导当前任务','原生会在可插入时处理；临近任务结束时可能另开一轮。普通发送仍进入队列。','发送引导');
+        const modal=SdkUI.form('引导当前任务','原生会在可插入时处理；临近任务结束时可能另开一轮。普通发送仍进入队列。','发送引导');
         const input=document.createElement('textarea');input.setAttribute('aria-label','引导内容');modal.fields.append(input);
         modal.form.onsubmit=event=>{event.preventDefault();if(input.value.trim())modal.finish({text:input.value});};body=await modal.answer;if(!body)return false;
       }
       if(method==='permissions'){
-        const modal=CodexSdkActions.form('权限规则','编辑 OpenCode 原生 permissions JSON 数组（例如 [{"permission":"bash","pattern":"*","action":"ask"}]）；保存后由原生服务校验。','保存');const input=document.createElement('textarea');input.setAttribute('aria-label','权限规则 JSON');input.value=JSON.stringify(view.raw?.permissions || [],null,2);modal.fields.append(input);
+        const modal=SdkUI.form('权限规则','编辑 OpenCode 原生 permissions JSON 数组（例如 [{"permission":"bash","pattern":"*","action":"ask"}]）；保存后由原生服务校验。','保存');const input=document.createElement('textarea');input.setAttribute('aria-label','权限规则 JSON');input.value=JSON.stringify(view.raw?.permissions || [],null,2);modal.fields.append(input);
         modal.form.onsubmit=event=>{event.preventDefault();try{modal.finish(JSON.parse(input.value));}catch{modal.error.textContent='请输入有效 JSON';}};
         const permissions=await modal.answer;if(permissions==null)return false;body={permissions};method='settings';
       }
       if(method==='command'){
         const response=await view.request('api/native-sdk/commands',{uid:view.uid});const rows=response.commands || response.raw?.commands || response.raw?.data || response.raw || [];
-        const modal=CodexSdkActions.form('原生命令','选择原生服务提供的命令。','运行');const select=document.createElement('select');select.setAttribute('aria-label','原生命令');for(const row of Array.isArray(rows)?rows:[])select.add(new Option(row.name,row.name));const input=document.createElement('textarea');input.setAttribute('aria-label','命令参数');modal.fields.append(select,input);modal.form.onsubmit=event=>{event.preventDefault();if(select.value)modal.finish({name:select.value,text:input.value});};body=await modal.answer;if(!body)return false;
+        const modal=SdkUI.form('原生命令','选择原生服务提供的命令。','运行');const select=document.createElement('select');select.setAttribute('aria-label','原生命令');for(const row of Array.isArray(rows)?rows:[])select.add(new Option(row.name,row.name));const input=document.createElement('textarea');input.setAttribute('aria-label','命令参数');modal.fields.append(select,input);modal.form.onsubmit=event=>{event.preventDefault();if(select.value)modal.finish({name:select.value,text:input.value});};body=await modal.answer;if(!body)return false;
       }
-      if(method==='shell' && !body.command){const modal=CodexSdkActions.form('运行命令','在会话工作目录由原生接口直接运行 Shell 命令，不经过模型推理，使用该来源的实际权限策略。','运行');const input=document.createElement('textarea');input.setAttribute('aria-label','命令');modal.fields.append(input);modal.form.onsubmit=event=>{event.preventDefault();if(input.value.trim())modal.finish(input.value);};body.command=await modal.answer;if(!body.command)return false;}
+      if(method==='shell' && !body.command){const modal=SdkUI.form('运行命令','在会话工作目录由原生接口直接运行 Shell 命令，不经过模型推理，使用该来源的实际权限策略。','运行');const input=document.createElement('textarea');input.setAttribute('aria-label','命令');modal.fields.append(input);modal.form.onsubmit=event=>{event.preventDefault();if(input.value.trim())modal.finish(input.value);};body.command=await modal.answer;if(!body.command)return false;}
       if(method==='revert' && !body.message_id){
         const select=document.createElement('select');select.setAttribute('aria-label','回退消息');
         const messages=new Map();
@@ -613,13 +611,13 @@ const NativeSdkControls = {
           if(id && !messages.has(id)){messages.set(id,item);select.add(new Option((item.text || item.content || id).slice(0,100),id));}
         }
         if(agyRevert && !messages.size)throw new Error('当前历史没有可选择的用户消息。');
-        const modal=CodexSdkActions.form('回退对话','选择要回退到的消息之前；不回滚工作区文件。','回退');
+        const modal=SdkUI.form('回退对话','选择要回退到的消息之前；不回滚工作区文件。','回退');
         modal.fields.append(select);modal.form.onsubmit=event=>{event.preventDefault();if(select.value)modal.finish(select.value);};
         body.message_id=await modal.answer;if(!body.message_id)return false;
         const item=messages.get(body.message_id);body.restore_text=item?.text || item?.content || '';
       }
       if(droid && method==='rewind'){body=await this.droidRewind(view,body);if(!body)return false;}
-      if(!droid && method==='rewind' && body.prompt_index==null){const response=await view.request('api/native-sdk/rewind_points',{uid:view.uid});const points=response.rewind_points || response.raw?.rewind_points || response.raw?.points || [];const modal=CodexSdkActions.form('回退对话','仅回退会话历史，不回滚工作区文件。','回退');const select=document.createElement('select');select.setAttribute('aria-label','回退消息');for(const point of points)select.add(new Option(point.prompt_preview || point.preview || String(point.prompt_index),point.prompt_index));modal.fields.append(select);modal.form.onsubmit=event=>{event.preventDefault();if(select.value!=='')modal.finish(Number(select.value));};body.prompt_index=await modal.answer;if(body.prompt_index==null)return false;}
+      if(!droid && method==='rewind' && body.prompt_index==null){const response=await view.request('api/native-sdk/rewind_points',{uid:view.uid});const points=response.rewind_points || response.raw?.rewind_points || response.raw?.points || [];const modal=SdkUI.form('回退对话','仅回退会话历史，不回滚工作区文件。','回退');const select=document.createElement('select');select.setAttribute('aria-label','回退消息');for(const point of points)select.add(new Option(point.prompt_preview || point.preview || String(point.prompt_index),point.prompt_index));modal.fields.append(select);modal.form.onsubmit=event=>{event.preventDefault();if(select.value!=='')modal.finish(Number(select.value));};body.prompt_index=await modal.answer;if(body.prompt_index==null)return false;}
       if(method==='revert_commit' && !await appConfirm('提交回退会永久移除被回退的对话记录；工作区文件不会回滚。',{ok:'提交回退'}))return false;
       if(!view.current(generation))return false;
       if(method==='compact' && !agyCompact){
@@ -653,7 +651,7 @@ const NativeSdkControls = {
         if(droid && (method==='compact' || method==='rewind' || method==='fork' && body.before!=null) && response.uid && response.uid!==sourceUid && S.sel===response.uid && SdkView.uid===response.uid && !SdkView.agent && (response.accepted ?? response.raw?.accepted)!==false){
           await SdkView.startSession(response.uid);
           if(SdkView.uid===response.uid && !SdkView.openFailed)await SdkView.refreshHistory(SdkView.generation,true);
-          if(body.restore_text && SdkView.uid===response.uid)await CodexSdkActions.restoreInput(SdkView.active,body.restore_text);
+          if(body.restore_text && SdkView.uid===response.uid)await SdkUI.restoreInput(SdkView.active,body.restore_text);
           if(method==='rewind' && SdkView.uid===response.uid)this.rewindResult(SdkView.active,response);
         }
         return true;
@@ -667,13 +665,13 @@ const NativeSdkControls = {
         if(SdkView.uid===response.uid && SdkView.agent===response.agent && !SdkView.openFailed)
           await SdkView.refreshHistory(SdkView.generation,true);
         if(body.restore_text && SdkView.uid===response.uid && SdkView.agent===response.agent)
-          await CodexSdkActions.restoreInput(SdkView.active,body.restore_text);
+          await SdkUI.restoreInput(SdkView.active,body.restore_text);
         if(method==='rewind' && SdkView.uid===response.uid && SdkView.agent===response.agent)this.rewindResult(SdkView.active,response);
         return true;
       }
       if(method==='fork' || droid && ['compact','rewind'].includes(method) && response.uid && response.uid!==sourceUid){
         if(droid && command_text && view.input?.value===command_text){view.input.value='';view.fitInput();CodexSdkCompose.input(view);}
-        await CodexSdkActions.openFork(view,response);
+        await SdkUI.openFork(view,response);
         if(['kiro','droid','agy','codebuddy'].includes(response.session?.source) && SdkView.uid===response.uid){
           await SdkView.startSession(response.uid);
           if(SdkView.uid===response.uid && !SdkView.openFailed)
@@ -681,7 +679,7 @@ const NativeSdkControls = {
         }
         if(hide_source && SdkView.uid===response.uid && !SdkView.openFailed)
           await setForkParentVisibility([sourceUid],false);
-        if (body.restore_text && SdkView.uid === response.uid) await CodexSdkActions.restoreInput(SdkView.active,body.restore_text);
+        if (body.restore_text && SdkView.uid === response.uid) await SdkUI.restoreInput(SdkView.active,body.restore_text);
         if(droid && method==='rewind' && SdkView.uid===response.uid)this.rewindResult(SdkView.active,response);
         return true;
       }
@@ -693,7 +691,7 @@ const NativeSdkControls = {
           await this.syncAgyRevert(view,generation,Number(rewindBefore.slice(5)),previousHistory,previousLive);
           if(view.current(generation) && command_text && view.input?.value===command_text)view.input.value='';
         }else await view.refreshHistory(generation,true);
-        if(body.restore_text && view.current(generation))await CodexSdkActions.restoreInput(view,body.restore_text);
+        if(body.restore_text && view.current(generation))await SdkUI.restoreInput(view,body.restore_text);
         if(!view.current(generation))return true;
       }
       if(method==='compact'){
@@ -770,45 +768,22 @@ const NativeSdkControls = {
     return true;
   },
   async rename(view,text,argument) {
-    const uid=view.uid,generation=view.generation,input=view.input,requestId=crypto.randomUUID();
-    const current=()=>view.current(generation) && view.uid===uid;
-    const audit=(phase,data={})=>browserAuditEvent('sdk.rename.'+phase,{source:uid.split(':')[0],...data},{uid,requestId});
-    audit('invoked',{dialog:!argument});
-    if(view.capabilities.rename!==true){
-      view.setFeedback('当前原生机器接口尚未提供改名；输入已保留。',true);
-      audit('finished',{outcome:'unsupported'});return true;
-    }
-    try{
-      let title=argument;
-      if(!title){
-        const modal=CodexSdkActions.form('重命名会话','输入此会话的新名称。','保存');
-        const field=document.createElement('input');
-        field.className='new-model-search';field.setAttribute('aria-label','会话名称');field.required=true;
-        field.value=S.sessions.find(session=>session.uid===uid)?.title || view.raw?.title || '';
-        modal.fields.append(field);
-        modal.form.onsubmit=event=>{event.preventDefault();if(field.value.trim())modal.finish(field.value.trim());};
-        field.focus();field.select();title=await modal.answer;
-      }
-      if(!title || !current()){audit('finished',{outcome:title?'session_changed':'cancelled'});return true;}
-      audit('requested',{title_length:title.length});
-      await view.request('api/native-sdk/rename',{uid,title,request_id:requestId});
-      audit('finished',{outcome:'succeeded'});
-      if(current()){
-        SdkUI.logOperation(view, '会话已重命名。');
-        // Refreshing the inventory can replace the view. Consume only this
-        // successful Droid command before that replacement, preserving edits.
+    const uid=view.uid,input=view.input;
+    await SdkUI.renameSession(view,{
+      argument,source:uid.split(':')[0],promptNote:'输入此会话的新名称。',
+      unsupported:view.capabilities.rename!==true,
+      initialTitle:S.sessions.find(session=>session.uid===uid)?.title || view.raw?.title || '',
+      send:(title,request_id)=>view.request('api/native-sdk/rename',{uid,title,request_id}),
+      beforeRefresh:async()=>{
         if(uid.startsWith('droid:')){
           if(input?.value===text){input.value='';view.fitInput();CodexSdkCompose.input(view);}
           if(!await persistComposerDraft(uid))throw new Error('会话已重命名，但输入草稿尚未保存，请保留当前页面');
         }
-      }
-      await loadTermList(true);
-      await loadSessions(true,true);
-      if(current() && input?.value===text){input.value='';view.fitInput();CodexSdkCompose.input(view);}
-    }catch(error){
-      audit('finished',{outcome:'failed'});
-      if(current())view.setFeedback(`改名失败：${error.message}`,true);
-    }
+      },
+      afterRefresh:isCurrent=>{
+        if(isCurrent() && input?.value===text){input.value='';view.fitInput();CodexSdkCompose.input(view);}
+      },
+    });
     return true;
   },
   messageIdentity(view,item) {
@@ -865,19 +840,10 @@ const NativeSdkControls = {
     ]);
   },
   async assistantFork(view,node) {
-    const {nextUser,hasGap}=SdkUI.nextUserBubble(view,node);
-    if(hasGap){
-      view.setFeedback('此回复后存在折叠的历史缺口；请先展开紧随其后的历史记录再创建分支。',true);
-      return false;
-    }
-    if(!nextUser){
-      if(view.running){
-        view.setFeedback('当前回合尚未结束；请等待回复完成后再创建分支。',true);
-        return false;
-      }
-      return this.action(view,'fork',{});
-    }
-    const identity=this.messageIdentity(view,nextUser._sdkMessage);
+    const target=SdkUI.assistantForkTarget(view,node,!!view.running);
+    if(!target)return false;
+    if(!target.nextUser)return this.action(view,'fork',{});
+    const identity=this.messageIdentity(view,target.nextUser._sdkMessage);
     if(!identity){
       view.setFeedback('后续消息尚未分配原生分支位置；可在最后一轮回复上创建分支。',true);
       return false;

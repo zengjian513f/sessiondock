@@ -608,7 +608,9 @@ pub(super) fn record(
                         .and_then(|context| context.lookup(part))
                         .is_some()
             }) || parts.iter().filter_map(|part| part_text(part)).any(|text| {
-                (kind == "user" && tag.is_none() && bash_input(text).is_some())
+                (kind == "user"
+                    && tag.is_none()
+                    && crate::sessions::text::claude_bash_input(text).is_some())
                     || (!(kind == "user" && tag.is_none() && bash_output(text).is_some())
                         && !text.trim().is_empty()
                         && text.trim() != "/compact"
@@ -663,7 +665,7 @@ pub(super) fn record(
                     }
                     if role == "user"
                         && tag.is_none()
-                        && let Some(command) = bash_input(text)
+                        && let Some(command) = crate::sessions::text::claude_bash_input(text)
                     {
                         let event_id = first_nonempty(&[record["uuid"].clone()], &end.to_string());
                         let call = format!("local-shell:{event_id}");
@@ -919,24 +921,6 @@ fn local_command(text: &str) -> Option<String> {
     }
     let args = tag_value(text, "command-args").unwrap_or_default();
     Some(format!("{name} {args}").trim_end().to_owned())
-}
-
-fn bash_input(text: &str) -> Option<String> {
-    let text = text.trim();
-    let lower = text.to_ascii_lowercase();
-    if !lower.starts_with("<bash-input>") || !lower.ends_with("</bash-input>") {
-        return None;
-    }
-    let command = html_escape::decode_html_entities(&text[12..text.len() - 13]);
-    let command = command.trim();
-    if command.is_empty() {
-        return None;
-    }
-    Some(if command.starts_with('!') {
-        command.to_owned()
-    } else {
-        format!("! {command}")
-    })
 }
 
 fn bash_output(text: &str) -> Option<(String, bool)> {

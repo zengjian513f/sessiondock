@@ -179,12 +179,6 @@ impl VerifiedNativeBinding {
             evidence,
         })
     }
-    pub fn record_id(&self) -> &str {
-        &self.record_id
-    }
-    pub fn uid(&self) -> &str {
-        self.spec.uid()
-    }
 }
 
 /// Two EOF (`C-d`) attempts of 1.2 s each before
@@ -248,14 +242,14 @@ impl StopOutcome {
 }
 
 enum Command {
-    Create(String, LaunchSpec),
+    Create(String, Box<LaunchSpec>),
     Get(String),
     List(usize, usize),
     ListAutobindCandidates,
     Target(String),
     Cancel(String, String),
-    Bind(VerifiedNativeBinding),
-    AuthorizeNative(BoundTarget),
+    Bind(Box<VerifiedNativeBinding>),
+    AuthorizeNative(Box<BoundTarget>),
     Stop(String, StopCandidate),
     Discard(String, String),
 }
@@ -562,7 +556,10 @@ impl LifecycleService {
         .map_err(|_| Error::WorkerFailed)
     }
     pub async fn create(&self, request_id: String, spec: LaunchSpec) -> Result<Record, Error> {
-        match self.ask(Command::Create(request_id, spec)).await? {
+        match self
+            .ask(Command::Create(request_id, Box::new(spec)))
+            .await?
+        {
             Answer::Record(record) => Ok(*record),
             _ => Err(Error::WorkerFailed),
         }
@@ -624,13 +621,16 @@ impl LifecycleService {
         }
     }
     pub async fn bind(&self, verified: VerifiedNativeBinding) -> Result<Record, Error> {
-        match self.ask(Command::Bind(verified)).await? {
+        match self.ask(Command::Bind(Box::new(verified))).await? {
             Answer::Record(record) => Ok(*record),
             _ => Err(Error::WorkerFailed),
         }
     }
     pub async fn authorize_native(&self, target: &BoundTarget) -> Result<Record, Error> {
-        match self.ask(Command::AuthorizeNative(target.clone())).await? {
+        match self
+            .ask(Command::AuthorizeNative(Box::new(target.clone())))
+            .await?
+        {
             Answer::Record(record) => Ok(*record),
             _ => Err(Error::WorkerFailed),
         }
@@ -904,7 +904,7 @@ impl Core {
     async fn execute(&mut self, command: Command) -> Result<Answer, Error> {
         match command {
             Command::Create(id, spec) => self
-                .create(id, spec)
+                .create(id, *spec)
                 .await
                 .map(|r| Answer::Record(Box::new(r))),
             Command::Get(id) => self.get(id).await.map(|r| Answer::Record(Box::new(r))),
@@ -961,11 +961,11 @@ impl Core {
                 .await
                 .map(|r| Answer::Record(Box::new(r))),
             Command::Bind(verified) => self
-                .bind(verified)
+                .bind(*verified)
                 .await
                 .map(|r| Answer::Record(Box::new(r))),
             Command::AuthorizeNative(target) => self
-                .authorize_native(target)
+                .authorize_native(&target)
                 .await
                 .map(|r| Answer::Record(Box::new(r))),
             Command::Stop(uid, candidate) => self
@@ -1341,7 +1341,7 @@ impl Core {
         })
         .await
     }
-    async fn authorize_native(&mut self, target: BoundTarget) -> Result<Record, Error> {
+    async fn authorize_native(&mut self, target: &BoundTarget) -> Result<Record, Error> {
         let launch = target.origin_launch_id().ok_or(Error::InvalidBinding)?;
         let records = self
             .work(|store| store.list(0, usize::MAX).map_err(Error::Store))

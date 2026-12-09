@@ -201,6 +201,18 @@ impl Pools {
             .unwrap_or(4)
             .clamp(4, 16)
     }
+    /// Build the multi-thread Tokio runtime sized by `SESSIONDOCK_ASYNC_WORKERS`
+    /// (invalid values fall back here and fail with `Config::from_env`'s message).
+    pub fn build_runtime() -> io::Result<tokio::runtime::Runtime> {
+        let workers = env::var_os("SESSIONDOCK_ASYNC_WORKERS")
+            .and_then(|value| value.to_str()?.trim().parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or_else(Self::default_async_workers);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()
+    }
     /// The in-process cache budgets these knobs describe.
     pub fn caches(&self) -> crate::sessions::budgets::Caches {
         crate::sessions::budgets::Caches {
@@ -354,8 +366,10 @@ pub fn default_search_workers() -> usize {
 
 impl Config {
     pub fn from_env() -> io::Result<Self> {
-        let mut config = Self::default();
-        config.integrations = crate::integrations::Integrations::from_env()?;
+        let mut config = Self {
+            integrations: crate::integrations::Integrations::from_env()?,
+            ..Self::default()
+        };
         config.resource_agent_enabled = match env::var("SESSIONDOCK_RESOURCE_AGENT_MODE").as_deref()
         {
             Ok("auto") | Err(env::VarError::NotPresent) => true,

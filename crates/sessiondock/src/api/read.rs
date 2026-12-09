@@ -837,7 +837,12 @@ pub async fn resolve_links(
                     .map(std::mem::take)
                     .unwrap_or_default()
             } else {
-                store.search_pool()?.rows.as_ref().clone()
+                store
+                    .search_arc_pool()?
+                    .rows
+                    .iter()
+                    .map(|row| (**row).clone())
+                    .collect()
             };
             let indexed: std::collections::HashSet<_> =
                 rows.iter().filter_map(|r| r["uid"].as_str()).collect();

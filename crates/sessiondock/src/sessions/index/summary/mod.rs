@@ -190,14 +190,23 @@ pub struct RowSummary {
 }
 
 impl RowSummary {
-    fn blank(sid: String, title: String, cwd: String, at: String) -> Self {
+    pub(super) fn base(
+        sid: String,
+        title: String,
+        cwd: String,
+        created: String,
+        updated: String,
+        data: Option<&DataFile<'_>>,
+        sidecar_stamp: Option<Stamp>,
+    ) -> Self {
+        let committed = data.and_then(committed_end);
         Self {
             sid,
             title,
             cwd,
-            created: at.clone(),
-            updated: at,
-            size: 0,
+            created,
+            updated,
+            size: data.map_or(0, |d| d.stamp.size) + sidecar_stamp.map_or(0, |s| s.size),
             model: Value::Null,
             branch: Value::Null,
             forked_from_id: None,
@@ -212,13 +221,30 @@ impl RowSummary {
             declared_ids: Vec::new(),
             unsupported: None,
             warnings: Vec::new(),
-            committed: None,
-            cursor_head: None,
+            committed,
+            cursor_head: committed.and_then(|end| data.and_then(|d| cursor_head(d, end))),
             background: 0,
             background_timers: Vec::new(),
             background_commands: Vec::new(),
             turn: None,
         }
+    }
+
+    fn blank(sid: String, title: String, cwd: String, at: String) -> Self {
+        Self::base(sid, title, cwd, at.clone(), at, None, None)
+    }
+
+    pub(super) fn unreadable(stem: &str, agent: Option<AgentMeta>) -> Self {
+        let prefix: String = stem.chars().take(8).collect();
+        let mut row = Self::blank(
+            stem.to_owned(),
+            clip(&format!("(无标题) {prefix}"), 110),
+            "(未知)".to_owned(),
+            iso_seconds(0),
+        );
+        row.agent = agent;
+        row.unsupported = Some("会话文件暂时不可读取".to_owned());
+        row
     }
 
     pub fn supported(&self) -> bool {
@@ -231,6 +257,46 @@ impl RowSummary {
             Some(reason) => vec![reason.clone()],
             None => self.warnings.clone(),
         }
+    }
+}
+
+pub(super) fn decode_sidecar_json(
+    sidecar: &Option<SidecarBytes<'_>>,
+    missing_err: &str,
+    invalid_json_err: &str,
+    validate: impl FnOnce(&Value) -> Result<(), String>,
+) -> (Value, Option<Stamp>, Option<String>) {
+    match sidecar {
+        Some(SidecarBytes::Bytes { bytes, stamp }) => {
+            match serde_json::from_slice::<Value>(bytes) {
+                Ok(value) => {
+                    let err = validate(&value).err();
+                    (value, Some(*stamp), err)
+                }
+                Err(_) => (Value::Null, Some(*stamp), Some(invalid_json_err.to_owned())),
+            }
+        }
+        Some(SidecarBytes::Failed { stamp, reason }) => (Value::Null, *stamp, Some(reason.clone())),
+        None => (Value::Null, None, Some(missing_err.to_owned())),
+    }
+}
+
+pub(super) fn fallback_iso(data: Option<&DataFile<'_>>, sidecar_stamp: Option<Stamp>) -> String {
+    let mtime_ns = data
+        .map(|d| d.stamp.mtime_ns)
+        .or(sidecar_stamp.map(|s| s.mtime_ns))
+        .unwrap_or(0);
+    iso_seconds(mtime_ns)
+}
+
+pub(super) fn declared_single_id(
+    ok: bool,
+    id: Option<&Value>,
+) -> (Result<String, SessionError>, Vec<String>) {
+    if ok {
+        native_identity(id.into_iter())
+    } else {
+        native_identity(std::iter::empty::<&Value>())
     }
 }
 

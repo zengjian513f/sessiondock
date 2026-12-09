@@ -1064,14 +1064,6 @@ impl Response {
         header(&self.headers, name)
     }
 
-    pub fn headers(&self) -> &[(String, String)] {
-        &self.headers
-    }
-
-    pub fn body(&mut self) -> &mut Body {
-        &mut self.body
-    }
-
     pub fn into_body(self) -> Body {
         self.body
     }

@@ -384,14 +384,6 @@ enum Chunk<'a> {
     Structural(&'a Value),
     Parsed(Value),
 }
-impl Chunk<'_> {
-    fn envelope(&self) -> &Value {
-        match self {
-            Chunk::Structural(value) => value,
-            Chunk::Parsed(value) => value,
-        }
-    }
-}
 
 /// Codex records the result of an `exec` script as `[header, chunk, chunk, …]`
 /// where the header is `Script completed\nWall time …\nOutput:\n` and every
@@ -567,29 +559,6 @@ pub(super) fn sanitize_output_with_media(
     sanitize(value, context)
 }
 
-pub(super) fn output(value: &Value) -> Result<(String, Value), String> {
-    if let Some(chunks) = chunk_envelopes(value)? {
-        // Validate that every other part can be rendered using the same
-        // Fallback; text blocks need no copy here.
-        for part in value.as_array().into_iter().flatten() {
-            if !is_output_envelope(part)
-                && !matches!(
-                    part["type"].as_str(),
-                    Some("text" | "input_text" | "output_text" | "summary_text")
-                )
-            {
-                output_text(part)?;
-            }
-        }
-        return chunked(chunks.iter().map(|(_, chunk)| chunk));
-    }
-    let raw = output_text(value)?;
-    if let Some(envelope) = output_envelope(value, &raw)? {
-        return chunked(std::iter::once(&Chunk::Parsed(envelope)));
-    }
-    Ok((raw, json!({})))
-}
-
 fn codex_envelope_fields(exit_code: Option<i64>, duration: Option<f64>, error: bool) -> Value {
     let mut fields = json!({});
     if let Some(code) = exit_code {
@@ -709,37 +678,6 @@ pub(super) fn codex_output_with_media(
     Ok((raw, json!({}), media))
 }
 
-/// Text and fields of one or more envelopes in part order: the outputs are
-/// concatenated as recorded (no separator — each chunk carries its own
-/// newlines), `exit_code` is the last chunk's, `duration_s` sums every
-/// chunk's `wall_time_seconds`, and an MCP `isError` in any chunk marks the
-/// result. The reference adapter shows a single chunk instead (documented
-/// superset).
-fn chunked<'a>(chunks: impl Iterator<Item = &'a Chunk<'a>>) -> Result<(String, Value), String> {
-    let mut text = String::new();
-    let (mut exit_code, mut duration, mut error) = (None, None, false);
-    for envelope in chunks.map(Chunk::envelope) {
-        text.push_str(&output_text(&envelope["output"])?);
-        exit_code = envelope["exit_code"].as_i64().or(exit_code);
-        if let Some(seconds) = envelope["wall_time_seconds"].as_f64() {
-            duration = Some(duration.unwrap_or(0.0) + seconds);
-        }
-        error |= super::image_content::tool_wrapper(&envelope["output"])
-            && envelope["output"]["isError"] == true;
-    }
-    let mut fields = json!({});
-    if let Some(code) = exit_code {
-        fields["exit_code"] = json!(code);
-    }
-    if let Some(seconds) = duration {
-        fields["duration_s"] = json!(seconds);
-    }
-    if error {
-        fields["error"] = json!(true);
-    }
-    Ok((text, fields))
-}
-
 pub(super) fn answer(value: &Value) -> Result<(String, bool), String> {
     let text = output_text(value)?;
     if CANCELLED.is_match(text.trim()) {
@@ -796,35 +734,7 @@ fn quoted_patch(text: &str) -> Option<String> {
         .map(|patch| patch.trim_start().to_owned())
 }
 
-fn lines(text: &str) -> Vec<&str> {
-    let mut result = Vec::new();
-    let mut from = 0;
-    let mut chars = text.char_indices().peekable();
-    while let Some((index, ch)) = chars.next() {
-        if matches!(
-            ch,
-            '\n' | '\r'
-                | '\u{b}'
-                | '\u{c}'
-                | '\u{1c}'
-                | '\u{1d}'
-                | '\u{1e}'
-                | '\u{85}'
-                | '\u{2028}'
-                | '\u{2029}'
-        ) {
-            result.push(&text[from..index]);
-            from = index + ch.len_utf8();
-            if ch == '\r' && chars.peek().is_some_and(|(_, ch)| *ch == '\n') {
-                from = chars.next().unwrap().0 + 1;
-            }
-        }
-    }
-    if from < text.len() {
-        result.push(&text[from..])
-    }
-    result
-}
+use crate::sessions::text::py_splitlines as lines;
 
 fn bounded(texts: &[&str]) -> Result<(), String> {
     if texts.iter().map(|text| text.len()).sum::<usize>() > DIFF_BYTES {

@@ -786,86 +786,6 @@ impl<'a> Planner<'a> {
         out
     }
 
-    fn turn_variants(&self, ids: &[usize], native: bool) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
-        let Some(mut start) = ids.iter().position(|&i| self.metas[i].is_user) else {
-            return match self.segment_variants(ids, 0, native) {
-                TailVariants::Same(one) => (one.clone(), one.clone(), one),
-                TailVariants::FoldEqualsComplete { active, folded } => {
-                    (active, folded.clone(), folded)
-                }
-                TailVariants::Distinct {
-                    active,
-                    fold,
-                    complete,
-                } => (active, fold, complete),
-            };
-        };
-        let mut base = self.segment(
-            &ids[..start],
-            0,
-            SegmentOpts {
-                complete: true,
-                foldable: true,
-                open_tail: false,
-                native,
-            },
-        );
-        loop {
-            let (next, prompt) = self.next_turn(ids, start);
-            let turn = &ids[start..next];
-            if next < ids.len() {
-                base.extend(self.segment(
-                    turn,
-                    prompt,
-                    SegmentOpts {
-                        complete: true,
-                        foldable: true,
-                        open_tail: false,
-                        native,
-                    },
-                ));
-                start = next;
-            } else {
-                return match self.segment_variants(turn, prompt, native) {
-                    TailVariants::Same(tail) => {
-                        let mut fold = Vec::with_capacity(base.len() + tail.len());
-                        fold.extend_from_slice(&base);
-                        fold.extend_from_slice(&tail);
-                        let mut complete = Vec::with_capacity(base.len() + tail.len());
-                        complete.extend_from_slice(&base);
-                        complete.extend_from_slice(&tail);
-                        base.extend(tail);
-                        (base, fold, complete)
-                    }
-                    TailVariants::FoldEqualsComplete { active, folded } => {
-                        let mut fold = Vec::with_capacity(base.len() + folded.len());
-                        fold.extend_from_slice(&base);
-                        fold.extend_from_slice(&folded);
-                        let mut complete = Vec::with_capacity(base.len() + folded.len());
-                        complete.extend_from_slice(&base);
-                        complete.extend(folded);
-                        base.extend(active);
-                        (base, fold, complete)
-                    }
-                    TailVariants::Distinct {
-                        active,
-                        fold: fold_tail,
-                        complete: complete_tail,
-                    } => {
-                        let mut fold = Vec::with_capacity(base.len() + fold_tail.len());
-                        fold.extend_from_slice(&base);
-                        fold.extend(fold_tail);
-                        let mut complete = Vec::with_capacity(base.len() + complete_tail.len());
-                        complete.extend_from_slice(&base);
-                        complete.extend(complete_tail);
-                        base.extend(active);
-                        (base, fold, complete)
-                    }
-                };
-            }
-        }
-    }
-
     fn write_turn_variants(
         &self,
         out: &mut Vec<u8>,
@@ -982,37 +902,7 @@ impl<'a> Planner<'a> {
 }
 
 /// Head and tail are separate spans: no process or conclusion crosses a gap.
-pub(crate) fn plans<'a>(
-    items: impl IntoIterator<Item = (&'a Value, bool)>,
-    split: Option<usize>,
-    native: bool,
-) -> Value {
-    let planner = Planner::from_items(items);
-    let len = planner.metas.len();
-    let ranges = match split {
-        Some(n) => vec![(0, n.min(len)), (n.min(len), len)],
-        None => vec![(0, len)],
-    };
-    let spans: Vec<Value> = ranges
-        .into_iter()
-        .filter(|(a, b)| a < b)
-        .map(|(start, end)| {
-            let ids: Vec<_> = (start..end).collect();
-            let (active, fold, complete) = planner.turn_variants(&ids, native);
-            json!({
-                "start": start,
-                "end": end,
-                "active": active,
-                "fold": fold,
-                "complete": complete,
-            })
-        })
-        .collect();
-    json!({"version": 1, "spans": spans})
-}
-
-/// Byte-identical to `serde_json::to_writer(out, &plans(items, split, native))`,
-/// encoding the shared historical `base` prefix of each span once instead of
+/// Encodes the shared historical `base` prefix of each span once instead of
 /// deep-cloning `base` twice and serializing it three times.
 pub(crate) fn write_plans<'a>(
     out: &mut Vec<u8>,

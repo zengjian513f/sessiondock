@@ -647,19 +647,7 @@ impl TrashService {
             return Ok(());
         }
         for file in &manifest.files {
-            match fs::symlink_metadata(&file.origin) {
-                Ok(_) => {
-                    return Err(TrashError::new(
-                        409,
-                        "restore_conflict",
-                        format!("原路径已存在同名文件: {}", file.origin.display()),
-                    ));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    return Err(TrashError::new(503, "stat_failed", "原路径暂时无法检查"));
-                }
-            }
+            check_restore_target_absent(&file.origin)?;
         }
         Ok(())
     }
@@ -681,16 +669,6 @@ impl TrashService {
                 );
             }
         }
-    }
-
-    pub fn list(&self, limit: usize, cursor: Option<&str>) -> Result<Listing, TrashError> {
-        let _guard = self.guard();
-        self.list_inner(limit, cursor)
-    }
-
-    fn list_inner(&self, limit: usize, cursor: Option<&str>) -> Result<Listing, TrashError> {
-        let (entries, truncated) = self.scan()?;
-        self.list_entries(limit, cursor, &entries, truncated)
     }
 
     fn list_entries(
@@ -741,23 +719,27 @@ impl TrashService {
         })
     }
 
-    pub fn restore(&self, id: &str) -> Result<Restored, TrashError> {
-        let _guard = self.guard();
+    fn verified_entry_dir(&self, id: &str) -> Result<PathBuf, TrashError> {
         let entry_dir = self.entry_dir(id)?;
         match fs::symlink_metadata(&entry_dir) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => return Err(TrashError::new(404, "entry_not_found", "回收站条目不存在")),
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                Ok(entry_dir)
+            }
+            Ok(_) => Err(TrashError::new(404, "entry_not_found", "回收站条目不存在")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(TrashError::new(404, "entry_not_found", "回收站条目不存在"));
+                Err(TrashError::new(404, "entry_not_found", "回收站条目不存在"))
             }
-            Err(_) => {
-                return Err(TrashError::new(
-                    503,
-                    "trash_unreadable",
-                    "回收站条目暂时不可检查",
-                ));
-            }
+            Err(_) => Err(TrashError::new(
+                503,
+                "trash_unreadable",
+                "回收站条目暂时不可检查",
+            )),
         }
+    }
+
+    pub fn restore(&self, id: &str) -> Result<Restored, TrashError> {
+        let _guard = self.guard();
+        let entry_dir = self.verified_entry_dir(id)?;
         let mut manifest = Manifest::read(&entry_dir)?;
         if manifest.entry_id != id {
             return Err(TrashError::new(
@@ -777,15 +759,7 @@ impl TrashService {
             .filter(|(_, _)| !manifest.deferred)
         {
             let result = ensure_parent(&record.origin)
-                .and_then(|()| match fs::symlink_metadata(&record.origin) {
-                    Ok(_) => Err(TrashError::new(
-                        409,
-                        "restore_conflict",
-                        format!("原路径已存在同名文件: {}", record.origin.display()),
-                    )),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(_) => Err(TrashError::new(503, "stat_failed", "原路径暂时无法检查")),
-                })
+                .and_then(|()| check_restore_target_absent(&record.origin))
                 .and_then(|()| move_entry(&files_dir.join(&record.name), &record.origin));
             match result {
                 Ok(()) => restored.push(index),
@@ -860,21 +834,7 @@ impl TrashService {
     /// Only the entry's own manifest and `files/*` regular files are removed.
     /// Anything unexpected inside the entry leaves it untouched.
     fn purge_one(&self, id: &str) -> Result<u64, TrashError> {
-        let entry_dir = self.entry_dir(id)?;
-        match fs::symlink_metadata(&entry_dir) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => return Err(TrashError::new(404, "entry_not_found", "回收站条目不存在")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(TrashError::new(404, "entry_not_found", "回收站条目不存在"));
-            }
-            Err(_) => {
-                return Err(TrashError::new(
-                    503,
-                    "trash_unreadable",
-                    "回收站条目暂时不可检查",
-                ));
-            }
-        }
+        let entry_dir = self.verified_entry_dir(id)?;
         if Manifest::read(&entry_dir).is_ok_and(|manifest| manifest.deferred) {
             return Err(TrashError::new(
                 409,
@@ -886,6 +846,18 @@ impl TrashService {
         fs::remove_dir_all(&entry_dir)
             .map_err(|_| TrashError::new(500, "purge_failed", "回收站条目无法删除"))?;
         Ok(freed)
+    }
+}
+
+fn check_restore_target_absent(origin: &Path) -> Result<(), TrashError> {
+    match fs::symlink_metadata(origin) {
+        Ok(_) => Err(TrashError::new(
+            409,
+            "restore_conflict",
+            format!("原路径已存在同名文件: {}", origin.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(TrashError::new(503, "stat_failed", "原路径暂时无法检查")),
     }
 }
 
