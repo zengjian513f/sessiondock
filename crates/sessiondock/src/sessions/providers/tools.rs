@@ -590,6 +590,125 @@ pub(super) fn output(value: &Value) -> Result<(String, Value), String> {
     Ok((raw, json!({})))
 }
 
+fn codex_envelope_fields(exit_code: Option<i64>, duration: Option<f64>, error: bool) -> Value {
+    let mut fields = json!({});
+    if let Some(code) = exit_code {
+        fields["exit_code"] = json!(code);
+    }
+    if let Some(seconds) = duration {
+        fields["duration_s"] = json!(seconds);
+    }
+    if error {
+        fields["error"] = json!(true);
+    }
+    fields
+}
+
+fn sanitize_envelope_output(
+    value: &Value,
+    context: Option<&super::MediaContext<'_>>,
+    media: &mut Vec<crate::media::NativeImage>,
+) -> Result<(String, bool), String> {
+    if let Value::String(s) = value
+        && context.and_then(|ctx| ctx.lookup(value)).is_none()
+        && !(s.contains("\"wall_time_seconds\"") && s.contains("\"output\""))
+    {
+        return Ok((s.clone(), false));
+    }
+    if is_output_envelope(value) || chunk_envelopes(value)?.is_some() {
+        let (sanitized, mut nested) = sanitize_output_with_media(value, context)?;
+        media.append(&mut nested);
+        let mcp_error =
+            super::image_content::tool_wrapper(&sanitized) && sanitized["isError"] == true;
+        return Ok((output_text(&sanitized)?, mcp_error));
+    }
+    let (cleaned, mut nested) = super::image_content::sanitize_tool_cow(value, context)?;
+    media.append(&mut nested);
+    let raw = output_text(&cleaned)?;
+    if let Some(mut envelope) = output_envelope(&cleaned, &raw)? {
+        let (inner, mut inner_media) = sanitize_output_with_media(&envelope["output"], None)?;
+        media.append(&mut inner_media);
+        envelope["output"] = inner;
+        return Ok((output_text(&envelope)?, false));
+    }
+    let mcp_error = super::image_content::tool_wrapper(&cleaned) && cleaned["isError"] == true;
+    Ok((raw, mcp_error))
+}
+
+/// Fused single-pass `sanitize_output_with_media` + `output` for Codex tool
+/// outputs: extracts `NativeImage` from the original borrowed nodes before
+/// envelope string decoding (`Chunk::Structural` keeps `context`,
+/// `Chunk::Parsed` passes `None`) without parsing chunk JSON envelopes or
+/// rendering output text twice.
+pub(super) fn codex_output_with_media(
+    value: &Value,
+    context: Option<&super::MediaContext<'_>>,
+) -> Result<(String, Value, Vec<crate::media::NativeImage>), String> {
+    if is_output_envelope(value) {
+        let mut media = Vec::new();
+        let (text, mcp_error) = sanitize_envelope_output(&value["output"], context, &mut media)?;
+        let fields = codex_envelope_fields(
+            value["exit_code"].as_i64(),
+            value["wall_time_seconds"].as_f64(),
+            mcp_error,
+        );
+        return Ok((text, fields, media));
+    }
+    if let Some(chunks) = chunk_envelopes(value)? {
+        let mut media = Vec::new();
+        let mut text = String::new();
+        let (mut exit_code, mut duration, mut error) = (None, None, false);
+        let mut chunks = chunks.into_iter().peekable();
+        for (index, part) in value.as_array().into_iter().flatten().enumerate() {
+            if chunks.peek().is_some_and(|(at, _)| *at == index) {
+                let chunk = chunks.next().expect("peeked chunk").1;
+                let (chunk_ctx, env) = match &chunk {
+                    Chunk::Structural(env) => (context, *env),
+                    Chunk::Parsed(env) => (None, env),
+                };
+                let (part_text, mcp_error) =
+                    sanitize_envelope_output(&env["output"], chunk_ctx, &mut media)?;
+                text.push_str(&part_text);
+                exit_code = env["exit_code"].as_i64().or(exit_code);
+                if let Some(seconds) = env["wall_time_seconds"].as_f64() {
+                    duration = Some(duration.unwrap_or(0.0) + seconds);
+                }
+                error |= mcp_error;
+                continue;
+            }
+            let text_block = matches!(
+                part["type"].as_str(),
+                Some("text" | "input_text" | "output_text" | "summary_text")
+            );
+            if text_block {
+                continue;
+            }
+            if let Some(image) = super::image_content::native_image(part, context) {
+                media.push(image);
+            } else {
+                output_text(part)?;
+            }
+        }
+        return Ok((
+            text,
+            codex_envelope_fields(exit_code, duration, error),
+            media,
+        ));
+    }
+    let (cleaned, mut media) = super::image_content::sanitize_tool_cow(value, context)?;
+    let raw = output_text(&cleaned)?;
+    if let Some(envelope) = output_envelope(&cleaned, &raw)? {
+        let (text, mcp_error) = sanitize_envelope_output(&envelope["output"], None, &mut media)?;
+        let fields = codex_envelope_fields(
+            envelope["exit_code"].as_i64(),
+            envelope["wall_time_seconds"].as_f64(),
+            mcp_error,
+        );
+        return Ok((text, fields, media));
+    }
+    Ok((raw, json!({}), media))
+}
+
 /// Text and fields of one or more envelopes in part order: the outputs are
 /// concatenated as recorded (no separator — each chunk carries its own
 /// newlines), `exit_code` is the last chunk's, `duration_s` sums every

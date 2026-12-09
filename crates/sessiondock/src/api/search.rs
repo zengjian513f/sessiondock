@@ -37,7 +37,7 @@ impl Drop for CancelOnDrop {
 /// chunk buffer; bodies are never retained beyond their match.
 fn run(
     service: &crate::search::service::SearchService,
-    pool: &crate::sessions::SearchPool,
+    pool: &crate::sessions::SearchArcPool,
     query: &search::PreparedSearch,
     cancelled: &AtomicBool,
     emit: impl FnMut(Value) -> Result<(), SearchError>,
@@ -161,7 +161,7 @@ pub async fn get(
     if !query.progress {
         let job = tokio::task::spawn_blocking(move || {
             let _permit = job_permit;
-            let pool = service.store.search_pool().map_err(SearchError::from)?;
+            let pool = service.store.search_arc_pool().map_err(SearchError::from)?;
             let result = run(&service, &pool, &query, &cancelled, |_| Ok(()))?;
             Ok::<_, SearchError>(JsonBytes::new(&project(result)))
         });
@@ -181,7 +181,7 @@ pub async fn get(
         };
         let result = service
             .store
-            .search_pool()
+            .search_arc_pool()
             .map_err(SearchError::from)
             .and_then(|pool| run(&service, &pool, &query, &cancelled, send));
         if !cancelled.load(Ordering::Relaxed) {

@@ -865,6 +865,120 @@ impl<'a> Planner<'a> {
             }
         }
     }
+
+    fn write_turn_variants(
+        &self,
+        out: &mut Vec<u8>,
+        ids: &[usize],
+        native: bool,
+    ) -> serde_json::Result<()> {
+        fn encode_slice_inner(items: &[Value], buf: &mut Vec<u8>) -> serde_json::Result<()> {
+            buf.clear();
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    buf.push(b',');
+                }
+                serde_json::to_writer(&mut *buf, item)?;
+            }
+            Ok(())
+        }
+
+        fn write_joined_array(out: &mut Vec<u8>, base_inner: &[u8], tail_inner: &[u8]) {
+            out.push(b'[');
+            out.extend_from_slice(base_inner);
+            if !base_inner.is_empty() && !tail_inner.is_empty() {
+                out.push(b',');
+            }
+            out.extend_from_slice(tail_inner);
+            out.push(b']');
+        }
+
+        fn write_variants_from_tail(
+            out: &mut Vec<u8>,
+            base_inner: &[u8],
+            variants: TailVariants,
+        ) -> serde_json::Result<()> {
+            match variants {
+                TailVariants::Same(tail) => {
+                    let mut tail_buf = Vec::new();
+                    encode_slice_inner(&tail, &mut tail_buf)?;
+                    out.extend_from_slice(b"\"active\":");
+                    write_joined_array(out, base_inner, &tail_buf);
+                    out.extend_from_slice(b",\"fold\":");
+                    write_joined_array(out, base_inner, &tail_buf);
+                    out.extend_from_slice(b",\"complete\":");
+                    write_joined_array(out, base_inner, &tail_buf);
+                }
+                TailVariants::FoldEqualsComplete { active, folded } => {
+                    let mut tail_buf = Vec::new();
+                    encode_slice_inner(&active, &mut tail_buf)?;
+                    out.extend_from_slice(b"\"active\":");
+                    write_joined_array(out, base_inner, &tail_buf);
+                    encode_slice_inner(&folded, &mut tail_buf)?;
+                    out.extend_from_slice(b",\"fold\":");
+                    write_joined_array(out, base_inner, &tail_buf);
+                    out.extend_from_slice(b",\"complete\":");
+                    write_joined_array(out, base_inner, &tail_buf);
+                }
+                TailVariants::Distinct {
+                    active,
+                    fold,
+                    complete,
+                } => {
+                    let mut tail_buf = Vec::new();
+                    encode_slice_inner(&active, &mut tail_buf)?;
+                    out.extend_from_slice(b"\"active\":");
+                    write_joined_array(out, base_inner, &tail_buf);
+                    encode_slice_inner(&fold, &mut tail_buf)?;
+                    out.extend_from_slice(b",\"fold\":");
+                    write_joined_array(out, base_inner, &tail_buf);
+                    encode_slice_inner(&complete, &mut tail_buf)?;
+                    out.extend_from_slice(b",\"complete\":");
+                    write_joined_array(out, base_inner, &tail_buf);
+                }
+            }
+            Ok(())
+        }
+
+        let Some(mut start) = ids.iter().position(|&i| self.metas[i].is_user) else {
+            return write_variants_from_tail(out, &[], self.segment_variants(ids, 0, native));
+        };
+        let mut base = self.segment(
+            &ids[..start],
+            0,
+            SegmentOpts {
+                complete: true,
+                foldable: true,
+                open_tail: false,
+                native,
+            },
+        );
+        loop {
+            let (next, prompt) = self.next_turn(ids, start);
+            let turn = &ids[start..next];
+            if next < ids.len() {
+                base.extend(self.segment(
+                    turn,
+                    prompt,
+                    SegmentOpts {
+                        complete: true,
+                        foldable: true,
+                        open_tail: false,
+                        native,
+                    },
+                ));
+                start = next;
+            } else {
+                let mut base_buf = Vec::with_capacity(base.len().saturating_mul(64));
+                encode_slice_inner(&base, &mut base_buf)?;
+                return write_variants_from_tail(
+                    out,
+                    &base_buf,
+                    self.segment_variants(turn, prompt, native),
+                );
+            }
+        }
+    }
 }
 
 /// Head and tail are separate spans: no process or conclusion crosses a gap.
@@ -895,6 +1009,53 @@ pub(crate) fn plans<'a>(
         })
         .collect();
     json!({"version": 1, "spans": spans})
+}
+
+/// Byte-identical to `serde_json::to_writer(out, &plans(items, split, native))`,
+/// encoding the shared historical `base` prefix of each span once instead of
+/// deep-cloning `base` twice and serializing it three times.
+pub(crate) fn write_plans<'a>(
+    out: &mut Vec<u8>,
+    items: impl IntoIterator<Item = (&'a Value, bool)>,
+    split: Option<usize>,
+    native: bool,
+) -> serde_json::Result<()> {
+    let planner = Planner::from_items(items);
+    let len = planner.metas.len();
+    let mut ranges = [(0usize, 0usize); 2];
+    let range_count = match split {
+        Some(n) => {
+            let mid = n.min(len);
+            ranges[0] = (0, mid);
+            ranges[1] = (mid, len);
+            2
+        }
+        None => {
+            ranges[0] = (0, len);
+            1
+        }
+    };
+    out.extend_from_slice(b"{\"version\":1,\"spans\":[");
+    let mut first_span = true;
+    for &(start, end) in &ranges[..range_count] {
+        if start >= end {
+            continue;
+        }
+        if !first_span {
+            out.push(b',');
+        }
+        first_span = false;
+        out.extend_from_slice(b"{\"start\":");
+        serde_json::to_writer(&mut *out, &start)?;
+        out.extend_from_slice(b",\"end\":");
+        serde_json::to_writer(&mut *out, &end)?;
+        out.push(b',');
+        let ids: Vec<_> = (start..end).collect();
+        planner.write_turn_variants(out, &ids, native)?;
+        out.push(b'}');
+    }
+    out.extend_from_slice(b"]}");
+    Ok(())
 }
 
 /// Runs at the provider's publication point, before fan-out to browser streams.

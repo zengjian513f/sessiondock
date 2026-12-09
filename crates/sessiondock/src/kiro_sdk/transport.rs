@@ -12,6 +12,35 @@ use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
+const STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(250);
+
+fn is_pure_stream_notification(method: &str, params: &Value) -> bool {
+    if method != "session/update" {
+        return false;
+    }
+    let u = params.get("update").unwrap_or(params);
+    if !u["_meta"]["kiro"]["agentSubtaskId"].is_null() || u.get("toolCallId").is_some() {
+        return false;
+    }
+    let is_replay = params["_meta"]["kiro"]["replay"].as_bool() == Some(true)
+        || u["_meta"]["kiro"]["replay"].as_bool() == Some(true)
+        || params["_meta"]["isReplay"].as_bool() == Some(true)
+        || u["_meta"]["isReplay"].as_bool() == Some(true)
+        || params["isReplay"].as_bool() == Some(true)
+        || u["isReplay"].as_bool() == Some(true);
+    if is_replay {
+        return false;
+    }
+    let kind = u["sessionUpdate"]
+        .as_str()
+        .or_else(|| u["type"].as_str())
+        .unwrap_or("");
+    matches!(
+        kind,
+        "agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk"
+    )
+}
+
 enum Transport {
     Host { client: Client },
 }
@@ -114,6 +143,7 @@ impl Session {
                 checkpoint::prepare_projection(&mut st)?;
                 catalog.project(&st.uid, &st.snapshot(&st.uid, &st.cwd, false)["raw"])?;
                 checkpoint::projected(&mut st);
+                st.deferred_projection = false;
             }
             *projection = Some(catalog);
             Ok(())
@@ -125,6 +155,7 @@ impl Session {
         if st.loading {
             return;
         }
+        st.deferred_projection = false;
         if let Err(error) = checkpoint::prepare_projection(st) {
             st.runtime_error = Some(error);
             return;
@@ -264,6 +295,7 @@ impl Session {
             let mut caught = Some(caught_tx);
             let result = s.read_host(&client, target, &mut caught, shutdown).await;
             if let Err(error) = result {
+                let _ = s.flush_dirty().await;
                 // Losing observation does not prove that the native process exited.
                 s.unavailable.store(true, Ordering::Release);
                 {
@@ -320,17 +352,46 @@ impl Session {
             .await
             .map(|s| s.stdout_len)
             .unwrap_or(u64::MAX);
+        let receipt_times = Arc::new(Mutex::new(crate::sdk_message_time::ReceiptTimeCursor::new(
+            client,
+        )));
         let mut out_buffer = Vec::new();
         let mut err_buffer = Vec::new();
         let mut batch_started = Instant::now();
         loop {
             if shutdown.is_cancelled() {
+                let _ = self.flush_dirty().await;
                 return Ok(());
             } // detach; never stop the hosted process
-            let out = client
-                .read(Stream::Stdout, out_pos)
-                .await
-                .map_err(|e| format!("kiro_sdk_stdout: {e}"))?;
+            let out = if let Some(wait) = self.dirty_wait() {
+                if wait.is_zero() {
+                    self.flush_dirty().await?;
+                    client
+                        .read(Stream::Stdout, out_pos)
+                        .await
+                        .map_err(|e| format!("kiro_sdk_stdout: {e}"))?
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => {
+                            let _ = self.flush_dirty().await;
+                            return Ok(());
+                        }
+                        res = client.read(Stream::Stdout, out_pos) => {
+                            res.map_err(|e| format!("kiro_sdk_stdout: {e}"))?
+                        }
+                        _ = tokio::time::sleep(wait) => {
+                            self.flush_dirty().await?;
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                client
+                    .read(Stream::Stdout, out_pos)
+                    .await
+                    .map_err(|e| format!("kiro_sdk_stdout: {e}"))?
+            };
             out_pos = out.next_offset;
             out_buffer.extend_from_slice(&out.bytes);
             let status = client
@@ -346,23 +407,34 @@ impl Session {
                 || out_buffer.len() >= 4 * 1024 * 1024
                 || batch_started.elapsed() >= Duration::from_millis(100);
             // Commit complete frames together. The durable
-            // cursor never passes an incomplete frame, and no snapshot or RPC waiter
-            // sees the batch before its state and cursor have reached disk.
+            // cursor never passes an incomplete frame.
             if flush && let Some(end) = out_buffer.iter().rposition(|b| *b == b'\n') {
                 let bytes: Vec<u8> = out_buffer.drain(..=end).collect();
                 let committed = out_pos - out_buffer.len() as u64;
-                self.observe_line(bytes, committed, client.clone(), live_start)
-                    .await?;
+                let force_disk =
+                    out.eof || (caught.is_some() && out_pos >= target && out_buffer.is_empty());
+                self.observe_line(
+                    bytes,
+                    committed,
+                    receipt_times.clone(),
+                    live_start,
+                    force_disk,
+                )
+                .await?;
                 batch_started = Instant::now();
             }
             if out.eof && !out_buffer.is_empty() {
                 self.observe_line(
                     std::mem::take(&mut out_buffer),
                     out_pos,
-                    client.clone(),
+                    receipt_times.clone(),
                     live_start,
+                    true,
                 )
                 .await?;
+            }
+            if out.eof {
+                self.flush_dirty().await?;
             }
             // Empty host reads long-poll for 250 ms. Do not put that wait after
             // every stdout chunk while replaying history; stderr is independent.
@@ -378,12 +450,14 @@ impl Session {
                 while let Some(end) = err_buffer.iter().position(|b| *b == b'\n') {
                     let bytes: Vec<u8> = err_buffer.drain(..=end).collect();
                     self.record_stderr(
-                        &String::from_utf8_lossy(&bytes),
+                        String::from_utf8_lossy(&bytes).into_owned(),
                         err_pos - err_buffer.len() as u64,
-                    )?;
+                    )
+                    .await?;
                 }
                 if err.eof && !err_buffer.is_empty() {
-                    self.record_stderr(&String::from_utf8_lossy(&err_buffer), err_pos)?;
+                    self.record_stderr(String::from_utf8_lossy(&err_buffer).into_owned(), err_pos)
+                        .await?;
                     err_buffer.clear();
                 }
             }
@@ -393,6 +467,7 @@ impl Session {
                     && out_pos >= status.stdout_len
                     && err_pos >= status.stderr_len
                 {
+                    self.flush_dirty().await?;
                     self.dead.store(true, Ordering::Release);
                     let session = self.clone();
                     let reason = self.exit_error(&format!(
@@ -408,7 +483,8 @@ impl Session {
                     return Ok(());
                 }
             }
-            if out_pos >= target && out_buffer.is_empty() {
+            if out_pos >= target && out_buffer.is_empty() && caught.is_some() {
+                self.flush_dirty().await?;
                 if let Some(tx) = caught.take() {
                     let _ = tx.send(Ok(()));
                 }
@@ -416,42 +492,98 @@ impl Session {
             if out_pos < status.stdout_len {
                 continue;
             }
+            let sleep_dur = match self.dirty_wait() {
+                Some(wait) if wait.is_zero() => {
+                    self.flush_dirty().await?;
+                    Duration::from_millis(20)
+                }
+                Some(wait) => wait.min(Duration::from_millis(20)),
+                None => Duration::from_millis(20),
+            };
             tokio::select! {
-                _ = shutdown.cancelled() => return Ok(()),
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {},
+                _ = shutdown.cancelled() => {
+                    let _ = self.flush_dirty().await;
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(sleep_dur) => {},
             }
         }
     }
 
-    fn record_stderr(&self, line: &str, cursor: u64) -> Result<(), String> {
-        let text = line.trim();
-        let mut st = self.state.lock().unwrap();
-        if !text.is_empty() {
-            st.stderr_tail.push(text.into());
-            if st.stderr_tail.len() > 24 {
-                st.stderr_tail.remove(0);
-            }
+    fn has_dirty_state(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.checkpoint_dirty || st.deferred_projection
+    }
+
+    fn dirty_wait(&self) -> Option<Duration> {
+        let st = self.state.lock().unwrap();
+        if !st.checkpoint_dirty && !st.deferred_projection {
+            return None;
         }
-        st.stderr_offset = cursor;
-        st.persist()?;
-        *self.stderr.lock().unwrap() = st.stderr_tail.iter().cloned().collect();
-        Ok(())
+        Some(match st.last_persisted {
+            Some(at) => STREAM_PERSIST_INTERVAL.saturating_sub(at.elapsed()),
+            None => Duration::ZERO,
+        })
+    }
+
+    async fn flush_dirty(self: &Arc<Self>) -> Result<(), String> {
+        if !self.has_dirty_state() {
+            return Ok(());
+        }
+        let session = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut st = session.state.lock().unwrap();
+            if st.checkpoint_dirty {
+                st.persist()?;
+            }
+            if st.deferred_projection {
+                session.project(&mut st);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    async fn record_stderr(self: &Arc<Self>, line: String, cursor: u64) -> Result<(), String> {
+        let session = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let text = line.trim();
+            let mut st = session.state.lock().unwrap();
+            if !text.is_empty() {
+                st.stderr_tail.push(text.into());
+                if st.stderr_tail.len() > 24 {
+                    st.stderr_tail.remove(0);
+                }
+            }
+            st.stderr_offset = cursor;
+            st.persist()?;
+            if st.deferred_projection {
+                session.project(&mut st);
+            }
+            *session.stderr.lock().unwrap() = st.stderr_tail.iter().cloned().collect();
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     async fn observe_line(
         self: &Arc<Self>,
         bytes: Vec<u8>,
         cursor: u64,
-        client: Client,
+        receipt_times: Arc<Mutex<crate::sdk_message_time::ReceiptTimeCursor>>,
         live_start: u64,
+        force_disk: bool,
     ) -> Result<(), String> {
         let session = self.clone();
         tokio::task::spawn_blocking(move || {
             session.commit_output(
                 &String::from_utf8_lossy(&bytes),
                 cursor,
-                &client,
+                &receipt_times,
                 live_start,
+                force_disk,
             )
         })
         .await
@@ -462,20 +594,29 @@ impl Session {
         self: &Arc<Self>,
         line: &str,
         cursor: u64,
-        client: &Client,
+        receipt_times: &Mutex<crate::sdk_message_time::ReceiptTimeCursor>,
         live_start: u64,
+        force_disk: bool,
     ) -> Result<(), String> {
         let mut auto = Vec::new();
         let mut sid = None;
         {
+            let mut times = receipt_times.lock().unwrap_or_else(|e| e.into_inner());
             let mut st = self.state.lock().unwrap();
+            let mut pure_stream = !st.loading;
+            let mut saw_stream_chunk = false;
             st.observing = true;
             let mut end = cursor.saturating_sub(line.len() as u64);
             for line in line.split_inclusive('\n') {
                 end += line.len() as u64;
-                let received = crate::sdk_message_time::hosted(client, end, live_start);
-                if let Ok(value) = serde_json::from_str::<Value>(line.trim()) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let received = times.received_at(end, live_start);
+                if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
                     if value.get("method").is_none() {
+                        pure_stream = false;
                         if let Some(id) = value["id"].as_u64() {
                             if let Some(index) = st.journal.iter().position(|r| r.id == Some(id)) {
                                 if st.journal[index].response.is_none() {
@@ -556,6 +697,7 @@ impl Session {
                     } else if let Some(method) = value["method"].as_str() {
                         let params = value.get("params").cloned().unwrap_or(Value::Null);
                         if let Some(id) = value.get("id").cloned() {
+                            pure_stream = false;
                             if let Some(reply) =
                                 st.handle_incoming_request(id.clone(), method, &params)
                             {
@@ -573,17 +715,43 @@ impl Session {
                                 auto.push(key);
                             }
                         } else {
+                            if is_pure_stream_notification(method, &params) {
+                                saw_stream_chunk = true;
+                            } else {
+                                pure_stream = false;
+                            }
                             st.handle_notification_at(method, &params, received);
                         }
+                    } else {
+                        pure_stream = false;
                     }
+                } else {
+                    pure_stream = false;
                 }
             }
+            drop(times);
             st.stdout_offset = cursor;
             st.observing = false;
             st.seq += 1;
-            st.persist()?;
-            self.project(&mut st);
-            st.broadcast();
+            let throttle = pure_stream
+                && saw_stream_chunk
+                && !force_disk
+                && !st.loading
+                && sid.is_none()
+                && auto.is_empty()
+                && st.checkpoint_error.is_none()
+                && st
+                    .last_persisted
+                    .is_some_and(|at| at.elapsed() < STREAM_PERSIST_INTERVAL);
+            if throttle {
+                st.checkpoint_dirty = true;
+                st.deferred_projection = true;
+                st.broadcast();
+            } else {
+                st.persist()?;
+                self.project(&mut st);
+                st.broadcast();
+            }
         }
         if let Some(sid) = sid {
             *self.session_id.lock().unwrap() = sid;

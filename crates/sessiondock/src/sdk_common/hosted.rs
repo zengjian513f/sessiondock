@@ -23,7 +23,7 @@ pub(crate) trait Projection {
 }
 
 pub(crate) struct Stdout<'a> {
-    client: &'a Client,
+    receipt_times: &'a std::sync::Mutex<crate::sdk_message_time::ReceiptTimeCursor>,
     bytes: &'a [u8],
     start: u64,
     pub offset: u64,
@@ -84,7 +84,10 @@ impl Stdout<'_> {
     }
 
     pub fn received_at(&self, end: u64) -> Option<String> {
-        crate::sdk_message_time::hosted(self.client, end, self.live_start)
+        self.receipt_times
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .received_at(end, self.live_start)
     }
 }
 
@@ -201,6 +204,8 @@ impl Runtime<'_> {
         let source = self.sender.source;
         let (mut status, mut online) = self.status().await?;
         let live_start = status.stdout_len;
+        let receipt_times =
+            std::sync::Mutex::new(crate::sdk_message_time::ReceiptTimeCursor::new(self.client));
         let mut stdout = StreamBuffer::new(stdout_offset);
         let mut stderr = StreamBuffer::new(0);
         let initial_entries = self.sender.len();
@@ -262,7 +267,7 @@ impl Runtime<'_> {
             let lines = stdout.complete(eof);
             let consumed = lines.len();
             projection.stdout(Stdout {
-                client: self.client,
+                receipt_times: &receipt_times,
                 bytes: lines,
                 start: stdout.offset - stdout.bytes.len() as u64,
                 offset: stdout.offset,

@@ -775,52 +775,90 @@ const SdkUI = {
     this.initToolGroups(view);
     const previous = view.liveTurns, groups = new Map(), membership = new Map();
     const previousTools = view.toolGroupNodes, tools = new Map();
+    const running = Boolean(view.running);
     const nodesFor = ids => ids.map(id => view.nodes.get(id)).filter(Boolean);
     for (const {turn, open} of plan) {
       if (!turn) continue;
-      const ids = turn.items.map(item => String(item.id));
+      const items = turn.items;
+      const ids = items.map(item => String(item.id));
       const key = this.liveTurnKey(turn), choices = choiceKeys.get(turn);
-      const summary = turnProcessSummary(turn.items);
-      const shape = JSON.stringify([ids, summary, turn.hasConclusion, turn.inferred, turn.interrupted]);
+      const choice = this.processChoice(view, choices);
+      const memberNodes = nodesFor(ids);
       let node = previous.get(key);
-      if (!node || node._sdkTurnShape !== shape) {
-        const choice = this.processChoice(view, choices);
-        const expanded = choice ?? (node ? !node.classList.contains('folded') : open);
-        // Adapters own message identities. Materialize deferred nodes on first
-        // expansion without creating a second copy from the nested plan.
-        node = turnProcessNode({...turn, summary, plan: [], materialize: () => {
-          const generation = view.generation;
-          let index = 0, changed = false;
-          const paint = () => {
-            if (view.generation !== generation || !node.isConnected) return;
-            node._sdkMaterialized = true;
-            const started = performance.now();
-            while (index < ids.length && performance.now() - started < 8) {
-              const deferred = view.nodes.get(ids[index++])?._sdkMaterialize;
-              if (deferred) { deferred(); changed = true; }
-            }
-            if (index < ids.length) setTimeout(paint, 0);
-            else if (changed) {
-              const body = node.querySelector('.turn-process-body');
-              const prior = new Map([...body.children].filter(child => child.dataset.toolGroupKey)
-                .map(child => [child.dataset.toolGroupKey, child]));
-              const next = new Map();
-              this.placeLiveTools(view, body, nodesFor(ids), prior, next);
-              this.retainLiveTools(view, prior, next);
-              for (const [key, group] of next) view.toolGroupNodes.set(key, group);
-              this.refreshLiveTools(view);
-              this.syncAssistantBubbles(view);
-            }
-          };
-          // The fold node is placed after construction, including initially-open turns.
-          queueMicrotask(paint);
-        }}, expanded);
-        node._sdkTurnShape = shape;
-        node._searchManuallyCollapsed = choice === false;
+      const cached = node?._sdkTurnCache;
+      const turnUnchanged = Boolean(cached)
+        && cached.running === running
+        && cached.choice === choice
+        && cached.open === open
+        && cached.hasConclusion === turn.hasConclusion
+        && cached.inferred === turn.inferred
+        && cached.interrupted === turn.interrupted
+        && cached.items.length === items.length
+        && cached.memberNodes.length === memberNodes.length
+        && cached.items.every((item, i) => item === items[i])
+        && cached.memberNodes.every((member, i) => member === memberNodes[i]
+          && cached.memberMsgs[i] === member._sdkToolMessage
+          && cached.memberDeferred[i] === Boolean(member._sdkMaterialize));
+      if (turnUnchanged) {
+        for (const [groupKey, group] of node._sdkToolGroups || []) tools.set(groupKey, group);
+      } else {
+        const summary = turnProcessSummary(items);
+        const shape = JSON.stringify([ids, summary, turn.hasConclusion, turn.inferred, turn.interrupted]);
+        if (!node || node._sdkTurnShape !== shape) {
+          const expanded = choice ?? (node ? !node.classList.contains('folded') : open);
+          // Adapters own message identities. Materialize deferred nodes on first
+          // expansion without creating a second copy from the nested plan.
+          node = turnProcessNode({...turn, summary, plan: [], materialize: () => {
+            const generation = view.generation;
+            let index = 0, changed = false;
+            const paint = () => {
+              if (view.generation !== generation || !node.isConnected) return;
+              node._sdkMaterialized = true;
+              const started = performance.now();
+              while (index < ids.length && performance.now() - started < 8) {
+                const deferred = view.nodes.get(ids[index++])?._sdkMaterialize;
+                if (deferred) { deferred(); changed = true; }
+              }
+              if (index < ids.length) setTimeout(paint, 0);
+              else if (changed) {
+                const body = node.querySelector('.turn-process-body');
+                const prior = new Map([...body.children].filter(child => child.dataset.toolGroupKey)
+                  .map(child => [child.dataset.toolGroupKey, child]));
+                const next = new Map();
+                this.placeLiveTools(view, body, nodesFor(ids), prior, next);
+                this.retainLiveTools(view, prior, next);
+                for (const [groupKey, group] of next) view.toolGroupNodes.set(groupKey, group);
+                node._sdkToolGroups = next;
+                this.refreshLiveTools(view);
+                this.syncAssistantBubbles(view);
+              }
+            };
+            // The fold node is placed after construction, including initially-open turns.
+            queueMicrotask(paint);
+          }}, expanded);
+          node._sdkTurnShape = shape;
+          node._searchManuallyCollapsed = choice === false;
+        }
+        const turnTools = new Map();
+        this.placeLiveTools(view, node.querySelector('.turn-process-body'), memberNodes, previousTools, turnTools);
+        for (const [groupKey, group] of turnTools) tools.set(groupKey, group);
+        node._sdkToolGroups = turnTools;
+        const currentMembers = nodesFor(ids);
+        node._sdkTurnCache = {
+          running,
+          choice,
+          open,
+          hasConclusion: turn.hasConclusion,
+          inferred: turn.inferred,
+          interrupted: turn.interrupted,
+          items: items.slice(),
+          memberNodes: currentMembers,
+          memberMsgs: currentMembers.map(member => member._sdkToolMessage),
+          memberDeferred: currentMembers.map(member => Boolean(member._sdkMaterialize)),
+        };
       }
       this.rememberProcessChoice(view, node, choices);
-      node._turnItems = turn.items;
-      this.placeLiveTools(view, node.querySelector('.turn-process-body'), nodesFor(ids), previousTools, tools);
+      node._turnItems = items;
       groups.set(key, node);
       for (const id of ids) membership.set(id, node);
     }
@@ -883,7 +921,51 @@ const SdkUI = {
       return keys.length === Object.keys(b).length
         && keys.every(key => Object.hasOwn(b, key) && equalContent(a[key], b[key]));
     };
-    const equalItems = (a, b) => a?.length === b?.length && a.every((item, i) => equalContent(item, b[i]));
+    const WATCHED_FIELDS = ['interrupted', 'interrupt_reason', 'media', 'media_more',
+      'native_files', 'status', 'result', 'error', 'text', 'ts', 'received_at'];
+    const watchMessage = m => (!m || typeof m !== 'object') ? m : {
+      ref: m,
+      interrupted: m.interrupted,
+      interrupt_reason: m.interrupt_reason,
+      media: m.media,
+      media_more: m.media_more,
+      native_files: m.native_files,
+      status: m.status,
+      result: m.result,
+      resultWatch: m.result && typeof m.result === 'object' ? watchMessage(m.result) : null,
+      error: m.error,
+      text: m.text,
+      ts: m.ts,
+      received_at: m.received_at,
+    };
+    const sameWatchedFields = (snap, m) => Object.is(snap.interrupted, m.interrupted)
+      && Object.is(snap.interrupt_reason, m.interrupt_reason)
+      && Object.is(snap.media, m.media)
+      && Object.is(snap.media_more, m.media_more)
+      && Object.is(snap.native_files, m.native_files)
+      && Object.is(snap.status, m.status)
+      && (snap.resultWatch
+        ? Boolean(m.result) && typeof m.result === 'object' && equalWatched(snap.resultWatch, m.result)
+        : Object.is(snap.result, m.result))
+      && Object.is(snap.error, m.error)
+      && Object.is(snap.text, m.text)
+      && Object.is(snap.ts, m.ts)
+      && Object.is(snap.received_at, m.received_at);
+    const equalUnwatched = (a, b) => {
+      const keysA = Object.keys(a), keysB = Object.keys(b);
+      const countNonWatched = keys => keys.reduce(
+        (n, k) => n + (WATCHED_FIELDS.includes(k) ? 0 : 1), 0);
+      if (countNonWatched(keysA) !== countNonWatched(keysB)) return false;
+      return keysA.every(k => WATCHED_FIELDS.includes(k) || (Object.hasOwn(b, k) && equalContent(a[k], b[k])));
+    };
+    const equalWatched = (snap, m) => {
+      if (!snap || typeof snap !== 'object' || !('ref' in snap)) return equalContent(snap, m);
+      if (snap.ref === m) return sameWatchedFields(snap, m);
+      if (!m || typeof m !== 'object') return false;
+      return sameWatchedFields(snap, snap.ref) ? equalContent(snap.ref, m)
+        : sameWatchedFields(snap, m) && equalUnwatched(snap.ref, m);
+    };
+    const equalItems = (a, b) => a?.length === b?.length && a.every((item, i) => equalWatched(item, b[i]));
     // A joined tool run can move under a newly completed turn. Keep a group
     // the user opened, including the controls of its unchanged tool rows.
     const agyCall = row => row?.native_type === 'PLANNER_RESPONSE' && row.call_id;
@@ -905,32 +987,48 @@ const SdkUI = {
       return group;
     };
     const key = p => p.m || p.g?.[0] || p.turn?.items[0] || 'gap';
-    const unchanged = (a, b) => a.m ? equalContent(a.m, b.m)
+    const unchanged = (a, b) => a.m ? Boolean(b.m) && equalWatched(a.m, b.m)
       : a.g ? !!b.g && equalItems(a.g, b.g) && a.open === b.open
       : a.turn ? !!b.turn && a.turn.key === b.turn.key && equalItems(a.turn.items, b.turn.items)
         && a.turn.hasConclusion === b.turn.hasConclusion && a.turn.inferred === b.turn.inferred
         && a.turn.interrupted === b.turn.interrupted
       : !!b.gap && a.gap.omitted === b.gap.omitted;
+    const samePlanRefs = (saved, next) => saved.m ? Boolean(next.m) && saved.m?.ref === next.m
+      : saved.g ? Boolean(next.g) && saved.g.length === next.g.length && saved.open === next.open
+        && saved.g.every((s, i) => s?.ref === next.g[i])
+      : saved.turn ? Boolean(next.turn) && saved.turn.items.length === next.turn.items.length
+        && saved.turn.items.every((s, i) => s?.ref === next.turn.items[i])
+      : Boolean(next.gap) && saved.gap?.omitted === next.gap.omitted;
+    const savePlan = p => p.m ? {...p, m: watchMessage(p.m)}
+      : p.g ? {...p, g: p.g.map(watchMessage)}
+      : p.turn ? {...p, turn: {...p.turn, items: p.turn.items.map(watchMessage)}}
+      : p;
     const previous = view.history._sdkPlan;
     const old = new Map(previous?.actions === actions ? previous.entries.map(entry => [entry.key, entry]) : []);
     const entries = [], kept = new Set();
     let before = this.skipOperationRecords(view.history.firstChild);
+    const hasHistoryNodes = [...view.history.childNodes].some(child => !child._sdkOperationRecord);
+    const coldFragment = !previous?.entries?.length && !retainedToolGroups.length && !hasHistoryNodes
+      ? document.createDocumentFragment() : null;
     for (const item of plan) {
       // A bounded reset can deserialize the same content into new objects.
       // Compare that slot's complete message data before reusing its UI.
-      const prior = old.get(key(item)) || (previous?.actions === actions ? previous.entries[entries.length] : null);
+      const prior = coldFragment ? null
+        : (old.get(key(item)) || (previous?.actions === actions ? previous.entries[entries.length] : null));
       let node = prior?.node;
       const choices = choiceKeys.get(item.turn);
       const choice = choices ? this.processChoice(view, choices) : undefined;
-      if (!node || kept.has(node) || node.parentNode !== view.history || !unchanged(prior.plan, item)) {
+      const reused = Boolean(node) && !kept.has(node) && node.parentNode === view.history
+        && unchanged(prior.plan, item);
+      if (!reused) {
         // An open turn can adopt the group currently at the insertion point.
-        const anchor = item.turn && retainedToolGroups.length && before
+        const anchor = !coldFragment && item.turn && retainedToolGroups.length && before
           ? view.history.insertBefore(document.createComment(''), before) : null;
         const keepOpen = item.turn && retainedToolGroups.length
           && item.turn.plan.some(part => part.g && retainedToolGroups[retainedGroupIndex(part.g)]?._userOpened);
         const open = choice ?? (keepOpen || item.open);
-        [node] = buildPlan(view.history, [item.turn ? {...item, open} : item],
-          anchor || before, keepToolGroups ? buildGroup : groupNode);
+        [node] = buildPlan(coldFragment || view.history, [item.turn ? {...item, open} : item],
+          coldFragment ? null : (anchor || before), keepToolGroups ? buildGroup : groupNode);
         anchor?.remove();
         if (item.m) node._sdkMessage = item.m;
         if (decorate) decorate(node, item.m);
@@ -940,14 +1038,16 @@ const SdkUI = {
         if (node !== before) view.history.insertBefore(node, before);
       }
       if (choices) this.rememberProcessChoice(view, node, choices);
-      before = this.skipOperationRecords(node.nextSibling);
+      if (!coldFragment) before = this.skipOperationRecords(node.nextSibling);
       // Activity annotates interruption fields in place; media continuation
-      // replaces media fields. Retain the displayed fields, not that mutable row.
-      const saved = item.m ? {...item, m: {...item.m}}
-        : item.g ? {...item, g: item.g.map(message => ({...message}))}
-        : item.turn ? {...item, turn: {...item.turn, items: item.turn.items.map(message => ({...message}))}}
-        : item;
+      // replaces media fields. Watch mutable fields without breaking === identity.
+      const saved = reused && samePlanRefs(prior.plan, item) ? prior.plan : savePlan(item);
       entries.push({key: key(item), plan: saved, node}); kept.add(node);
+    }
+    if (coldFragment) {
+      view.history.insertBefore(coldFragment, before);
+      scheduleSyntax();
+      schedulePreviewTails();
     }
     for (const node of [...view.history.childNodes]) {
       if (!kept.has(node) && !node._sdkOperationRecord) node.remove();
@@ -1033,7 +1133,12 @@ const SdkUI = {
       if (notice.title !== text) notice.title = text;
       if (menu.textContent !== text) {
         menu.textContent = text;
-        ConversationUI.updateStatusDisclosure(notice, menu);
+        const trimmed = text.trim();
+        if (!(!notice.hidden && Boolean(trimmed) && trimmed !== notice.textContent.trim()
+            && !notice.disabled && notice.getAttribute('aria-controls') === menu.id
+            && !menu.matches(':popover-open'))) {
+          ConversationUI.updateStatusDisclosure(notice, menu);
+        }
       }
     },
     setFeedback(text, failed = false, unavailable = false) {

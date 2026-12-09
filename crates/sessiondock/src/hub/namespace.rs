@@ -110,13 +110,14 @@ pub fn try_public_payload(data: Value, node: &Node, path: &str) -> Result<Value,
 /// from `prev_public`, while changed rows and envelope fields run the exact
 /// `public_payload` rules. Returns `None` if preconditions are not met so the
 /// caller falls back to full `public_payload`.
-pub(super) fn public_payload_incremental(
+pub(super) fn public_payload_incremental_with_rows(
     base: &Value,
     prev_public: &Value,
+    prev_session_rows: Option<&[std::sync::Arc<super::registry::HubSessionRow>]>,
     origins: &crate::list_sync::CollectionOrigins,
     node: &Node,
     path: &str,
-) -> Option<Value> {
+) -> Option<(Value, Option<super::registry::SessionRows>)> {
     if !matches!(path, "/api/sessions" | "/api/term/list") {
         return None;
     }
@@ -140,20 +141,39 @@ pub(super) fn public_payload_incremental(
             return None;
         }
     }
+    let prev_sr = (path == "/api/sessions")
+        .then(|| {
+            let prev_rows = prev_map.get("sessions")?.as_array()?;
+            prev_session_rows.filter(|sr| sr.len() == prev_rows.len())
+        })
+        .flatten();
     let nid = node.id.as_str();
     let mut out_map = Map::with_capacity(base_map.len());
+    let mut out_session_rows: Option<super::registry::SessionRows> = None;
     for (key, value) in base_map {
         if let Some(coll_origins) = origins.get(key) {
             let base_rows = value.as_array()?;
             let prev_rows = prev_map.get(key).and_then(Value::as_array)?;
+            let is_sessions = path == "/api/sessions" && key == "sessions";
             let terminal =
                 path == "/api/term/list" && matches!(key.as_str(), "sessions" | "pending");
-            let decorate = (path == "/api/sessions" && key == "sessions") || terminal;
+            let decorate = is_sessions || terminal;
             let mut rows = Vec::with_capacity(coll_origins.len());
+            let mut hub_rows = is_sessions.then(|| Vec::with_capacity(coll_origins.len()));
             for (idx, origin) in coll_origins.iter().enumerate() {
                 match origin {
                     crate::list_sync::RowOrigin::Retained(old_idx) => {
-                        rows.push(prev_rows[*old_idx].clone());
+                        let cloned_val = prev_rows[*old_idx].clone();
+                        if let Some(hr) = &mut hub_rows {
+                            let shared = match prev_sr {
+                                Some(sr) => std::sync::Arc::clone(&sr[*old_idx]),
+                                None => std::sync::Arc::new(
+                                    super::registry::HubSessionRow::from_value(cloned_val.clone()),
+                                ),
+                            };
+                            hr.push(shared);
+                        }
+                        rows.push(cloned_val);
                     }
                     crate::list_sync::RowOrigin::Changed => {
                         let mut row = base_rows[idx].clone();
@@ -161,9 +181,17 @@ pub(super) fn public_payload_incremental(
                         if decorate && let Some(obj) = row.as_object_mut() {
                             decorate_row(obj, node, terminal, false).ok()?;
                         }
+                        if let Some(hr) = &mut hub_rows {
+                            hr.push(std::sync::Arc::new(
+                                super::registry::HubSessionRow::from_value(row.clone()),
+                            ));
+                        }
                         rows.push(row);
                     }
                 }
+            }
+            if let Some(hr) = hub_rows {
+                out_session_rows = Some(hr.into());
             }
             out_map.insert(key.clone(), Value::Array(rows));
         } else {
@@ -178,7 +206,11 @@ pub(super) fn public_payload_incremental(
             out_map.insert(key.clone(), val);
         }
     }
-    Some(Value::Object(out_map))
+    let out_val = Value::Object(out_map);
+    if path == "/api/sessions" && out_session_rows.is_none() {
+        out_session_rows = super::registry::HubSessionRow::slice_from_payload(path, &out_val);
+    }
+    Some((out_val, out_session_rows))
 }
 
 fn rewrite(

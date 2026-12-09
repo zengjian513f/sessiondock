@@ -17,6 +17,7 @@ pub(super) use agy::{AppendProjection, ProjectionPrefix, parse_append as parse_a
 use super::records::native_images::{MediaContext, Sidecar};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -225,25 +226,21 @@ pub(super) fn parse_options_with_media<'a>(
     options: ParseOptions<'a>,
     sidecars: &'a BTreeMap<u64, Vec<Sidecar>>,
 ) -> (Value, Vec<Event>, Option<String>) {
-    let context = match MediaContext::new(records, sidecars) {
-        Ok(context) => context,
-        Err(error) => {
-            return (
-                metadata(source, path, records, summary, fallback),
-                Vec::new(),
-                Some(error),
-            );
+    let context = if sidecars.is_empty() {
+        None
+    } else {
+        match MediaContext::new(records, sidecars) {
+            Ok(context) => Some(context),
+            Err(error) => {
+                return (
+                    metadata(source, path, records, summary, fallback),
+                    Vec::new(),
+                    Some(error),
+                );
+            }
         }
     };
-    parse_context(
-        source,
-        path,
-        records,
-        summary,
-        fallback,
-        options,
-        Some(context),
-    )
+    parse_context(source, path, records, summary, fallback, options, context)
 }
 
 fn parse_context<'a>(
@@ -619,6 +616,7 @@ struct Parser<'a> {
     previous_events: &'a [Event],
     previous_committed: u64,
     prev_tool_cursor: usize,
+    prev_output_cursor: usize,
     source: String,
     media: Option<MediaContext<'a>>,
     skipped: Skipped,
@@ -638,7 +636,7 @@ impl Parser<'_> {
         }
         self.events.push(Event {
             end,
-            message,
+            message: Arc::new(message),
             media: Vec::new(),
         });
     }
@@ -744,8 +742,9 @@ impl Parser<'_> {
                             && event.message["turn_id"] == self.turn
                         {
                             if event.message["phase"] != "final" {
-                                event.message["interrupted"] = json!(true);
-                                event.message["interrupt_reason"] = json!(first_nonempty(
+                                let msg = Arc::make_mut(&mut event.message);
+                                msg["interrupted"] = json!(true);
+                                msg["interrupt_reason"] = json!(first_nonempty(
                                     &[payload["reason"].clone()],
                                     "本轮在最终答复前被中断"
                                 ));
@@ -903,7 +902,9 @@ impl Parser<'_> {
         // to an SDK replay of the same (possibly very long) active turn.
         if let Some(id) = payload["id"].as_str().filter(|id| !id.is_empty()) {
             for event in &mut self.events[first_event..] {
-                event.message["native_item_id"] = json!(id);
+                if event.message.get("native_item_id").and_then(Value::as_str) != Some(id) {
+                    Arc::make_mut(&mut event.message)["native_item_id"] = json!(id);
+                }
             }
         }
 
@@ -1066,7 +1067,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn reused_tool(&mut self, end: u64, name: &str, call_id: &str) -> Option<&Value> {
+    fn reused_tool(&mut self, end: u64, name: &str, call_id: &str) -> Option<Arc<Value>> {
         if self.previous_events.is_empty()
             || self.unretained
             || is_question(name)
@@ -1075,12 +1076,15 @@ impl Parser<'_> {
         {
             return None;
         }
+        while self
+            .previous_events
+            .get(self.prev_tool_cursor)
+            .is_some_and(|old| old.end < end)
+        {
+            self.prev_tool_cursor += 1;
+        }
         let mut idx = self.prev_tool_cursor;
         while let Some(old) = self.previous_events.get(idx) {
-            if old.end < end {
-                idx += 1;
-                continue;
-            }
             if old.end > end {
                 return None;
             }
@@ -1089,7 +1093,66 @@ impl Parser<'_> {
                 && old.message["call_id"].as_str() == Some(call_id)
             {
                 self.prev_tool_cursor = idx + 1;
-                return Some(&old.message);
+                return Some(Arc::clone(&old.message));
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    fn reused_output(
+        &mut self,
+        end: u64,
+        call_id: &str,
+        name: Option<&str>,
+        output: &Value,
+        error: bool,
+        ts: &Value,
+    ) -> Option<Arc<Value>> {
+        if self.previous_events.is_empty()
+            || self.unretained
+            || call_id.is_empty()
+            || end > self.previous_committed
+            || self.media.is_some()
+            || !reusable_plain_output(&self.source, output)
+        {
+            return None;
+        }
+        let effective_error =
+            error || (image_content::tool_wrapper(output) && output["isError"] == true);
+        while self
+            .previous_events
+            .get(self.prev_output_cursor)
+            .is_some_and(|old| old.end < end)
+        {
+            self.prev_output_cursor += 1;
+        }
+        let mut idx = self.prev_output_cursor;
+        while let Some(old) = self.previous_events.get(idx) {
+            if old.end > end {
+                return None;
+            }
+            let error_matches = if effective_error {
+                old.message["error"] == true
+            } else {
+                old.message["error"] == false
+                    || (old.message["error"] == true
+                        && old
+                            .message
+                            .get("exit_code")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|code| code != 0))
+            };
+            if old.media.is_empty()
+                && old.message["role"] == "tool_result"
+                && old.message["call_id"].as_str() == Some(call_id)
+                && old.message["name"].as_str() == name
+                && &old.message["ts"] == ts
+                && same_turn(&old.message, &self.turn)
+                && error_matches
+            {
+                self.prev_output_cursor = idx + 1;
+                return Some(Arc::clone(&old.message));
             }
             idx += 1;
         }
@@ -1110,6 +1173,14 @@ impl Parser<'_> {
             return Ok(());
         }
         if let Some(old) = self.reused_tool(end, name, call_id) {
+            if &old["ts"] == ts && same_turn(&old, &self.turn) {
+                self.events.push(Event {
+                    end,
+                    message: old,
+                    media: Vec::new(),
+                });
+                return Ok(());
+            }
             let text = old["text"].as_str().unwrap_or("").to_owned();
             let mut fields = json!({
                 "name": name,
@@ -1220,15 +1291,24 @@ impl Parser<'_> {
                     Value::String(s)
                         if !(s.contains("\"wall_time_seconds\"") && s.contains("\"output\"")) => {}
                     _ => {
-                        let (cleaned, _) =
-                            tools::sanitize_output_with_media(output, self.media.as_ref())?;
-                        tools::output(&cleaned)?;
+                        tools::codex_output_with_media(output, self.media.as_ref())?;
                     }
                 }
             } else {
                 self.validate_unretained_tool_output(output)?;
             }
             self.emit(end, "tool_result", String::new(), ts, Value::Null);
+            return Ok(());
+        }
+        if !answer
+            && let Some(shared) =
+                self.reused_output(end, call_id, name.as_deref(), output, error, ts)
+        {
+            self.events.push(Event {
+                end,
+                message: shared,
+                media: Vec::new(),
+            });
             return Ok(());
         }
         let error = error
@@ -1241,26 +1321,25 @@ impl Parser<'_> {
                 && output["isError"] == true);
         // Remove recognized embedded blocks before any tool-envelope JSON is
         // rendered as text. Keep metadata parsing against the scrubbed shape.
-        let (cleaned, media) = if self.source == "codex" {
-            tools::sanitize_output_with_media(output, self.media.as_ref())?
+        let (mut text, mut fields, media, answer_cleaned) = if self.source == "codex" && !answer {
+            let (text, fields, media) =
+                tools::codex_output_with_media(output, self.media.as_ref())?;
+            (text, fields, media, None)
+        } else if self.source == "codex" {
+            let (cleaned, media) = tools::sanitize_output_with_media(output, self.media.as_ref())?;
+            let (text, fields) = tools::output(&cleaned)?;
+            (text, fields, media, Some(cleaned))
         } else {
-            image_content::sanitize_tool_with_media(output, self.media.as_ref())?
-        };
-        let output = &cleaned;
-        let (mut text, mut fields) = if self.source == "codex" {
-            tools::output(output)?
-        } else {
-            (
-                tool_text_parts(
-                    if image_content::tool_wrapper(output) {
-                        &output["content"]
-                    } else {
-                        output
-                    },
-                    &mut self.skipped,
-                )?,
-                json!({}),
-            )
+            let (cleaned, media) = image_content::sanitize_tool_cow(output, self.media.as_ref())?;
+            let text = tool_text_parts(
+                if image_content::tool_wrapper(&cleaned) {
+                    &cleaned["content"]
+                } else {
+                    &cleaned
+                },
+                &mut self.skipped,
+            )?;
+            (text, json!({}), media, None)
         };
         let mut failed = error || fields["error"] == true;
         if let Some(code) = fields["exit_code"]
@@ -1272,7 +1351,7 @@ impl Parser<'_> {
         }
         if answer {
             if self.source == "codex" {
-                let (answer, cancelled) = tools::answer(output)?;
+                let (answer, cancelled) = tools::answer(answer_cleaned.as_ref().unwrap_or(output))?;
                 text = answer;
                 failed |= cancelled;
             } else if error
@@ -1282,7 +1361,7 @@ impl Parser<'_> {
                 failed = true;
             }
         }
-        text = envelopes::tool_text(&self.source, name.as_deref(), &text);
+        text = envelopes::tool_text(&self.source, name.as_deref(), text);
         fields["name"] = json!(name);
         fields["call_id"] = json!(call_id);
         fields["error"] = json!(failed);
@@ -1300,4 +1379,51 @@ impl Parser<'_> {
         }
         Ok(())
     }
+}
+
+fn same_turn(message: &Value, turn: &str) -> bool {
+    if turn.is_empty() {
+        message.get("turn_id").is_none()
+    } else {
+        message["turn_id"].as_str() == Some(turn)
+    }
+}
+
+fn plain_text_item(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::String(_) => true,
+        Value::Array(items) => items.iter().all(plain_text_item),
+        Value::Object(_) => {
+            value.get("image_url").is_none()
+                && matches!(
+                    value["type"].as_str(),
+                    Some("text" | "input_text" | "output_text" | "summary_text")
+                )
+                && matches!(value["text"], Value::Null | Value::String(_))
+        }
+        _ => false,
+    }
+}
+
+fn codex_media_free(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::String(_) | Value::Bool(_) | Value::Number(_) => true,
+        Value::Array(items) => items.iter().all(codex_media_free),
+        Value::Object(_) => {
+            !image_content::image_shape(value)
+                && value.get("content").is_none_or(codex_media_free)
+                && value.get("output").is_none_or(codex_media_free)
+        }
+    }
+}
+
+fn reusable_plain_output(source: &str, output: &Value) -> bool {
+    if source == "codex" {
+        return codex_media_free(output);
+    }
+    plain_text_item(output)
+        || (image_content::tool_wrapper(output)
+            && output["content"]
+                .as_array()
+                .is_some_and(|items| items.iter().all(plain_text_item)))
 }

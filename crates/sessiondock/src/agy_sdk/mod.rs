@@ -1937,15 +1937,43 @@ fn project(live: &Live, turn: &Turn, step: &Value, received: Option<String>) -> 
         .as_str()
         .filter(|text| !text.trim().is_empty());
     if let Some(index) = data.items.iter().position(|item| item["id"] == thinking_id) {
-        let item = &data.items[index];
-        let streaming = step["state"].as_str().map(|state| state == "ACTIVE");
-        if thinking.is_some() || streaming.is_some_and(|active| item["sdk_streaming"] != active) {
-            let item = &mut data.items[index];
-            if let Some(active) = streaming {
-                item["sdk_streaming"] = json!(active);
+        let streaming_change = step["state"]
+            .as_str()
+            .map(|state| state == "ACTIVE")
+            .filter(|&active| data.items[index]["sdk_streaming"] != active);
+        enum ThinkingEdit<'a> {
+            Unchanged,
+            Append(&'a str),
+            Replace(&'a str),
+        }
+        let content_edit = match thinking {
+            None => ThinkingEdit::Unchanged,
+            Some(new_str) => match data.items[index]["content"].as_str() {
+                Some(old_str) if old_str == new_str => ThinkingEdit::Unchanged,
+                Some(old_str) if new_str.len() > old_str.len() && new_str.starts_with(old_str) => {
+                    ThinkingEdit::Append(&new_str[old_str.len()..])
+                }
+                _ => ThinkingEdit::Replace(new_str),
+            },
+        };
+        match content_edit {
+            ThinkingEdit::Unchanged => {
+                if let Some(active) = streaming_change {
+                    data.items.edit_metadata(index)["sdk_streaming"] = json!(active);
+                }
             }
-            if let Some(thinking) = thinking {
-                item["content"] = json!(thinking);
+            ThinkingEdit::Append(tail) => {
+                data.items.append(index, &["content"], tail);
+                if let Some(active) = streaming_change {
+                    data.items.edit_metadata(index)["sdk_streaming"] = json!(active);
+                }
+            }
+            ThinkingEdit::Replace(new_str) => {
+                let item = &mut data.items[index];
+                if let Some(active) = streaming_change {
+                    item["sdk_streaming"] = json!(active);
+                }
+                item["content"] = json!(new_str);
             }
         }
     } else if let Some(thinking) = thinking {
@@ -2011,8 +2039,28 @@ fn project(live: &Live, turn: &Turn, step: &Value, received: Option<String>) -> 
         } else if !item["content"].is_string() {
             item["content"] = json!("");
         }
-        item["native"] = step.clone();
-        item["status"] = step["state"].clone();
+        let skip_native_clone = append
+            && step["state"] != "DONE"
+            && item["status"] == step["state"]
+            && item["native"].is_object();
+        if skip_native_clone
+            && let (Some(native_obj), Some(step_obj)) =
+                (item["native"].as_object_mut(), step.as_object())
+        {
+            const STREAM_BODY_KEYS: [&str; 3] = ["transcript", "text_delta", "text"];
+            native_obj
+                .retain(|k, _| STREAM_BODY_KEYS.contains(&k.as_str()) || step_obj.contains_key(k));
+            for (k, v) in step_obj {
+                if !STREAM_BODY_KEYS.contains(&k.as_str()) && native_obj.get(k) != Some(v) {
+                    native_obj.insert(k.clone(), v.clone());
+                }
+            }
+        } else {
+            item["native"] = step.clone();
+        }
+        if item.get("status") != Some(&step["state"]) {
+            item["status"] = step["state"].clone();
+        }
         if kind == "agent_response" {
             saw_assistant = item["content"]
                 .as_str()

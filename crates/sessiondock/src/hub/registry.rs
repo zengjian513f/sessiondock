@@ -323,12 +323,81 @@ impl Fetched {
 
 type CacheKey = (String, String, String);
 
-const SESSIONS_AGG_SLOTS: usize = 4;
+const SESSIONS_AGG_SLOTS: usize = 16;
 
 fn next_cache_gen() -> u64 {
     static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
     NEXT_GEN.fetch_add(1, Ordering::Relaxed)
 }
+
+pub(crate) type SessionRows = Arc<[Arc<HubSessionRow>]>;
+
+pub(crate) struct HubSessionRow {
+    pub uid: Arc<str>,
+    pub updated: Box<str>,
+    pub value: Arc<Value>,
+    pub wire_bytes: Box<[u8]>,
+    pub canonical_sig_bytes: Box<[u8]>,
+    ui: OnceLock<crate::ui_events::NormalizedRowUi>,
+}
+
+impl HubSessionRow {
+    pub(crate) fn from_value(value: Value) -> Self {
+        let uid: Arc<str> = Arc::from(value.get("uid").and_then(Value::as_str).unwrap_or(""));
+        let updated: Box<str> = value
+            .get("updated")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into();
+        let wire_bytes = serde_json::to_vec(&value)
+            .expect("JSON serializes")
+            .into_boxed_slice();
+        let canonical_sig_bytes = super::aggregate::canonical_sorted_json_bytes(&value);
+        Self {
+            uid,
+            updated,
+            value: Arc::new(value),
+            wire_bytes,
+            canonical_sig_bytes,
+            ui: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn slice_from_payload(path: &str, data: &Value) -> Option<SessionRows> {
+        if path != "/api/sessions" {
+            return None;
+        }
+        let rows = data.get("sessions")?.as_array()?;
+        let built: Vec<Arc<Self>> = rows
+            .iter()
+            .map(|row| Arc::new(Self::from_value(row.clone())))
+            .collect();
+        Some(built.into())
+    }
+
+    pub(crate) fn normalized_ui(&self) -> &crate::ui_events::NormalizedRowUi {
+        self.ui.get_or_init(|| {
+            crate::ui_events::normalize_row_ui((*self.value).clone(), Some(&self.uid))
+        })
+    }
+}
+
+impl fmt::Debug for HubSessionRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubSessionRow")
+            .field("uid", &self.uid)
+            .field("updated", &self.updated)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for HubSessionRow {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.value, &other.value) || self.value == other.value
+    }
+}
+
+impl Eq for HubSessionRow {}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SessionsSlotKey {
@@ -338,7 +407,8 @@ pub(crate) struct SessionsSlotKey {
 
 pub(crate) struct MergedSessions {
     pub rows_token: Arc<()>,
-    pub sessions: Arc<Vec<Value>>,
+    pub rows: SessionRows,
+    pub sessions: Arc<Vec<Arc<Value>>>,
     pub sessions_bytes: Box<[u8]>,
     pub truncated: bool,
     pub truncated_nodes: Vec<Value>,
@@ -402,12 +472,23 @@ struct TermListAggSlot {
     cached_bytes: Option<CachedSessionsBytes>,
 }
 
+type StaleCached = (u64, Arc<Value>, Option<SessionRows>);
+
+struct QueryOutcome {
+    status: u16,
+    data: Arc<Value>,
+    session_rows: Option<SessionRows>,
+    origin: Option<(Weak<Value>, Node)>,
+    reused_gen: Option<u64>,
+}
+
 /// One cached public payload.
 #[derive(Clone)]
 struct Cached {
     generation: u64,
     stamp: f64,
     data: Arc<Value>,
+    session_rows: Option<SessionRows>,
     /// The upstream list response `data` was rewritten from, and the node it
     /// was rewritten for. A node read that reports this exact list unchanged
     /// reuses `data` instead of rewriting the list again. Weak: the list
@@ -415,38 +496,45 @@ struct Cached {
     origin: Option<(Weak<Value>, Node)>,
     /// `stale_payload` of this entry, built on the first offline read. A new
     /// stamp replaces it.
-    stale: Arc<OnceLock<(u64, Arc<Value>)>>,
+    stale: Arc<OnceLock<StaleCached>>,
 }
 
 impl Cached {
-    fn new(stamp: f64, data: Arc<Value>, origin: Option<(Weak<Value>, Node)>) -> Self {
-        Self::with_gen(next_cache_gen(), stamp, data, origin)
+    fn new(
+        stamp: f64,
+        data: Arc<Value>,
+        session_rows: Option<SessionRows>,
+        origin: Option<(Weak<Value>, Node)>,
+    ) -> Self {
+        Self::with_gen(next_cache_gen(), stamp, data, session_rows, origin)
     }
 
     fn with_gen(
         generation: u64,
         stamp: f64,
         data: Arc<Value>,
+        session_rows: Option<SessionRows>,
         origin: Option<(Weak<Value>, Node)>,
     ) -> Self {
         Self {
             generation,
             stamp,
             data,
+            session_rows,
             origin,
             stale: Default::default(),
         }
     }
 
     /// The offline copy and its monotonic generation, shared by every request
-    /// until the entry changes.
-    fn stale_with_gen(&self, path: &str) -> (u64, Arc<Value>) {
+    /// until the entry changes. Stale rows carry `stale: true, last_seen` and
+    /// remain strictly isolated from online `session_rows`.
+    fn stale_with_gen(&self, path: &str) -> StaleCached {
         self.stale
             .get_or_init(|| {
-                (
-                    next_cache_gen(),
-                    Arc::new(stale_payload(path, Some((self.stamp, &self.data)))),
-                )
+                let stale_data = Arc::new(stale_payload(path, Some((self.stamp, &self.data))));
+                let stale_rows = HubSessionRow::slice_from_payload(path, &stale_data);
+                (next_cache_gen(), stale_data, stale_rows)
             })
             .clone()
     }
@@ -627,9 +715,11 @@ impl Registry {
         }
         self.snapshots
             .seed(&node.id, data.get("sig").cloned().unwrap_or(Value::Null));
+        let data = Arc::new(data);
+        let session_rows = HubSessionRow::slice_from_payload("/api/sessions", &data);
         inner.cache.insert(
             sessions_key(&node.id),
-            Cached::new(stamp, Arc::new(data), None),
+            Cached::new(stamp, data, session_rows, None),
         );
         inner.health.entry(node.id.clone()).or_insert(Health {
             online: None,
@@ -1224,7 +1314,7 @@ impl Registry {
         query: &Query,
         timeout: Duration,
         events: Option<&mpsc::Sender<SearchEvent>>,
-    ) -> (Fetched, Option<u64>) {
+    ) -> (Fetched, Option<u64>, Option<SessionRows>) {
         let encoded = encode_query(query);
         // A conditional signature selects a revision, not a different list.
         // Keeping it in the key retains up to 128 full historical snapshots.
@@ -1254,7 +1344,13 @@ impl Registry {
                             } else {
                                 data
                             };
-                            (status, Arc::new(data), None, None)
+                            QueryOutcome {
+                                status,
+                                data: Arc::new(data),
+                                session_rows: None,
+                                origin: None,
+                                reused_gen: None,
+                            }
                         })
                         .await
                 }
@@ -1287,7 +1383,13 @@ impl Registry {
                                 let data: Value = serde_json::from_slice(&raw)
                                     .map_err(|_| ClientError::Invalid("body is not JSON"))?;
                                 if status != 200 {
-                                    return Ok((status, Arc::new(data), None, None));
+                                    return Ok(QueryOutcome {
+                                        status,
+                                        data: Arc::new(data),
+                                        session_rows: None,
+                                        origin: None,
+                                        reused_gen: None,
+                                    });
                                 }
                                 let expanded = crate::list_sync::expand_with_origins(
                                     data,
@@ -1300,13 +1402,22 @@ impl Registry {
                                         Some(base),
                                     ) => {
                                         responses.refresh(&scope, &base);
-                                        if let Some((generation, reused_data)) = cached_public {
-                                            return Ok((
+                                        if let Some((generation, reused_data, reused_rows)) =
+                                            cached_public
+                                        {
+                                            let session_rows = reused_rows.or_else(|| {
+                                                HubSessionRow::slice_from_payload(
+                                                    &path_owned,
+                                                    &reused_data,
+                                                )
+                                            });
+                                            return Ok(QueryOutcome {
                                                 status,
-                                                reused_data,
-                                                None,
-                                                Some(generation),
-                                            ));
+                                                data: reused_data,
+                                                session_rows,
+                                                origin: None,
+                                                reused_gen: Some(generation),
+                                            });
                                         }
                                         let rewritten = if base.is_object() {
                                             public_payload(
@@ -1317,8 +1428,18 @@ impl Registry {
                                         } else {
                                             (*base).clone()
                                         };
+                                        let session_rows = HubSessionRow::slice_from_payload(
+                                            &path_owned,
+                                            &rewritten,
+                                        );
                                         let origin = Some((Arc::downgrade(&base), node_owned));
-                                        Ok((status, Arc::new(rewritten), origin, None))
+                                        Ok(QueryOutcome {
+                                            status,
+                                            data: Arc::new(rewritten),
+                                            session_rows,
+                                            origin,
+                                            reused_gen: None,
+                                        })
                                     }
                                     (
                                         crate::list_sync::ExpandedWithOrigins::Complete {
@@ -1329,30 +1450,43 @@ impl Registry {
                                     ) => {
                                         let base = Arc::new(data);
                                         responses.put(scope, base.clone());
-                                        let rewritten = if !base.is_object() {
-                                            (*base).clone()
+                                        let (rewritten, session_rows) = if !base.is_object() {
+                                            ((*base).clone(), None)
                                         } else if standard_public_payload
-                                            && let (Some(origins), Some((_, prev_public))) =
-                                                (origins.as_ref(), cached_public.as_ref())
-                                            && let Some(inc) =
-                                                super::namespace::public_payload_incremental(
-                                                    &base,
-                                                    prev_public,
-                                                    origins,
-                                                    &node_owned,
-                                                    &path_owned,
-                                                )
-                                        {
-                                            inc
-                                        } else {
-                                            public_payload(
-                                                (*base).clone(),
+                                            && let (
+                                                Some(origins),
+                                                Some((_, prev_public, prev_rows)),
+                                            ) = (origins.as_ref(), cached_public.as_ref())
+                                            && let Some(inc) = super::namespace::public_payload_incremental_with_rows(
+                                                &base,
+                                                prev_public,
+                                                prev_rows.as_deref(),
+                                                origins,
                                                 &node_owned,
                                                 &path_owned,
                                             )
+                                        {
+                                            inc
+                                        } else {
+                                            let rewritten = public_payload(
+                                                (*base).clone(),
+                                                &node_owned,
+                                                &path_owned,
+                                            );
+                                            let rows = HubSessionRow::slice_from_payload(
+                                                &path_owned,
+                                                &rewritten,
+                                            );
+                                            (rewritten, rows)
                                         };
                                         let origin = Some((Arc::downgrade(&base), node_owned));
-                                        Ok((status, Arc::new(rewritten), origin, None))
+                                        Ok(QueryOutcome {
+                                            status,
+                                            data: Arc::new(rewritten),
+                                            session_rows,
+                                            origin,
+                                            reused_gen: None,
+                                        })
                                     }
                                     (crate::list_sync::ExpandedWithOrigins::Baseline, None) => {
                                         Err(ClientError::Invalid("invalid list delta"))
@@ -1375,12 +1509,21 @@ impl Registry {
                         let public_payload = self.public_payload;
                         client
                             .work(move || {
-                                let data = if status == 200 && data.is_object() {
-                                    public_payload(data, &node_owned, &path_owned)
+                                let (data, session_rows) = if status == 200 && data.is_object() {
+                                    let rewritten = public_payload(data, &node_owned, &path_owned);
+                                    let rows =
+                                        HubSessionRow::slice_from_payload(&path_owned, &rewritten);
+                                    (rewritten, rows)
                                 } else {
-                                    data
+                                    (data, None)
                                 };
-                                (status, Arc::new(data), None, None)
+                                QueryOutcome {
+                                    status,
+                                    data: Arc::new(data),
+                                    session_rows,
+                                    origin: None,
+                                    reused_gen: None,
+                                }
                             })
                             .await
                     }
@@ -1389,7 +1532,13 @@ impl Registry {
             }
         };
         let (status, error) = match outcome {
-            Ok((status, data, origin, reused_gen)) if status == 200 => {
+            Ok(QueryOutcome {
+                status,
+                data,
+                session_rows,
+                origin,
+                reused_gen,
+            }) if status == 200 => {
                 if !data.is_object() {
                     (Some(status), ClientError::Invalid("body is not an object"))
                 } else {
@@ -1406,12 +1555,14 @@ impl Registry {
                                     generation,
                                     stamp,
                                     data.clone(),
+                                    session_rows.clone().or_else(|| entry.session_rows.clone()),
                                     entry.origin.take(),
                                 );
                             }
                             (!search).then_some(generation)
                         } else if !search {
-                            let entry = Cached::new(stamp, data.clone(), origin);
+                            let entry =
+                                Cached::new(stamp, data.clone(), session_rows.clone(), origin);
                             let generation = entry.generation;
                             inner.cache.insert(key.clone(), entry);
                             // Bound variant caches (debug views / forced refreshes).
@@ -1447,10 +1598,13 @@ impl Registry {
                             failure: None,
                         },
                         cache_gen,
+                        session_rows,
                     );
                 }
             }
-            Ok((status, ..)) => (Some(status), ClientError::Invalid("non-200 status")),
+            Ok(QueryOutcome { status, .. }) => {
+                (Some(status), ClientError::Invalid("non-200 status"))
+            }
             Err(error) => (None, error),
         };
         // Errors intentionally omit URL / token / upstream text.
@@ -1494,18 +1648,23 @@ impl Registry {
         if went_offline {
             self.snapshots.flush(Some(&node.id), true).await;
         }
-        let (cache_gen, mut data) = match &cached {
+        let (cache_gen, mut data, mut session_rows) = match &cached {
             Some(cached) => {
-                let (generation, data) = cached.stale_with_gen(path);
-                ((!search).then_some(generation), data)
+                let (generation, data, stale_rows) = cached.stale_with_gen(path);
+                ((!search).then_some(generation), data, stale_rows)
             }
-            None => ((!search).then_some(0), Arc::new(stale_payload(path, None))),
+            None => (
+                (!search).then_some(0),
+                Arc::new(stale_payload(path, None)),
+                None,
+            ),
         };
         if search && !found.is_empty() {
             // Search answers are never cached, so this copy is the small `{}`.
             let mut partial = Arc::unwrap_or_clone(data);
             partial["results"] = Value::Array(found.into_values().collect());
             data = Arc::new(partial);
+            session_rows = None;
         }
         (
             Fetched {
@@ -1516,6 +1675,7 @@ impl Registry {
                 })),
             },
             cache_gen,
+            session_rows,
         )
     }
 
@@ -1526,13 +1686,18 @@ impl Registry {
         key: &CacheKey,
         node: &Node,
         base: &Arc<Value>,
-    ) -> Option<(u64, Arc<Value>)> {
+    ) -> Option<(u64, Arc<Value>, Option<SessionRows>)> {
         let inner = self.lock();
         let entry = inner.cache.get(key)?;
         let (origin, from) = entry.origin.as_ref()?;
         // The weak reference keeps the allocation, so its address is not reused.
-        (std::ptr::eq(origin.as_ptr(), Arc::as_ptr(base)) && from == node)
-            .then(|| (entry.generation, entry.data.clone()))
+        (std::ptr::eq(origin.as_ptr(), Arc::as_ptr(base)) && from == node).then(|| {
+            (
+                entry.generation,
+                entry.data.clone(),
+                entry.session_rows.clone(),
+            )
+        })
     }
 
     fn cached(&self, inner: &Inner, nid: &str, path: &str, key: &CacheKey) -> Option<Cached> {
@@ -1578,7 +1743,7 @@ impl Registry {
         path: &str,
         query: &Query,
         events: Option<&mpsc::Sender<SearchEvent>>,
-    ) -> (Fetched, Option<u64>) {
+    ) -> (Fetched, Option<u64>, Option<SessionRows>) {
         let nid = &node.id;
         let key: CacheKey = (nid.clone(), path.to_string(), encode_query(query));
         let (health, cached) = {
@@ -1596,12 +1761,16 @@ impl Registry {
                 .await;
         }
         let non_search = path != "/api/search";
-        let (cache_gen, data) = match &cached {
+        let (cache_gen, data, session_rows) = match &cached {
             Some(cached) => {
-                let (generation, data) = cached.stale_with_gen(path);
-                (non_search.then_some(generation), data)
+                let (generation, data, stale_rows) = cached.stale_with_gen(path);
+                (non_search.then_some(generation), data, stale_rows)
             }
-            None => (non_search.then_some(0), Arc::new(stale_payload(path, None))),
+            None => (
+                non_search.then_some(0),
+                Arc::new(stale_payload(path, None)),
+                None,
+            ),
         };
         (
             Fetched {
@@ -1614,6 +1783,7 @@ impl Registry {
                 })),
             },
             cache_gen,
+            session_rows,
         )
     }
 

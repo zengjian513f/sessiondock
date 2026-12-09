@@ -109,7 +109,7 @@ pub(super) fn message_body(
     files: Option<&FileService>,
     pages: &PageStore,
 ) -> Result<MessageBody, SessionError> {
-    let (head, tail) = super::batch_fields(snapshot, &selection);
+    let (head, split, tail) = super::batch_fields_without_presentation(snapshot, &selection);
     let mut open = Vec::new();
     serde_json::to_writer(&mut open, &head).map_err(serialize_error)?;
     // `head` is a non-empty object: drop its brace, continue the object.
@@ -124,6 +124,9 @@ pub(super) fn message_body(
         pages,
         &mut open,
     )?;
+    open.extend_from_slice(b",\"presentation\":");
+    super::write_presentation_plan(&mut open, &selection.selected, split)
+        .map_err(serialize_error)?;
     for (key, value) in tail.as_object().expect("object above") {
         open.push(b',');
         serde_json::to_writer(&mut open, key).map_err(serialize_error)?;
@@ -243,7 +246,7 @@ pub(crate) fn write_messages(
         first = false;
         if special {
             let (_, images) = projected.next().expect("peeked");
-            let mut message = item.event.message.clone();
+            let mut message = (*item.event.message).clone();
             if !images.is_empty() {
                 message["media"] = json!(images);
             }

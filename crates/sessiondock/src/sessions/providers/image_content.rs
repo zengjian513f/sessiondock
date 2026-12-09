@@ -1,4 +1,6 @@
 //! Typed image extraction before native content becomes public text or JSON.
+use std::borrow::Cow;
+
 use super::{MediaContext, Skipped};
 use crate::media::NativeImage;
 use serde_json::Value;
@@ -29,11 +31,31 @@ pub(super) fn image_shape(value: &Value) -> bool {
             }))
 }
 
+fn is_pure_text_content(value: &Value, context: Option<&MediaContext<'_>>) -> bool {
+    if context.and_then(|ctx| ctx.lookup(value)).is_some() {
+        return false;
+    }
+    match value {
+        Value::Null | Value::String(_) | Value::Bool(_) | Value::Number(_) => true,
+        Value::Object(_) => {
+            value.get("image_url").is_none()
+                && matches!(
+                    value["type"].as_str(),
+                    Some("text" | "input_text" | "output_text" | "summary_text")
+                )
+        }
+        Value::Array(items) => items.iter().all(|item| is_pure_text_content(item, context)),
+    }
+}
+
 pub(super) fn parts_with_media(
     value: &Value,
     context: Option<&MediaContext<'_>>,
     skipped: &mut Skipped,
 ) -> Result<(String, Vec<NativeImage>), String> {
+    if is_pure_text_content(value, context) {
+        return Ok((super::text_parts(value, skipped)?, Vec::new()));
+    }
     let had_image = contains_image(value);
     let (value, media) = sanitize_with_media(value, context);
     let text = super::text_parts(&value, skipped)?;
@@ -121,6 +143,27 @@ pub(super) fn tool_wrapper_with_media(value: &Value, context: Option<&MediaConte
                 ) || image_shape(part)
                     || context.and_then(|context| context.lookup(part)).is_some()
             }))
+}
+
+/// Borrowed fast path for `sanitize_tool_with_media`: avoids cloning text-only
+/// tool output values and MCP text wrappers when no inline or sidecar media is
+/// present.
+pub(super) fn sanitize_tool_cow<'a>(
+    value: &'a Value,
+    context: Option<&MediaContext<'_>>,
+) -> Result<(Cow<'a, Value>, Vec<NativeImage>), String> {
+    if is_pure_text_content(value, context) {
+        return Ok((Cow::Borrowed(value), Vec::new()));
+    }
+    if tool_wrapper_with_media(value, context)
+        && context.and_then(|ctx| ctx.lookup(value)).is_none()
+        && is_pure_text_content(&value["content"], context)
+    {
+        super::text_parts(&value["content"], &mut Skipped::default())?;
+        return Ok((Cow::Borrowed(value), Vec::new()));
+    }
+    let (cleaned, media) = sanitize_tool_with_media(value, context)?;
+    Ok((Cow::Owned(cleaned), media))
 }
 
 /// MCP's structural tool-output wrapper is distinct from arbitrary JSON fields

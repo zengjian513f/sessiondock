@@ -44,7 +44,7 @@ fn view_byte_limit() -> usize {
 #[derive(Clone)]
 pub(crate) struct Event {
     pub end: u64,
-    pub message: Value,
+    pub message: Arc<Value>,
     // Private payloads are never part of serialized messages/search/logs.
     pub media: Vec<crate::media::NativeImage>,
 }
@@ -63,7 +63,22 @@ pub(crate) fn presentation_plan(selected: &[Selected<'_>], split: Option<usize>)
     crate::presentation::plans(
         selected
             .iter()
-            .map(|s| (&s.event.message, !s.event.media.is_empty())),
+            .map(|s| (&*s.event.message, !s.event.media.is_empty())),
+        split,
+        false,
+    )
+}
+
+pub(crate) fn write_presentation_plan(
+    out: &mut Vec<u8>,
+    selected: &[Selected<'_>],
+    split: Option<usize>,
+) -> serde_json::Result<()> {
+    crate::presentation::write_plans(
+        out,
+        selected
+            .iter()
+            .map(|s| (&*s.event.message, !s.event.media.is_empty())),
         split,
         false,
     )
@@ -302,11 +317,11 @@ pub(crate) fn rename_event(meta: &Value) -> Option<Event> {
     let sid = meta["sid"].as_str().unwrap_or("");
     Some(Event {
         end: 0,
-        message: json!({
+        message: Arc::new(json!({
             "role": "command", "text": format!("/rename {name}"), "ts": at,
             "name": null, "args": null, "counted": false, "inferred": true,
             "event_id": format!("rename:{sid}:{at}"),
-        }),
+        })),
         media: Vec::new(),
     })
 }
@@ -581,7 +596,7 @@ impl ViewSnapshot {
             selection
                 .selected
                 .iter()
-                .map(|item| item.event.message.clone())
+                .map(|item| (*item.event.message).clone())
                 .collect(),
         );
         if let (Value::Object(fields), Value::Object(tail)) = (&mut response, tail) {
@@ -662,7 +677,7 @@ impl ViewSnapshot {
             meta["uid"].as_str().unwrap_or(""),
             meta["agent_id"].as_str().filter(|id| !id.is_empty()),
             meta["cwd"].as_str().unwrap_or(""),
-            self.view.events().map(|event| &event.message),
+            self.view.events().map(|event| &*event.message),
             refs,
             Some(&self.media_revision),
         )
@@ -674,7 +689,7 @@ impl ViewSnapshot {
                 .view
                 .events()
                 .filter(|event| event.message["role"] != "status")
-                .map(|event| &event.message);
+                .map(|event| &*event.message);
             crate::files::ReferenceIndex::new(messages)
         })
     }
@@ -1251,7 +1266,7 @@ fn select_batch<'a>(
         (selected, total, activity, Value::Null)
     };
     let activity_changed = activity.is_some();
-    let activity = activity.map_or(Value::Null, |event| event.message.clone());
+    let activity = activity.map_or(Value::Null, |event| (*event.message).clone());
     Ok(Selection {
         selected,
         reset,
@@ -1267,9 +1282,13 @@ fn select_batch<'a>(
     })
 }
 
-/// The per-request fields before `messages` (`meta` … `anchor`) and after
-/// it (`message_total` … `activity`), exactly as `message_batch` orders them.
-pub(crate) fn batch_fields(snapshot: &ViewSnapshot, selection: &Selection<'_>) -> (Value, Value) {
+/// The per-request fields before `messages` (`meta` … `anchor`), the gap split
+/// point for `presentation`, and the fields after `presentation`
+/// (`message_total` … `activity`).
+pub(super) fn batch_fields_without_presentation(
+    snapshot: &ViewSnapshot,
+    selection: &Selection<'_>,
+) -> (Value, Option<usize>, Value) {
     let view = &snapshot.view;
     let parsed = &view.parsed;
     let current_anchor = &snapshot.anchor;
@@ -1283,12 +1302,22 @@ pub(crate) fn batch_fields(snapshot: &ViewSnapshot, selection: &Selection<'_>) -
         "end": parsed.committed, "anchor": current_anchor,
     });
     let split = selection.partial["head"].as_u64().map(|n| n as usize);
-    let presentation = presentation_plan(&selection.selected, split);
     let tail = json!({
-        "presentation": presentation,
         "message_total": selection.total, "partial": selection.partial,
         "activity_changed": selection.activity_changed, "activity": selection.activity,
     });
+    (head, split, tail)
+}
+
+/// The per-request fields before `messages` (`meta` … `anchor`) and after
+/// it (`presentation` … `activity`), exactly as `message_batch` orders them.
+pub(crate) fn batch_fields(snapshot: &ViewSnapshot, selection: &Selection<'_>) -> (Value, Value) {
+    let (head, split, after) = batch_fields_without_presentation(snapshot, selection);
+    let presentation = presentation_plan(&selection.selected, split);
+    let mut tail = json!({ "presentation": presentation });
+    if let (Value::Object(fields), Value::Object(after)) = (&mut tail, after) {
+        fields.extend(after);
+    }
     (head, tail)
 }
 

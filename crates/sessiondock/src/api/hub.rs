@@ -864,15 +864,16 @@ async fn handle(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                let sess_params: Vec<(String, String)> = match &prev {
-                    Some((sig, _)) => vec![("sig".to_string(), sig.clone())],
-                    None => Vec::new(),
-                };
                 let empty_params = Vec::new();
                 // Registry::fetch returns cached state for known-offline nodes;
                 // only the existing health monitor probes them for recovery.
                 let (sessions, live, term) = tokio::join!(
-                    aggregate::observed_sessions(&registry, &client, &sess_params, Some(&observed)),
+                    aggregate::observed_ui_sessions(
+                        &registry,
+                        &client,
+                        prev.as_ref(),
+                        Some(&observed),
+                    ),
                     aggregate::observed_live(&registry, &client, &empty_params, Some(&observed)),
                     aggregate::observed_term_list(
                         &registry,
@@ -881,48 +882,16 @@ async fn handle(
                         Some(&observed)
                     ),
                 );
-                let (mut sessions, live, term) = (sessions.ok()?, live.ok()?, term.ok()?);
-                if sessions["unchanged"] == true {
-                    if let Some((_, prev_snap)) = &prev {
-                        let same_envelope = {
-                            let (nodes, errors) = SessionsSnapshot::normalized_node_envelope(
-                                &sessions["nodes"],
-                                &sessions["errors"],
-                            );
-                            prev_snap.nodes() == &nodes && prev_snap.errors() == &errors
-                        };
-                        if same_envelope {
-                            let snap = prev_snap.clone();
-                            let mut snapshot = client
-                                .work(move || Snapshot::from_sessions(snap, live, term))
-                                .await
-                                .ok()?;
-                            snapshot.observation = observations
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .publish(generation, observed);
-                            return Some(snapshot);
-                        }
-                    }
-                    sessions = aggregate::observed_sessions(
-                        &registry,
-                        &client,
-                        &empty_params,
-                        Some(&observed),
-                    )
+                let ((sig, sessions_snap), live, term) = (sessions.ok()?, live.ok()?, term.ok()?);
+                let reused_prev = prev
+                    .as_ref()
+                    .is_some_and(|(_, prev_snap)| Arc::ptr_eq(prev_snap, &sessions_snap));
+                let snap_for_full = sessions_snap.clone();
+                let mut snapshot = client
+                    .work(move || Snapshot::from_sessions(snap_for_full, live, term))
                     .await
                     .ok()?;
-                }
-                let sig = sessions["sig"].as_str().map(str::to_owned);
-                let (sessions_snap, mut snapshot) = client
-                    .work(move || {
-                        let snap = Arc::new(SessionsSnapshot::new(sessions));
-                        let full = Snapshot::from_sessions(snap.clone(), live, term);
-                        (snap, full)
-                    })
-                    .await
-                    .ok()?;
-                if let Some(sig) = sig {
+                if !reused_prev {
                     *cached_sessions.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some((sig, sessions_snap));
                 }

@@ -50,7 +50,7 @@ pub mod service;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
-    Mutex, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -747,7 +747,7 @@ pub enum Scanned {
 /// cancellation); `emit` provides bounded backpressure and
 /// returning an error stops work immediately. No partial history is guessed.
 pub fn execute(
-    rows: &[Value],
+    rows: &[Arc<Value>],
     scan: impl Fn(&str, &AtomicBool, &mut Vec<u8>) -> Scanned + Sync,
     query: &PreparedSearch,
     cancelled: &AtomicBool,
@@ -843,12 +843,14 @@ pub fn execute(
                 };
                 match scanned_row {
                     Scanned::Matched(Some((count, capped, snippet))) => {
-                        let mut hit = row.clone();
+                        let mut hit = (**row).clone();
                         hit["agent_items"] = json!(agents.unwrap_or_default());
                         hit["hits"] = json!(count);
                         hit["hits_capped"] = json!(capped);
                         hit["snippet"] = json!(snippet);
-                        emit(json!({"type": "matches", "results": [hit.clone()]}))?;
+                        if query.progress {
+                            emit(json!({"type": "matches", "results": [hit.clone()]}))?;
+                        }
                         hits.push(hit);
                     }
                     Scanned::Matched(None) => {}

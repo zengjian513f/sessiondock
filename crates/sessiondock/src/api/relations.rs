@@ -26,7 +26,7 @@ pub async fn info(
         .then(|| state.transfer.clone())
         .flatten();
     metadata::write(state, move |store, _| {
-        let mut info = relations::info(&store.list(true)?, &query.uid).ok_or_else(missing)?;
+        let mut info = store.relation_info(true, &query.uid)?.ok_or_else(missing)?;
         if let Some(node) = transfer.and_then(|service| service.incoming_move_source(&query.uid)) {
             info["research_previous_nodes"] = json!([node]);
         }
@@ -36,10 +36,30 @@ pub async fn info(
 }
 
 pub async fn catalog(State(state): State<AppState>) -> Result<JsonBytes, ApiError> {
-    metadata::write(state, move |store, _| {
-        Ok(top_level_catalog(store.list(true)?))
+    if state.shutdown.is_cancelled() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutdown",
+            "服务正在关闭",
+        ));
+    }
+    let permit = state.reader.acquire().await?;
+    let store = state.reader.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        store
+            .top_level_catalog_bytes(true)
+            .map(|bytes| JsonBytes(axum::body::Bytes::from(bytes)))
+            .map_err(ApiError::from)
     })
     .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "metadata_worker_failed",
+            "偏好工作异常退出，请重新读取状态确认结果",
+        )
+    })?
 }
 pub fn top_level_catalog(mut value: Value) -> Value {
     if let Some(rows) = value["sessions"].as_array_mut() {
@@ -108,24 +128,52 @@ pub async fn save(
         ));
     }
     metadata::write(state, move |sessions, events| {
-        let inventory = sessions.list(true)?;
-        let rows = inventory["sessions"].as_array().expect("session rows");
-        let owner = rows.iter().find(|r| r["uid"] == body.uid).ok_or_else(missing)?;
-        let mut edge = if let Some(edge) = body.remote_predecessor { edge }
-        else if let Some(source) = rows.iter().find(|r| r["uid"] == body.predecessor_uid) {
-            if !body.remove && !relations::top_level(source) { return Err(top_level_error()); }
-            relations::descriptor(source, owner)
+        let second = body
+            .remote_predecessor
+            .is_none()
+            .then_some(body.predecessor_uid.as_str());
+        let (owner, source) = sessions.published_pair(true, &body.uid, second)?;
+        let owner = owner.ok_or_else(missing)?;
+        let mut edge = if let Some(edge) = body.remote_predecessor {
+            edge
+        } else if let Some(source) = source {
+            if !body.remove && !relations::top_level(&source) {
+                return Err(top_level_error());
+            }
+            relations::descriptor(&source, &owner)
         } else if body.remove {
-            Predecessor { session_uid: body.predecessor_uid, ..Default::default() }
-        } else { return Err(missing()); };
-        if !body.remove && !relations::top_level(owner) { return Err(top_level_error()); }
-        if edge.node_id.is_none() && edge.session_uid == body.uid {
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, "relations_self", "不能把当前会话设为自己的前序"));
+            Predecessor {
+                session_uid: body.predecessor_uid,
+                ..Default::default()
+            }
+        } else {
+            return Err(missing());
+        };
+        if !body.remove && !relations::top_level(&owner) {
+            return Err(top_level_error());
         }
-        edge.kind = body.kind; edge.status = body.status; edge.artifact = body.artifact; edge.evidence = body.evidence;
-        let snapshot = metadata::update(&store, events, |store| Ok(store.set_predecessor(&body.uid, edge, body.remove)?))?;
-        Ok(json!({"ok": true, "uid": body.uid, "predecessors": snapshot.row(&body.uid)["predecessors"].as_array().cloned().unwrap_or_default(), "metadata_revision": snapshot.revision()}))
-    }).await
+        if edge.node_id.is_none() && edge.session_uid == body.uid {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "relations_self",
+                "不能把当前会话设为自己的前序",
+            ));
+        }
+        edge.kind = body.kind;
+        edge.status = body.status;
+        edge.artifact = body.artifact;
+        edge.evidence = body.evidence;
+        let snapshot = metadata::update(&store, events, |store| {
+            Ok(store.set_predecessor(&body.uid, edge, body.remove)?)
+        })?;
+        Ok(json!({
+            "ok": true,
+            "uid": body.uid,
+            "predecessors": snapshot.row(&body.uid)["predecessors"].as_array().cloned().unwrap_or_default(),
+            "metadata_revision": snapshot.revision(),
+        }))
+    })
+    .await
 }
 fn top_level_error() -> ApiError {
     ApiError::new(
@@ -148,9 +196,8 @@ pub async fn hints(
     Query(query): Query<InfoQuery>,
 ) -> Result<JsonBytes, ApiError> {
     metadata::write(state, move |store, _| {
-        let inventory = store.list(true)?;
-        let row = inventory["sessions"].as_array().and_then(|rows| rows.iter().find(|r| r["uid"] == query.uid)).ok_or_else(missing)?;
-        if !relations::top_level(row) { return Err(top_level_error()); }
+        let row = store.published_row(true, &query.uid)?.ok_or_else(missing)?;
+        if !relations::top_level(&row) { return Err(top_level_error()); }
         let snapshot = store.snapshot(&query.uid, "")?;
         let messages: Vec<_> = snapshot.view.events().enumerate().filter(|(_, e)| e.message["role"] == "user")
             .filter(|(_, e)| !["# AGENTS.md", "<environment_context>", "<turn_aborted>", "<permissions instructions>"].iter().any(|prefix| e.message["text"].as_str().unwrap_or("").trim_start().starts_with(prefix)))
@@ -268,15 +315,14 @@ pub(super) async fn sdk_continuation(
     state
         .reader
         .run(move |store| {
-            let inventory = store.list(true)?;
-            let source = inventory["sessions"]
-                .as_array()
-                .and_then(|rows| rows.iter().find(|row| row["uid"] == uid))
-                .ok_or_else(|| crate::sessions::SessionError {
-                    status: 404,
-                    message: "前序会话不存在".into(),
-                })?;
-            Ok(Some(relations::descriptor(source, source)))
+            let source =
+                store
+                    .published_row(true, &uid)?
+                    .ok_or_else(|| crate::sessions::SessionError {
+                        status: 404,
+                        message: "前序会话不存在".into(),
+                    })?;
+            Ok(Some(relations::descriptor(&source, &source)))
         })
         .await
 }

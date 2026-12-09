@@ -1,4 +1,6 @@
 //! Agy's complete, system-generated transcript (not the truncated transcript).
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 
 use super::{ParseOptions, Parser, Skipped, clip, envelopes, normalized, string, tools};
@@ -452,8 +454,17 @@ impl Parser<'_> {
             && let Some(index) = record["step_index"].as_u64()
         {
             for event in &mut self.events[first_event..] {
-                event.message["native_step_index"] = json!(index);
-                event.message["native_step_status"] = record["status"].clone();
+                if event
+                    .message
+                    .get("native_step_index")
+                    .and_then(Value::as_u64)
+                    != Some(index)
+                    || event.message.get("native_step_status") != Some(&record["status"])
+                {
+                    let msg = Arc::make_mut(&mut event.message);
+                    msg["native_step_index"] = json!(index);
+                    msg["native_step_status"] = record["status"].clone();
+                }
             }
         }
         Ok(())

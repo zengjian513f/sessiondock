@@ -242,8 +242,9 @@ const NativeSdkControls = {
   paintUsage(view) {
     if (!view.pane) return;
     const gauges=view.pane.querySelector('.sdk-gauges');if(!gauges)return;
-    const usage=Object.keys(view.raw?.usage || {}).length ? view.raw.usage : view.usageData?.usage || {};
-    const context=usage.context || view.raw?.context_usage || view.usageData?.context_usage || {};
+    const empty=this._emptyUsage ||= Object.freeze({});
+    const rawUsage=view.raw?.usage,usage=rawUsage && Object.keys(rawUsage).length ? rawUsage : view.usageData?.usage || empty;
+    const context=usage.context || view.raw?.context_usage || view.usageData?.context_usage || empty;
     const source=view.uid.split(':')[0];
     UsageUI.rememberQuota(view.uid,view.usageData?.quota);
     const quota=UsageUI.quota(view.uid) || view.usageData?.quota;
@@ -254,11 +255,16 @@ const NativeSdkControls = {
     const usageErrors=view.raw?.usage_errors || null;
     const fastState=view.raw?.settings?.fast_mode_state ?? null;
     const fastReason=view.raw?.settings?.fast_mode_disabled_reason ?? null;
-    const signature=JSON.stringify([view.uid,view.agent,model,context,quota,billing,rate,usageErrors,fastState,fastReason,
+    const inputs=[view.uid,view.agent,model,context,quota,billing,rate,usageErrors,fastState,fastReason,
       view.usageError ?? null,usage,view.raw?.step_usage ?? view.usageData?.step_usage ?? null,
       view.raw?.credits ?? view.usageData?.credits ?? null,
       view.raw?.credit_limit ?? view.usageData?.credit_limit ?? null,
-      view.raw?.resets_at ?? view.usageData?.resets_at ?? null]);
+      view.raw?.resets_at ?? view.usageData?.resets_at ?? null];
+    const prevInputs=gauges._usageInputs;
+    if(gauges.dataset.usageState && prevInputs?.length===inputs.length
+        && prevInputs.every((value,index)=>Object.is(value,inputs[index])))return;
+    const signature=JSON.stringify(inputs);
+    gauges._usageInputs=inputs;
     if(gauges.dataset.usageState===signature)return;
     gauges.dataset.usageState=signature;
     const statusRow=view.pane.querySelector('.sdk-status-row');if(statusRow)statusRow.dataset.footerLayout='';
@@ -366,6 +372,11 @@ const NativeSdkControls = {
     const holder=view.pane.querySelector('.sdk-queue');
     if(holder._nativeQueueBusy)return;
     const nativeRows=view.raw?.queue || [],bridgeRows=view.raw?.input_queue || [],steers=view.raw?.steers || [];
+    if(!nativeRows.length && !bridgeRows.length && !steers.length) {
+      if(holder.dataset.state==='empty')return;
+      holder.dataset.state='empty';holder.replaceChildren();
+      return;
+    }
     // Transcript admission can precede the write receipt (notably Kiro's
     // begin_turn). Join the two projections by this delivery's identity, never
     // by text, and repaint even when only the transcript has changed.

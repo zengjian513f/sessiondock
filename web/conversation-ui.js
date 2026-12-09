@@ -27,17 +27,25 @@ const ConversationUI = {
       finally { copy.disabled = false; }
     };
     actions.append(copy); header.append(time, actions); node.prepend(header);
-    let knownTime = '', knownSource = '';
+    let knownTime = '', knownMs = NaN, knownSource = '';
+    let initialized = false, renderedMs = NaN, renderedTime = '', renderedSource = '';
+    const parseStamp = value => typeof value === 'string' ? (value ? Date.parse(value) : NaN)
+      : (typeof value === 'number' || value instanceof Date) ? new Date(value).getTime() : NaN;
     const update = next => {
       message = next;
       node._messageData = next;
       const stamp = message.ts || message.timestamp || '';
-      if (Number.isFinite(new Date(stamp).getTime())) { knownTime = stamp; knownSource = '原始时间'; }
-      else if (knownSource !== '原始时间' && Number.isFinite(new Date(message.received_at || '').getTime())) {
-        knownTime = message.received_at; knownSource = '后台接收时间';
+      const stampMs = stamp === knownTime && knownSource === '原始时间' ? knownMs : parseStamp(stamp);
+      if (Number.isFinite(stampMs)) { knownTime = stamp; knownMs = stampMs; knownSource = '原始时间'; }
+      else if (knownSource !== '原始时间') {
+        const received = message.received_at || '';
+        const receivedMs = received === knownTime && knownSource === '后台接收时间' ? knownMs : parseStamp(received);
+        if (Number.isFinite(receivedMs)) { knownTime = received; knownMs = receivedMs; knownSource = '后台接收时间'; }
       }
-      const date = new Date(knownTime);
-      const valid = Number.isFinite(date.getTime());
+      if (initialized && Object.is(renderedMs, knownMs) && renderedTime === knownTime && renderedSource === knownSource) return;
+      initialized = true; renderedMs = knownMs; renderedTime = knownTime; renderedSource = knownSource;
+      const valid = Number.isFinite(knownMs);
+      const date = valid ? new Date(knownMs) : null;
       const value = valid ? this.messageTimeFormatter.format(date) : '';
       time.hidden = !valid;
       if (time.textContent !== value) time.textContent = value;

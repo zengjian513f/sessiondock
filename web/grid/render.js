@@ -260,6 +260,18 @@ export class GridRenderer {
     this._allDirty = true;
     this._ctx = null;
     this._measureSurface = null;
+    this._fonts = null;
+    this._fontsSize = 0;
+    this._fontsFamily = '';
+    this._prepCap = 0;
+    this._prepCol = new Int32Array(0);
+    this._prepWidth = new Uint8Array(0);
+    this._prepFlags = new Int32Array(0);
+    this._prepText = [];
+    this._prepFg = [];
+    this._prepBg = [];
+    this._prepLink = [];
+    this._prepUl = [];
     this.measure();
   }
 
@@ -286,7 +298,33 @@ export class GridRenderer {
     return `${style} ${weight} ${this.fontSize}px ${this.fontFamily}`;
   }
 
+  _refreshFonts() {
+    this._fonts = [
+      this._fontCss(400, false),
+      this._fontCss(600, false),
+      this._fontCss(400, true),
+      this._fontCss(600, true),
+    ];
+    this._fontsSize = this.fontSize;
+    this._fontsFamily = this.fontFamily;
+  }
+
+  _ensurePrepCapacity(need) {
+    if (need <= this._prepCap) return;
+    const cap = Math.max(128, this._prepCap * 2, need);
+    this._prepCap = cap;
+    this._prepCol = new Int32Array(cap);
+    this._prepWidth = new Uint8Array(cap);
+    this._prepFlags = new Int32Array(cap);
+    this._prepText = new Array(cap);
+    this._prepFg = new Array(cap);
+    this._prepBg = new Array(cap);
+    this._prepLink = new Array(cap);
+    this._prepUl = new Array(cap);
+  }
+
   measure() {
+    this._refreshFonts();
     this.dpr = currentDpr(this.canvas);
     const dpr = this.dpr;
     // Fallback metrics if no 2D context exists (Node, or getContext → null).
@@ -306,7 +344,7 @@ export class GridRenderer {
     }
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.font = this._fontCss();
+    ctx.font = this._fonts[0];
     const wAdvance = ctx.measureText('W').width;
     // CJK should be ~2× a single cell; only used if "W" measured as empty.
     const cjkAdvance = ctx.measureText('中').width;
@@ -491,74 +529,95 @@ export class GridRenderer {
     ctx.fillStyle = theme.background;
     ctx.fillRect(0, y, rowW, ch);
 
-    // Walk cells once: background runs (post-inverse), then a second pass for glyphs.
-    const prepared = [];
+    if (!this._fonts || this._fontsSize !== this.fontSize || this._fontsFamily !== this.fontFamily) {
+      this._refreshFonts();
+    }
+    this._ensurePrepCapacity(cols);
+    const prepCol = this._prepCol;
+    const prepWidth = this._prepWidth;
+    const prepFlags = this._prepFlags;
+    const prepText = this._prepText;
+    const prepFg = this._prepFg;
+    const prepBg = this._prepBg;
+    const prepLink = this._prepLink;
+    const prepUl = this._prepUl;
+
+    // Walk cells once into flat reusable row buffers, memoizing contiguous SGR
+    // (fg, bg, flags) runs across the row, then draw background runs and glyphs.
+    let count = 0;
     let col = 0;
+    let hasPrevSgr = false;
+    let prevRawFg = 0;
+    let prevRawBg = 0;
+    let prevFlags = 0;
+    let prevFg = '';
+    let prevBg = '';
+    const isLight = !!theme.light;
     const list = Array.isArray(cells) ? cells : [];
     for (let i = 0; i < list.length && col < cols; i++) {
       const cell = list[i] || {};
       const width = cell.width === 2 ? 2 : 1;
       const span = Math.min(width, cols - col);
       const flags = cell.flags | 0;
-      const bold = !!(flags & FLAG_BOLD);
-      let fg = resolveColor(cell.fg, theme, true, bold);
-      let bg = resolveColor(cell.bg, theme, false, false);
-      if (flags & FLAG_INVERSE) {
-        const swapped = fg;
-        fg = bg;
-        bg = swapped;
+      const cellFg = cell.fg;
+      const cellBg = cell.bg;
+      let fg, bg;
+      if (hasPrevSgr && cellFg === prevRawFg && cellBg === prevRawBg && flags === prevFlags) {
+        fg = prevFg;
+        bg = prevBg;
+      } else {
+        fg = resolveColor(cellFg, theme, true, !!(flags & FLAG_BOLD));
+        bg = resolveColor(cellBg, theme, false, false);
+        if (flags & FLAG_INVERSE) {
+          const swapped = fg;
+          fg = bg;
+          bg = swapped;
+        }
+        if (isLight) fg = readableForeground(fg, bg, flags & FLAG_DIM ? .7 : 1);
+        hasPrevSgr = true;
+        prevRawFg = cellFg;
+        prevRawBg = cellBg;
+        prevFlags = flags;
+        prevFg = fg;
+        prevBg = bg;
       }
-      if (theme.light) fg = readableForeground(fg, bg, flags & FLAG_DIM ? .7 : 1);
-      prepared.push({
-        col,
-        width: span,
-        text: cell.text == null ? '' : String(cell.text),
-        fg,
-        bg,
-        flags,
-        bold,
-        link: cell.link || null,
-        ul: cell.ul == null ? null : cell.ul,
-      });
+      const rawText = cell.text;
+      prepCol[count] = col;
+      prepWidth[count] = span;
+      prepFlags[count] = flags;
+      prepText[count] = typeof rawText === 'string' ? rawText : (rawText == null ? '' : String(rawText));
+      prepFg[count] = fg;
+      prepBg[count] = bg;
+      prepLink[count] = cell.link || null;
+      prepUl[count] = cell.ul == null ? null : cell.ul;
+      count++;
       col += span;
-    }
-    while (col < cols) {
-      prepared.push({
-        col,
-        width: 1,
-        text: ' ',
-        fg: theme.foreground,
-        bg: theme.background,
-        flags: 0,
-        bold: false,
-      });
-      col++;
     }
 
     // Background runs: consecutive cells sharing a fill (skip default, already cleared).
+    const themeBg = theme.background;
     let runBg = null;
     let runX = 0;
     let runW = 0;
-    const flushBg = () => {
-      if (runW > 0 && runBg && runBg !== theme.background) {
-        ctx.fillStyle = runBg;
-        ctx.fillRect(runX, y, runW, ch);
-      }
-      runW = 0;
-      runBg = null;
-    };
-    for (const cell of prepared) {
-      const bg = cell.bg;
+    for (let k = 0; k < count; k++) {
+      const bg = prepBg[k];
+      const w = prepWidth[k] * cw;
       if (bg === runBg) {
-        runW += cell.width * cw;
+        runW += w;
       } else {
-        flushBg();
+        if (runW > 0 && runBg && runBg !== themeBg) {
+          ctx.fillStyle = runBg;
+          ctx.fillRect(runX, y, runW, ch);
+        }
         runBg = bg;
-        runX = cell.col * cw;
-        runW = cell.width * cw;
+        runX = prepCol[k] * cw;
+        runW = w;
       }
     }
-    flushBg();
+    if (runW > 0 && runBg && runBg !== themeBg) {
+      ctx.fillStyle = runBg;
+      ctx.fillRect(runX, y, runW, ch);
+    }
 
     if (sel) {
       ctx.fillStyle = theme.selection;
@@ -570,43 +629,55 @@ export class GridRenderer {
       ctx.fillRect(cursorCol * cw, y, cw, ch);
     }
 
-    let lastFont = '';
-    for (const cell of prepared) {
-      const flags = cell.flags;
-      const hidden = !!(flags & FLAG_HIDDEN);
+    const fonts = this._fonts;
+    const baselineY = y + this.baseline;
+    const underlineY = baselineY + 2;
+    const strikeY = y + ch / 2;
+    const dimAlpha = isLight ? 0.7 : 0.5;
+    let lastFontIdx = -1;
+    for (let k = 0; k < count; k++) {
+      const flags = prepFlags[k];
+      if (flags & FLAG_HIDDEN) continue;
+      const text = prepText[k];
+      const link = prepLink[k];
+      const hasGlyph = text.length > 0 && text !== ' ';
+      const hasUnderline = !!(flags & FLAG_UNDERLINE) || link !== null;
+      const hasStrike = !!(flags & FLAG_STRIKE);
+      if (!hasGlyph && !hasUnderline && !hasStrike) continue;
+
+      const cCol = prepCol[k];
+      const cWidth = prepWidth[k];
+      const x = cCol * cw;
+      const onCursor = cursorMode === 1 && cellCovers(cCol, cWidth, cursorCol);
+      const fg = onCursor ? themeBg : prepFg[k];
       const dim = !!(flags & FLAG_DIM);
-      const italic = !!(flags & FLAG_ITALIC);
-      const x = cell.col * cw;
-      const onCursor = cursorMode === 1 && cellCovers(cell.col, cell.width, cursorCol);
-      let fg = cell.fg;
-      if (onCursor) fg = theme.background;
 
-      const font = this._fontCss(cell.bold ? 600 : 400, italic);
-      if (font !== lastFont) {
-        ctx.font = font;
-        lastFont = font;
-      }
-
-      if (dim) ctx.globalAlpha = theme.light ? 0.7 : 0.5;
-      if (!hidden && cell.text && cell.text !== ' ') {
+      if (dim) ctx.globalAlpha = dimAlpha;
+      if (hasGlyph) {
+        const fontIdx = ((flags & FLAG_BOLD) ? 1 : 0) | ((flags & FLAG_ITALIC) ? 2 : 0);
+        if (fontIdx !== lastFontIdx) {
+          ctx.font = fonts[fontIdx];
+          lastFontIdx = fontIdx;
+        }
         ctx.fillStyle = fg;
         // Glyph origin is the cell's left edge (wide cells are not centered).
-        ctx.fillText(cell.text, x, y + this.baseline);
+        ctx.fillText(text, x, baselineY);
       }
-      if (!hidden && ((flags & FLAG_UNDERLINE) || cell.link)) {
+      if (hasUnderline) {
         // 下划线颜色（SGR 58）优先；超链接没有下划线属性时也画一条，便于识别。
-        const ul = cell.ul != null ? resolveColor(cell.ul, theme, true, false) : fg;
-        ctx.fillStyle = theme.light ? readableForeground(ul, cell.bg, dim ? .7 : 1) : ul;
-        const uy = y + this.baseline + 2;
-        if (cell.link && !(flags & FLAG_UNDERLINE)) {
-          for (let dx = 0; dx < cell.width * cw; dx += 3) ctx.fillRect(x + dx, uy, 1, 1);
+        const rawUl = prepUl[k];
+        const ul = rawUl !== null ? resolveColor(rawUl, theme, true, false) : fg;
+        ctx.fillStyle = isLight ? readableForeground(ul, prepBg[k], dim ? .7 : 1) : ul;
+        const cellW = cWidth * cw;
+        if (link !== null && !(flags & FLAG_UNDERLINE)) {
+          for (let dx = 0; dx < cellW; dx += 3) ctx.fillRect(x + dx, underlineY, 1, 1);
         } else {
-          ctx.fillRect(x, uy, cell.width * cw, 1);
+          ctx.fillRect(x, underlineY, cellW, 1);
         }
       }
-      if (!hidden && (flags & FLAG_STRIKE)) {
+      if (hasStrike) {
         ctx.fillStyle = fg;
-        ctx.fillRect(x, y + ch / 2, cell.width * cw, 1);
+        ctx.fillRect(x, strikeY, cWidth * cw, 1);
       }
       if (dim) ctx.globalAlpha = 1;
     }

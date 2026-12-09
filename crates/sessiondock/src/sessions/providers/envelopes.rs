@@ -174,9 +174,12 @@ pub(super) fn notification_details(text: &str) -> Option<String> {
 
 /// Normalize tool output only after native error/exit metadata was extracted.
 /// The body (including truncation notices) remains text; paths grant nothing.
-pub(super) fn tool_text(source: &str, name: Option<&str>, text: &str) -> String {
+pub(super) fn tool_text(source: &str, name: Option<&str>, text: String) -> String {
     if source == "claude" {
-        let mut rest = text;
+        if !text.contains('<') {
+            return text;
+        }
+        let mut rest = text.as_str();
         let mut leading = Vec::new();
         // Native Read can put reminders before the numbered file output.
         while let Some(body) = rest.trim_start().strip_prefix("<system-reminder>") {
@@ -206,10 +209,10 @@ pub(super) fn tool_text(source: &str, name: Option<&str>, text: &str) -> String 
             trailing.push(format!("系统提示：\n{}", body.trim_matches(['\r', '\n'])));
             rest = &rest[..start];
         }
-        let mut body = rest.to_owned();
+        let mut override_body = None;
         for tag in ["tool_use_error", "persisted-output"] {
             if let Some(inner) = whole(rest, tag) {
-                body = inner.trim_matches(['\r', '\n']).to_owned();
+                override_body = Some(inner.trim_matches(['\r', '\n']).to_owned());
                 break;
             }
         }
@@ -228,24 +231,32 @@ pub(super) fn tool_text(source: &str, name: Option<&str>, text: &str) -> String 
                 ],
             )
         {
-            body = result;
+            override_body = Some(result);
         }
         if leading.is_empty() && trailing.is_empty() {
-            return body;
+            return match override_body {
+                Some(body) => body,
+                None if rest.len() == text.len() => text,
+                None => rest.to_owned(),
+            };
         }
-        if !body.is_empty() {
-            leading.push(body.trim_matches(['\r', '\n']).to_owned());
+        let body_str = override_body.as_deref().unwrap_or(rest);
+        if !body_str.is_empty() {
+            leading.push(body_str.trim_matches(['\r', '\n']).to_owned());
         }
         leading.extend(trailing.into_iter().rev());
         return leading.join("\n");
     } else if source == "grok" {
+        if !text.contains('<') {
+            return text;
+        }
         static WORKSPACE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
                 r#"(?s)^\s*<workspace_result workspace_path="([^"]*)">(.*)</workspace_result>\s*$"#,
             )
             .unwrap()
         });
-        if let Some(capture) = WORKSPACE.captures(text) {
+        if let Some(capture) = WORKSPACE.captures(&text) {
             return format!(
                 "工作区：{}\n{}",
                 &capture[1],
@@ -253,10 +264,10 @@ pub(super) fn tool_text(source: &str, name: Option<&str>, text: &str) -> String 
             );
         }
         if text.trim_start().starts_with("<task-id>")
-            && let Some(parts) = fields(text)
+            && let Some(parts) = fields(&text)
             && parts.iter().any(|(key, _)| *key == "task-type")
             && let Some(result) = labeled_fields(
-                text,
+                &text,
                 &[
                     ("task-id", "任务"),
                     ("task-type", "任务类型"),
@@ -271,5 +282,5 @@ pub(super) fn tool_text(source: &str, name: Option<&str>, text: &str) -> String 
             return result;
         }
     }
-    text.to_owned()
+    text
 }

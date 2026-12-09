@@ -359,6 +359,8 @@ type CrossRowInputs = (
 
 type ProjectedRowCache = Option<(bool, usize, Arc<Value>)>;
 
+pub type PublishedPair = (Option<Arc<Value>>, Option<Arc<Value>>);
+
 #[derive(Clone)]
 struct PublishedRow {
     uid: Arc<str>,
@@ -489,6 +491,27 @@ impl SearchPool {
             .map(|entry| entry.uid.as_str())
             .ok_or_else(|| SessionError::new(404, "子代理不存在或不属于此主会话"))
     }
+}
+
+pub struct SearchArcPool {
+    /// Shared row `Arc`s from the published list: zero `Value` deep-clones
+    /// until a search candidate actually matches.
+    pub rows: Arc<Vec<Arc<Value>>>,
+    published: Arc<Published>,
+}
+
+impl SearchArcPool {
+    pub fn row(&self, uid: &str) -> Option<&Value> {
+        self.published.row(uid)
+    }
+
+    pub fn agent_uid(&self, owner: &str, id: &str) -> Result<&str, SessionError> {
+        self.published
+            .index
+            .agent(owner, id)
+            .map(|entry| entry.uid.as_str())
+            .ok_or_else(|| SessionError::new(404, "子代理不存在或不属于此主会话"))
+    }
 
     // Internal search keys may name an owned sidecar; public history access
     // continues to require the owner uid plus agent id through `prepare`.
@@ -513,18 +536,174 @@ struct SearchRows {
     rows: Arc<Vec<Value>>,
 }
 
+struct SearchArcRows {
+    published: Arc<Published>,
+    rows: Arc<Vec<Arc<Value>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchFileStamp {
+    pub size: u64,
+    pub modified: u128,
+    pub identity: String,
+}
+
+impl SearchFileStamp {
+    pub fn to_json(&self) -> Value {
+        json!([self.size, self.modified.to_string(), self.identity])
+    }
+
+    pub fn matches_json(&self, value: &Value) -> bool {
+        let Some(items) = value.as_array() else {
+            return false;
+        };
+        items.len() == 3
+            && items[0].is_u64()
+            && items[0].as_u64() == Some(self.size)
+            && items[1]
+                .as_str()
+                .is_some_and(|text| eq_u128_decimal(text, self.modified))
+            && items[2].as_str() == Some(self.identity.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchChainParent {
+    pub path: String,
+    pub cut: u64,
+    pub data: Option<SearchFileStamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchChainVersion {
+    Parents(Vec<SearchChainParent>),
+    Error { status: u16, message: String },
+}
+
+impl SearchChainVersion {
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Parents(parents) => Value::Array(
+                parents
+                    .iter()
+                    .map(|parent| {
+                        json!([
+                            parent.path,
+                            parent.cut,
+                            parent.data.as_ref().map(SearchFileStamp::to_json),
+                        ])
+                    })
+                    .collect(),
+            ),
+            Self::Error { status, message } => json!({"error": [status, message]}),
+        }
+    }
+
+    pub fn matches_json(&self, value: &Value) -> bool {
+        match self {
+            Self::Parents(parents) => value.as_array().is_some_and(|items| {
+                items.len() == parents.len()
+                    && items.iter().zip(parents).all(|(item, parent)| {
+                        item.as_array().is_some_and(|arr| {
+                            arr.len() == 3
+                                && arr[0].as_str() == Some(parent.path.as_str())
+                                && arr[1].is_u64()
+                                && arr[1].as_u64() == Some(parent.cut)
+                                && match &parent.data {
+                                    Some(stamp) => stamp.matches_json(&arr[2]),
+                                    None => arr[2].is_null(),
+                                }
+                        })
+                    })
+            }),
+            Self::Error { status, message } => value.as_object().is_some_and(|map| {
+                map.len() == 1
+                    && map
+                        .get("error")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.len() == 2
+                                && arr[0].is_u64()
+                                && arr[0].as_u64() == Some(u64::from(*status))
+                                && arr[1].as_str() == Some(message.as_str())
+                        })
+            }),
+        }
+    }
+}
+
+/// Lossless structural version key for one searchable view (`SessionStore::search_version`):
+/// exact field-for-field representation of the on-disk `SCHEMA = 2` JSON version object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchVersionKey {
+    pub source: &'static str,
+    pub path: String,
+    pub data: Option<SearchFileStamp>,
+    pub pin: Option<(String, u64)>,
+    pub chain: SearchChainVersion,
+}
+
+impl SearchVersionKey {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "source": self.source,
+            "path": self.path,
+            "data": self.data.as_ref().map(SearchFileStamp::to_json),
+            "pin": self.pin.as_ref().map(|(tip, stale_end)| json!([tip, stale_end])),
+            "chain": self.chain.to_json(),
+        })
+    }
+
+    pub fn matches_json(&self, value: &Value) -> bool {
+        let Some(map) = value.as_object() else {
+            return false;
+        };
+        map.len() == 5
+            && map.get("source").and_then(Value::as_str) == Some(self.source)
+            && map.get("path").and_then(Value::as_str) == Some(self.path.as_str())
+            && map.get("data").is_some_and(|data| match &self.data {
+                Some(stamp) => stamp.matches_json(data),
+                None => data.is_null(),
+            })
+            && map.get("pin").is_some_and(|pin| match &self.pin {
+                Some((tip, stale_end)) => pin.as_array().is_some_and(|arr| {
+                    arr.len() == 2
+                        && arr[0].as_str() == Some(tip.as_str())
+                        && arr[1].is_u64()
+                        && arr[1].as_u64() == Some(*stale_end)
+                }),
+                None => pin.is_null(),
+            })
+            && map
+                .get("chain")
+                .is_some_and(|chain| self.chain.matches_json(chain))
+    }
+}
+
 /// The version of one main view's searchable text (`SessionStore::search_version`):
-/// a canonical JSON key that changes exactly when a parse could yield a
-/// different body, plus the data file's `dev:ino` and size for the
-/// search-text cache's parse budget.
+/// a structural key that changes exactly when a parse could yield a different
+/// body, plus the data file's `dev:ino` and size for the search-text cache's
+/// parse budget.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchVersion {
-    pub key: Value,
+    pub key: SearchVersionKey,
     pub data: Option<(String, u64)>,
 }
 
-fn stamp_json(stamp: &FileStamp) -> Value {
-    json!([stamp.size, stamp.modified.to_string(), stamp.identity])
+fn eq_u128_decimal(text: &str, mut n: u128) -> bool {
+    let mut buf = [0u8; 39];
+    let mut pos = buf.len();
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    text.as_bytes() == &buf[pos..]
 }
 
 /// One published list plus the index behind it, for consumers that need
@@ -563,6 +742,7 @@ struct ListState {
     /// touched; applied before the next use of the view cache.
     evictions: Vec<String>,
     search_rows: Option<SearchRows>,
+    search_arc_rows: Option<SearchArcRows>,
 }
 
 const SERIALIZED_LIST_CACHE_CAP: usize = 16;
@@ -665,6 +845,7 @@ impl SessionStore {
                 prepared_signature: None,
                 evictions: Vec::new(),
                 search_rows: None,
+                search_arc_rows: None,
             }),
             views: Mutex::new(views),
             views_revision,
@@ -1034,6 +1215,107 @@ impl SessionStore {
         Ok(self.publish(true)?.row(uid).is_some())
     }
 
+    pub fn published_row(
+        &self,
+        force: bool,
+        uid: &str,
+    ) -> Result<Option<Arc<Value>>, SessionError> {
+        let published = self.publish(force)?;
+        Ok(published
+            .positions
+            .get(uid)
+            .and_then(|&pos| published.rows.get(pos))
+            .map(|row| Arc::clone(&row.enriched)))
+    }
+
+    pub fn published_pair(
+        &self,
+        force: bool,
+        first: &str,
+        second: Option<&str>,
+    ) -> Result<PublishedPair, SessionError> {
+        let published = self.publish(force)?;
+        let lookup = |uid: &str| {
+            published
+                .positions
+                .get(uid)
+                .and_then(|&pos| published.rows.get(pos))
+                .map(|row| Arc::clone(&row.enriched))
+        };
+        Ok((lookup(first), second.and_then(lookup)))
+    }
+
+    pub fn relation_info(&self, force: bool, uid: &str) -> Result<Option<Value>, SessionError> {
+        let published = self.publish(force)?;
+        if !published.positions.contains_key(uid) {
+            return Ok(None);
+        }
+        let patched = self
+            .views
+            .try_lock()
+            .ok()
+            .map(|views| decorated_rows(&published, &views.decorations(), true))
+            .unwrap_or_default();
+        let refs: Vec<&Value> = published
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(pos, row)| patched.get(&pos).unwrap_or(row.enriched.as_ref()))
+            .collect();
+        Ok(crate::metadata::relations::info_rows(
+            &refs, false, None, uid,
+        ))
+    }
+
+    pub fn top_level_catalog_bytes(&self, force: bool) -> Result<Vec<u8>, SessionError> {
+        let published = self.publish(force)?;
+        let mut patched = self
+            .views
+            .try_lock()
+            .ok()
+            .map(|views| decorated_rows(&published, &views.decorations(), true))
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(
+            published
+                .total_wire_bytes
+                .saturating_add(published.rows.len())
+                .saturating_add(128),
+        );
+        out.extend_from_slice(b"{\"sessions\":[");
+        let mut first = true;
+        for (pos, row) in published.rows.iter().enumerate() {
+            if !crate::metadata::relations::top_level(&row.enriched) {
+                continue;
+            }
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            if let Some(mut decorated) = patched.remove(&pos) {
+                if let Some(object) = decorated.as_object_mut() {
+                    object.remove("agent_items");
+                }
+                serde_json::to_writer(&mut out, &decorated).expect("serde_json::Value serializes");
+            } else if Arc::ptr_eq(&row.enriched, &row.wire_row) {
+                let bytes = row.collapsed_wire_bytes.as_ref().unwrap_or(&row.wire_bytes);
+                out.extend_from_slice(bytes);
+            } else {
+                let mut collapsed = (*row.enriched).clone();
+                if let Some(object) = collapsed.as_object_mut() {
+                    object.remove("agent_items");
+                }
+                serde_json::to_writer(&mut out, &collapsed).expect("serde_json::Value serializes");
+            }
+        }
+        let built_at_value = Value::from(published.built_at);
+        out.extend_from_slice(b"],\"sig\":");
+        serde_json::to_writer(&mut out, &published.sig).expect("serde_json::Value serializes");
+        out.extend_from_slice(b",\"built_at\":");
+        serde_json::to_writer(&mut out, &built_at_value).expect("serde_json::Value serializes");
+        out.push(b'}');
+        Ok(out)
+    }
+
     /// Reuse parsed headers for the transfer's separate inventory; directory
     /// discovery and stamp validation still happen on its first read.
     pub fn seed_inventory(&self, reader: &Self) {
@@ -1379,7 +1661,8 @@ impl SessionStore {
         })
     }
 
-    /// Freeze the candidate list for one search. Run on the blocking reader.
+    /// Freeze the candidate list for callers expecting owned `Vec<Value>` rows.
+    /// Run on the blocking reader.
     pub fn search_pool(&self) -> Result<SearchPool, SessionError> {
         let published = self.publish(false)?;
         if let Some(cached) = &self.list_state()?.search_rows
@@ -1404,11 +1687,37 @@ impl SessionStore {
         Ok(SearchPool { rows, published })
     }
 
+    /// Freeze the candidate list for one search without deep-cloning rows.
+    /// Run on the blocking reader.
+    pub fn search_arc_pool(&self) -> Result<SearchArcPool, SessionError> {
+        let published = self.publish(false)?;
+        if let Some(cached) = &self.list_state()?.search_arc_rows
+            && Arc::ptr_eq(&cached.published, &published)
+        {
+            return Ok(SearchArcPool {
+                rows: cached.rows.clone(),
+                published,
+            });
+        }
+        let rows: Arc<Vec<Arc<Value>>> = Arc::new(
+            published
+                .rows
+                .iter()
+                .map(|row| Arc::clone(&row.wire_row))
+                .collect(),
+        );
+        self.list_state()?.search_arc_rows = Some(SearchArcRows {
+            published: published.clone(),
+            rows: rows.clone(),
+        });
+        Ok(SearchArcPool { rows, published })
+    }
+
     /// The cached view when it still describes the current files, without
     /// streaming anything.
     pub fn search_view_cached(
         &self,
-        pool: &SearchPool,
+        pool: &SearchArcPool,
         uid: &str,
     ) -> Result<Option<Arc<ViewSnapshot>>, SessionError> {
         let prepared = pool.prepare(uid)?;
@@ -1423,7 +1732,7 @@ impl SessionStore {
     /// retained (search-text cache misses of idle sessions).
     pub fn search_text_transient(
         &self,
-        pool: &SearchPool,
+        pool: &SearchArcPool,
         uid: &str,
     ) -> Result<String, SessionError> {
         let prepared = pool.prepare(uid)?;
@@ -1442,7 +1751,7 @@ impl SessionStore {
     /// deliberately not part of it. 503 when a file cannot be stamped.
     pub fn search_version(
         &self,
-        pool: &SearchPool,
+        pool: &SearchArcPool,
         uid: &str,
     ) -> Result<SearchVersion, SessionError> {
         let index = &pool.published.index;
@@ -1455,37 +1764,59 @@ impl SessionStore {
                 .clone()
                 .unwrap_or_else(|| SessionError::new(404, "子代理必须通过所属主会话访问")));
         }
-        let candidate = restamp(&Candidate::of(owner))?;
-        let data = candidate
-            .data_stamp()
-            .map(|stamp| (stamp.file_identity.clone(), stamp.size));
-        let pin = (!owner.is_agent())
-            .then(|| pin_for(pool.published.metadata.as_ref(), &candidate, uid))
-            .flatten()
-            .map(|pin| json!([pin.tip, pin.stale_end]));
+        let (data, data_stamp) = match search_data_stamp(owner)? {
+            Some(file_stamp) => (
+                Some((file_stamp.file_identity, file_stamp.size)),
+                Some(SearchFileStamp {
+                    size: file_stamp.size,
+                    modified: file_stamp.modified,
+                    identity: file_stamp.identity,
+                }),
+            ),
+            None => (None, None),
+        };
+        let pin = (!owner.is_agent()
+            && owner.source == "claude"
+            && !is_claude_subagent_path(owner.source, &owner.data))
+        .then(|| {
+            pool.published
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.timeline(uid))
+                .map(|pin| (pin.tip.clone(), pin.stale_end))
+        })
+        .flatten();
         let chain = match index.physical_chain(uid) {
             Ok(chain) => {
                 let mut parents = Vec::with_capacity(chain.len());
                 for (parent, cut) in chain {
-                    let stamped = restamp(&Candidate::of(parent))?;
-                    parents.push(json!([
-                        parent.path.to_string_lossy(),
+                    let parent_data =
+                        search_data_stamp(parent)?.map(|file_stamp| SearchFileStamp {
+                            size: file_stamp.size,
+                            modified: file_stamp.modified,
+                            identity: file_stamp.identity,
+                        });
+                    parents.push(SearchChainParent {
+                        path: parent.path.to_string_lossy().into_owned(),
                         cut,
-                        stamped.data_stamp().map(stamp_json)
-                    ]));
+                        data: parent_data,
+                    });
                 }
-                Value::Array(parents)
+                SearchChainVersion::Parents(parents)
             }
-            Err(error) => json!({"error": [error.status, error.message]}),
+            Err(error) => SearchChainVersion::Error {
+                status: error.status,
+                message: error.message,
+            },
         };
         Ok(SearchVersion {
-            key: json!({
-                "source": candidate.source,
-                "path": candidate.path.to_string_lossy(),
-                "data": candidate.data_stamp().map(stamp_json),
-                "pin": pin,
-                "chain": chain,
-            }),
+            key: SearchVersionKey {
+                source: owner.source,
+                path: owner.path.to_string_lossy().into_owned(),
+                data: data_stamp,
+                pin,
+                chain,
+            },
             data,
         })
     }
@@ -1932,6 +2263,14 @@ fn decorated_wire_rows(
     published: &Published,
     views: &BTreeMap<(String, String), Arc<ViewSnapshot>>,
 ) -> HashMap<usize, Value> {
+    decorated_rows(published, views, false)
+}
+
+fn decorated_rows(
+    published: &Published,
+    views: &BTreeMap<(String, String), Arc<ViewSnapshot>>,
+    use_enriched: bool,
+) -> HashMap<usize, Value> {
     let mut patched = HashMap::new();
     if views.is_empty() {
         return patched;
@@ -1948,6 +2287,11 @@ fn decorated_wire_rows(
         else {
             continue;
         };
+        let source_row = if use_enriched {
+            &base.enriched
+        } else {
+            &base.wire_row
+        };
         if agent.is_empty() {
             if let Some(entry) = index.candidate(uid)
                 && view.view.parsed.candidate.is_version_of(entry)
@@ -1958,9 +2302,7 @@ fn decorated_wire_rows(
                         uid,
                     )
             {
-                let row = patched
-                    .entry(pos)
-                    .or_insert_with(|| (*base.wire_row).clone());
+                let row = patched.entry(pos).or_insert_with(|| (**source_row).clone());
                 if row["cursor"].is_object() {
                     row["cursor"]["anchor"] = json!(view.anchor);
                 }
@@ -1970,14 +2312,9 @@ fn decorated_wire_rows(
             }
         } else if let Some(entry) = index.agent(uid, agent)
             && view.view.parsed.candidate.is_version_of(entry)
-            && base
-                .wire_row
-                .get("agent_items")
-                .is_some_and(Value::is_array)
+            && source_row.get("agent_items").is_some_and(Value::is_array)
         {
-            let row = patched
-                .entry(pos)
-                .or_insert_with(|| (*base.wire_row).clone());
+            let row = patched.entry(pos).or_insert_with(|| (**source_row).clone());
             if let Some(items) = row.get_mut("agent_items").and_then(Value::as_array_mut) {
                 for item in items {
                     if item["id"].as_str() == Some(agent.as_str()) && item["cursor"].is_object() {
@@ -2184,6 +2521,39 @@ pub(crate) fn restamp(candidate: &Candidate) -> Result<Candidate, SessionError> 
         next.stamps.push(summary_stamp);
     }
     Ok(next)
+}
+
+fn search_data_stamp(entry: &CandidateRef) -> Result<Option<FileStamp>, SessionError> {
+    let has_data = if matches!(entry.source, "grok" | "opencode" | "agy" | "kiro") {
+        trusted_path(&entry.root, &entry.path)?;
+        fs::metadata(&entry.data).is_ok_and(|metadata| metadata.is_file())
+    } else {
+        true
+    };
+    let data = if has_data {
+        trusted_path(&entry.root, &entry.data)?;
+        Some(stamp(&entry.data)?)
+    } else {
+        None
+    };
+    if let Some(summary) = &entry.summary_path {
+        trusted_path(&entry.root, summary)?;
+        let _ = stamp(summary)?;
+    }
+    Ok(data)
+}
+
+fn is_claude_subagent_path(source: &str, data: &Path) -> bool {
+    source == "claude"
+        && data
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "subagents")
+        && data
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("agent-"))
+            .is_some_and(|agent| !agent.is_empty())
 }
 
 fn claude_agent_of(candidate: &Candidate) -> String {

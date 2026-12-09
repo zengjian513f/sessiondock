@@ -21,9 +21,9 @@ use std::sync::{
 
 use super::{
     Outcome, PreparedSearch, Scanned, Scanner, SearchError, body,
-    cache::{CHUNK_BYTES, Cached, Hit, Lookup, ParseSlots, SearchCache, TextReader},
+    cache::{CHUNK_BYTES, Cached, Folded, Hit, Lookup, ParseSlots, SearchCache, TextReader},
 };
-use crate::sessions::{SearchPool, SearchVersion, SessionError, SessionStore};
+use crate::sessions::{SearchArcPool, SearchVersion, SessionError, SessionStore};
 use serde_json::json;
 
 /// The in-flight budget shared by whole-body matching and folded backfills.
@@ -108,6 +108,8 @@ impl From<Cached> for Source {
     }
 }
 
+type FoldedSource = (Source, Option<Arc<Folded>>);
+
 pub struct SearchService {
     pub store: Arc<SessionStore>,
     pub cache: Arc<SearchCache>,
@@ -123,7 +125,7 @@ impl SearchService {
     /// different views to satisfy AND or include unmatched siblings.
     pub fn scan_session(
         &self,
-        pool: &SearchPool,
+        pool: &SearchArcPool,
         uid: &str,
         query: &PreparedSearch,
         cancelled: &AtomicBool,
@@ -262,14 +264,17 @@ impl SearchService {
         &self,
         uid: &str,
         version: &SearchVersion,
+        already_folded: bool,
         hit: Hit,
         cancelled: &AtomicBool,
         buffer: &mut Vec<u8>,
-    ) -> Result<Option<Source>, SessionError> {
+    ) -> Result<Option<FoldedSource>, SessionError> {
         let Hit::Text(mut reader) = hit else {
-            return Ok(Some(hit.into()));
+            return Ok(Some((hit.into(), None)));
         };
-        if let Some(capacity) = self.cache.folded_capacity(reader.len())
+        let mut built_folded = None;
+        if !already_folded
+            && let Some(capacity) = self.cache.folded_capacity(reader.len())
             && !self.cache.has_folded(uid, version)
         {
             let bytes = (capacity as u64).saturating_add(CHUNK_BYTES as u64);
@@ -277,29 +282,34 @@ impl SearchService {
                 .whole_reads
                 .acquire(self.whole_reads.weight(bytes), cancelled)
                 .ok_or_else(cancelled_error)?;
-            if !self.cache.has_folded(uid, version)
-                && self
+            if !self.cache.has_folded(uid, version) {
+                match self
                     .cache
                     .backfill_folded(uid, version, &mut reader, buffer, capacity)
-                    .is_err()
-            {
-                self.cache.remove(uid);
-                return Ok(None);
+                {
+                    Ok(folded) => built_folded = folded,
+                    Err(_) => {
+                        self.cache.remove(uid);
+                        return Ok(None);
+                    }
+                }
             }
         }
-        Ok(Some(Source::Text(reader)))
+        Ok(Some((Source::Text(reader), built_folded)))
     }
 
     fn source_at(
         &self,
-        pool: &SearchPool,
+        pool: &SearchArcPool,
         uid: &str,
         version: &SearchVersion,
+        already_folded: bool,
         cancelled: &AtomicBool,
         buffer: &mut Vec<u8>,
-    ) -> Result<Source, SessionError> {
+    ) -> Result<FoldedSource, SessionError> {
         if let Lookup::Hit(hit) = self.cache.get(uid, version)
-            && let Some(source) = self.folded_hit(uid, version, hit, cancelled, buffer)?
+            && let Some(source) =
+                self.folded_hit(uid, version, already_folded, hit, cancelled, buffer)?
         {
             return Ok(source);
         }
@@ -308,14 +318,17 @@ impl SearchService {
             let text = body(&view);
             drop(view);
             let cached = Cached::Text(Arc::new(text));
-            if self.store.search_version(pool, uid)? == *version {
-                self.cache.put(uid, version, &cached);
-            }
-            return Ok(cached.into());
+            let built_folded = if self.store.search_version(pool, uid)? == *version {
+                self.cache.put(uid, version, &cached)
+            } else {
+                None
+            };
+            return Ok((cached.into(), built_folded));
         }
         let _producer = self.cache.inflight(uid);
         if let Lookup::Hit(hit) = self.cache.get(uid, version)
-            && let Some(source) = self.folded_hit(uid, version, hit, cancelled, buffer)?
+            && let Some(source) =
+                self.folded_hit(uid, version, already_folded, hit, cancelled, buffer)?
         {
             return Ok(source);
         }
@@ -333,9 +346,11 @@ impl SearchService {
         };
         // Never persist a body under a version that changed while it was
         // being read; the next search parses once more.
-        if self.store.search_version(pool, uid)? == *version {
-            self.cache.put(uid, version, &cached);
-        }
+        let built_folded = if self.store.search_version(pool, uid)? == *version {
+            self.cache.put(uid, version, &cached)
+        } else {
+            None
+        };
         let produced = self.produced.fetch_add(1, Ordering::Relaxed) + 1;
         // Each worker thread's arena keeps the high-water mark of its largest
         // projection until trimmed; without this a cold pass over many
@@ -344,7 +359,7 @@ impl SearchService {
         if bytes >= super::cache::SLOT_BYTES || produced.is_multiple_of(32) {
             release_memory();
         }
-        Ok(cached.into())
+        Ok((cached.into(), built_folded))
     }
 
     /// Match one candidate for a search request: the prefilter over the
@@ -354,7 +369,7 @@ impl SearchService {
     /// whole-body budget.
     pub fn scan(
         &self,
-        pool: &SearchPool,
+        pool: &SearchArcPool,
         uid: &str,
         query: &PreparedSearch,
         cancelled: &AtomicBool,
@@ -371,17 +386,18 @@ impl SearchService {
         {
             return Scanned::Matched(None);
         }
-        let reader = match self.source_at(pool, uid, &version, cancelled, buffer) {
-            Ok(Source::Text(reader)) => reader,
-            Ok(Source::Error { status, message }) => {
-                return Scanned::Error(SessionError { status, message });
-            }
-            Err(error) => return Scanned::Error(error),
-        };
+        let (reader, built_folded) =
+            match self.source_at(pool, uid, &version, folded.is_some(), cancelled, buffer) {
+                Ok((Source::Text(reader), built_folded)) => (reader, built_folded),
+                Ok((Source::Error { status, message }, _)) => {
+                    return Scanned::Error(SessionError { status, message });
+                }
+                Err(error) => return Scanned::Error(error),
+            };
         // The folded copy made just now (first service of this version).
         if filtered
             && folded.is_none()
-            && let Some(folded) = self.cache.folded(uid, &version)
+            && let Some(folded) = built_folded.or_else(|| self.cache.folded(uid, &version))
             && !query.admits(&folded.text)
         {
             return Scanned::Matched(None);

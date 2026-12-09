@@ -31,8 +31,8 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, UNIX_EPOCH},
 };
@@ -40,7 +40,10 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{SearchError, fold};
-use crate::{lifecycle::model::Source, sessions::SearchVersion};
+use crate::{
+    lifecycle::model::Source,
+    sessions::{SearchVersion, SearchVersionKey},
+};
 
 /// Bump when the cache format, searchable projection (including provider and
 /// parent history parsers), or deterministic open errors change.
@@ -342,7 +345,7 @@ struct Entry {
     bytes: u64,
     used: u64,
     /// Memory-only mode keeps the payload here; on disk it is the file.
-    memory: Option<(Value, Cached)>,
+    memory: Option<(SearchVersionKey, Cached)>,
 }
 
 struct State {
@@ -353,19 +356,18 @@ struct State {
 
 /// The folded copy of one body at one version (`fold::fold`).
 pub struct Folded {
-    version: Value,
+    version: SearchVersionKey,
     pub text: Box<[u8]>,
 }
 
 struct FoldEntry {
-    used: u64,
+    used: AtomicU64,
     folded: Arc<Folded>,
 }
 
 struct FoldTier {
     entries: HashMap<String, FoldEntry>,
     total: u64,
-    clock: u64,
 }
 
 pub struct SearchCache {
@@ -373,7 +375,8 @@ pub struct SearchCache {
     limit: u64,
     fold_limit: u64,
     state: Mutex<State>,
-    folded: Mutex<FoldTier>,
+    folded: RwLock<FoldTier>,
+    fold_clock: AtomicU64,
     inflight: Mutex<HashSet<String>>,
     inflight_free: Condvar,
 }
@@ -490,11 +493,11 @@ impl SearchCache {
             limit,
             fold_limit,
             state: Mutex::new(state),
-            folded: Mutex::new(FoldTier {
+            folded: RwLock::new(FoldTier {
                 entries: HashMap::new(),
                 total: 0,
-                clock: 0,
             }),
+            fold_clock: AtomicU64::new(0),
             inflight: Mutex::new(HashSet::new()),
             inflight_free: Condvar::new(),
         };
@@ -508,7 +511,7 @@ impl SearchCache {
 
     pub fn stats(&self) -> CacheStats {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let folded = self.folded.lock().unwrap_or_else(|e| e.into_inner());
+        let folded = self.folded.read().unwrap_or_else(|e| e.into_inner());
         CacheStats {
             entries: state.entries.len(),
             bytes: state.total,
@@ -522,20 +525,19 @@ impl SearchCache {
 
     /// The resident folded copy of `uid` when it is of exactly `version`.
     pub fn folded(&self, uid: &str, version: &SearchVersion) -> Option<Arc<Folded>> {
-        let mut tier = self.folded.lock().unwrap_or_else(|e| e.into_inner());
-        tier.clock += 1;
-        let clock = tier.clock;
-        let entry = tier.entries.get_mut(uid)?;
+        let tier = self.folded.read().unwrap_or_else(|e| e.into_inner());
+        let entry = tier.entries.get(uid)?;
         if entry.folded.version != version.key {
             return None;
         }
-        entry.used = clock;
-        Some(entry.folded.clone())
+        let clock = self.fold_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        entry.used.store(clock, Ordering::Relaxed);
+        Some(Arc::clone(&entry.folded))
     }
 
     /// Whether `folded(uid, version)` would answer, without touching it.
     pub fn has_folded(&self, uid: &str, version: &SearchVersion) -> bool {
-        let tier = self.folded.lock().unwrap_or_else(|e| e.into_inner());
+        let tier = self.folded.read().unwrap_or_else(|e| e.into_inner());
         tier.entries
             .get(uid)
             .is_some_and(|entry| entry.folded.version == version.key)
@@ -558,21 +560,22 @@ impl SearchCache {
         reader: &mut TextReader,
         buffer: &mut Vec<u8>,
         capacity: usize,
-    ) -> Result<(), SearchError> {
-        if let Some(folded) = reader.folded(buffer, capacity)? {
-            self.remember_folded(uid, version, folded);
-        }
-        Ok(())
+    ) -> Result<Option<Arc<Folded>>, SearchError> {
+        Ok(reader
+            .folded(buffer, capacity)?
+            .map(|folded| self.remember_folded(uid, version, folded)))
     }
 
     /// Keep the folded copy, evicting the least recently used copies past
     /// the resident budget. Both producers bound their allocation first.
-    fn remember_folded(&self, uid: &str, version: &SearchVersion, folded: Vec<u8>) {
-        let folded = folded.into_boxed_slice();
-        let bytes = folded.len() as u64 + FOLD_ENTRY_BYTES;
-        let mut tier = self.folded.lock().unwrap_or_else(|e| e.into_inner());
-        tier.clock += 1;
-        let clock = tier.clock;
+    fn remember_folded(&self, uid: &str, version: &SearchVersion, folded: Vec<u8>) -> Arc<Folded> {
+        let folded = Arc::new(Folded {
+            version: version.key.clone(),
+            text: folded.into_boxed_slice(),
+        });
+        let bytes = folded.text.len() as u64 + FOLD_ENTRY_BYTES;
+        let mut tier = self.folded.write().unwrap_or_else(|e| e.into_inner());
+        let clock = self.fold_clock.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(previous) = tier.entries.remove(uid) {
             tier.total -= previous.folded.text.len() as u64 + FOLD_ENTRY_BYTES;
         }
@@ -580,11 +583,8 @@ impl SearchCache {
         tier.entries.insert(
             uid.to_owned(),
             FoldEntry {
-                used: clock,
-                folded: Arc::new(Folded {
-                    version: version.key.clone(),
-                    text: folded,
-                }),
+                used: AtomicU64::new(clock),
+                folded: Arc::clone(&folded),
             },
         );
         while tier.total > self.fold_limit {
@@ -592,7 +592,7 @@ impl SearchCache {
                 .entries
                 .iter()
                 .filter(|(other, _)| other.as_str() != uid)
-                .min_by_key(|(_, entry)| entry.used)
+                .min_by_key(|(_, entry)| entry.used.load(Ordering::Relaxed))
                 .map(|(other, _)| other.clone())
             else {
                 break;
@@ -600,10 +600,11 @@ impl SearchCache {
             let entry = tier.entries.remove(&victim).expect("selected entry");
             tier.total -= entry.folded.text.len() as u64 + FOLD_ENTRY_BYTES;
         }
+        folded
     }
 
     fn forget_folded(&self, uid: &str) {
-        let mut tier = self.folded.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tier = self.folded.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = tier.entries.remove(uid) {
             tier.total -= entry.folded.text.len() as u64 + FOLD_ENTRY_BYTES;
         }
@@ -633,7 +634,7 @@ impl SearchCache {
         json!({
             "schema": SCHEMA,
             "uid": uid,
-            "version": version.key,
+            "version": version.key.to_json(),
             "kind": cached.kind(),
             "status": match cached { Cached::Error { status, .. } => json!(status), _ => Value::Null },
             "bytes": cached.payload().len(),
@@ -641,7 +642,7 @@ impl SearchCache {
     }
 
     fn current(&self, header: &Value, version: &SearchVersion) -> bool {
-        header["schema"] == SCHEMA && header["version"] == version.key
+        header["schema"] == SCHEMA && version.key.matches_json(&header["version"])
     }
 
     /// The entry of `uid` when it carries exactly `version` under this build;
@@ -758,10 +759,10 @@ impl SearchCache {
         let Some(entry) = state.entries.get_mut(uid) else {
             return Lookup::Miss;
         };
-        let Some((header, cached)) = &entry.memory else {
+        let Some((stored_version, cached)) = &entry.memory else {
             return Lookup::Miss;
         };
-        if !self.current(header, version) {
+        if *stored_version != version.key {
             return Lookup::Miss;
         }
         entry.used = clock;
@@ -785,35 +786,38 @@ impl SearchCache {
 
     /// Remember `cached` as the text of `uid` at `version`. Failures to
     /// persist are swallowed: the next search parses once more.
-    pub fn put(&self, uid: &str, version: &SearchVersion, cached: &Cached) {
-        let header = self.header(uid, version, cached);
+    pub fn put(&self, uid: &str, version: &SearchVersion, cached: &Cached) -> Option<Arc<Folded>> {
         let bytes = cached.payload().len() as u64 + 256;
+        if bytes > self.limit {
+            return None;
+        }
         match self.path(uid) {
             Some(path) => {
-                if bytes > self.limit || self.write(&path, &header, cached).is_err() {
-                    return;
+                let header = self.header(uid, version, cached);
+                if self.write(&path, &header, cached).is_err() {
+                    return None;
                 }
                 self.record(uid, bytes, None);
             }
             None => {
-                if bytes > self.limit {
-                    return;
-                }
-                self.record(uid, bytes, Some((header, cached.clone())));
+                self.record(uid, bytes, Some((version.key.clone(), cached.clone())));
             }
         }
-        self.forget_folded(uid);
-        if let Cached::Text(text) = cached
+        let built_folded = if let Cached::Text(text) = cached
             && let Some(capacity) = self.folded_capacity(text.len() as u64)
             && let Ok(Some(folded)) =
                 TextReader::memory(text.clone()).folded(&mut Vec::new(), capacity)
         {
-            self.remember_folded(uid, version, folded);
-        }
+            Some(self.remember_folded(uid, version, folded))
+        } else {
+            self.forget_folded(uid);
+            None
+        };
         self.evict(Some(uid));
+        built_folded
     }
 
-    fn record(&self, uid: &str, bytes: u64, memory: Option<(Value, Cached)>) {
+    fn record(&self, uid: &str, bytes: u64, memory: Option<(SearchVersionKey, Cached)>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.clock += 1;
         let clock = state.clock;
@@ -850,7 +854,6 @@ impl SearchCache {
             file.write_all(&serde_json::to_vec(header).expect("header serializes"))?;
             file.write_all(b"\n")?;
             file.write_all(cached.payload().as_bytes())?;
-            file.sync_data()?;
             drop(file);
             fs::rename(&temp, path)
         })();
@@ -916,11 +919,11 @@ impl Default for SearchCache {
                 total: 0,
                 clock: 0,
             }),
-            folded: Mutex::new(FoldTier {
+            folded: RwLock::new(FoldTier {
                 entries: HashMap::new(),
                 total: 0,
-                clock: 0,
             }),
+            fold_clock: AtomicU64::new(0),
             inflight: Mutex::new(HashSet::new()),
             inflight_free: Condvar::new(),
         }

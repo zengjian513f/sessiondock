@@ -7,6 +7,7 @@
 //! `compaction` rows are OpenCode bookkeeping.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -124,8 +125,9 @@ impl Parser<'_> {
                             && event.message["turn_id"] == self.turn
                         {
                             if event.message["phase"] != "final" {
-                                event.message["interrupted"] = json!(true);
-                                event.message["interrupt_reason"] = json!("本轮在最终答复前被中断");
+                                let msg = Arc::make_mut(&mut event.message);
+                                msg["interrupted"] = json!(true);
+                                msg["interrupt_reason"] = json!("本轮在最终答复前被中断");
                             }
                             break;
                         }

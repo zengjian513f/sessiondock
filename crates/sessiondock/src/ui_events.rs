@@ -150,6 +150,7 @@ pub(crate) fn normalize_row_ui(mut row: Value, uid_hint: Option<&Arc<str>>) -> N
 }
 
 impl SessionsSnapshot {
+    #[allow(dead_code)]
     pub fn new(mut sessions: Value) -> Self {
         let raw_rows = sessions.as_object_mut().and_then(|object| {
             if object.get("sessions").is_some_and(Value::is_array) {
@@ -181,6 +182,21 @@ impl SessionsSnapshot {
 
     pub(crate) fn from_node_rows(items: Vec<NormalizedRowUi>) -> Self {
         Self::assemble(Value::Object(serde_json::Map::new()), true, items)
+    }
+
+    pub(crate) fn from_envelope_and_rows(mut envelope: Value, items: Vec<NormalizedRowUi>) -> Self {
+        if let Some(object) = envelope.as_object_mut() {
+            object.remove("sessions");
+            for key in DIAGNOSTIC_KEYS {
+                object.remove(key);
+            }
+            for value in object.values_mut() {
+                stable(value);
+            }
+        } else {
+            stable(&mut envelope);
+        }
+        Self::assemble(envelope, true, items)
     }
 
     fn assemble(envelope: Value, has_sessions_array: bool, items: Vec<NormalizedRowUi>) -> Self {

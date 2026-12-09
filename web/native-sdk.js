@@ -842,8 +842,16 @@ const NativeSdkView = {
     }
     return {history, join, rawItems, messages, historyTools, tailComplete, hidden,
       turns: () => {
-        plan ??= planTurnsLocal(messages.map(message => ({...message,
-          turn_id: message.turn_id || String(message.id)})), options);
+        plan ??= planTurnsLocal(messages.map(message => {
+          if (message.turn_id) return message;
+          this.turnIdItems ||= new WeakMap();
+          let wrapped = this.turnIdItems.get(message);
+          if (!wrapped) {
+            wrapped = {...message, turn_id: String(message.id)};
+            this.turnIdItems.set(message, wrapped);
+          }
+          return wrapped;
+        }), options);
         choices ??= SdkUI.processChoiceKeys(this, plan);
         return {plan, choices};
       },
@@ -901,7 +909,7 @@ const NativeSdkView = {
       if (liveIndex === undefined) return false;
       const previous = this.items[liveIndex], id = String(raw?.id);
       const node = this.nodes.get(id);
-      if (String(previous?.id) !== id || !node?._updateMessage || node.parentElement !== this.live
+      if (String(previous?.id) !== id || !node?._updateMessage || !this.live.contains(node)
           || !['assistant', 'thinking'].includes(previous.role)
           || node._sdkRawItem !== this.raw.items[index]
           || (source === 'agy' && nativeSdkAgyStep(raw) !== nativeSdkAgyStep(node._sdkRawItem))) return false;
@@ -922,7 +930,15 @@ const NativeSdkView = {
       if (S.term) { markMatches(node); searchMarked = true; }
     }
     if (searchMarked) updateMatchNav();
-    this.paintStatus();
+    if (this.notice?.dataset.turnProgress && !this.stopRequest && !this.requests.size
+        && !this.raw?.retry && !this.raw?.cancel_requested && !this.raw?.cancel_pending
+        && !this.raw?.cancel_error && !this.raw?.error) {
+      const progress = nativeSdkTurnProgress(this.raw, source);
+      if (progress) this.setTurnProgress(progress);
+      else this.paintStatus();
+    } else {
+      this.paintStatus();
+    }
     if (stick) this.scrollBottom();
     return true;
   },

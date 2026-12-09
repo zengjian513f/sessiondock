@@ -18,6 +18,8 @@
 //! and weight in one streaming pass without retaining bytes. Cold search leaves
 //! detail encoding entirely to a later history open.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 
@@ -62,6 +64,10 @@ pub(crate) struct EncodedEvents {
     total_len: usize,
     /// `projection_digest` of every event (the committed semantic digest).
     digest: String,
+}
+
+fn same_message(a: &Arc<Value>, b: &Arc<Value>) -> bool {
+    Arc::ptr_eq(a, b) || same_value(a, b)
 }
 
 /// Order-sensitive structural equality: two values serialize identically iff
@@ -172,7 +178,7 @@ impl EncodedEvents {
                 let event = &events[matched];
                 if old.end != event.end
                     || !same_media(&old.media, &event.media)
-                    || !same_value(&old.message, &event.message)
+                    || !same_message(&old.message, &event.message)
                 {
                     break;
                 }
@@ -250,7 +256,7 @@ impl EncodedEvents {
                     && !entry.status
                     && old.end == event.end
                     && same_media(&old.media, &event.media)
-                    && same_value(&old.message, &event.message))
+                    && same_message(&old.message, &event.message))
                 .then_some(())?;
                 Some((previous.encoded.message(entry.slot)?, *entry))
             });

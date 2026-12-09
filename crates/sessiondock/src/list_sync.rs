@@ -1,7 +1,7 @@
 //! Opt-in list transport. Cached revisions only save bytes: eviction, restart,
 //! or an unknown revision always returns an ordinary complete snapshot.
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -20,8 +20,8 @@ const REVISIONS: usize = 32;
 #[derive(Clone)]
 struct Rows {
     field: &'static str,
-    order: Vec<String>,
-    values: BTreeMap<String, Arc<Value>>,
+    order: Vec<Arc<str>>,
+    values: HashMap<Arc<str>, Arc<Value>>,
 }
 
 impl PartialEq for Rows {
@@ -32,7 +32,7 @@ impl PartialEq for Rows {
             && self.values.iter().all(|(k, v)| {
                 other
                     .values
-                    .get(k)
+                    .get(k.as_ref())
                     .is_some_and(|ov| Arc::ptr_eq(v, ov) || v == ov)
             })
     }
@@ -84,20 +84,31 @@ impl PreparedPayload {
     }
 }
 
-fn key(row: &Value, field: &str) -> Option<String> {
+fn write_key(out: &mut String, row: &Value, field: &str) -> bool {
     let node_id = row.get("node_id").and_then(Value::as_str).unwrap_or("");
-    let id = row.get(field).and_then(Value::as_str)?;
+    let Some(id) = row.get(field).and_then(Value::as_str) else {
+        return false;
+    };
+    out.clear();
     if field == "sid" {
-        return Some(format!(
+        use std::fmt::Write;
+        let _ = write!(
+            out,
             "{node_id}\n{}",
             json!([row["source"], id, row["record"]])
-        ));
+        );
+        return true;
     }
-    let mut out = String::with_capacity(node_id.len() + 1 + id.len());
+    out.reserve(node_id.len() + 1 + id.len());
     out.push_str(node_id);
     out.push('\n');
     out.push_str(id);
-    Some(out)
+    true
+}
+
+fn key(row: &Value, field: &str) -> Option<String> {
+    let mut out = String::new();
+    write_key(&mut out, row, field).then_some(out)
 }
 
 impl Rows {
@@ -109,16 +120,22 @@ impl Rows {
         let mut rows = Self {
             field,
             order: Vec::with_capacity(items.len()),
-            values: BTreeMap::new(),
+            values: HashMap::with_capacity(items.len()),
         };
+        let mut scratch = String::with_capacity(96);
         for row in items {
-            let id = key(row, field)?;
-            let shared = old
-                .and_then(|old| old.values.get(&id))
-                .filter(|v| v.as_ref() == row)
-                .cloned()
-                .unwrap_or_else(|| Arc::new(row.clone()));
-            if rows.values.insert(id.clone(), shared).is_some() {
+            if !write_key(&mut scratch, row, field) {
+                return None;
+            }
+            let (id, shared) = match old.and_then(|old| old.values.get_key_value(scratch.as_str()))
+            {
+                Some((existing_id, old_val)) if old_val.as_ref() == row => {
+                    (Arc::clone(existing_id), Arc::clone(old_val))
+                }
+                Some((existing_id, _)) => (Arc::clone(existing_id), Arc::new(row.clone())),
+                None => (Arc::from(scratch.as_str()), Arc::new(row.clone())),
+            };
+            if rows.values.insert(Arc::clone(&id), shared).is_some() {
                 return None;
             }
             rows.order.push(id);
@@ -134,16 +151,24 @@ impl Rows {
         let mut rows = Self {
             field,
             order: Vec::with_capacity(items.len()),
-            values: BTreeMap::new(),
+            values: HashMap::with_capacity(items.len()),
         };
+        let mut scratch = String::with_capacity(96);
         for row in items {
-            let id = key(row, field)?;
-            let shared = old
-                .and_then(|old| old.values.get(&id))
-                .filter(|v| Arc::ptr_eq(v, row) || v.as_ref() == row.as_ref())
-                .cloned()
-                .unwrap_or_else(|| Arc::clone(row));
-            if rows.values.insert(id.clone(), shared).is_some() {
+            if !write_key(&mut scratch, row, field) {
+                return None;
+            }
+            let (id, shared) = match old.and_then(|old| old.values.get_key_value(scratch.as_str()))
+            {
+                Some((existing_id, old_val))
+                    if Arc::ptr_eq(old_val, row) || old_val.as_ref() == row.as_ref() =>
+                {
+                    (Arc::clone(existing_id), Arc::clone(old_val))
+                }
+                Some((existing_id, _)) => (Arc::clone(existing_id), Arc::clone(row)),
+                None => (Arc::from(scratch.as_str()), Arc::clone(row)),
+            };
+            if rows.values.insert(Arc::clone(&id), shared).is_some() {
                 return None;
             }
             rows.order.push(id);
@@ -152,39 +177,42 @@ impl Rows {
     }
 
     fn delta(&self, old: &Self) -> Value {
-        let changed: BTreeSet<_> = self
+        let changed: HashSet<&str> = self
             .values
             .iter()
             .filter(|(id, row)| {
                 !old.values
-                    .get(*id)
+                    .get(id.as_ref())
                     .is_some_and(|old_row| Arc::ptr_eq(old_row, row) || old_row == *row)
             })
-            .map(|(id, _)| id)
+            .map(|(id, _)| id.as_ref())
             .collect();
-        let removed: Vec<_> = old
+        let removed: Vec<&str> = old
             .order
             .iter()
+            .map(Arc::as_ref)
             .filter(|id| !self.values.contains_key(*id))
             .collect();
-        let retained_old: Vec<_> = old
+        let retained_old: Vec<&str> = old
             .order
             .iter()
-            .filter(|id| self.values.contains_key(*id) && !changed.contains(id))
+            .map(Arc::as_ref)
+            .filter(|id| self.values.contains_key(*id) && !changed.contains(*id))
             .collect();
-        let retained_new: Vec<_> = self
+        let retained_new: Vec<&str> = self
             .order
             .iter()
-            .filter(|id| !changed.contains(id))
+            .map(Arc::as_ref)
+            .filter(|id| !changed.contains(*id))
             .collect();
         let upsert: Vec<_> = self
             .order
             .iter()
             .enumerate()
-            .filter(|(_, id)| changed.contains(id))
-            .map(|(index, id)| match old.values.get(id) {
-                Some(before) => row_patch(index, id, before, &self.values[id]),
-                None => json!({"index":index,"row":self.values[id].as_ref()}),
+            .filter(|(_, id)| changed.contains(id.as_ref()))
+            .map(|(index, id)| match old.values.get(id.as_ref()) {
+                Some(before) => row_patch(index, id.as_ref(), before, &self.values[id.as_ref()]),
+                None => json!({"index":index,"row":self.values[id.as_ref()].as_ref()}),
             })
             .collect();
         let mut delta = json!({"key":self.field,"remove":removed,"upsert":upsert});

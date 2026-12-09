@@ -74,6 +74,12 @@ pub(super) struct LiveState {
     #[serde(skip)]
     pub(super) projection_dirty: bool,
     #[serde(skip)]
+    pub(super) checkpoint_dirty: bool,
+    #[serde(skip)]
+    pub(super) deferred_projection: bool,
+    #[serde(skip)]
+    pub(super) last_persisted: Option<std::time::Instant>,
+    #[serde(skip)]
     pub(super) checkpoint_db: Option<rusqlite::Connection>,
     /// `item["id"]` -> its index in `items`, so replay/live reducers locate the
     /// row to mutate in O(1) instead of a linear scan (the scan made cold-start
@@ -170,6 +176,9 @@ impl LiveState {
             history_loaded: true,
             history_dirty: Default::default(),
             projection_dirty: true,
+            checkpoint_dirty: false,
+            deferred_projection: false,
+            last_persisted: None,
             checkpoint_db: None,
             item_index: HashMap::new(),
             requests: HashMap::new(),
@@ -367,6 +376,8 @@ impl LiveState {
             }
         }
         self.checkpoint_error = None;
+        self.checkpoint_dirty = false;
+        self.last_persisted = Some(std::time::Instant::now());
         Ok(())
     }
 

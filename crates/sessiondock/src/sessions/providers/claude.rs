@@ -4,6 +4,7 @@ mod background;
 pub(super) use background::background_metadata;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -555,9 +556,10 @@ fn part_text(part: &Value) -> Option<&str> {
 }
 
 fn clear_turn(parser: &mut Parser) {
-    if let Some(event) = parser.events.last_mut() {
-        event
-            .message
+    if let Some(event) = parser.events.last_mut()
+        && event.message.get("turn_id").is_some()
+    {
+        Arc::make_mut(&mut event.message)
             .as_object_mut()
             .expect("message object")
             .remove("turn_id");
@@ -742,8 +744,10 @@ pub(super) fn record(
                     let mut added = parser.events.split_off(before);
                     added.retain(|event| event.message["role"] != "status");
                     for event in &mut added {
-                        if event.message["role"] == role || event.message["role"] == "thinking" {
-                            event.message["name"] = json!(tag);
+                        if (event.message["role"] == role || event.message["role"] == "thinking")
+                            && event.message.get("name").and_then(Value::as_str) != tag.as_deref()
+                        {
+                            Arc::make_mut(&mut event.message)["name"] = json!(tag);
                         }
                     }
                     parser.events.extend(added);
@@ -754,9 +758,9 @@ pub(super) fn record(
                             || (event.message["role"] == "command"
                                 && event.message["local_shell"] == true)
                         {
-                            event.message["interrupted"] = json!(true);
-                            event.message["interrupt_reason"] =
-                                json!("输入已中断，未进入当前 Claude 分支");
+                            let msg = Arc::make_mut(&mut event.message);
+                            msg["interrupted"] = json!(true);
+                            msg["interrupt_reason"] = json!("输入已中断，未进入当前 Claude 分支");
                         }
                     }
                 }

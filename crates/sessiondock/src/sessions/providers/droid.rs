@@ -2,6 +2,7 @@
 use super::{Parser, normalized, string};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::Arc;
 
 pub(crate) fn internal_reminder(id: &Value, message: &Value) -> bool {
     // Native model-only reminders are absent from the user-facing SDK stream.
@@ -110,7 +111,11 @@ impl Parser<'_> {
             if role == "user" && events.iter().any(|event| event.message["role"] == "user") {
                 self.turn = format!("request:{}", string(&record["id"]));
                 for event in events {
-                    event.message["turn_id"] = json!(self.turn);
+                    if event.message.get("turn_id").and_then(Value::as_str)
+                        != Some(self.turn.as_str())
+                    {
+                        Arc::make_mut(&mut event.message)["turn_id"] = json!(self.turn);
+                    }
                 }
             }
         } else {
@@ -124,8 +129,13 @@ impl Parser<'_> {
             );
         }
         for event in &mut self.events[first..] {
-            event.message["native_id"] = record["id"].clone();
-            event.message["native_type"] = record["type"].clone();
+            if event.message.get("native_id") != Some(&record["id"])
+                || event.message.get("native_type") != Some(&record["type"])
+            {
+                let msg = Arc::make_mut(&mut event.message);
+                msg["native_id"] = record["id"].clone();
+                msg["native_type"] = record["type"].clone();
+            }
         }
         Ok(())
     }

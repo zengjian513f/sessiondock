@@ -422,6 +422,7 @@ async fn run(
         .await
         .map(|s| s.stdout_len)
         .unwrap_or(u64::MAX);
+    let mut receipt_times = crate::sdk_message_time::ReceiptTimeCursor::new(&client);
     let mut buffer = Vec::new();
     let mut detached = false;
     let mut deliberate = false;
@@ -468,7 +469,7 @@ async fn run(
             match connection.observe(
                 &message,
                 next,
-                crate::sdk_message_time::hosted(&client, next, live_start),
+                receipt_times.received_at(next, live_start),
             )? {
                 Observed::OffsetSaved => offset_dirty = false,
                 Observed::OffsetThrottled => offset_dirty = true,

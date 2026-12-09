@@ -2868,8 +2868,8 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // ---------------------------------------------------------------- 数据加载
-function renderSessionCounts() {
-  const pool = sidebarSessions().filter(s => !S.off.has(s.source) && nodeSelected(s) && directorySelected(s));
+function renderSessionCounts(sessions = null) {
+  const pool = (sessions || sidebarSessions()).filter(s => !S.off.has(s.source) && nodeSelected(s) && directorySelected(s));
   const active = pool.filter(sessionScopeActive).length;
   const known = SessionDockCapabilities.allows('live');
   $('#session-active').textContent = known ? (S.catalogReady ? active : '–') : '?';
@@ -2974,10 +2974,11 @@ function indexedSessions() {
   if (sessionIndexRows !== S.sessions) {
     sessionIndexRows = S.sessions;
     const byUid = new Map(), byNative = new Map(), lastByNative = new Map(), forkChildren = new Map();
-    const currentNative = new Set(), copies = new Set();
+    const currentNative = new Set(), copies = new Set(), nativeKeyByRow = new WeakMap();
     for (const row of S.sessions) {
       byUid.set(row.uid, row);
       const key = JSON.stringify([row.node_id || '', row.source, String(row.sid)]);
+      nativeKeyByRow.set(row, key);
       if (!byNative.has(key)) byNative.set(key, row);
       lastByNative.set(key, row);
       if (!row.continued_in) {
@@ -2990,7 +2991,7 @@ function indexedSessions() {
         forkChildren.get(parent).push(row);
       }
     }
-    sessionIndex = {byUid, byNative, lastByNative, forkChildren, copies};
+    sessionIndex = {byUid, byNative, lastByNative, forkChildren, copies, nativeKeyByRow};
   }
   return sessionIndex;
 }
@@ -3729,11 +3730,12 @@ addEventListener('sessiondock-network-resumed', async () => {
 const sessionDirectoryFilterKey = s => directoryFilterKey(s.cwd || '');
 const directorySelected = s => S.directories === null || S.directories.has(sessionDirectoryFilterKey(s));
 
-function visible() {
+function visible(sessions = null) {
   const openParents = S.results !== null ? null : expandedSidebarParentSet();
   const eligible = s => PROJECT_VIEW.match(s) && !s.pending_delete && (S.results !== null || sidebarChildVisible(s, openParents)) && (!sessionHidden(s) || s.uid === S.sel) && !S.off.has(s.source)
     && nodeSelected(s) && directorySelected(s) && (globalThis.SessionDockGroups?.matches(s) ?? true);
-  const basePool = S.results === null ? sidebarSessions().filter(eligible) : null;
+  const allSessions = S.results === null ? (sessions || sidebarSessions()) : null;
+  const basePool = allSessions ? allSessions.filter(eligible) : null;
   let pool = S.results !== null ? S.results.filter(eligible) : basePool;
   if (S.activeOnly) {
     const active = sessionScopeActive;
@@ -3751,7 +3753,7 @@ function visible() {
     // They carry structural metadata, never a child's snippet or siblings.
     const found = new Map(pool.map(s => [s.uid, s]));
     const parents = new Map();
-    const ancestry = new Map((basePool || sidebarSessions().filter(eligible)).map(s => [s.uid, s]));
+    const ancestry = new Map((basePool || (sessions || sidebarSessions()).filter(eligible)).map(s => [s.uid, s]));
     for (const row of pool) ancestry.set(row.uid, row);
     const {children} = nestEdges([...ancestry.values()]);
     for (const [uid, rows] of children) for (const row of rows) parents.set(row.uid, uid);
@@ -5234,9 +5236,13 @@ function nestParentOf(session, byKey, allByKey = indexedSessions().lastByNative)
 
 function nestEdges(list, all = S.sessions) {
   const children = new Map(), nested = new Set();
-  const byKey = new Map(list.map(s => [spawnKey(s.node_id, s.source, s.sid), s]));
-  const allByKey = all === S.sessions ? indexedSessions().lastByNative
-    : new Map(all.map(s => [spawnKey(s.node_id, s.source, s.sid), s]));
+  if (!list.some(nestSpecParent)) return {children, nested};
+  const index = indexedSessions();
+  const rowNativeKey = s => index.nativeKeyByRow.get(s) ?? spawnKey(s.node_id, s.source, s.sid);
+  const allByKey = all === S.sessions ? index.lastByNative
+    : new Map(all.map(s => [rowNativeKey(s), s]));
+  const byKey = list === S.sessions ? index.lastByNative
+    : new Map(list.map(s => [rowNativeKey(s), s]));
   const parentOf = new Map();
   for (const s of list) {
     const spec = nestSpecParent(s);
@@ -5808,14 +5814,18 @@ function createSidebarRow(r, picked = pickedSessions) {
  * 行高按行键记住实测值，未渲染过的行用同类行的平均高度估计。 */
 const SIDE_WINDOW_MIN = 400, SIDE_WINDOW_OVERSCAN = 600;
 const sideRowHeights = new Map(), sideRowAverages = new Map();
-let sideWindowBusy = false, sideHeightRevision = 0, sideLayoutHeightRevision = -1;
-let sideMeasuredWidth = 0, sideMeasuredZoom = 0;
+const activeWindowGroups = new Set();
+let sideWindowBusy = false, sideHeightRevision = 0, sideGeometryRevision = 0;
+let sideMeasuredWidth = 0, sideMeasuredZoom = 0, sideGeometryCache = null;
 
 const sideHeightScope = () => `${S.view}\u0000${S.term ? 1 : 0}\u0000${timelineTintOnly ? 1 : 0}`;
+function sideKindEstimate(scope, isAgent) {
+  const average = sideRowAverages.get(`${scope}\u0000${isAgent ? 'agent' : 'session'}`);
+  return average ? Math.round(average.mean) : (isAgent ? 44 : 52);
+}
 function sideRowHeight(r, scope = sideHeightScope()) {
   return sideRowHeights.get(`${scope}\u0000${rowKey(r)}`)
-    ?? sideRowAverages.get(`${scope}\u0000${r.agent ? 'agent' : 'session'}`)?.mean
-    ?? (r.agent ? 44 : 52);
+    ?? sideKindEstimate(scope, Boolean(r.agent));
 }
 
 function sideWindowSpacer(ul, edge) {
@@ -5844,6 +5854,7 @@ function ensureEmptyWindowList(ul, total) {
     ul.replaceChildren(before, after);
   }
   ul._hasItems = false;
+  ul._placedTotal = total;
 }
 
 /** Reconcile one .glist with `rows` (a full list or a window of it). Unchanged
@@ -5897,6 +5908,9 @@ function placeSidebarRows(ul, rows, context, spacing = null) {
     setSideSpacerHeight(ul, 'before', spacing.before);
     setSideSpacerHeight(ul, 'after', spacing.after);
     ul.appendChild(after);
+    ul._placedTotal = spacing.total ?? null;
+  } else {
+    ul._placedTotal = null;
   }
   ul._hasItems = rows.length > 0;
 }
@@ -5915,20 +5929,33 @@ function sidebarPinnedKeys(side) {
 }
 
 function sidebarWindowGroups(side) {
-  return side._windowed
-    ? [...side.querySelectorAll(':scope > .group:not(.closed)')].filter(group => group._rows?.length) : [];
+  if (!side._windowed) return [];
+  if (side._openWindowGroups) return side._openWindowGroups;
+  return side._openWindowGroups = [...side.querySelectorAll(':scope > .group:not(.closed)')]
+    .filter(group => group._rows?.length);
+}
+
+function sameSidebarRowKeys(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (Boolean(a[i].agent) !== Boolean(b[i].agent) || rowKey(a[i]) !== rowKey(b[i])) return false;
+  }
+  return true;
 }
 
 function sidebarRowOffsets(group, scope) {
   const rows = group._rows;
+  const groupRevision = group._heightRevision || 0;
   const cached = group._rowOffsets;
-  if (cached?.rows === rows && cached.scope === scope && cached.revision === sideHeightRevision) return cached;
+  if (cached?.rows === rows && cached.scope === scope
+      && cached.revision === sideHeightRevision && cached.groupRevision === groupRevision) return cached;
   const offsets = [0], positions = new Map();
   for (const row of rows) {
     positions.set(rowKey(row), offsets.length - 1);
     offsets.push(offsets.at(-1) + sideRowHeight(row, scope));
   }
-  return group._rowOffsets = {rows, scope, revision: sideHeightRevision, offsets, positions};
+  return group._rowOffsets = {rows, scope, revision: sideHeightRevision, groupRevision, offsets, positions};
 }
 
 function sidebarOffsetIndex(offsets, y, after = false) {
@@ -5941,6 +5968,11 @@ function sidebarOffsetIndex(offsets, y, after = false) {
   return low;
 }
 
+function sideCreateRowState(side) {
+  const row = side.querySelector(':scope > #session-group-create-row');
+  return row ? `${row.childElementCount}:${row.firstElementChild?.tagName || ''}:${row.offsetHeight}` : '';
+}
+
 /** Place every windowed group's visible rows. `top` is the scroll position the
  *  caller will restore; `force` rerenders groups whose window still covers the
  *  viewport (their rows changed). Returns the groups that changed. */
@@ -5950,7 +5982,7 @@ function layoutSidebarWindow({force = false, top = null} = {}) {
   if (!groups.length || sideWindowBusy) return [];
   sideWindowBusy = true;
   try {
-    const width = side.clientWidth, zoom = side.currentCSSZoom || 1;
+    const width = side.clientWidth, height = side.clientHeight, zoom = side.currentCSSZoom || 1;
     const resized = width > 0 && (sideMeasuredWidth !== width || sideMeasuredZoom !== zoom);
     if (resized) {
       sideMeasuredWidth = width;
@@ -5958,37 +5990,106 @@ function layoutSidebarWindow({force = false, top = null} = {}) {
       sideRowHeights.clear();
       sideRowAverages.clear();
       sideHeightRevision++;
+      sideGeometryRevision++;
+      sideGeometryCache = null;
     }
     const scope = sideHeightScope();
-    const geometry = new Map(groups.map(group => [group, sidebarRowOffsets(group, scope)]));
-    let needTempHeights = force || resized || sideLayoutHeightRevision !== sideHeightRevision;
-    if (!needTempHeights) {
-      for (const group of groups) {
-        if (!group._window) { needTempHeights = true; break; }
-      }
-    }
-    const box = side.getBoundingClientRect();
+    const createRowKey = sideCreateRowState(side);
+    let box = side.getBoundingClientRect();
     // Rects use scaled viewport pixels; scrollTop and row heights use layout pixels.
     // The row under the viewport top, read before any write (see the end).
     const anchor = force ? null : [...side.querySelectorAll('.glist > .item')]
       .find(node => node.getBoundingClientRect().bottom > box.top);
     const anchorTop = anchor?.getBoundingClientRect().top;
-    // Fixed list heights make every group's position readable in one layout
-    // before initial spacers exist or after row height estimates changed.
-    if (needTempHeights) {
+
+    const tempSizedUls = [];
+    let geo = sideGeometryCache;
+    const geoValid = Boolean(geo && !resized && height > 0
+      && geo.scope === scope
+      && geo.width === width && geo.zoom === zoom
+      && geo.heightRevision === sideHeightRevision
+      && geo.revision === sideGeometryRevision
+      && geo.groups === groups
+      && geo.childCount === side.childElementCount
+      && geo.createRowKey === createRowKey);
+
+    if (!geoValid) {
       for (const group of groups) {
         const ul = group._ul?.parentElement === group ? group._ul : (group._ul = group.querySelector(':scope > .glist'));
-        const height = `${geometry.get(group).offsets.at(-1)}px`;
-        if (ul.style.height !== height) ul.style.height = height;
+        const total = sidebarRowOffsets(group, scope).offsets.at(-1);
+        if (!ul._hasItems) {
+          ensureEmptyWindowList(ul, total);
+          if (!group._window) group._window = {start: 0, end: 0};
+        } else if (ul._placedTotal !== total) {
+          const hPx = `${total}px`;
+          if (ul.style.height !== hPx) ul.style.height = hPx;
+          tempSizedUls.push(ul);
+        }
+      }
+      box = side.getBoundingClientRect();
+      const scrollTopNow = side.scrollTop;
+      const listTops = new Float64Array(groups.length);
+      const listBottoms = new Float64Array(groups.length);
+      const groupIndex = new Map();
+      for (let i = 0; i < groups.length; i++) {
+        const group = groups[i];
+        const ul = group._ul;
+        const total = sidebarRowOffsets(group, scope).offsets.at(-1);
+        const listTop = (ul.getBoundingClientRect().top - box.top) / zoom + scrollTopNow;
+        listTops[i] = listTop;
+        listBottoms[i] = listTop + total;
+        groupIndex.set(group, i);
+      }
+      geo = height > 0 ? (sideGeometryCache = {
+        groups, listTops, listBottoms, groupIndex, scope, width, zoom,
+        heightRevision: sideHeightRevision, revision: sideGeometryRevision,
+        childCount: side.childElementCount, createRowKey,
+      }) : {groups, listTops, listBottoms, groupIndex};
+      if (!height) sideGeometryCache = null;
+    }
+
+    const viewTop = top ?? side.scrollTop, viewBottom = viewTop + height;
+    const minY = viewTop - SIDE_WINDOW_OVERSCAN, maxY = viewBottom + SIDE_WINDOW_OVERSCAN;
+    const {listTops, listBottoms, groupIndex} = geo;
+    let low = 0, high = groups.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (listBottoms[mid] <= minY) low = mid + 1;
+      else high = mid;
+    }
+    const firstGroup = low;
+    high = groups.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (listTops[mid] < maxY) low = mid + 1;
+      else high = mid;
+    }
+    const endGroup = low;
+
+    const candidateIndices = [];
+    const seenGroups = new Set();
+    for (let i = firstGroup; i < endGroup; i++) {
+      candidateIndices.push(i);
+      seenGroups.add(groups[i]);
+    }
+    for (const group of activeWindowGroups) {
+      if (seenGroups.has(group)) continue;
+      const idx = groupIndex.get(group);
+      if (idx !== undefined) {
+        candidateIndices.push(idx);
+        seenGroups.add(group);
+      } else {
+        activeWindowGroups.delete(group);
       }
     }
-    const viewTop = top ?? side.scrollTop, viewBottom = viewTop + side.clientHeight;
+
     const pinned = sidebarPinnedKeys(side);
-    const plans = groups.map(group => {
+    const plans = candidateIndices.map(idx => {
+      const group = groups[idx];
       const ul = group._ul?.parentElement === group ? group._ul : (group._ul = group.querySelector(':scope > .glist'));
       const rows = group._rows;
-      const {offsets, positions} = geometry.get(group);
-      const listTop = (ul.getBoundingClientRect().top - box.top) / zoom + side.scrollTop;
+      const {offsets, positions} = sidebarRowOffsets(group, scope);
+      const listTop = listTops[idx];
       const span = margin => {
         const first = viewTop - margin - listTop;
         const start = first >= offsets.at(-1) ? rows.length : Math.max(0, sidebarOffsetIndex(offsets, first, true) - 1);
@@ -6019,52 +6120,89 @@ function layoutSidebarWindow({force = false, top = null} = {}) {
     const changed = [], emptied = [];
     for (const plan of plans) {
       const {group, ul, rows, offsets, start, end} = plan;
+      const total = offsets.at(-1);
       if (start === end) {
         const hadItems = Boolean(ul._hasItems);
-        ensureEmptyWindowList(ul, offsets.at(-1));
+        ensureEmptyWindowList(ul, total);
+        activeWindowGroups.delete(group);
         if (hadItems) emptied.push(group);
       } else if (plan.changed) {
-        const before = offsets[start], after = offsets.at(-1) - offsets[end];
-        placeSidebarRows(ul, rows.slice(start, end), context, {before, after});
+        const before = offsets[start], after = total - offsets[end];
+        placeSidebarRows(ul, rows.slice(start, end), context, {before, after, total});
+        activeWindowGroups.add(group);
         changed.push(plan);
       } else {
         // New measurements change the estimates even when the row range stays
         // unchanged. Keep its spacers in the geometry used by every plan.
         setSideSpacerHeight(ul, 'before', offsets[start]);
-        setSideSpacerHeight(ul, 'after', offsets.at(-1) - offsets[end]);
+        setSideSpacerHeight(ul, 'after', total - offsets[end]);
+        ul._placedTotal = total;
+        activeWindowGroups.add(group);
       }
       group._window = {start, end};
     }
-    sideLayoutHeightRevision = sideHeightRevision;
     // Abbreviating a timeline path can remove many wrapped lines. Measure
     // only its final layout, otherwise the window treats empty space as rows.
     if ((S.view === 'date' || S.view === 'directory') && changed.length) {
       fitTimelineDirectories(changed.flatMap(plan => [...plan.ul.querySelectorAll('.cwd-path')]),
         force ? null : timelineFitContext);
     }
+    const prevHeightRev = sideHeightRevision;
+    let calibratedNewKind = false;
     // Remember real heights; a hidden sidebar has none to measure.
-    if (side.clientHeight) {
+    if (height) {
       for (const plan of resized ? plans : changed) {
         if (!plan.ul._hasItems) continue;
+        let groupHeightDelta = false;
         for (const node of plan.ul.children) {
           if (!node._nestRow || !node.offsetHeight) continue;
-          const key = `${scope}\u0000${rowKey(node._nestRow)}`, h = node.offsetHeight;
-          if (sideRowHeights.get(key) === h) continue;
+          const row = node._nestRow;
+          const key = `${scope}\u0000${rowKey(row)}`, h = node.offsetHeight;
+          const prevKnown = sideRowHeights.get(key);
+          if (prevKnown === h) continue;
+          const isAgent = Boolean(row.agent);
+          const prevEstimated = prevKnown ?? sideKindEstimate(scope, isAgent);
           sideRowHeights.set(key, h);
-          sideHeightRevision++;
-          const kind = `${scope}\u0000${node._nestRow.agent ? 'agent' : 'session'}`;
+          if (h !== prevEstimated) groupHeightDelta = true;
+          const prevKindEst = sideKindEstimate(scope, isAgent);
+          const kind = `${scope}\u0000${isAgent ? 'agent' : 'session'}`;
           const average = sideRowAverages.get(kind) || {mean: 0, count: 0};
+          const wasEmptyKind = average.count === 0;
           average.count = Math.min(average.count + 1, 200);
           average.mean += (h - average.mean) / average.count;
           sideRowAverages.set(kind, average);
+          if (sideKindEstimate(scope, isAgent) !== prevKindEst) {
+            sideHeightRevision++;
+            if (wasEmptyKind) calibratedNewKind = true;
+          }
+        }
+        if (groupHeightDelta) {
+          plan.group._heightRevision = (plan.group._heightRevision || 0) + 1;
+          sideGeometryRevision++;
+          sideGeometryCache = null;
         }
       }
     }
-    if (needTempHeights) {
-      for (const group of groups) {
-        const ul = group._ul?.parentElement === group ? group._ul : group.querySelector(':scope > .glist');
-        if (ul.style.height) ul.style.height = '';
+    if (sideHeightRevision !== prevHeightRev) {
+      sideGeometryRevision++;
+      sideGeometryCache = null;
+      if (calibratedNewKind) {
+        for (const group of groups) {
+          const ul = group._ul;
+          const {offsets} = sidebarRowOffsets(group, scope);
+          const total = offsets.at(-1);
+          if (!ul._hasItems) {
+            ensureEmptyWindowList(ul, total);
+          } else if (group._window) {
+            setSideSpacerHeight(ul, 'before', offsets[group._window.start]);
+            setSideSpacerHeight(ul, 'after', total - offsets[group._window.end]);
+            ul._placedTotal = total;
+          }
+        }
       }
+    }
+    for (const ul of tempSizedUls) {
+      if (ul.style.height) ul.style.height = '';
     }
     // overflow-anchor is off for #side: keep the row under the viewport top
     // still when rows above it were measured at a different height.
@@ -6137,19 +6275,30 @@ function renderSide(suppliedList = null) {
     return;
   }
   sidebarRenderDeferred = false;
-  renderSessionCounts();
+  const allSessions = !suppliedList ? sidebarSessions() : null;
+  renderSessionCounts(allSessions);
   const side = $('#side');
   const top = side.scrollTop;
-  const list = suppliedList || visible();
+  const list = suppliedList || visible(allSessions);
   side._sessionUids = new Set(list.map(row => row.uid));
+  let geometryChanged = false;
   const oldGroups = new Map([...side.querySelectorAll(':scope > .group')].map(group => [group.dataset.key, group]));
-  for (const child of [...side.children]) if (!child.classList.contains('group') && child.id !== 'session-group-create-row') child.remove();
+  for (const child of [...side.children]) {
+    if (!child.classList.contains('group') && child.id !== 'session-group-create-row') {
+      child.remove();
+      geometryChanged = true;
+    }
+  }
   paintSearchMode(list);
   const picked = syncPickedSessions();
   renderPickBar();
   if (!list.length && !(S.view === 'group' && globalThis.SessionDockGroups?.available)) {
     side._nestTree = null;
     side._windowed = false;
+    side._openWindowGroups = null;
+    activeWindowGroups.clear();
+    sideGeometryRevision++;
+    sideGeometryCache = null;
     side.replaceChildren();
     if (S.term) {
       const empty = el('div', 'empty search-empty',
@@ -6174,16 +6323,21 @@ function renderSide(suppliedList = null) {
   const groups = groupBy(list, {skipClosed: true});
   side._nestTree = {children: groups.children, sessions: S.sessions, results: S.results,
     context: sidebarNestContext()};
+  const wasWindowed = Boolean(side._windowed);
   side._windowed = groups.reduce((sum, [, rows]) => sum + rows.length, 0) > SIDE_WINDOW_MIN;
+  if (wasWindowed !== side._windowed) geometryChanged = true;
   const wantedGroups = new Set(groups.map(([key]) => key));
   for (const [key, old] of oldGroups) {
     if (!wantedGroups.has(key)) {
+      activeWindowGroups.delete(old);
       old.remove();
       oldGroups.delete(key);
+      geometryChanged = true;
     }
   }
   let cursor = side.firstElementChild;
   const tail = document.createDocumentFragment();
+  const nextOpenWindowGroups = side._windowed ? [] : null;
   for (const [key, rows, summary] of groups) {
     let first = summary?.first, mainCount = 0, matchCount = 0;
     if (!summary) {
@@ -6199,10 +6353,15 @@ function renderSide(suppliedList = null) {
       if (!first) first = rows[0]?.s;
     }
     const count = summary ? summary.count : (S.term ? matchCount : mainCount);
-    const g = oldGroups.get(key) || el('div', 'group');
+    const existingGroup = oldGroups.get(key);
+    const g = existingGroup || el('div', 'group');
+    if (!existingGroup) geometryChanged = true;
     oldGroups.delete(key);
     const closed = sidebarGroupClosed(key);
-    g.classList.toggle('closed', closed);
+    if (g.classList.contains('closed') !== closed) {
+      g.classList.toggle('closed', closed);
+      geometryChanged = true;
+    }
     g.dataset.key = key;
     const label = S.view === 'tree' ? nodeDirectory(first) : S.view === 'directory' ? shortCwd(key, 999) : S.view === 'group' ? key.slice(6) : key;   // 分组标题不缩写, 只换 ~
     const headSignature = JSON.stringify([label, key, count, S.view, first?.node_name]);
@@ -6217,22 +6376,40 @@ function renderSide(suppliedList = null) {
       if (!S.term) store.set('closed', [...S.closed]);
       renderSide();
     };
-    if (S.view === 'group') globalThis.SessionDockGroups?.paintHeading(head, label);
+    if (S.view === 'group') {
+      const beforeGroupHead = head.childElementCount;
+      globalThis.SessionDockGroups?.paintHeading(head, label);
+      if (head.childElementCount !== beforeGroupHead) geometryChanged = true;
+    }
     head._signature = headSignature;
     head._pickLabel = label;
-    if (head !== oldHead) { if (oldHead) oldHead.replaceWith(head); else g.prepend(head); }
+    if (head !== oldHead) {
+      if (oldHead) oldHead.replaceWith(head); else g.prepend(head);
+      geometryChanged = true;
+    }
     g._head = head;
     g._pickUids = summary && S.picking ? summary.pickUids : null;
+    const prevOffsets = g._rowOffsets;
     g._rows = rows;
-    g._rowOffsets = null;
-    g._window = null;
+    if (prevOffsets && sameSidebarRowKeys(prevOffsets.rows, rows)) {
+      prevOffsets.rows = rows;
+    } else {
+      g._rowOffsets = null;
+      geometryChanged = true;
+    }
     const ul = g._ul?.parentElement === g ? g._ul : (g.querySelector(':scope > .glist') || el('div', 'glist'));
     g._ul = ul;
     const open = !closed;
-    // A windowed list is filled once every group is in place (layoutSidebarWindow).
-    if (!(side._windowed && open && rows.length)) placeSidebarRows(ul, open ? rows : [], context);
+    if (side._windowed && open && rows.length) {
+      nextOpenWindowGroups.push(g);
+    } else {
+      g._window = null;
+      activeWindowGroups.delete(g);
+      placeSidebarRows(ul, open ? rows : [], context);
+    }
     if (ul.parentElement !== g) g.appendChild(ul);
     if (!cursor || cursor.id === 'session-group-create-row') {
+      geometryChanged = true;
       if (!g.parentElement) tail.appendChild(g);
       else {
         if (tail.childNodes.length) side.insertBefore(tail, cursor);
@@ -6241,12 +6418,36 @@ function renderSide(suppliedList = null) {
     } else if (cursor === g) {
       cursor = cursor.nextElementSibling;
     } else {
+      geometryChanged = true;
       side.insertBefore(g, cursor);
     }
     syncGroupPickBox(g);
   }
-  if (tail.childNodes.length) side.insertBefore(tail, cursor);
-  for (const old of oldGroups.values()) old.remove();
+  if (tail.childNodes.length) {
+    side.insertBefore(tail, cursor);
+    geometryChanged = true;
+  }
+  for (const old of oldGroups.values()) {
+    activeWindowGroups.delete(old);
+    old.remove();
+    geometryChanged = true;
+  }
+  if (!side._windowed) {
+    side._openWindowGroups = null;
+    activeWindowGroups.clear();
+  } else {
+    const prevOpen = side._openWindowGroups;
+    const sameOpen = Boolean(prevOpen && prevOpen.length === nextOpenWindowGroups.length
+      && prevOpen.every((g, i) => g === nextOpenWindowGroups[i]));
+    if (!sameOpen) {
+      side._openWindowGroups = nextOpenWindowGroups;
+      geometryChanged = true;
+    }
+  }
+  if (geometryChanged) {
+    sideGeometryRevision++;
+    sideGeometryCache = null;
+  }
   globalThis.SessionDockGroups?.paintSidebar(side);
   if (side._windowed) layoutSidebarWindow({force: true, top});
   if (!side._windowed) fitTimelineDirectories();
@@ -11525,38 +11726,50 @@ function messageBodyNode(m) {
     const keepPrefix = cache?.reused && stableBoundary.parentNode === body;
     const next = document.createElement('template');
     const advance = cache?.prefix && (!keepPrefix || cache.added);
-    next.innerHTML = (advance
+    const nextHtml = (advance
       ? (keepPrefix ? cache.added : cache.html) + '<!--stable-->' + cache.tail
       : keepPrefix ? cache.tail : html) + extras;
+    const mayHaveSyntax = nextHtml.includes('<code') || nextHtml.includes('<pre');
+    const mayHaveFormula = /\$|\\[([]/.test(m.text || '');
+    next.innerHTML = nextHtml;
     const oldTail = [];
     for (let node = keepPrefix ? stableBoundary.nextSibling : body.firstChild;
       node; node = node.nextSibling) oldTail.push(node);
     // Keep the completed fence and its presentation as later prose arrives.
-    const previous = oldTail.flatMap(node => [...node.querySelectorAll?.('pre > code.code-block') || []]);
     const retained = [];
-    next.content.querySelectorAll('pre > code.code-block').forEach((code, index) => {
-      const old = previous[index];
-      const preview = code.closest('sd-mermaid');
-      if (!old || old.textContent !== code.textContent
-          || old.dataset.codeLang !== code.dataset.codeLang
-          || Boolean(old.closest('sd-mermaid')) !== Boolean(preview)) return;
-      const pre = old.parentElement;
-      const oldPreview = pre.closest('sd-mermaid');
-      const scrollport = oldPreview?.querySelector('.mermaid-preview');
-      retained.push([pre, pre.scrollLeft, pre.scrollTop]);
-      if (scrollport) retained.push([scrollport, scrollport.scrollLeft, scrollport.scrollTop]);
-      (preview || code.parentElement).replaceWith(oldPreview || pre);
-    });
+    if (mayHaveSyntax && oldTail.length) {
+      const previous = oldTail.flatMap(node => [...node.querySelectorAll?.('pre > code.code-block') || []]);
+      if (previous.length) {
+        next.content.querySelectorAll('pre > code.code-block').forEach((code, index) => {
+          const old = previous[index];
+          const preview = code.closest('sd-mermaid');
+          if (!old || old.textContent !== code.textContent
+              || old.dataset.codeLang !== code.dataset.codeLang
+              || Boolean(old.closest('sd-mermaid')) !== Boolean(preview)) return;
+          const pre = old.parentElement;
+          const oldPreview = pre.closest('sd-mermaid');
+          const scrollport = oldPreview?.querySelector('.mermaid-preview');
+          retained.push([pre, pre.scrollLeft, pre.scrollTop]);
+          if (scrollport) retained.push([scrollport, scrollport.scrollLeft, scrollport.scrollTop]);
+          (preview || code.parentElement).replaceWith(oldPreview || pre);
+        });
+      }
+    }
     if (advance) {
       const marker = [...next.content.childNodes].find(node => node.nodeType === Node.COMMENT_NODE);
       marker?.replaceWith(stableBoundary);
     }
-    const published = [...next.content.children];
+    const published = (mayHaveFormula || mayHaveSyntax) ? [...next.content.children] : null;
     for (const node of oldTail) if (node.parentNode === body && node !== stableBoundary) node.remove();
     if (!cache?.prefix) stableBoundary.remove();
     body.append(next.content);
     for (const [pre, left, top] of retained) { pre.scrollLeft = left; pre.scrollTop = top; }
-    for (const node of published) { renderFormulae(node); paintSyntax(node); }
+    if (published) {
+      for (const node of published) {
+        if (mayHaveFormula) renderFormulae(node);
+        if (mayHaveSyntax) paintSyntax(node);
+      }
+    }
     const p = body.firstElementChild;
     plainTextNode = cache && !extras && p?.tagName === 'P' && p === body.lastElementChild
       && p.firstChild === p.lastChild && p.firstChild?.nodeType === Node.TEXT_NODE
@@ -13565,6 +13778,9 @@ function patchNestFold(uid) {
   if (side._windowed) {
     // Windowed lists change the logical rows; reconciliation keeps unchanged elements.
     group._rows = group._rows.slice(0, index).concat(rows, group._rows.slice(end));
+    group._rowOffsets = null;
+    sideGeometryRevision++;
+    sideGeometryCache = null;
     let depth = current.depth;
     for (let i = index - 1; depth > 0 && i >= 0; i--) {
       const ancestor = group._rows[i];

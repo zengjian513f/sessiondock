@@ -476,7 +476,11 @@ pub(crate) async fn follow_cli_rewind(
     let Some(transcript) = service.cli_transcript(uid) else {
         return false;
     };
-    let messages: Vec<&Value> = snapshot.view.events().map(|event| &event.message).collect();
+    let messages: Vec<&Value> = snapshot
+        .view
+        .events()
+        .map(|event| &*event.message)
+        .collect();
     let target = match classify(&messages, editor, &transcript) {
         EditorEcho::None => return false,
         EditorEcho::Answered => {

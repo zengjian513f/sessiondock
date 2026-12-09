@@ -206,7 +206,9 @@ impl Parser<'_> {
         // view can cut the history exactly where the live projection begins.
         if let Some(id) = record["id"].as_str().filter(|id| !id.is_empty()) {
             for event in &mut self.events[first..] {
-                event.message["native_id"] = json!(id);
+                if event.message.get("native_id").and_then(Value::as_str) != Some(id) {
+                    Arc::make_mut(&mut event.message)["native_id"] = json!(id);
+                }
             }
         }
         result
@@ -302,7 +304,10 @@ impl Parser<'_> {
                 "tool" | "question" => later_tool = true,
                 "assistant" => {
                     let last = !later_tool && !final_seen;
-                    event.message["phase"] = json!(if last { "final" } else { "progress" });
+                    let phase = if last { "final" } else { "progress" };
+                    if event.message["phase"].as_str() != Some(phase) {
+                        Arc::make_mut(&mut event.message)["phase"] = json!(phase);
+                    }
                     final_seen |= last;
                 }
                 _ => {}
