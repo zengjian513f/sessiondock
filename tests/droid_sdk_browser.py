@@ -38,7 +38,7 @@ def thinking_references(page, expect, screenshot=None):
         disclosure.click()
     body = thinking.locator('.mb')
     expect(body).to_be_visible()
-    for label, step in [('M2-E014/S002', 'S002'), ('M2-E014', None)]:
+    for label, step in [('E014/S002', 'S002'), ('M2-E014', None)]:
         open_research_link(page, expect, body.get_by_role('link', name=label, exact=True), 'M2-E014', step)
     disclosure.click()
     expect(body).to_be_hidden()
@@ -93,13 +93,13 @@ def check(fixture,base,screenshots):
         page.locator('#sdk-effort').select_option('high')
         expect(page.locator('#sdk-send')).to_be_enabled()
         send(page,'hello from browser E011')
-        expect(page.locator('.native-sdk-pane')).to_contain_text('Droid final hello from browser M2-E011')
-        raw=wait_snapshot(page,fixture.uid,lambda r:not r['running'])['raw']
+        raw=wait_snapshot(page,fixture.uid,lambda r:not r['running'] and any(
+            item.get('text') == 'Droid final hello from browser E011' for item in r['items']))['raw']
         assert raw['model']=='fake-droid-2' and raw['effort']=='high',raw
         assert any(item.get('text') == 'hello from browser E011' for item in raw['items']), raw
-        expect(page.locator('.native-sdk-pane').get_by_text('hello from browser M2-E011',exact=True)).to_have_count(1)
+        expect(page.locator('.native-sdk-pane').get_by_text('hello from browser E011',exact=True)).to_have_count(1)
         reply = page.locator('.native-sdk-pane .msg[data-role="assistant"]').filter(has_text='Droid final hello from browser')
-        open_research_link(page, expect, reply.get_by_role('link', name='M2-E011', exact=True), 'M2-E011')
+        open_research_link(page, expect, reply.get_by_role('link', name='E011', exact=True), 'M2-E011')
         if screenshots:page.screenshot(path=str(screenshots/'droid-wide-light.png'),full_page=True)
         delta_burst(page,fixture,expect,thinking_frames=150)
         send(page,'approval')

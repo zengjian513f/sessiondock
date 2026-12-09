@@ -93,7 +93,7 @@ def conversation_links(page, messages, shot, label):
     expect(research).to_have_text([
         'M2-E014', 'M2-E014/S002', 'N15-E21/S003', 'M1-E01',
         'N16-E006', 'n16-e006 / s001', 'N16-E006/S002', 'ENH-D012',
-        'M2-E011', 'M2-e012 / s001', 'M2-D013',
+        'E011', 'e012 / s001', 'D013',
     ])
     for link, (project, experiment, step) in zip(research.all(), [
             ('m2', 'M2-E014', None), ('m2', 'M2-E014', 'S002'),
@@ -114,7 +114,8 @@ def conversation_links(page, messages, shot, label):
     expect(body.locator('a[data-file-ref]')).to_have_count(4)
     expect(body.locator('a[href^="https://example.test/"]')).to_have_count(2)
     expect(body.locator('a[href*="N15-E21"] code')).to_have_text('N15-E21/S003')
-    expect(body.locator('a[href*="M2-E012"] code')).to_have_text('M2-e012 / s001')
+    expect(body.locator('a[href*="M2-E012"] code')).to_have_text('e012 / s001')
+    expect(body).to_contain_text('请查看E011、e012 / s001 和 D013。')
     body.scroll_into_view_if_needed()
     shot(label)
 
@@ -278,7 +279,7 @@ def main():
             page.clock.fast_forward(61_000)
         assert failed.value.status == 503
         expect(added).to_be_visible()
-        expect(body.get_by_role('link', name='M2-E011', exact=True)).to_be_visible()
+        expect(body.get_by_role('link', name='E011', exact=True)).to_be_visible()
         project_mode = 'normal'
         projects.pop('zx-research')
         with page.expect_response(projects_pattern):
@@ -340,7 +341,7 @@ def main():
         page.goto(base+'/?'+urlencode({'sid':scoped(node.nid,corpus.uid('unregistered'))}))
         body = page.locator('#msgs .msg[data-role="assistant"] .mb')
         research = body.locator('a[href*="/research-ledger/experiments?"]')
-        expect(research).to_have_text(['N15-E011', 'N15-e012 / s001', 'N15-D013', 'M2-E014'])
+        expect(research).to_have_text(['E011', 'e012 / s001', 'D013', 'M2-E014'])
         with page.expect_popup() as opened:
             research.nth(1).click()
         popup = opened.value

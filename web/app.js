@@ -13307,20 +13307,10 @@ if (labdeskBase) {
         : labdeskProjectForCwd(this.dataset.cwd);
       const link = this.firstElementChild?.matches('a') ? this.firstElementChild : null;
       if (!project) {
-        this.prefixLabel?.remove();
-        this.prefixLabel = null;
         if (link) link.replaceWith(...link.childNodes);
         return;
       }
       const short = labdeskProjects.get(project).prefix;
-      if (!prefix) {
-        if (!this.prefixLabel) {
-          this.prefixLabel = document.createElement('span');
-          const label = this.firstElementChild?.matches('code') ? this.firstElementChild : this;
-          label.prepend(this.prefixLabel);
-        }
-        if (this.prefixLabel.textContent !== `${short}-`) this.prefixLabel.textContent = `${short}-`;
-      }
       const url = new URL('experiments', labdeskBase);
       url.search = new URLSearchParams({eid: `${short}-${id.toUpperCase()}`, project});
       if (step) url.searchParams.set('step', step.toUpperCase());
