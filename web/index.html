@@ -248,10 +248,6 @@
       <button class="btn hidden" id="new-session" title="新建会话" aria-label="新建会话">
         <svg class="ui-icon" aria-hidden="true"><use href="#i-plus"/></svg>
       </button>
-      <button type="button" class="btn" id="directory-filter" title="筛选文件夹" aria-label="筛选文件夹"
-              aria-haspopup="dialog" aria-expanded="false" aria-controls="directory-filter-menu">
-        <svg class="ui-icon" aria-hidden="true"><use href="#i-folder"/></svg>
-      </button>
       <button type="button" class="btn" id="page-reload" hidden title="刷新页面" aria-label="刷新页面">
         <svg class="ui-icon" aria-hidden="true"><use href="#i-refresh"/></svg>
       </button>
@@ -290,15 +286,21 @@
     <div id="left">
       <div class="side-search">
         <div id="project-view-tools" hidden><strong>会话</strong><button class="btn" id="project-list-close" type="button" aria-label="收起会话列表" title="收起会话列表" hidden>×</button></div>
-        <div class="qbox">
-          <input id="q" autocomplete="off" enterkeyhint="search" aria-label="搜索会话" placeholder="快速筛选… Enter 搜正文" title="无需回车：筛选标题、会话 SID、目录、机器名、Agent 名和模型名；空格分词，双引号搜索短语；Enter 搜索对话正文">
-          <div class="opts" id="search-mode" role="group" aria-label="关键词匹配方式">
-            <button type="button" id="search-mode-toggle" class="on" title="全部词（AND），点击切换为任一词（OR）" aria-label="全部词（AND），点击切换为任一词（OR）">AND</button>
-          </div>
-          <div class="opts" id="opts">
-            <button type="button" data-o="case" title="大小写敏感" aria-label="大小写敏感" aria-pressed="false">Aa</button>
-            <button type="button" data-o="word" title="全词匹配" aria-label="全词匹配" aria-pressed="false">ab|</button>
-            <button type="button" data-o="regex" title="正则表达式：整段输入作为正则，不拆词" aria-label="正则表达式" aria-pressed="false">.*</button>
+        <div class="side-search-row">
+          <button type="button" class="btn" id="directory-filter" title="筛选文件夹" aria-label="筛选文件夹"
+                  aria-haspopup="dialog" aria-expanded="false" aria-controls="directory-filter-menu">
+            <svg class="ui-icon" aria-hidden="true"><use href="#i-folder"/></svg>
+          </button>
+          <div class="qbox">
+            <input id="q" autocomplete="off" enterkeyhint="search" aria-label="搜索会话" placeholder="快速筛选… Enter 搜正文" title="无需回车：筛选标题、会话 SID、目录、机器名、Agent 名和模型名；空格分词，双引号搜索短语；Enter 搜索对话正文">
+            <div class="opts" id="search-mode" role="group" aria-label="关键词匹配方式">
+              <button type="button" id="search-mode-toggle" class="on" title="全部词（AND），点击切换为任一词（OR）" aria-label="全部词（AND），点击切换为任一词（OR）">AND</button>
+            </div>
+            <div class="opts" id="opts">
+              <button type="button" data-o="case" title="大小写敏感" aria-label="大小写敏感" aria-pressed="false">Aa</button>
+              <button type="button" data-o="word" title="全词匹配" aria-label="全词匹配" aria-pressed="false">ab|</button>
+              <button type="button" data-o="regex" title="正则表达式：整段输入作为正则，不拆词" aria-label="正则表达式" aria-pressed="false">.*</button>
+            </div>
           </div>
         </div>
         <div id="session-group-status" role="status" aria-live="polite"></div>
@@ -419,12 +421,13 @@
 <div id="toolbar-sources-menu" class="ctx-menu toolbar-options" hidden role="menu" aria-label="Agent 类型"><div class="toolbar-options-hint">勾选显示在工具栏</div></div>
 <div id="toolbar-nest-menu" class="ctx-menu toolbar-options" hidden role="menu" aria-label="折叠方式"><div class="toolbar-options-hint">勾选显示在工具栏</div></div>
 <div id="directory-filter-menu" class="ctx-menu toolbar-options" hidden role="dialog" aria-label="筛选文件夹">
+  <input type="search" id="directory-filter-query" placeholder="筛选目录路径" aria-label="筛选目录路径" autocomplete="off">
   <div class="directory-filter-actions">
     <button type="button" id="directory-filter-all">全选</button>
     <button type="button" id="directory-filter-none">全不选</button>
   </div>
   <div id="directory-filter-list" role="group" aria-label="工作目录"></div>
-  <div id="directory-filter-empty" class="toolbar-options-hint" hidden>暂无会话目录</div>
+  <div id="directory-filter-empty" class="toolbar-options-hint" role="status" hidden></div>
 </div>
 
 <div id="session-group-menu" class="ctx-menu" hidden role="menu" aria-label="会话分组"></div>

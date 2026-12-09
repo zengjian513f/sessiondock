@@ -113,6 +113,7 @@ def exercise(browser, base, project, width, theme, screenshots):
     page.on('request', track_scope)
     frame = open_project_frame(page, base, project_url)
     expect(frame.locator('html')).to_have_class('project-view')
+    expect(frame.locator('#directory-filter')).to_be_hidden()
     assert frame.locator('html').evaluate('() => window.removedWorkerScopes') == ['/']
     toggle = frame.get_by_role('button', name='会话列表', exact=True)
     if width <= 720:

@@ -1191,6 +1191,7 @@ syncMobileViewport();
 
 function showMobileDetail() {
   if (MOBILE.matches) {
+    closeDirectoryFilter();
     document.body.classList.add('mobile-detail');
     store.set('mobilePage', 'detail');
     layoutSessionHead();
@@ -8150,6 +8151,7 @@ function bindMenuKeyboard(button, menu, items, open) {
     (event.key === 'ArrowUp' ? rows.at(-1) : rows[0])?.focus();
   };
   menu.onkeydown = event => {
+    if (event.target.type === 'search' || event.isComposing) return;
     const rows = items(), index = rows.indexOf(document.activeElement);
     const next = {ArrowDown: (index + 1) % rows.length,
       ArrowUp: (index - 1 + rows.length) % rows.length, Home: 0, End: rows.length - 1}[event.key];
@@ -8474,6 +8476,18 @@ function positionToolbarMenu(trigger) {
 function bindDirectoryFilter() {
   const button = $('#directory-filter'), menu = $('#directory-filter-menu');
   const list = $('#directory-filter-list'), all = $('#directory-filter-all'), none = $('#directory-filter-none');
+  const query = $('#directory-filter-query'), empty = $('#directory-filter-empty');
+  const filterRows = () => {
+    const term = query.value.trim().toLowerCase();
+    let matches = 0;
+    for (const row of list.children) {
+      row.hidden = !row.lastElementChild.textContent.toLowerCase().includes(term);
+      if (!row.hidden) matches++;
+    }
+    empty.hidden = matches > 0;
+    if (!empty.hidden) empty.textContent = list.childElementCount ? '没有匹配的目录' : '暂无会话目录';
+    list.scrollTop = 0;
+  };
   const updateButton = () => {
     button.classList.toggle('on', S.directories !== null);
     button.setAttribute('aria-description', S.directories === null ? '显示所有文件夹'
@@ -8507,12 +8521,10 @@ function bindDirectoryFilter() {
     }
     return true;
   });
-  const items = () => [...menu.querySelectorAll('button:not(:disabled), input')];
+  const items = () => [query, all, none, ...list.querySelectorAll('.directory-filter-row:not([hidden]) input')];
   const open = () => {
     if (!menu.hidden) return;
-    const folded = button.parentElement === $('#header-menu');
-    if (folded) closeToolbarMenus();
-    else closeHeaderMenu();
+    closeHeaderMenu();
     const latest = new Map();
     // The open menu keeps this snapshot even when list sync changes the sidebar.
     for (const session of sidebarSessions()) {
@@ -8538,38 +8550,26 @@ function bindDirectoryFilter() {
       rows.appendChild(label);
     }
     list.replaceChildren(rows);
-    $('#directory-filter-empty').hidden = paths.length > 0;
+    query.value = '';
+    filterRows();
     menu.hidden = false;
     button.setAttribute('aria-expanded', 'true');
-    if (folded) placeSubmenu(menu, button);
-    else placeDropdown(menu, button);
-    list.scrollTop = 0;
+    placeDropdown(menu, button);
   };
+  query.oninput = filterRows;
   all.onclick = () => apply(null);
   none.onclick = () => apply(new Set());
-  button.onclick = () => {
+  button.onclick = event => {
     if (!menu.hidden) closeDirectoryFilter(true);
-    else { open(); items()[0]?.focus(); }
-  };
-  bindMenuKeyboard(button, menu, items, open);
-  const keydown = button.onkeydown;
-  button.onkeydown = event => {
-    if (button.parentElement !== $('#header-menu')) keydown(event);
-    else if (event.key === 'ArrowRight') {
-      event.preventDefault();
-      event.stopPropagation();
+    else {
       open();
-      items()[0]?.focus();
+      (event.pointerType === 'touch' ? all : query).focus({preventScroll: true});
     }
   };
-  menu.addEventListener('keydown', event => {
-    if (event.key !== 'ArrowLeft' || button.parentElement !== $('#header-menu')) return;
-    event.preventDefault();
-    closeDirectoryFilter(true);
-  });
+  bindMenuKeyboard(button, menu, items, open);
   menu.addEventListener('focusout', event => {
-    if (event.relatedTarget && !event.relatedTarget.closest('#directory-filter-menu, #directory-filter, #header-more')) {
-      closeHeaderMenu();
+    if (event.relatedTarget && event.relatedTarget !== button && !menu.contains(event.relatedTarget)) {
+      closeDirectoryFilter();
     }
   });
   updateButton();
@@ -8581,8 +8581,7 @@ function closeDirectoryFilter(restoreFocus = false) {
   const button = $('#directory-filter');
   menu.hidden = true;
   button.setAttribute('aria-expanded', 'false');
-  layoutHeader();
-  if (restoreFocus) (button.offsetWidth ? button : $('#header-more-btn')).focus();
+  if (restoreFocus) button.focus();
 }
 
 // 顶栏按空间逐级收，任何一级都不因折叠留白：
@@ -8591,7 +8590,7 @@ function closeDirectoryFilter(restoreFocus = false) {
 //   3. 机器 chip 缩成首字母（首字母相同则前两个字母），不显示会话数（仅中央站、机器筛选可见时）
 //   4. 右侧按钮从末尾折进 ⋯
 // 筛选条被挤压或整条顶栏横向溢出才进入下一级；放得下就按相反顺序展开。
-const HEADER_ACTIONS = ['new-session', 'directory-filter', 'page-reload', 'transfer-tasks', 'session-cleanup', 'trash', 'report-bug', 'settings']
+const HEADER_ACTIONS = ['new-session', 'page-reload', 'transfer-tasks', 'session-cleanup', 'trash', 'report-bug', 'settings']
   .filter(id => !PROJECT_VIEW.cwd || id !== 'new-session');
 const HEADER_FOLD_LABELS = 'header-fold-labels';
 const HEADER_FOLD_BRAND = 'header-fold-brand';
@@ -8610,7 +8609,7 @@ function closeHeaderMenu(restoreFocus = false) {
 function layoutHeader() {
   const header = $('header'), filters = header?.querySelector('.header-filters');
   const more = $('#header-more'), menu = $('#header-menu');
-  if (!filters || !more || !menu || !menu.hidden || !$('#directory-filter-menu').hidden) return;
+  if (!filters || !more || !menu || !menu.hidden) return;
   if (getComputedStyle(header).display === 'none') return;
   const squeezed = () => filters.scrollWidth > filters.clientWidth
     || header.scrollWidth > header.clientWidth;
@@ -8705,7 +8704,7 @@ function layoutHeader() {
   button.onclick = () => menu.hidden ? open() : closeHeaderMenu();
   bindMenuKeyboard(button, menu, items, open);
   menu.addEventListener('click', event => {
-    if (event.target.closest('button') && !event.target.closest('[data-toolbar-menu], #directory-filter')) closeHeaderMenu(true);
+    if (event.target.closest('button') && !event.target.closest('[data-toolbar-menu]')) closeHeaderMenu(true);
   });
   $('#header-more').addEventListener('focusout', event => {
     if (event.relatedTarget && !$('#header-more').contains(event.relatedTarget)
@@ -8715,7 +8714,7 @@ function layoutHeader() {
     if (!event.target.closest('#header-more, .toolbar-options, #directory-filter')) closeHeaderMenu();
   }, true);
   document.addEventListener('keydown', event => {
-    if (event.key !== 'Escape') return;
+    if (event.key !== 'Escape' || event.isComposing) return;
     if (!$('#directory-filter-menu').hidden || !menu.hidden) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -13840,6 +13839,7 @@ function setSideWidth(px, save) {
 
 function setSideCollapsed(collapsed, save = true) {
   collapsed = !!collapsed && !MOBILE.matches;
+  if (collapsed) closeDirectoryFilter();
   document.body.classList.toggle('side-collapsed', collapsed);
   const button = $('#side-toggle');
   const label = collapsed ? '展开会话列表' : '收起会话列表';

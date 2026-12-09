@@ -66,10 +66,7 @@ def open_toolbar_options(page, kind):
 
 
 def open_directory_filter(page):
-    trigger = page.locator('#directory-filter')
-    if not trigger.is_visible():
-        page.locator('#header-more-btn').click()
-    trigger.click()
+    page.locator('#left #directory-filter').click()
     return page.locator('#directory-filter-menu')
 
 

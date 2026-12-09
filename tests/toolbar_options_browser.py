@@ -25,6 +25,15 @@ def long_press(context, page, button):
         touch.detach()
 
 
+def refresh_catalog(page, payload):
+    # A scheduled poll can still carry the previous fixture when the payload changes.
+    assert page.evaluate("""async sig => {
+        await pollSessions();
+        if (S.sig !== sig) await pollSessions();
+        return S.sig === sig;
+    }""", payload['sig'])
+
+
 def check_directory_filter(context, page, payload, width, screenshots_dir):
     original = payload.copy()
     rows = deepcopy(payload['sessions'])
@@ -38,7 +47,7 @@ def check_directory_filter(context, page, payload, width, screenshots_dir):
     for row, path, hour in zip(rows, paths, (12, 11, 8, 10, 9, 7, 6, 5, 4, 3), strict=True):
         row.update(cwd=path, updated=f'2026-09-11T{hour:02d}:00:00Z')
     payload.update(sessions=rows, sig='directory-fixture')
-    assert page.evaluate('pollSessions()')
+    refresh_catalog(page, payload)
     page.route('**/api/live*', lambda route: route.fulfill(json={'uids': [rows[0]['uid'], rows[1]['uid']]}))
     assert page.evaluate('refreshLive(true).then(() => S.live.size === 2)')
     page.route('**/api/search?*', lambda route: route.fulfill(json={
@@ -46,14 +55,76 @@ def check_directory_filter(context, page, payload, width, screenshots_dir):
     }))
     items = page.locator('#side .item')
     search = page.locator('#q')
+    trigger = page.locator('#left #directory-filter')
     menu = open_directory_filter(page)
     labels = menu.locator('.directory-filter-row')
     checks = menu.get_by_role('checkbox')
+    query = menu.get_by_role('searchbox', name='筛选目录路径')
     shared_check = menu.get_by_role('checkbox', name=shared, exact=True)
     expect(labels).to_have_text([shared, older, long_path, '(未知)'])
     expect(menu.get_by_role('checkbox', checked=True)).to_have_count(4)
     if screenshots_dir:
         page.screenshot(path=str(screenshots_dir / f'directory-filter-{width}.png'), full_page=True)
+
+    expect(query).to_be_focused()
+    query.fill('  WORKSPACE  ')
+    expect(labels.locator('visible=true')).to_have_text([shared, long_path])
+    expect(items).to_have_count(len(rows))
+    expect(search).to_have_value('')
+    if screenshots_dir:
+        page.screenshot(path=str(screenshots_dir / f'directory-filter-matches-{width}.png'), full_page=True)
+        menu.screenshot(path=str(screenshots_dir / f'directory-filter-popup-{width}.png'))
+    shared_check.uncheck()
+    expect(items).to_have_count(len(rows) - shared_count)
+    shared_check.press('End')
+    expect(menu.get_by_role('checkbox', name=long_path, exact=True)).to_be_focused()
+    query.fill('no-such-path')
+    query.press('Home')
+    expect(query).to_be_focused()
+    expect(checks).to_have_count(0)
+    expect(menu.get_by_text('没有匹配的目录')).to_be_visible()
+    expect(items).to_have_count(len(rows) - shared_count)
+    if screenshots_dir:
+        page.screenshot(path=str(screenshots_dir / f'directory-filter-no-match-{width}.png'), full_page=True)
+    page.keyboard.press('Escape')
+    expect(trigger).to_be_focused()
+    trigger.press('ArrowDown')
+    expect(query).to_be_focused()
+    expect(query).to_have_value('')
+    expect(labels).to_have_text([shared, older, long_path, '(未知)'])
+    expect(shared_check).not_to_be_checked()
+    query.fill('archived')
+    menu.get_by_role('button', name='全选', exact=True).click()
+    expect(items).to_have_count(len(rows))
+    query.fill('')
+
+    if width > 720:
+        sidebar_toggle = page.locator('#side-toggle')
+        sidebar_toggle.click()
+        expect(trigger).to_be_hidden()
+        expect(menu).to_be_hidden()
+        sidebar_toggle.click()
+        grip = page.locator('#drag').bounding_box()
+        x, y = grip['x'] + grip['width'] / 2, grip['y'] + grip['height'] / 2
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(x - 200, y)
+        page.mouse.up()
+        expect(page.locator('#left')).to_have_css('width', '200px')
+        open_directory_filter(page)
+        expect(query).to_be_focused()
+        if screenshots_dir:
+            page.screenshot(path=str(screenshots_dir / 'directory-filter-narrow-sidebar.png'), full_page=True)
+        page.keyboard.press('Escape')
+        page.locator('#drag').dblclick()
+        expect(page.locator('#left')).to_have_css('width', '340px')
+        menu = open_directory_filter(page)
+    else:
+        page.keyboard.press('Escape')
+        trigger.tap()
+        expect(menu.get_by_role('button', name='全选', exact=True)).to_be_focused()
+        query.tap()
+        expect(query).to_be_focused()
 
     shared_check.locator('../span').click(button='right')
     expect(menu.get_by_role('checkbox', checked=True)).to_have_count(1)
@@ -113,7 +184,7 @@ def check_directory_filter(context, page, payload, width, screenshots_dir):
                  title='New folder session', cwd='/synthetic/new', updated='2026-09-11T13:00:00Z')
     rows[1]['updated'] = '2026-09-11T14:00:00Z'
     payload.update(sessions=[*rows, added], sig='directory-refreshed')
-    assert page.evaluate('pollSessions()')
+    refresh_catalog(page, payload)
     expect(labels).to_have_text([shared, older, long_path, '(未知)'])
     expect(shared_check).to_be_focused()
     expect(shared_check).to_be_checked()
@@ -158,16 +229,17 @@ def check_directory_filter(context, page, payload, width, screenshots_dir):
     extra = [dict(added, uid=f'claude:directory-{i}', sid=f'directory-{i}', cwd=f'/synthetic/extra-{i:02d}')
              for i in range(40)]
     payload.update(sessions=[*rows, added, *extra], sig='directory-long-list')
-    assert page.evaluate('pollSessions()')
+    refresh_catalog(page, payload)
     menu = open_directory_filter(page)
     expect(checks).to_have_count(45)
     checks.last.scroll_into_view_if_needed()
     expect(checks.last).to_be_in_viewport()
     expect(menu.get_by_role('button', name='全不选')).to_be_in_viewport()
+    expect(query).to_be_in_viewport()
     assert menu.evaluate('el => {const r = el.getBoundingClientRect(); return r.right <= innerWidth && r.bottom <= innerHeight;}')
     search.click()
     payload.update(sessions=[], sig='directory-empty')
-    assert page.evaluate('pollSessions()')
+    refresh_catalog(page, payload)
     menu = open_directory_filter(page)
     expect(menu.get_by_text('暂无会话目录')).to_be_visible()
     expect(checks).to_have_count(0)
@@ -187,7 +259,7 @@ def check_temporary_directories(page, payload, rows, width, screenshots_dir):
     paths = ['/tmp/first/task', '/tmp/second', '/tmp', '/tmp-project', '/workspace']
     temporary = [dict(row, cwd=path) for row, path in zip(rows[:len(paths)], paths, strict=True)]
     payload.update(sessions=temporary, sig='directory-temporary')
-    assert page.evaluate('pollSessions()')
+    refresh_catalog(page, payload)
     menu = open_directory_filter(page)
     if screenshots_dir:
         page.screenshot(path=str(screenshots_dir / f'directory-tmp-{width}.png'), full_page=True)
@@ -217,7 +289,7 @@ def check_temporary_directories(page, payload, rows, width, screenshots_dir):
     temporary.append(dict(temporary[0], uid='claude:tmp-new', sid='tmp-new', cwd='/tmp/new',
                           title='New temp session'))
     payload.update(sig='directory-temporary-new')
-    assert page.evaluate('pollSessions()')
+    refresh_catalog(page, payload)
     expect(items).to_have_count(4)
     expect(items.filter(has_text='New temp session')).to_be_visible()
     page.route('**/api/search?*', lambda route: route.fulfill(json={
