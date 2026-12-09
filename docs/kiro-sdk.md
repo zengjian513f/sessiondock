@@ -19,6 +19,13 @@ SDK 会话不调用账号额度；账号 credits 由[额度合同](quotas.md)的
 新建菜单继续强制刷新账号目录；CLI 查询在阻塞线程池执行，不占用 SDK 事件循环。
 已有会话优先读取原生配置，目录失败保留之前的缓存。
 
+新建时若 effort 控件尚未出现，以同一 SID、目录和模型的原生 `session/list` 确认所选强度。
+首次 prompt 后补齐的模型菜单可能把 `currentValue` 填成该模型的 `defaultEffortLevel`。
+此时 SDK 快照、菜单和 CLI watch 沿用原生已确认且仍在菜单中的值。后续显式设置、
+模型切换或原生报告其他强度时更新。已有宿主重连可从已经消费的 ACP 记录恢复这项确认。
+这些字段表示会话配置；认定某一写作轮的实际推理强度需该轮原生推理请求或提供方回执。
+验收见 [Hub 浏览器的 CLI 创建与重连用例](../tests/kiro_hub_browser.py)。
+
 新建及显式启动默认开启原生 Autopilot，并在 `session/new`／`session/load` 的
 `_meta.kiro.policyPreset` 中传入 `["allow-all"]`。Autopilot 只控制自主执行，
 不替代工具权限；缺少策略时，工作区外读取仍会请求授权。显式关闭启动权限时传空预设。

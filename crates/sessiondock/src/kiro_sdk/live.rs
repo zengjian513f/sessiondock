@@ -21,6 +21,8 @@ pub(super) struct LiveState {
     #[serde(default)]
     steer_evidence: bool,
     #[serde(default)]
+    pub(super) effort_evidence: bool,
+    #[serde(default)]
     pub(super) subtasks: std::collections::BTreeMap<String, Subtask>,
     #[serde(default)]
     pub(super) journal: Vec<Rpc>,
@@ -138,6 +140,7 @@ impl LiveState {
         Self {
             transcript_version: 2,
             steer_evidence: true,
+            effort_evidence: true,
             subtasks: Default::default(),
             journal: Vec::new(),
             next_rpc: 1,
@@ -555,29 +558,20 @@ impl LiveState {
                 self.permission_mode = Some(if enabled { "autopilot" } else { "default" }.into());
             }
         }
-        if self.effort_supported() {
-            self.catalog_effort = None;
-        } else {
+        if !self.effort_supported() {
             self.effort = None;
         }
-        if self
-            .catalog_effort
-            .as_ref()
-            .is_some_and(|(model, _)| Some(model) != self.model.as_ref())
-        {
-            self.catalog_effort = None;
-        }
+        self.reconcile_effort_menu();
     }
 
     pub(super) fn reported_effort(&self) -> Option<&str> {
-        if self.effort_supported() {
-            self.effort.as_deref()
-        } else {
-            self.catalog_effort
-                .as_ref()
-                .filter(|(model, _)| Some(model) == self.model.as_ref())
-                .map(|(_, effort)| effort.as_str())
+        if self.effort_supported() && self.effort.is_some() {
+            return self.effort.as_deref();
         }
+        self.catalog_effort
+            .as_ref()
+            .filter(|(model, _)| Some(model) == self.model.as_ref())
+            .map(|(_, effort)| effort.as_str())
     }
 
     pub(super) fn effort_supported(&self) -> bool {
@@ -667,6 +661,9 @@ impl LiveState {
             return;
         }
         if let Some(cid) = u["configId"].as_str().or_else(|| u["id"].as_str()) {
+            if super::effort::is_effort_id(cid) {
+                self.catalog_effort = None;
+            }
             let val = u["currentValue"]
                 .as_str()
                 .or_else(|| u["value"].as_str())
@@ -1117,6 +1114,9 @@ impl LiveState {
             .or_else(|| u["currentModelId"].as_str())
             .filter(|s| !s.trim().is_empty())
         {
+            if self.model.as_deref() != Some(m) {
+                self.catalog_effort = None;
+            }
             self.model = Some(m.to_string());
             self.model_observed = false;
         }
@@ -1124,7 +1124,15 @@ impl LiveState {
             .as_str()
             .filter(|s| !s.trim().is_empty() && self.effort_supported())
         {
+            self.catalog_effort = None;
             self.effort = Some(e.to_string());
+            if let Some(option) = self
+                .config_options
+                .iter_mut()
+                .find(|option| super::effort::is_effort_option(option))
+            {
+                option["currentValue"] = json!(e);
+            }
         }
         if let Some(mode) = u["currentModeId"]
             .as_str()

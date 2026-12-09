@@ -543,12 +543,10 @@ impl Bridge {
                 Self::setting_params(session, kind, val)?,
             )
             .await?;
-        let options = body["configOptions"]
+        body["configOptions"]
             .as_array()
             .ok_or("kiro_sdk_setting_unconfirmed: Kiro 未返回更新后的配置，设置结果尚未确认")?;
-        let mut state = session.state.lock().unwrap();
-        state.apply_config_options(options);
-        state.publish();
+        // The transport already reduced the response in ACP wire order.
         Ok(())
     }
 
@@ -574,11 +572,9 @@ impl Bridge {
                     list,
                     st.model.clone().or(extracted_model),
                     st.model_observed,
-                    if st.effort_supported() {
-                        st.effort.clone().or(extracted_effort)
-                    } else {
-                        None
-                    },
+                    st.reported_effort()
+                        .map(str::to_owned)
+                        .or(extracted_effort.filter(|_| st.effort_supported())),
                     st.config_options.clone(),
                 )
             };

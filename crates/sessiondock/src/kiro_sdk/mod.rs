@@ -3,6 +3,7 @@
 
 mod actions;
 mod checkpoint;
+mod effort;
 mod live;
 mod retry;
 mod transport;
@@ -699,6 +700,7 @@ impl Bridge {
                     && native["effortLevel"] == wanted
                 {
                     state.catalog_effort = Some((model.into(), wanted.into()));
+                    state.reconcile_effort_menu();
                     state.publish();
                     return Ok(());
                 }

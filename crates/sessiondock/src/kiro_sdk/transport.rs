@@ -209,6 +209,7 @@ impl Session {
             state.upgrade_transcript(&stdout)?;
             state.upgrade_steer_evidence(&stdout);
             state.repair_prompt_error();
+            state.upgrade_effort_evidence(&stdout);
             Ok::<_, String>(state)
         })
         .await
@@ -516,6 +517,10 @@ impl Session {
                                                 "session/set_config_option"
                                                 | "session/set_model"
                                                 | "session/set_mode" => {
+                                                    if super::effort::changes_selection(&rpc.frame)
+                                                    {
+                                                        st.catalog_effort = None;
+                                                    }
                                                     if let Some(opts) =
                                                         result["configOptions"].as_array()
                                                     {

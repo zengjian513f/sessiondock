@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 import json
+import sqlite3
 from pathlib import Path
 import sys
 import tempfile
@@ -15,6 +16,18 @@ from kiro_sdk_fixtures import FakeKiroAcp, KiroFixture
 class HubKiroPeer(FakeKiroAcp):
     def run_prompt(self, message):
         text = " ".join(block.get("text", "") for block in message["params"].get("prompt", []))
+        if self.hide_startup_effort:
+            # The first prompt populates the model catalog. Its menu reports
+            # the model default while session/list retains the selected effort.
+            self.hide_startup_effort = False
+            menu = self.config_options()
+            for opt in menu:
+                if opt["id"] == "model":
+                    choice = next(item for item in opt["options"] if item["value"] == self.model)
+                    choice["_meta"] = {"kiro": {"defaultEffortLevel": "medium"}}
+                elif opt["id"] == "effortLevel":
+                    opt["currentValue"] = "medium"
+            self.update("config_option_update", configOptions=menu)
         self.append_v3_message("user", text)
         answer = "合成回复：这条消息已经通过 Hub 到达 Kiro 会话。"
         self.append_v3_message("assistant", answer)
@@ -32,6 +45,78 @@ def fake_main():
         from kiro_sdk_fixtures import main
         sys.argv.remove("--fake-hub-kiro")
         main()
+
+
+def exercise_cli_effort(browser, base, fixture, binary, node_service, restart):
+    from playwright.sync_api import expect
+    from session_cli_browser import cli
+
+    nid = (fixture.root / "ids/node-id").read_text().strip()
+    parent = f"kiro:{nid}~{fixture.sid}"
+
+    def cmd(*args):
+        return cli(binary.resolve(), base, fixture.home, node_service, *args, legacy=False)
+
+    hidden = fixture.sessions / "hide-startup-effort"
+    hidden.touch()
+    try:
+        receipt = cmd("create", "sdk", "--node", nid, "--source", "kiro", "--cwd", fixture.work,
+                      "--model", "claude-haiku-5.5", "--effort", "high", "--parent", parent,
+                      "--request-id", "late-effort-catalog", "-p", "Verify the delayed effort menu.")
+    finally:
+        hidden.unlink()
+    sid = receipt["sid"]
+    native_sid = sid.split("~")[-1]
+    native_file = fixture.sessions / "bucket_v3" / native_sid / "session.json"
+    assert json.loads(native_file.read_text())["effortLevel"] == "high"
+    new = fixture.received("session/new")[-1]["params"]["_meta"]["kiro"]
+    assert (new["modelId"], new["effortLevel"]) == ("claude-haiku-5.5", "high")
+
+    def watch(expected):
+        raw = cmd("watch", sid, "--once", "--timeout", "10")["raw"]
+        menu = next(o for o in raw["configOptions"] if o["id"] == "effortLevel")
+        values = (raw["effort"], raw["settings"]["effort"], menu["currentValue"])
+        assert values == (expected,) * 3, values
+
+    def open_session(page):
+        page.goto(f"{base}/?sid=kiro:{native_sid}&node={nid}", wait_until="domcontentloaded")
+        page.locator("#a-sdk").click()
+        expect(page.locator(".sdk-live")).to_contain_text("合成回复")
+
+    page = browser.new_page()
+    open_session(page)
+    watch("high")
+    expect(page.locator("#sdk-effort")).to_have_value("high")
+    page.goto("about:blank")
+
+    def simulate_old_checkpoint():
+        # Reproduce what an older reducer persisted after consuming the menu.
+        for db_path in (fixture.root / "state/sdk-adapters/kiro").glob("*.sqlite"):
+            with sqlite3.connect(db_path) as db:
+                state = json.loads(db.execute("SELECT state FROM checkpoint WHERE id=1").fetchone()[0])
+                if state["session_id"] != native_sid:
+                    continue
+                state.pop("effort_evidence", None)
+                state["catalog_effort"] = None
+                state["effort"] = "medium"
+                next(o for o in state["config_options"] if o["id"] == "effortLevel")["currentValue"] = "medium"
+                db.execute("UPDATE checkpoint SET state=? WHERE id=1", (json.dumps(state),))
+                return
+        raise AssertionError("missing Kiro checkpoint")
+
+    counts = [len(fixture.received(method)) for method in ("session/new", "session/load", "session/prompt")]
+    restart(simulate_old_checkpoint)
+    open_session(page)
+    watch("high")
+    expect(page.locator("#sdk-effort")).to_have_value("high")
+    assert counts == [len(fixture.received(method)) for method in ("session/new", "session/load", "session/prompt")]
+    page.locator("#sdk-effort").select_option("medium")
+    expect(page.locator("#sdk-effort")).to_be_enabled()
+    page.wait_for_function("SdkView.raw.effort === 'medium'")
+    watch("medium")
+    assert json.loads(native_file.read_text())["effortLevel"] == "medium"
+    page.close()
+    print("Kiro CLI Hub create, watch, legacy reattach and explicit effort change: PASS", flush=True)
 
 
 def exercise(browser, base, fixture, disabled_fixture, width, theme, screenshots, missing=False):
@@ -219,6 +304,7 @@ def main():
     parser.add_argument("--binary", type=Path, default=BINARY)
     parser.add_argument("--hub-binary", type=Path)
     parser.add_argument("--screenshots", type=Path)
+    parser.add_argument("--effort-only", action="store_true")
     parser.add_argument("--expect-missing-sdk", action="store_true", help="Reproduce the pre-fix missing Hub capability")
     args = parser.parse_args()
     if args.screenshots:
@@ -249,7 +335,16 @@ def main():
                            "SESSIONDOCK_STATE_DIR": str(node_root / "state"),
                            "SESSIONDOCK_PTYHOST_DIR": str(fixture.host_dir)}
                     stack.enter_context(private_hosts(fixture.host_dir))
-                    stack.enter_context(server(SimpleNamespace(root=node_root), args.binary, "off", env))
+                    service = stack.enter_context(ExitStack())
+                    def start_service(service=service, node_root=node_root, env=env):
+                        return service.enter_context(server(SimpleNamespace(root=node_root), args.binary, "off", env))
+                    local = start_service()
+                    if enabled:
+                        enabled_local = local
+                        def restart(edit, service=service, start=start_service):
+                            service.close()
+                            edit()
+                            start()
                     nodes.append(SimpleNamespace(name=name, token=TOKEN, port=port))
                 hub_root = root / "hub"
                 hub_root.mkdir()
@@ -259,6 +354,11 @@ def main():
                 with sync_playwright() as playwright:
                     browser = playwright.chromium.launch(headless=True)
                     try:
+                        if not args.expect_missing_sdk:
+                            exercise_cli_effort(browser, f"http://127.0.0.1:{hub.port}", fixtures[0],
+                                                args.binary, enabled_local, restart)
+                        if args.effort_only:
+                            return
                         combinations = [(1280, "light")] if args.expect_missing_sdk else [(1280, "light"), (390, "dark"), (1280, "dark"), (390, "light")]
                         for width, theme in combinations:
                             print(f"Kiro Hub browser: {width} {theme}", flush=True)
