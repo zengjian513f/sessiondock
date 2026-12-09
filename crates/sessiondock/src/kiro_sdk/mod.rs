@@ -286,6 +286,8 @@ impl Bridge {
                 Ok(self.models_action(uid, &target, refresh).await)
             }
             "settings" => {
+                let lock = self.lock_for(uid);
+                let _guard = lock.lock().await;
                 let session = self.get_session(uid)?;
                 session.cancel_model_retry();
                 if let (Some(cid), Some(val)) =
@@ -529,7 +531,19 @@ impl Bridge {
         if intent["result"].is_object() {
             return Ok(intent["result"].clone());
         }
+        let wanted_model = payload["model"].as_str().filter(|m| !m.is_empty());
+        let wanted_effort = payload["effort"].as_str().filter(|e| !e.is_empty());
         if fresh {
+            // Keep the original session/new frame stable across retries. When only
+            // the new session can advertise its levels, defer effort until then.
+            let mut supported = false;
+            if let (Some(model), Some(wanted)) = (wanted_model, wanted_effort)
+                && let Some(levels) = self.catalog_effort_levels(model).await
+            {
+                effort::check_level(model, wanted, &levels)?;
+                supported = true;
+            }
+            intent["initial_effort_confirmed"] = json!(supported);
             save(&path, &intent)?;
         }
         let host_key = intent["host_key"]
@@ -575,6 +589,9 @@ impl Bridge {
                 settings[to] = json!(value);
             }
         }
+        if intent["initial_effort_confirmed"] == false {
+            settings.as_object_mut().unwrap().remove("effortLevel");
+        }
         settings["policyPreset"] = startup_policy(payload);
         let new_params = json!({"cwd":cwd,"mcpServers":[],"_meta":{"kiro":settings}});
         let result = match session.creation_result() {
@@ -616,37 +633,11 @@ impl Bridge {
             .ok_or("Kiro session/new did not return sessionId")?;
         // Kiro can default the effort in session/new or reset it when the model
         // changes. Verify the final setting before binding or handing off the SID.
-        let wanted_effort = payload["effort"].as_str().filter(|value| !value.is_empty());
-        let effort_matches = session.state.lock().unwrap().reported_effort() == wanted_effort;
-        if let Some(wanted) = wanted_effort.filter(|_| !effort_matches) {
-            let params = match Self::setting_params(&session, "effort", wanted) {
-                // The initial Kiro configuration can omit the effort control.
-                // Use the V3 configuration ID and require a native confirmation.
-                Err(error) if error.starts_with("kiro_sdk_setting_unavailable:") => {
-                    json!({"sessionId":sid,"configId":"effortLevel","value":wanted})
-                }
-                result => result?,
-            };
-            let confirmed = session
-                .request_once("create:effort", "session/set_config_option", params.clone())
+        if let Some(wanted) = wanted_effort {
+            let confirmed_model =
+                wanted_model.filter(|_| intent["initial_effort_confirmed"] == true);
+            self.verify_creation_effort(&session, sid, cwd, wanted, confirmed_model)
                 .await?;
-            let actual = confirmed["configOptions"]
-                .as_array()
-                .and_then(|options| {
-                    options.iter().find(|option| {
-                        option.get("id").or_else(|| option.get("configId"))
-                            == params.get("configId")
-                    })
-                })
-                .and_then(|option| option["currentValue"].as_str())
-                .or_else(|| confirmed["_meta"]["kiro"]["effortLevel"].as_str())
-                .or_else(|| confirmed["effortLevel"].as_str());
-            if actual.is_none() {
-                self.confirm_creation_effort(&session, sid, cwd, wanted)
-                    .await?;
-            } else if actual != Some(wanted) {
-                return Err("Kiro 未确认所选推理强度，原会话身份已保留，请勿改请求 ID 重建".into());
-            }
         }
         let metadata = json!({"sessionId":sid,"cwd":cwd,"title":result["_meta"]["title"].as_str().unwrap_or("新建 Kiro 会话"),"_meta":{"kiro":{"modelId":settings["modelId"],"createdAt":result["_meta"]["createdAt"]}}});
         let entry = self.catalog.remember_native(sid, metadata.clone()).await?;
@@ -668,6 +659,40 @@ impl Bridge {
         save(&path, &intent)?;
         self.creating.lock().unwrap().remove(request_id);
         Ok(snap)
+    }
+
+    async fn verify_creation_effort(
+        &self,
+        session: &Arc<Session>,
+        sid: &str,
+        cwd: &str,
+        wanted: &str,
+        confirmed_model: Option<&str>,
+    ) -> Result<(), String> {
+        let params = self.effort_params(session, wanted, confirmed_model).await?;
+        if session.state.lock().unwrap().reported_effort() == Some(wanted) {
+            return Ok(());
+        }
+        let confirmed = session
+            .request_once("create:effort", "session/set_config_option", params.clone())
+            .await?;
+        let actual = confirmed["configOptions"]
+            .as_array()
+            .and_then(|options| {
+                options.iter().find(|option| {
+                    option.get("id").or_else(|| option.get("configId")) == params.get("configId")
+                })
+            })
+            .and_then(|option| option["currentValue"].as_str())
+            .or_else(|| confirmed["_meta"]["kiro"]["effortLevel"].as_str())
+            .or_else(|| confirmed["effortLevel"].as_str());
+        if actual.is_none() {
+            self.confirm_creation_effort(session, sid, cwd, wanted)
+                .await?;
+        } else if actual != Some(wanted) {
+            return Err("Kiro 未确认所选推理强度，原会话身份已保留，请勿改请求 ID 重建".into());
+        }
+        Ok(())
     }
 
     // When the provider's model catalog is unavailable, config replies can

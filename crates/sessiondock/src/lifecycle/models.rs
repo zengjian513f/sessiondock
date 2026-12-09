@@ -889,35 +889,78 @@ fn droid(profile: &CliProfile) -> Catalog {
 /// `kiro-cli chat --list-models -f json`: JSON model catalog (`models` +
 /// `default_model`). Only native advertised effort choices are exposed.
 fn kiro(profile: &CliProfile) -> Catalog {
+    kiro_json(&kiro_model_output(profile))
+}
+
+fn kiro_model_output(profile: &CliProfile) -> String {
     let cwd = cli_home(profile, "HOME", "");
     let args: &[&str] = if profile.args.iter().any(|arg| arg == "chat") {
         &["--list-models", "-f", "json"]
     } else {
         &["chat", "--list-models", "-f", "json"]
     };
-    let output = run_bounded(profile, &cwd, args, KIRO_MODELS_TIMEOUT).unwrap_or_default();
-    kiro_json(&output)
+    run_bounded(profile, &cwd, args, KIRO_MODELS_TIMEOUT).unwrap_or_default()
 }
 
-pub(crate) fn kiro_json(output: &str) -> Catalog {
-    let efforts = Vec::new();
+fn kiro_model_data(output: &str) -> Option<serde_json::Value> {
     let trimmed = output.trim();
-    let value: Option<serde_json::Value> = serde_json::from_str(trimmed).ok().or_else(|| {
+    serde_json::from_str(trimmed).ok().or_else(|| {
         let start = trimmed.find(['{', '['])?;
         serde_json::from_str(&trimmed[start..]).ok()
-    });
-    let Some(value) = value else {
-        return Catalog {
-            models: Vec::new(),
-            efforts,
-            default_model: None,
-        };
-    };
-    let list = value
+    })
+}
+
+fn kiro_model_rows(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    value
         .get("models")
         .or_else(|| value.get("availableModels"))
         .and_then(serde_json::Value::as_array)
-        .or_else(|| value.as_array());
+        .or_else(|| value.as_array())
+}
+
+pub(crate) fn kiro_model_levels(row: &serde_json::Value) -> Option<&[serde_json::Value]> {
+    if row["hasEffort"] == false || row["_meta"]["kiro"]["hasEffort"] == false {
+        return Some(&[]);
+    }
+    row["efforts"]
+        .as_array()
+        .or_else(|| row["supportedEfforts"].as_array())
+        .or_else(|| row["supportedReasoningEfforts"].as_array())
+        .or_else(|| row["_meta"]["kiro"]["effortLevels"].as_array())
+        .map(Vec::as_slice)
+}
+
+pub(crate) fn kiro_level_id(level: &serde_json::Value) -> Option<&str> {
+    level
+        .as_str()
+        .or_else(|| level["value"].as_str())
+        .or_else(|| level["id"].as_str())
+        .or_else(|| level["reasoningEffort"].as_str())
+}
+
+pub(crate) fn query_kiro_levels(profile: &CliProfile, model: &str) -> Option<Vec<String>> {
+    let data = kiro_model_data(&kiro_model_output(profile))?;
+    let row = kiro_model_rows(&data)?.iter().find(|row| {
+        row["model_id"]
+            .as_str()
+            .or(row["id"].as_str())
+            .or(row["modelId"].as_str())
+            == Some(model)
+    })?;
+    Some(
+        kiro_model_levels(row)?
+            .iter()
+            .filter_map(kiro_level_id)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+pub(crate) fn kiro_json(output: &str) -> Catalog {
+    let Some(value) = kiro_model_data(output) else {
+        return Catalog::default();
+    };
+    let list = kiro_model_rows(&value);
     let mut seen = std::collections::BTreeSet::new();
     let models: Vec<Model> = list
         .into_iter()
@@ -933,21 +976,13 @@ pub(crate) fn kiro_json(output: &str) -> Catalog {
                 .or_else(|| text(item, "name"))
                 .or_else(|| text(item, "display_name"))
                 .unwrap_or_else(|| id.clone());
-            let mut model_efforts = item
-                .get("efforts")
-                .or_else(|| item.get("supportedEfforts"))
-                .and_then(serde_json::Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .filter(|e| valid_choice(e))
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            if item["hasEffort"] == false || item["_meta"]["kiro"]["hasEffort"] == false {
-                model_efforts.clear();
-            }
+            let model_efforts: Vec<String> = kiro_model_levels(item)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(kiro_level_id)
+                .filter(|e| valid_choice(e))
+                .map(str::to_owned)
+                .collect();
             let default_effort = text(item, "default_effort")
                 .or_else(|| text(item, "defaultEffort"))
                 .filter(|e| model_efforts.contains(e));

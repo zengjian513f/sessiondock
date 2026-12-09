@@ -171,21 +171,15 @@ pub(super) fn extract_models_from_config_options(
                     // per-model `_meta.kiro.effortLevels`; `efforts`/
                     // `supportedReasoningEfforts` are absent. Fall back to that
                     // schema before the config-wide effort list.
-                    let mut item_efforts: Vec<String> = item["efforts"]
-                        .as_array()
-                        .or_else(|| item["supportedReasoningEfforts"].as_array())
-                        .or_else(|| item["_meta"]["kiro"]["effortLevels"].as_array())
-                        .map(|ea| {
-                            ea.iter()
-                                .filter_map(|e| {
-                                    e.as_str()
-                                        .or_else(|| e["id"].as_str())
-                                        .or_else(|| e["reasoningEffort"].as_str())
-                                        .map(str::to_string)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_else(|| efforts_list.clone());
+                    let mut item_efforts: Vec<String> =
+                        crate::lifecycle::models::kiro_model_levels(item)
+                            .map(|ea| {
+                                ea.iter()
+                                    .filter_map(crate::lifecycle::models::kiro_level_id)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| efforts_list.clone());
                     let has_effort = item["_meta"]["kiro"]["hasEffort"].as_bool();
                     if has_effort == Some(false) {
                         item_efforts.clear();
@@ -429,33 +423,6 @@ impl Bridge {
         }
         let (config_id, wire_value) = {
             let state = session.state.lock().unwrap();
-            if matches!(kind, "effort" | "effortLevel") && !state.effort_supported() {
-                return Err(
-                    "kiro_sdk_setting_unavailable: 当前 Kiro 模型未广告 effort 配置".into(),
-                );
-            }
-            let effort_option = matches!(kind, "effort" | "effortLevel")
-                && state.config_options.iter().any(|option| {
-                    let id = option["id"]
-                        .as_str()
-                        .or_else(|| option["configId"].as_str())
-                        .unwrap_or("");
-                    let category = option["category"].as_str().unwrap_or("");
-                    ["effortLevel", "effort", "reasoningEffort"]
-                        .iter()
-                        .any(|name| id.eq_ignore_ascii_case(name))
-                        || ["thought_level", "effort"]
-                            .iter()
-                            .any(|name| category.eq_ignore_ascii_case(name))
-                });
-            // Schema 2: Kiro embeds effort per model (`_meta.kiro.effortLevels`)
-            // without a standalone config option. `effort_supported()` already
-            // confirmed the selected model advertises levels; set it through the
-            // native `effortLevel` config id, mirroring the create-time
-            // `_meta.kiro.effortLevel` the CLI accepts.
-            if matches!(kind, "effort" | "effortLevel") && !effort_option {
-                return Ok(json!({"sessionId": sid, "configId": "effortLevel", "value": val}));
-            }
             let option = state
                 .config_options
                 .iter()
@@ -470,14 +437,6 @@ impl Bridge {
                             "model" => {
                                 id.eq_ignore_ascii_case("modelId")
                                     || category.eq_ignore_ascii_case("model")
-                            }
-                            "effort" | "effortLevel" => {
-                                ["effortLevel", "effort", "reasoningEffort"]
-                                    .iter()
-                                    .any(|name| id.eq_ignore_ascii_case(name))
-                                    || ["thought_level", "effort"]
-                                        .iter()
-                                        .any(|name| category.eq_ignore_ascii_case(name))
                             }
                             "mode" => category.eq_ignore_ascii_case("mode"),
                             "permission_mode" | "autopilot" => {
@@ -537,12 +496,23 @@ impl Bridge {
         kind: &str,
         val: &str,
     ) -> Result<(), String> {
-        let body = session
-            .request(
-                "session/set_config_option",
-                Self::setting_params(session, kind, val)?,
-            )
-            .await?;
+        let is_effort = super::effort::is_effort_id(kind)
+            || session
+                .state
+                .lock()
+                .unwrap()
+                .config_options
+                .iter()
+                .any(|option| {
+                    super::effort::is_effort_option(option)
+                        && option["id"].as_str().or(option["configId"].as_str()) == Some(kind)
+                });
+        let params = if is_effort {
+            self.effort_params(session, val, None).await?
+        } else {
+            Self::setting_params(session, kind, val)?
+        };
+        let body = session.request("session/set_config_option", params).await?;
         body["configOptions"]
             .as_array()
             .ok_or("kiro_sdk_setting_unconfirmed: Kiro 未返回更新后的配置，设置结果尚未确认")?;

@@ -14,6 +14,19 @@ from kiro_sdk_fixtures import FakeKiroAcp, KiroFixture
 
 
 class HubKiroPeer(FakeKiroAcp):
+    def config_options(self):
+        options = super().config_options()
+        models = next(opt for opt in options if opt["id"] == "model")["options"]
+        models.extend([
+            {"value": "limited-effort", "name": "Limited effort",
+             "_meta": {"kiro": {"hasEffort": True, "effortLevels": ["low"]}}},
+            {"value": "no-effort", "name": "No effort", "_meta": {"kiro": {"hasEffort": False}}},
+        ])
+        if self.model == "startup-limited":
+            models.append({"value": self.model, "name": self.model,
+                           "_meta": {"kiro": {"effortLevels": ["low"]}}})
+        return options
+
     def run_prompt(self, message):
         text = " ".join(block.get("text", "") for block in message["params"].get("prompt", []))
         if self.hide_startup_effort:
@@ -115,6 +128,28 @@ def exercise_cli_effort(browser, base, fixture, binary, node_service, restart):
     page.wait_for_function("SdkView.raw.effort === 'medium'")
     watch("medium")
     assert json.loads(native_file.read_text())["effortLevel"] == "medium"
+    # A native peer that echoes arbitrary values is insufficient evidence of support.
+    prompt_count = len(fixture.received("session/prompt"))
+    for model, effort, expected, deferred in (
+        ("limited-effort", "high", "不支持", False),
+        ("no-effort", "low", "不支持", False),
+        ("startup-limited", "high", "不支持", True),
+        ("unlisted-efforts", "high", "未确认", True),
+    ):
+        before_new = len(fixture.received("session/new"))
+        hidden.touch()
+        try:
+            failure = cli(binary.resolve(), base, fixture.home, node_service, "create", "sdk",
+                          "--node", nid, "--source", "kiro", "--cwd", fixture.work, "--model", model,
+                          "--effort", effort, "-p", "Must not reach the model.", succeeds=False, legacy=False)
+        finally:
+            hidden.unlink()
+        assert model in failure and expected in failure, failure
+        creates = fixture.received("session/new")
+        assert len(creates) == before_new + int(deferred)
+        if deferred:
+            assert "effortLevel" not in creates[-1]["params"]["_meta"]["kiro"]
+    assert len(fixture.received("session/prompt")) == prompt_count
     page.close()
     print("Kiro CLI Hub create, watch, legacy reattach and explicit effort change: PASS", flush=True)
 

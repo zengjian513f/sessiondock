@@ -1,8 +1,10 @@
 //! Reconcile the model catalog's late menu with this session's ACP evidence.
-use super::live::LiveState;
+use super::{Bridge, live::LiveState, transport::Session};
+use crate::lifecycle::models::{kiro_level_id, kiro_model_levels, query_kiro_levels};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 pub(super) fn is_effort_id(id: &str) -> bool {
     ["effortLevel", "effort", "reasoningEffort"]
@@ -29,11 +31,134 @@ pub(super) fn changes_selection(frame: &Value) -> bool {
 }
 
 impl LiveState {
+    // A standalone selector describes only the model selected in that session.
+    fn advertised_levels(&self, model: &str) -> Option<&[Value]> {
+        let choices = self
+            .config_options
+            .iter()
+            .filter(|opt| {
+                matches!(
+                    opt["id"].as_str().or(opt["configId"].as_str()),
+                    Some("model" | "modelId")
+                ) || opt["category"] == "model"
+            })
+            .filter_map(|opt| opt["options"].as_array())
+            .flatten();
+        let legacy = self.models["availableModels"]
+            .as_array()
+            .or_else(|| self.models.as_array());
+        for row in choices.chain(legacy.into_iter().flatten()).filter(|row| {
+            row["value"]
+                .as_str()
+                .or(row["id"].as_str())
+                .or(row["modelId"].as_str())
+                == Some(model)
+        }) {
+            if let Some(levels) = kiro_model_levels(row) {
+                return Some(levels);
+            }
+        }
+        if self.model.as_deref() != Some(model) {
+            return None;
+        }
+        self.config_options
+            .iter()
+            .find(|opt| is_effort_option(opt))
+            .and_then(|opt| opt["options"].as_array())
+            .map(Vec::as_slice)
+    }
+}
+
+impl Bridge {
+    pub(super) async fn catalog_effort_levels(&self, model: &str) -> Option<Vec<String>> {
+        let peers: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        for peer in peers {
+            if let Some(levels) = peer.state.lock().unwrap().advertised_levels(model) {
+                return Some(level_names(levels));
+            }
+        }
+        let profile = self.profile.clone();
+        let model = model.to_owned();
+        tokio::task::spawn_blocking(move || query_kiro_levels(&profile, &model))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub(super) async fn effort_params(
+        &self,
+        session: &Arc<Session>,
+        wanted: &str,
+        confirmed_model: Option<&str>,
+    ) -> Result<Value, String> {
+        let (model, params, local_levels) = {
+            let state = session.state.lock().unwrap();
+            let model = state
+                .model
+                .as_deref()
+                .ok_or("kiro_sdk_setting_unavailable: Kiro 尚未确认当前模型")?;
+            let config_id = state
+                .config_options
+                .iter()
+                .find(|opt| is_effort_option(opt))
+                .and_then(|o| o["id"].as_str().or(o["configId"].as_str()))
+                .unwrap_or("effortLevel");
+            let params = json!({"sessionId":state.session_id,"configId":config_id,"value":wanted});
+            (
+                model.to_owned(),
+                params,
+                state.advertised_levels(model).map(level_names),
+            )
+        };
+        if let Some(levels) = local_levels {
+            check_level(&model, wanted, &levels)?;
+        } else if confirmed_model != Some(model.as_str()) {
+            let levels = self.catalog_effort_levels(&model).await.ok_or_else(|| {
+                format!(
+                    "kiro_sdk_setting_unavailable: Kiro 未确认模型 {model} 支持 effort {wanted}"
+                )
+            })?;
+            check_level(&model, wanted, &levels)?;
+        }
+        Ok(params)
+    }
+}
+
+pub(super) fn check_level(model: &str, wanted: &str, levels: &[String]) -> Result<(), String> {
+    if levels.iter().any(|level| level == wanted) {
+        return Ok(());
+    }
+    let supported = if levels.is_empty() {
+        "无".into()
+    } else {
+        levels.join(", ")
+    };
+    Err(format!(
+        "kiro_sdk_setting_unavailable: Kiro 模型 {model} 不支持 effort {wanted}（可选档位：{supported}）"
+    ))
+}
+
+fn level_names(levels: &[Value]) -> Vec<String> {
+    levels
+        .iter()
+        .filter_map(kiro_level_id)
+        .map(str::to_owned)
+        .collect()
+}
+
+impl LiveState {
     pub(super) fn reconcile_effort_menu(&mut self) {
         let Some((model, confirmed)) = &self.catalog_effort else {
             return;
         };
-        if self.model.as_ref() != Some(model) {
+        if self.model.as_ref() != Some(model)
+            || self.advertised_levels(model).is_some_and(|levels| {
+                !levels
+                    .iter()
+                    .filter_map(kiro_level_id)
+                    .any(|level| level == confirmed)
+            })
+        {
             self.catalog_effort = None;
             return;
         }

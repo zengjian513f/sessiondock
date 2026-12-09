@@ -131,6 +131,11 @@ def run(args):
                 expect(page.locator("#sdk-effort")).to_be_visible()
                 expect(page.locator("#sdk-effort")).to_be_enabled()
                 assert page.locator("#sdk-effort option[value='xhigh']").count() == 1
+                calls_before = len(fixture.received("session/set_config_option"))
+                for settings in ({"effort": "turbo"}, {"configId": "reasoningEffort", "value": "turbo"}):
+                    rejected = api_raw(page, "settings", {"uid": uid, **settings})
+                    assert rejected["status"] >= 400 and "turbo" in json.dumps(rejected), rejected
+                assert len(fixture.received("session/set_config_option")) == calls_before
                 # A per-model effort set is accepted natively (configId
                 # effortLevel), not rejected as unavailable.
                 accepted = api(page, "settings", {"uid": uid, "effort": "xhigh"})
