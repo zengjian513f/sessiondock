@@ -355,12 +355,12 @@ DELTA（重复点选）：在详情仍加载时再次点选同一会话或子代
 导航或恢复取代旧读取时，SDK 丢弃已取消的结果。会话切换覆盖见
 [`tests/session_switch_browser.py`](../tests/session_switch_browser.py)。
 
-DELTA（弱网恢复）：首次正文读取和后续同步统一使用 12 秒无进展期限，收到响应头或正文分块重置计时。首次读取超时沿用可见错误与自动重试。前台所选会话的增量读取停滞时自动恢复连接，保留已加载内容。断网、正文同步失败或通知流停滞时使用浮动提示说明内容可能不是最新，恢复后清除相应提示。提示中的「刷新页面」执行浏览器整页刷新，沿用[未保存草稿的离页保护](conversation.md)。取消信号贯穿响应体，不在收到响应头时失效。
+DELTA（弱网恢复）：首次正文读取和后续同步统一使用 12 秒无进展期限，收到响应头或正文分块重置计时。首次读取超时沿用可见错误与自动重试。前台所选会话的增量读取停滞时自动恢复连接，保留已加载内容。断网或正文同步失败时提示内容可能过期。通知流断开时立即通过普通请求补读列表、运行状态和终端状态，重连期间继续轮询。补读失败时提示，成功补读或收到并应用新连接的基线后清除提示。仅收到开头几帧就再次断开的连接继续退避。提示中的「刷新页面」执行浏览器整页刷新，沿用[未保存草稿的离页保护](conversation.md)。取消信号贯穿响应体，不在收到响应头时失效。
 DELTA（重连合并）：自动恢复与 online 通知共用在途操作。开始恢复时取消当前在途的增量历史读取，
 立即从已接受游标重读；同时重新订阅当前已连接 SDK 的浏览器事件流，获取最新快照，
 不额外请求 SDK open、不重启任务。普通对话重建 watch，未运行／只读 SDK 不因重连而启动。
 操作结束后允许再次恢复；保留草稿与历史，不自动发送输入。
-覆盖见 [`tests/network_recovery_browser.py`](../tests/network_recovery_browser.py)。
+覆盖见 [`tests/network_recovery_browser.py`](../tests/network_recovery_browser.py) 和项目嵌入窗口的 [`tests/project_view_browser.py`](../tests/project_view_browser.py)。
 
 渲染：`renderSession` → `planTurns` / `appendMessages` / `msgNode`。角色包括 `user`、`user·subagent`、`assistant`、`assistant·subagent`、`thinking`、`tool`、`tool_result`、`question`、`answer`、`command`，以及事件行（`eventNode`）。子代理视图从标题栏下拉进入（`sessionViewRows`：主会话在前，运行中的子代理靠前并带绿点）。
 

@@ -8,6 +8,7 @@ from html import escape
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+from time import monotonic
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
@@ -15,6 +16,7 @@ from playwright.sync_api import expect, sync_playwright
 from claude_sdk_fixtures import ClaudeFixture
 from history_fixtures import BINARY
 from hub_fixtures import FakeNode, Hub, free_port
+from network_fault_fixtures import StalledResponses
 from node_auth_fixtures import TOKEN, node_env
 
 
@@ -256,6 +258,79 @@ def exercise_scope_notifications(browser, base, project, outside):
     embedded.close()
 
 
+def exercise_stream_recovery(browser, base, project, outside, screenshots):
+    with StalledResponses() as faults:
+        page = browser.new_page(viewport={'width': 1100, 'height': 760}, color_scheme='dark',
+                                service_workers='block')
+        connections = []
+        block_catalog = False
+        restore_stream = False
+
+        def events(route):
+            connections.append(monotonic())
+            if len(connections) == 1:
+                faults.redirect(route, 'events')
+            elif restore_stream:
+                route.continue_()
+            else:
+                route.fulfill(content_type='text/event-stream',
+                              body='event: change\ndata: {"initial":true}\n\n'
+                                   'event: heartbeat\ndata: {}\n\n')
+
+        def catalog(route):
+            if block_catalog:
+                route.fulfill(status=503)
+            else:
+                route.continue_()
+
+        page.route(lambda url: urlsplit(url).path == '/api/events', events)
+        page.route(lambda url: urlsplit(url).path == '/api/sessions', catalog)
+        project_url = base + '/?' + urlencode({'embedded_project': str(project)})
+        frame = open_project_frame(page, base, project_url)
+        frame.locator('#side .item').filter(has_text='earlier synthetic Claude prompt').click()
+        expect(frame.locator('#a-session-title')).to_have_text('earlier synthetic Claude prompt')
+        frame.locator('html').evaluate('''() => {
+          window.syncNoticeSeen = false;
+          new MutationObserver(records => {
+            if (records.some(record => [...record.addedNodes].some(node => node.id === 'network-status')))
+              window.syncNoticeSeen = true;
+          }).observe(document.body, {childList:true, subtree:true});
+        }''')
+
+        row = outside.state()['row']
+        outside.set(row={**row, 'cwd': str(project), 'title': 'Project catalog refreshed during stream outage'})
+        faults.release()
+        expect(frame.locator('#side')).to_contain_text('Project catalog refreshed during stream outage')
+        expect(frame.locator('#network-status')).to_have_count(0)
+        assert not frame.locator('html').evaluate('() => window.syncNoticeSeen')
+        expect(frame.locator('.sdk-history')).to_contain_text('earlier synthetic Claude answer')
+        if screenshots:
+            page.screenshot(path=str(screenshots / '1100-dark-sync-fallback.png'))
+
+        with page.expect_response(lambda response: urlsplit(response.url).path == '/api/events'
+                                  and len(connections) >= 3, timeout=12000):
+            block_catalog = True
+            expect(frame.locator('#network-status')).to_contain_text('实时同步中断', timeout=12000)
+        expect(frame.locator('.sdk-history')).to_contain_text('earlier synthetic Claude answer')
+        assert connections[2] - connections[1] >= 2.8, connections
+        if screenshots:
+            page.screenshot(path=str(screenshots / '1100-dark-sync-stale.png'))
+        block_catalog = False
+        outside.set(row=row)
+        expect(frame.locator('#side')).not_to_contain_text('Project catalog refreshed during stream outage', timeout=12000)
+        expect(frame.locator('#network-status')).to_have_count(0, timeout=12000)
+        restore_stream = True
+        frame.locator('html').evaluate('''async () => {
+          const deadline = performance.now() + 20000;
+          while (uiEventsRecovering || !uiEventsReady || uiEventApplying) {
+            if (performance.now() >= deadline) throw Error('Project notifications did not recover');
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+        }''')
+        page.close()
+    print('PASS project SSE: short disconnects back off, scoped reads keep UI fresh, failed reads warn until recovery', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
@@ -281,6 +356,7 @@ def main():
         with sync_playwright() as p:
             browser = p.chromium.launch()
             exercise_scope_notifications(browser, f'http://127.0.0.1:{hub.port}', fixture.cwd, other)
+            exercise_stream_recovery(browser, f'http://127.0.0.1:{hub.port}', fixture.cwd, other, args.screenshots)
             for theme in ('dark', 'light'):
                 exercise_link_recovery(browser, f'http://127.0.0.1:{hub.port}', fixture.cwd, theme, args.screenshots)
             for width, theme in ((1100,'light'), (390,'dark'), (1100,'dark'), (390,'light')):

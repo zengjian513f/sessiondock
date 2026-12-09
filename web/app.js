@@ -2780,8 +2780,10 @@ async function runLivePoll(force) {
         renderTakeoverBtn();
         if (T.name && !T.list.some(x => x.name === T.name)) closeTermPane();
       }
+      return !T.listError;
     }
-  } catch { /* 服务端没起来就下轮再说 */ }
+    return true;
+  } catch { return false; }
 }
 
 function liveTermIndex() {
@@ -3485,7 +3487,10 @@ async function readSessionPoll(observation) {
   }
 }
 
-setInterval(() => { if (!uiEventsReady) pollSessions(); }, LIST_MS);
+setInterval(() => {
+  if (uiEventsRecovering) void pollUiEventsFallback();
+  else if (!uiEventsReady) void pollSessions();
+}, LIST_MS);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) pollSessions(); });
 
 // A single lightweight stream invalidates list state. Only the selected
@@ -3493,6 +3498,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) poll
 let uiEvents = null, uiEventsReady = false, uiEventsRetry = 0, uiEventsWatchdog = 0;
 let UI_EVENTS_STALL_MS = 30000;
 let uiEventsRetryAttempt = 0;
+let uiEventsRecovering = false, uiEventsFallback = null;
 const networkIssues = new Map();
 function noteNetworkIssue(channel, message = '') {
   if (message) networkIssues.set(channel, message); else networkIssues.delete(channel);
@@ -3513,6 +3519,17 @@ function renderNetworkNotice() {
   }
   notice.querySelector('.network-status-text').textContent = issue;
 }
+
+function pollUiEventsFallback() {
+  if (!uiEventsRecovering || uiEventsFallback || document.hidden
+      || !navigator.onLine || SessionDockNetwork.paused) return;
+  uiEventsFallback = Promise.all([pollSessions(), pollLive()]).then(([sessions, live]) => {
+    if (!uiEventsRecovering || document.hidden || SessionDockNetwork.paused) return;
+    const stale = sessions === false || live === false;
+    noteNetworkIssue('events', stale ? '实时同步中断，正在尝试恢复；当前内容可能尚未更新。' : '');
+  }).finally(() => { uiEventsFallback = null; });
+}
+
 let networkRecovery = null;
 function recoverNetworkConnection() {
   // A repeated timeout or online event must not cancel the stream that this
@@ -3576,9 +3593,12 @@ function paintSidebarCursorRows(updates) {
   }
 }
 
-function queueUiChange(change) {
-  if (!uiEventPending) uiEventPending = {live:false, term:false, sessions:false, cursors:new Map()};
+function queueUiChange(change, stream, disconnected) {
+  if (!uiEventPending) uiEventPending = {
+    stream, disconnected, initial:false, live:false, term:false, sessions:false, cursors:new Map(),
+  };
   const pending = uiEventPending;
+  pending.initial ||= !!change.initial;
   pending.observation = change.observation;
   for (const key of ['live', 'term', 'sessions']) pending[key] ||= !!(change.initial || change[key]);
   for (const row of change.cursors || []) pending.cursors.set(viewKey(row.uid, row.agent), row);
@@ -3608,8 +3628,10 @@ async function applyUiChanges() {
       if (results.some(result => result.status === 'rejected' || result.value === false)) {
         // A delivered event is not an acknowledgement of a successful read.
         // Reconnect obtains a new baseline even if nothing changes afterward.
-        closeUiEvents();
-        if (!document.hidden) uiEventsRetry = setTimeout(startUiEvents, 3000);
+        change.disconnected('read_failed');
+      } else if (uiEventsRecovering && change.initial && change.stream === uiEvents && uiEventsReady) {
+        uiEventsRecovering = false;
+        noteNetworkIssue('events');
       }
       // A full list read already supplied newer cursors and synchronized
       // unread state. Do not overwrite it with the preceding event snapshot.
@@ -3665,6 +3687,7 @@ function closeUiEvents() {
   clearTimeout(uiEventsRetry);
   clearTimeout(uiEventsWatchdog);
   uiEvents?.close(); uiEvents = null; uiEventsReady = false;
+  uiEventPending = null;
 }
 function startUiEvents() {
   if (SessionDockNetwork.paused) return;
@@ -3672,24 +3695,29 @@ function startUiEvents() {
   clearTimeout(uiEventsRetry);
   const scope = PROJECT_VIEW.scope(new URLSearchParams());
   const stream = new EventSource(appUrl('api/events' + (scope.size ? '?' + scope : '')));
+  const openedAt = performance.now();
   uiEvents = stream;
-  const disconnected = () => {
+  const disconnected = reason => {
     if (uiEvents !== stream) return;
+    browserAuditEvent('sse.ui.disconnected', {reason, elapsed_ms: Math.round(performance.now() - openedAt)});
     closeUiEvents();
-    noteNetworkIssue('events', '实时同步中断，正在尝试恢复；当前内容可能尚未更新。');
+    uiEventsRecovering = true;
+    void pollUiEventsFallback();
     if (!document.hidden && navigator.onLine) {
       uiEventsRetry = setTimeout(startUiEvents, retryDelay(uiEventsRetryAttempt++));
     }
   };
+  const stalled = () => disconnected('heartbeat_timeout');
   const activity = () => {
     if (uiEvents !== stream) return;
     clearTimeout(uiEventsWatchdog);
-    uiEventsWatchdog = setTimeout(disconnected, UI_EVENTS_STALL_MS);
-    uiEventsRetryAttempt = 0;
-    noteNetworkIssue('events');
+    uiEventsWatchdog = setTimeout(stalled, UI_EVENTS_STALL_MS);
+    // The initial baseline and heartbeat arrive together. A stream that
+    // repeatedly closes after those frames must keep its reconnect backoff.
+    if (performance.now() - openedAt >= UI_EVENTS_STALL_MS) uiEventsRetryAttempt = 0;
   };
   // Also expire a connection that never receives its initial baseline.
-  uiEventsWatchdog = setTimeout(disconnected, UI_EVENTS_STALL_MS);
+  uiEventsWatchdog = setTimeout(stalled, UI_EVENTS_STALL_MS);
   stream.addEventListener('heartbeat', activity);
   stream.addEventListener('change', event => {
     if (uiEvents !== stream) return;
@@ -3697,12 +3725,12 @@ function startUiEvents() {
       const change = JSON.parse(event.data);
       activity();
       uiEventsReady = !change.retry;
-      if (!change.retry) queueUiChange(change);
+      if (!change.retry) queueUiChange(change, stream, disconnected);
     } catch {
-      disconnected();
+      disconnected('invalid_change');
     }
   });
-  stream.onerror = disconnected;
+  stream.onerror = () => disconnected('stream_error');
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) closeUiEvents(); else startUiEvents();

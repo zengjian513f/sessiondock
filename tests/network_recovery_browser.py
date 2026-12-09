@@ -277,9 +277,13 @@ def history(browser, binary):
             page.route('**/api/events', stall_events)
             page.goto(base, wait_until='networkidle')
             page.wait_for_function('uiEventsReady && !uiEventApplying')
+            def catalog(url):
+                return urlsplit(url).path == '/api/sessions'
+            page.route(catalog, lambda route: route.fulfill(status=503))
             sid = 'network-recovery-new-row'
             data.put(sid, 'claude', [claude_row(sid, 'user', 'net-u', None, 'New row after stalled events')], [])
             expect(page.locator('#network-status')).to_contain_text('实时同步中断', timeout=35000)
+            page.unroute(catalog)
             expect(page.locator(f'#side .item[data-uid="{data.uid(sid)}"]')).to_be_visible(timeout=12000)
             expect(page.locator('#network-status')).to_have_count(0)
             assert len(connections) == 2, connections
