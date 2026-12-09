@@ -24,12 +24,17 @@ REFERENCES = '''请先看M2-E014，再打开（M2-E014/S002）。也可查 `N15-
 也可查看 N16-E006，打开 `n16-e006 / s001` 和 N16-E006/S002。
 研究条目 ENH-D012 和新增项目 ZX-E021/S003。
 
+请查看E011、`e012 / s001` 和 D013。
+保留文件 `E011/notes.md`、`E011.json`，以及 xE011、E011/S001/tmp、E011/S001a。
+
 现有链接 [M2-E014](https://example.test/research/M2-E014) 与 https://example.test/?eid=M2-E014。
 保留文件 `M2-E014/notes.md`、`M2-E014.json`，以及 xM2-E014、M2-E014/S002/tmp、M2-E014/S002a、ZZ-E014。
 
 ```text
 M2-E014/S002
+E011
 ```'''
+BARE_REFERENCES = '请查看E011、`e012 / s001` 和 D013。另见 M2-E014。'
 
 
 def retained_moves(corpus, hubroot, current, intermediate, original):
@@ -88,12 +93,14 @@ def conversation_links(page, messages, shot, label):
     expect(research).to_have_text([
         'M2-E014', 'M2-E014/S002', 'N15-E21/S003', 'M1-E01',
         'N16-E006', 'n16-e006 / s001', 'N16-E006/S002', 'ENH-D012',
+        'M2-E011', 'M2-e012 / s001', 'M2-D013',
     ])
     for link, (project, experiment, step) in zip(research.all(), [
             ('m2', 'M2-E014', None), ('m2', 'M2-E014', 'S002'),
             ('n15.05pq', 'N15-E21', 'S003'), ('m1.05pq', 'M1-E01', None),
             ('n16', 'N16-E006', None), ('n16', 'N16-E006', 'S001'),
-            ('n16', 'N16-E006', 'S002'), ('enhance', 'ENH-D012', None)], strict=True):
+            ('n16', 'N16-E006', 'S002'), ('enhance', 'ENH-D012', None),
+            ('m2', 'M2-E011', None), ('m2', 'M2-E012', 'S001'), ('m2', 'M2-D013', None)], strict=True):
         with page.expect_popup() as pop:
             link.click()
         popup = pop.value
@@ -104,9 +111,10 @@ def conversation_links(page, messages, shot, label):
         assert parse_qs(urlsplit(popup.url).query) == params, popup.url
         popup.close()
     expect(body.locator('pre a')).to_have_count(0)
-    expect(body.locator('a[data-file-ref]')).to_have_count(2)
+    expect(body.locator('a[data-file-ref]')).to_have_count(4)
     expect(body.locator('a[href^="https://example.test/"]')).to_have_count(2)
     expect(body.locator('a[href*="N15-E21"] code')).to_have_text('N15-E21/S003')
+    expect(body.locator('a[href*="M2-E012"] code')).to_have_text('M2-e012 / s001')
     body.scroll_into_view_if_needed()
     shot(label)
 
@@ -121,10 +129,14 @@ def main():
         root=Path(temp); corpus=Corpus(root/'node')
         for sid in (SID,'empty','unregistered',MOVED,'other-record'):
             native_id = MOVED if sid == 'other-record' else sid
-            rows = [codex_row('session_meta',{'id':native_id,'cwd':'/synthetic/research','timestamp':'2026-10-13T01:00:00Z'}),
+            cwd = {SID: '/synthetic/m2/lab/experiments', 'empty': '/synthetic/m2-other',
+                   'unregistered': '/synthetic/minute-signals/reports'}.get(sid, '/synthetic/research')
+            rows = [codex_row('session_meta',{'id':native_id,'cwd':cwd,'timestamp':'2026-10-13T01:00:00Z'}),
                     codex_message('user','会话研究关联 / Research participation '+sid)]
             if sid == SID:
                 rows.append(codex_message('assistant', REFERENCES))
+            elif sid in ('empty', 'unregistered'):
+                rows.append(codex_message('assistant', BARE_REFERENCES))
             corpus.put(sid,'codex',rows,[])
         node=SimpleNamespace(name='Friendly display name', nid='a'*32, port=free_port(), token=TOKEN)
         intermediate, original = 'b'*32, 'c'*32
@@ -138,7 +150,7 @@ def main():
         hub=Hub(args.binary.resolve().with_name('sessiondock-hub'),hubroot,[node]);hub.env['SESSIONDOCK_LABDESK_URL']='/research-ledger/';hub.start();stack.callback(hub.stop)
         base=f'http://127.0.0.1:{hub.port}'
         plain=Corpus(root/'plain')
-        plain.put(SID,'codex',[codex_row('session_meta',{'id':SID,'cwd':'/synthetic/research'}),codex_message('user','Standalone session'),
+        plain.put(SID,'codex',[codex_row('session_meta',{'id':SID,'cwd':'/synthetic/m2'}),codex_message('user','Standalone session'),
                               codex_message('assistant', REFERENCES)],[])
         standalone=stack.enter_context(isolated_server(plain,args.binary))[0]
         defaultroot=root/'default-hub';defaultroot.mkdir()
@@ -155,6 +167,7 @@ def main():
         mode={'value':'normal'}; requests=[]; held=[]; expected_project={'value':'synthetic-research'}
         moved_registration = {'node': original}
         projects = {'m1.05pq': 'm1', 'm2': 'm2', 'n15.05pq': 'n15', 'n16': 'n16', 'enhance': 'enh'}
+        project_dirs = {'n15.05pq': 'minute-signals'}
         project_requests = []
         project_mode = 'hold'
 
@@ -167,7 +180,8 @@ def main():
                 return
             route.fulfill(json={
                 'research_projects': list(projects),
-                'projects_meta': {key: {'key': key, 'short': short} for key, short in projects.items()},
+                'projects_meta': {key: {'key': key, 'short': short, 'dir': project_dirs.get(key, key)}
+                                  for key, short in projects.items()},
             })
 
         def route_research(route):
@@ -222,7 +236,8 @@ def main():
             page.goto(url+'/?'+urlencode({'sid':uid}))
             body = page.locator('#msgs .msg[data-role="assistant"] .mb')
             expect(body).to_contain_text('请先看M2-E014，再打开（M2-E014/S002）。')
-            expect(body.locator('a')).to_have_count(4)  # Two existing web links and two file links.
+            expect(body.locator('a')).to_have_count(6)  # Two existing web links and four file links.
+            expect(body).to_contain_text('请查看E011、e012 / s001 和 D013。')
             assert project_requests == []
         shot('disabled')
         page.clock.install()
@@ -236,6 +251,7 @@ def main():
         body = page.locator('#msgs .msg[data-role="assistant"] .mb')
         expect(body).to_contain_text('研究条目 ENH-D012 和新增项目 ZX-E021/S003。')
         expect(body.get_by_role('link', name='N16-E006', exact=True)).to_have_count(0)
+        expect(body).to_contain_text('请查看E011、e012 / s001 和 D013。')
         assert len(project_requests) == 1
         project_mode = 'normal'
         initial = project_requests.pop()
@@ -262,6 +278,7 @@ def main():
             page.clock.fast_forward(61_000)
         assert failed.value.status == 503
         expect(added).to_be_visible()
+        expect(body.get_by_role('link', name='M2-E011', exact=True)).to_be_visible()
         project_mode = 'normal'
         projects.pop('zx-research')
         with page.expect_response(projects_pattern):
@@ -320,6 +337,28 @@ def main():
         page.emulate_media(color_scheme='dark')
         page.goto(local+'/?'+urlencode({'sid':corpus.uid(SID)}))
         conversation_links(page, page.locator('#msgs'), shot, 'chat-node-mobile-dark')
+        page.goto(base+'/?'+urlencode({'sid':scoped(node.nid,corpus.uid('unregistered'))}))
+        body = page.locator('#msgs .msg[data-role="assistant"] .mb')
+        research = body.locator('a[href*="/research-ledger/experiments?"]')
+        expect(research).to_have_text(['N15-E011', 'N15-e012 / s001', 'N15-D013', 'M2-E014'])
+        with page.expect_popup() as opened:
+            research.nth(1).click()
+        popup = opened.value
+        expect(popup.get_by_role('heading', name='实验步骤目标页')).to_be_visible()
+        assert parse_qs(urlsplit(popup.url).query) == {
+            'eid': ['N15-E012'], 'project': ['n15.05pq'], 'step': ['S001'],
+        }
+        popup.close()
+        shot('chat-hub-second-project-mobile-dark')
+        project_dirs.pop('n15.05pq')
+        with page.expect_response(projects_pattern):
+            page.clock.fast_forward(61_000)
+        expect(research).to_have_text(['M2-E014'])
+        expect(body).to_have_text(BARE_REFERENCES.replace('`', ''))
+        page.goto(base+'/?'+urlencode({'sid':scoped(node.nid,corpus.uid('empty'))}))
+        expect(research).to_have_text(['M2-E014'])
+        expect(body).to_have_text(BARE_REFERENCES.replace('`', ''))
+        shot('chat-hub-unmatched-project-mobile-dark')
         for sid, url, registration, expected_nodes, width, theme in (
             (MOVED, base, original, [node.nid, intermediate, original], 1280, 'light'),
             (MOVED, local, intermediate, [node.nid, intermediate], 390, 'dark'),

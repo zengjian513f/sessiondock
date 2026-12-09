@@ -11,12 +11,25 @@ from history_fixtures import BINARY
 from claude_sdk_browser import delta_burst, post, receipt, snapshot, wait_snapshot, open_sdk, send
 
 
-THINKING = '检查 M2-E014/S002 的实验目录。\n也要核对 M2-E014 的研究登记。'
+THINKING = '检查 E014/S002 的实验目录。\n也要核对 M2-E014 的研究登记。'
 TOOL_THINKING = 'Check the synthetic tool result before replying.'
 
 
+def open_research_link(page, expect, link, eid, step=None):
+    with page.expect_popup() as pop:
+        link.click()
+    popup = pop.value
+    expect(popup.get_by_role('heading', name='Labdesk 详情')).to_be_visible()
+    assert urlsplit(popup.url).path == '/research-ledger/experiments'
+    params = {'eid': [eid], 'project': ['m2']}
+    if step:
+        params['step'] = [step]
+    assert parse_qs(urlsplit(popup.url).query) == params
+    popup.close()
+
+
 def thinking_references(page, expect, screenshot=None):
-    thinking = page.locator('.sdk-history .msg[data-role="thinking"]').filter(has_text='检查 M2-E014/S002')
+    thinking = page.locator('.sdk-history .msg[data-role="thinking"]').filter(has_text='的实验目录')
     process_toggle = page.locator('.sdk-history .turn-process .fold-toggle').first
     if process_toggle.is_visible() and process_toggle.get_attribute('aria-expanded') == 'false':
         process_toggle.click()
@@ -26,16 +39,7 @@ def thinking_references(page, expect, screenshot=None):
     body = thinking.locator('.mb')
     expect(body).to_be_visible()
     for label, step in [('M2-E014/S002', 'S002'), ('M2-E014', None)]:
-        with page.expect_popup() as pop:
-            body.get_by_role('link', name=label, exact=True).click()
-        popup = pop.value
-        expect(popup.get_by_role('heading', name='Labdesk 详情')).to_be_visible()
-        assert urlsplit(popup.url).path == '/research-ledger/experiments'
-        params = {'eid': ['M2-E014'], 'project': ['m2']}
-        if step:
-            params['step'] = [step]
-        assert parse_qs(urlsplit(popup.url).query) == params
-        popup.close()
+        open_research_link(page, expect, body.get_by_role('link', name=label, exact=True), 'M2-E014', step)
     disclosure.click()
     expect(body).to_be_hidden()
     disclosure.click()
@@ -76,7 +80,7 @@ def check(fixture,base,screenshots):
         browser=p.chromium.launch(headless=True)
         page=browser.new_page(viewport={'width':1280,'height':900},color_scheme='light')
         page.context.route('**/research-ledger/api/overview', lambda route: route.fulfill(
-            json={'research_projects': ['m2'], 'projects_meta': {'m2': {'short': 'm2'}}}))
+            json={'research_projects': ['m2'], 'projects_meta': {'m2': {'short': 'm2', 'dir': fixture.cwd.name}}}))
         page.context.route('**/research-ledger/experiments?*', lambda route: route.fulfill(
             content_type='text/html; charset=utf-8', body='<h1>Labdesk 详情</h1>'))
         page.goto(base,wait_until='networkidle')
@@ -88,12 +92,14 @@ def check(fixture,base,screenshots):
         expect(page.locator('#sdk-send')).to_be_enabled()
         page.locator('#sdk-effort').select_option('high')
         expect(page.locator('#sdk-send')).to_be_enabled()
-        send(page,'hello from browser')
-        expect(page.locator('.native-sdk-pane')).to_contain_text('Droid final hello from browser')
+        send(page,'hello from browser E011')
+        expect(page.locator('.native-sdk-pane')).to_contain_text('Droid final hello from browser M2-E011')
         raw=wait_snapshot(page,fixture.uid,lambda r:not r['running'])['raw']
         assert raw['model']=='fake-droid-2' and raw['effort']=='high',raw
-        expect(page.locator('.native-sdk-pane').get_by_text('hello from browser',exact=True)).to_have_count(1)
-        expect(page.locator('.native-sdk-pane').get_by_text('Droid final hello from browser',exact=True)).to_have_count(1)
+        assert any(item.get('text') == 'hello from browser E011' for item in raw['items']), raw
+        expect(page.locator('.native-sdk-pane').get_by_text('hello from browser M2-E011',exact=True)).to_have_count(1)
+        reply = page.locator('.native-sdk-pane .msg[data-role="assistant"]').filter(has_text='Droid final hello from browser')
+        open_research_link(page, expect, reply.get_by_role('link', name='M2-E011', exact=True), 'M2-E011')
         if screenshots:page.screenshot(path=str(screenshots/'droid-wide-light.png'),full_page=True)
         delta_burst(page,fixture,expect,thinking_frames=150)
         send(page,'approval')
