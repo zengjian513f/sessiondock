@@ -8477,6 +8477,7 @@ function bindDirectoryFilter() {
   const button = $('#directory-filter'), menu = $('#directory-filter-menu');
   const list = $('#directory-filter-list'), all = $('#directory-filter-all'), none = $('#directory-filter-none');
   const query = $('#directory-filter-query'), empty = $('#directory-filter-empty');
+  let paths = [];
   const filterRows = () => {
     const term = query.value.trim().toLowerCase();
     let matches = 0;
@@ -8522,16 +8523,21 @@ function bindDirectoryFilter() {
     return true;
   });
   const items = () => [query, all, none, ...list.querySelectorAll('.directory-filter-row:not([hidden]) input')];
-  const open = () => {
-    if (!menu.hidden) return;
-    closeHeaderMenu();
+  const listPaths = () => {
     const latest = new Map();
-    // The open menu keeps this snapshot even when list sync changes the sidebar.
+    const parsedTimes = new Map();
     for (const session of sidebarSessions()) {
       const path = sessionDirectoryFilterKey(session);
-      latest.set(path, Math.max(latest.get(path) ?? -Infinity, Date.parse(session.updated) || 0));
+      let time = parsedTimes.get(session.updated);
+      if (time === undefined) {
+        time = Date.parse(session.updated) || 0;
+        parsedTimes.set(session.updated, time);
+      }
+      if (time > (latest.get(path) ?? -Infinity)) latest.set(path, time);
     }
-    const paths = [...latest.keys()].sort((a, b) => latest.get(b) - latest.get(a) || a.localeCompare(b));
+    return [...latest.keys()].sort((a, b) => latest.get(b) - latest.get(a) || a.localeCompare(b));
+  };
+  const renderOptions = () => {
     const rows = document.createDocumentFragment();
     for (const path of paths) {
       const label = el('label', 'directory-filter-row');
@@ -8540,31 +8546,41 @@ function bindDirectoryFilter() {
       checkbox.type = 'checkbox';
       checkbox.value = path;
       checkbox.checked = S.directories === null || S.directories.has(path);
-      checkbox.onchange = () => {
-        const directories = new Set(S.directories ?? paths);
-        if (checkbox.checked) directories.add(path);
-        else directories.delete(path);
-        apply(directories);
-      };
       label.append(checkbox, el('span', '', path || '(未知)'));
       rows.appendChild(label);
     }
     list.replaceChildren(rows);
+  };
+  list.onchange = event => {
+    const checkbox = event.target;
+    const directories = new Set(S.directories ?? paths);
+    if (checkbox.checked) directories.add(checkbox.value);
+    else directories.delete(checkbox.value);
+    apply(directories);
+  };
+  const open = focusTarget => {
+    if (!menu.hidden) return;
+    closeHeaderMenu();
+    // The open menu keeps this snapshot even when list sync changes the sidebar.
+    paths = measureBrowserWork('directory.catalog', listPaths, {sessions: S.sessions.length});
     query.value = '';
-    filterRows();
+    list.replaceChildren();
+    empty.hidden = paths.length > 0;
+    if (!empty.hidden) empty.textContent = '暂无会话目录';
     menu.hidden = false;
     button.setAttribute('aria-expanded', 'true');
-    placeDropdown(menu, button);
+    // Focus only needs the controls. Laying out the checkboxes as part of the
+    // focus call would make opening synchronously lay out the entire list.
+    if (focusTarget) measureBrowserWork('directory.focus', () => focusTarget.focus({preventScroll: true}));
+    else list.scrollTop = 0;
+    measureBrowserWork('directory.options', renderOptions, {directories: paths.length});
   };
   query.oninput = filterRows;
   all.onclick = () => apply(null);
   none.onclick = () => apply(new Set());
   button.onclick = event => {
     if (!menu.hidden) closeDirectoryFilter(true);
-    else {
-      open();
-      (event.pointerType === 'touch' ? all : query).focus({preventScroll: true});
-    }
+    else open(event.pointerType === 'touch' ? all : query);
   };
   bindMenuKeyboard(button, menu, items, open);
   menu.addEventListener('focusout', event => {

@@ -270,7 +270,16 @@ def check_directory_view(browser, hub, screenshot=None):
     expect(shared.locator('.gcount')).to_have_text('1')
     page.get_by_role('button', name='NodeA 1', exact=True).click()
     expect(shared.locator('.gcount')).to_have_text('2')
+    page.locator('#directory-filter').evaluate("""button => {
+        button.addEventListener('click', () => {
+            const menu = document.getElementById('directory-filter-menu');
+            button.dataset.openedWithOptions = String(!menu.hidden
+                && menu.querySelectorAll('input[type=checkbox]').length === 2
+                && document.activeElement?.id === 'directory-filter-query');
+        }, {once: true});
+    }""")
     menu = open_directory_filter(page)
+    expect(page.locator('#directory-filter')).to_have_attribute('data-opened-with-options', 'true')
     expect(menu.get_by_role('checkbox')).to_have_count(2)
     query = menu.get_by_role('searchbox', name='筛选目录路径')
     query.fill('SAME/PRO')
