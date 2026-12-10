@@ -32,7 +32,7 @@ pub(super) fn agent_selector(uid: &str) -> Result<()> {
 }
 
 pub(super) fn history_only_agent(uid: &str) -> bool {
-    matches!(provider(uid), "claude" | "agy" | "kiro" | "codebuddy")
+    matches!(provider(uid), "claude" | "agy" | "kiro" | "codebuddy" | "omp")
 }
 
 pub(super) fn sdk_agent_selector(uid: &str) -> Result<()> {
@@ -50,7 +50,7 @@ pub(super) fn sdk_agent_selector(uid: &str) -> Result<()> {
 fn direct_steer(source: Source) -> bool {
     matches!(
         source,
-        Source::Codex | Source::Grok | Source::Agy | Source::Kiro | Source::Droid
+        Source::Codex | Source::Grok | Source::Agy | Source::Kiro | Source::Droid | Source::Omp
     )
 }
 

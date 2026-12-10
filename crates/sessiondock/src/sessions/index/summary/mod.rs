@@ -20,6 +20,7 @@ pub(super) mod codex;
 pub(crate) mod droid;
 pub(super) mod grok;
 pub mod kiro;
+pub(crate) mod omp;
 pub(crate) mod opencode;
 
 use std::path::Path;
@@ -49,6 +50,13 @@ fn sidecar_agent_id(path: &Path) -> Option<&str> {
 pub(super) fn owner_path(path: &Path) -> Option<std::path::PathBuf> {
     sidecar_agent_id(path)?;
     let session_directory = path.parent()?.parent()?;
+    let stem = session_directory.file_name()?.to_str()?;
+    Some(session_directory.parent()?.join(format!("{stem}.jsonl")))
+}
+
+/// `<project>/<stem>/<agent>.jsonl` -> `<project>/<stem>.jsonl`.
+pub(super) fn omp_owner_path(path: &Path) -> Option<std::path::PathBuf> {
+    let session_directory = path.parent()?;
     let stem = session_directory.file_name()?.to_str()?;
     Some(session_directory.parent()?.join(format!("{stem}.jsonl")))
 }
@@ -310,6 +318,7 @@ pub fn summarize(input: &Input<'_>) -> RowSummary {
         "kiro" => kiro::summarize(input),
         "codebuddy" => codebuddy::summarize(input),
         "droid" => droid::summarize(input),
+        "omp" => omp::summarize(input),
         _ => grok::summarize(input),
     }
 }
@@ -638,6 +647,24 @@ pub fn skipped_warnings(source: &str, records: &Records) -> Vec<String> {
                 | "ai-title"
                 | "topic" => {}
                 other => skipped.note("CodeBuddy 记录类型", other),
+            },
+            "omp" => match kind {
+                "title"
+                | "session"
+                | "model_change"
+                | "thinking_level_change"
+                | "title_change"
+                | "label"
+                | "branch_summary"
+                | "compaction"
+                | "custom"
+                | "custom_message"
+                | "credential_pin"
+                | "model_usage"
+                | "session_init"
+                | "message"
+                | "tts_rule" => {}
+                other => skipped.note("OMP 记录类型", other),
             },
             "kiro" => {
                 let kiro_kind = value

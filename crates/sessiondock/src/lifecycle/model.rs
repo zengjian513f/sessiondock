@@ -19,10 +19,11 @@ pub enum Source {
     Kiro,
     Codebuddy,
     Droid,
+    Omp,
 }
 
 impl Source {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Claude,
         Self::Codex,
         Self::Grok,
@@ -32,6 +33,7 @@ impl Source {
         Self::Kiro,
         Self::Codebuddy,
         Self::Droid,
+        Self::Omp,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -45,6 +47,7 @@ impl Source {
             Self::Kiro => "kiro",
             Self::Codebuddy => "codebuddy",
             Self::Droid => "droid",
+            Self::Omp => "omp",
         }
     }
 
@@ -59,6 +62,7 @@ impl Source {
             "kiro" => Some(Self::Kiro),
             "codebuddy" => Some(Self::Codebuddy),
             "droid" => Some(Self::Droid),
+            "omp" => Some(Self::Omp),
             _ => None,
         }
     }
@@ -96,6 +100,7 @@ impl BindingSpec {
             Source::Kiro => "kiro:",
             Source::Codebuddy => "codebuddy:",
             Source::Droid => "droid:",
+            Source::Omp => "omp:",
             Source::Shell => return Err(Error::InvalidSpec),
         };
         if self.sid.is_empty()
@@ -219,14 +224,18 @@ impl Launch {
             }
             Self::NewAssigned => matches!(
                 source,
-                Source::Claude | Source::Grok | Source::Opencode | Source::Codebuddy
+                Source::Claude
+                    | Source::Grok
+                    | Source::Opencode
+                    | Source::Codebuddy
+                    | Source::Omp
             ),
             Self::Resume {
                 sid,
                 uid,
                 initialize,
             } => {
-                (!initialize || source == Source::Claude)
+                (!initialize || matches!(source, Source::Claude | Source::Omp))
                     && native_sid(sid)
                     && native_uid(source, uid)
             }
@@ -250,6 +259,7 @@ pub fn native_uid(source: Source, text: &str) -> bool {
         Source::Kiro => "kiro:",
         Source::Codebuddy => "codebuddy:",
         Source::Droid => "droid:",
+        Source::Omp => "omp:",
         Source::Shell => return false,
     };
     text.strip_prefix(prefix)

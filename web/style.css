@@ -20,6 +20,7 @@
   --kiro: #9333ea;
   --codebuddy: #0d9488;
   --droid: #c66b32;
+  --omp: #e11d48;
   --tool: #b7791f;
   --terminal-bg: #f4f6f8;
   --terminal-fg: #252a32;
@@ -67,6 +68,7 @@
     --kiro: #a855f7;
     --codebuddy: #2dd4bf;
     --droid: #f3a76d;
+    --omp: #fb7185;
     --accent: #6d95ff;
     --brand-a: #8fb2ff;
     --brand-b: #d49aff;
@@ -563,6 +565,7 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
 :is(#new-session-form, #bug-report-form) .new-source input:focus-visible + span { outline-offset: -2px; }
 #new-session-form .new-source:has(input[value="agy"]) { flex-basis: 254px; min-width: 206px; }
 #new-session-form .new-source:has(input[value="kiro"]) { flex-basis: 280px; min-width: 224px; }
+#new-session-form .new-source:has(input[value="omp"]) { flex-basis: 312px; min-width: 248px; }
 #bug-report-form .new-source { flex: 0 1 280px; min-width: min(242px, 100%); }
 :is(#new-session-form, #bug-report-form) .new-source .src-label {
   position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
@@ -699,9 +702,11 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
 .new-source input[value="kiro"] + span .ico, .source-icon[data-source="kiro"] { color: var(--kiro, #7c3aed); }
 .new-source input[value="codebuddy"] + span .ico, .source-icon[data-source="codebuddy"] { color: var(--codebuddy, #0d9488); }
 .new-source input[value="droid"] + span .ico, .source-icon[data-source="droid"] { color: var(--droid, #c66b32); }
+.new-source input[value="omp"] + span .ico, .source-icon[data-source="omp"] { color: var(--omp, #e11d48); }
 .b-kiro { --source-color: var(--kiro); }
 .b-codebuddy { --source-color: var(--codebuddy); }
 .b-droid { --source-color: var(--droid); }
+.b-omp { --source-color: var(--omp); }
 .new-cwd-combobox { min-width: 0; }
 /* 启动目录独占一行。 */
 .new-where { display: flex; gap: 7px; min-width: 0; }

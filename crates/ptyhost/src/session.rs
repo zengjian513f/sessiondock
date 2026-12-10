@@ -458,6 +458,7 @@ impl Session {
                     | "kiro-cli-chat"
                     | "codebuddy"
                     | "droid"
+                    | "omp"
                     | "cbc"
                     | "claude.exe"
                     | "codex.exe"
@@ -469,6 +470,7 @@ impl Session {
                     | "kiro-cli-chat.exe"
                     | "codebuddy.exe"
                     | "droid.exe"
+                    | "omp.exe"
                     | "cbc.exe"
             ) {
                 return base;

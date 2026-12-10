@@ -312,7 +312,7 @@ const NativeSdkControls = {
     const definitions=[];
     if(view.capabilities.mode || (view.capabilities.settings && Array.isArray(modes) && modes.length))definitions.push(['mode','模式',Array.isArray(modes)?modes:[],raw.mode || raw.modes?.currentModeId || raw.settings?.mode || (source==='droid'?raw.settings?.interactionMode:null)]);
     if(source==='droid' && view.capabilities.permission_mode)definitions.push(['autonomy_level','自主权限',['off','low','medium','high'],raw.settings?.autonomy_level || raw.settings?.autonomyLevel]);
-    if(source!=='droid' && (view.capabilities.permission_mode || view.capabilities.approval || (source==='kiro' && (view.capabilities.permissions || view.capabilities.settings))))definitions.push(['permission_mode','权限模式',raw.permission_modes || raw.approvals || (source==='kiro'?['default','autopilot']:['default','acceptEdits','plan','dontAsk','auto','bypassPermissions']),raw.permission_mode || raw.settings?.permission_mode || (typeof raw.autopilot==='boolean'?(raw.autopilot?'autopilot':'default'):raw.approval)]);
+    if(source!=='droid' && source!=='omp' && (view.capabilities.permission_mode || view.capabilities.approval || (source==='kiro' && (view.capabilities.permissions || view.capabilities.settings))))definitions.push(['permission_mode','权限模式',raw.permission_modes || raw.approvals || (source==='kiro'?['default','autopilot']:['default','acceptEdits','plan','dontAsk','auto','bypassPermissions']),raw.permission_mode || raw.settings?.permission_mode || (typeof raw.autopilot==='boolean'?(raw.autopilot?'autopilot':'default'):raw.approval)]);
     if(view.capabilities.fast_mode)definitions.push(['fast_mode','Fast',['false','true'],raw.settings?.fast_mode==null?'':String(raw.settings.fast_mode)]);
     if(view.capabilities.settings && source==='opencode')definitions.push(['native_agent','代理',view.nativeAgents || raw.agents || [],raw.agent]);
     for(const definition of definitions){definition[3]=sdkSettingValue(view,definition[0],definition[3] || '');definition[4]=view.settingChoices.has(definition[0]);}
@@ -433,7 +433,7 @@ const NativeSdkControls = {
       if(['failed','unknown'].includes(item.state) && item.operation!=='steer')operation(body,item,'queue_retry',item.state==='unknown'?'重新发送':'重试');
       if(['queued','failed','unknown'].includes(item.state))operation(body,item,'queue_cancel',item.state==='unknown'?'移除记录':'撤销');
       if(item.state==='queued')operation(body,item,'queue_cancel','撤回编辑',{},true);
-      if(item.state==='queued' && item.operation==='turn' && queueSteer && (!item.attachments?.length || ['droid','agy'].includes(view.uid.split(':')[0])))operation(body,item,'queue_steer',uid.startsWith('kiro:')?'转为引导':'立即引导');
+      if(item.state==='queued' && item.operation==='turn' && queueSteer && (!item.attachments?.length || ['droid','agy','omp'].includes(view.uid.split(':')[0])))operation(body,item,'queue_steer',uid.startsWith('kiro:')?'转为引导':'立即引导');
       if(['failed','unknown'].includes(item.state) && (item.edit_text ?? item.text)){const restore=el('button','btn','恢复文字');restore.type='button';restore.onclick=()=>{if(!view.current(generation))return;view.input.value=[view.input.value,inputText(item)].filter(Boolean).join('\n');view.fitInput();CodexSdkCompose.input(view);view.input.focus();view.setNotice('文字已追加到输入框；队列记录保留');};actionsFor(body).append(restore);}
     }
     for(const item of nativeRows){const body=userCardFor(item,item.delivery==='steer'?'等待引导':'排队中');body.parentElement.dataset.queueOrigin='native';
@@ -441,7 +441,7 @@ const NativeSdkControls = {
       for(const [method,title,extra] of [['queue_cancel','撤销',{}],['queue_update','立即引导',{delivery:'steer'}]])if(view.capabilities[method] && !(method==='queue_update' && item.delivery==='steer'))operation(body,item,method,title,extra);
     }
     const steerLabels={dispatching:'正在提交引导',native_queued:'原生已接收引导',native_received:'原生已登记引导',rejected:'引导被拒绝',uncertain:'引导结果待核对',connection_closed:'引导连接已关闭'};
-    const composerSteer=view.uid.startsWith('droid:') || view.uid.startsWith('agy:');
+    const composerSteer=view.uid.startsWith('droid:') || view.uid.startsWith('agy:') || view.uid.startsWith('omp:');
     for(const item of steers){
       if(composerSteer && !['dispatching','native_queued'].includes(item.status))continue;
       const waiting=uid.startsWith('agy:') && item.status==='native_queued';

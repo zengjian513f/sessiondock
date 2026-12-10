@@ -215,6 +215,7 @@ impl TrashService {
                 kiro: freeze(roots.kiro),
                 codebuddy: freeze(roots.codebuddy),
                 droid: freeze(roots.droid),
+                omp: freeze(roots.omp),
             },
             lock: Mutex::new(()),
             manifests: Default::default(),

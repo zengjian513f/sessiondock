@@ -42,8 +42,8 @@
 | [native-sdk.md](native-sdk.md) | 多来源 SDK 模式 |
 | [opencode-sdk.md](opencode-sdk.md) | OpenCode 原生 SDK 桥接 |
 | [question-card-regression-audit.md](question-card-regression-audit.md) | 活动题卡核验范围 |
-| [quotas.md](quotas.md) | Agent 额度 |
-| [sdk-feature-audit.md](sdk-feature-audit.md) | 五种 SDK 能力对照 |
+| [quotas.md](quotas.md) | Agent 用量与额度 |
+| [sdk-feature-audit.md](sdk-feature-audit.md) | SDK 能力对照 |
 | [sdk-ui.md](sdk-ui.md) | SDK 与对话状态栏 |
 
 ## 会话、历史与文件
@@ -67,8 +67,8 @@
 | [nesting-regression-audit.md](nesting-regression-audit.md) | 附属关系核验范围 |
 | [opencode.md](opencode.md) | OpenCode sessions |
 | [read-model.md](read-model.md) | 读模型设计：惰性索引 + 按需视图 |
-| [session-clone.md](session-clone.md) | 会话整组克隆 |
-| [session-move.md](session-move.md) | 会话整组移动与克隆 |
+| [session-clone.md](session-clone.md) | 迁移事务与已有记录恢复 |
+| [session-move.md](session-move.md) | 选择会话并跨机迁移 |
 | [trash.md](trash.md) | Session recycle bin |
 
 ## 终端与生命周期
@@ -101,6 +101,7 @@
 | [codebuddy-sdk.md](codebuddy-sdk.md) | CodeBuddy 原生 SDK 桥接 |
 | [codebuddy.md](codebuddy.md) | CodeBuddy 会话 |
 | [diagnostics.md](diagnostics.md) | Browser diagnostics |
+| [droid-sdk.md](droid-sdk.md) | Droid SDK 与原生会话 |
 | [environment.md](environment.md) | Environment variables |
 | [error-codes.md](error-codes.md) | HTTP error codes |
 | [glossary.md](glossary.md) | Glossary |
@@ -108,6 +109,8 @@
 | [liveness.md](liveness.md) | External CLI liveness: the `/proc` scan |
 | [logging.md](logging.md) | Server log |
 | [module-map.md](module-map.md) | Module map |
+| [omp-sdk.md](omp-sdk.md) | Oh My Pi（OMP）原生 SDK 模式 |
+| [omp.md](omp.md) | Oh My Pi（OMP）CLI 接入合同 |
 | [process-links.md](process-links.md) | Shared process attribution and session resource accounting |
 | [processes.md](processes.md) | Controlled process observations |
 | [resource-agent.md](resource-agent.md) | Optional Linux resource collector |

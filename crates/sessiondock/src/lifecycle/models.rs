@@ -79,6 +79,7 @@ pub fn supports_effort(source: Source) -> bool {
             | Source::Kiro
             | Source::Codebuddy
             | Source::Droid
+            | Source::Omp
     )
 }
 
@@ -92,6 +93,7 @@ pub fn catalog(profile: &CliProfile) -> Catalog {
         Source::Kiro => kiro(profile),
         Source::Codebuddy => codebuddy(profile),
         Source::Droid => droid(profile),
+        Source::Omp => omp(profile),
         Source::Shell => Catalog::default(),
     };
     if catalog.efforts.is_empty() {
@@ -135,6 +137,7 @@ fn slow(source: Source) -> bool {
             | Source::Kiro
             | Source::Codebuddy
             | Source::Droid
+            | Source::Omp
     )
 }
 
@@ -884,6 +887,105 @@ fn droid(profile: &CliProfile) -> Catalog {
         });
     }
     catalog
+}
+
+/// Parse `omp models --json` and optional `config.yml` `modelRoles.default`.
+pub(crate) fn omp(profile: &CliProfile) -> Catalog {
+    let cwd = cli_home(profile, "HOME", "");
+    let output = run_bounded(profile, &cwd, &["models", "--json"], Duration::from_secs(20))
+        .unwrap_or_default();
+    let mut catalog = parse_omp_models_json(&output);
+    if catalog.default_model.is_none() {
+        let agent_dir = cli_home(profile, "PI_CODING_AGENT_DIR", ".omp/agent");
+        if let Ok(text) = std::fs::read_to_string(agent_dir.join("config.yml")) {
+            catalog.default_model = parse_omp_default_model(&text);
+        }
+    }
+    catalog
+}
+
+pub(crate) fn parse_omp_models_json(output: &str) -> Catalog {
+    let mut catalog = Catalog::default();
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(output.trim()) else {
+        return catalog;
+    };
+    let Some(items) = parsed["models"].as_array() else {
+        return catalog;
+    };
+    for item in items {
+        if let Some(kind) = item["kind"].as_str()
+            && kind != "chat"
+        {
+            continue;
+        }
+        let selector = item["selector"].as_str().filter(|s| !s.is_empty());
+        let id = selector.map(str::to_owned).or_else(|| {
+            let id = item["id"].as_str().filter(|s| !s.is_empty())?;
+            let provider = item["provider"].as_str().filter(|s| !s.is_empty());
+            Some(match provider {
+                Some(p) => format!("{p}/{id}"),
+                None => id.to_owned(),
+            })
+        });
+        let Some(id) = id else { continue };
+        let name = item["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id)
+            .to_owned();
+        let mut efforts: Vec<String> = Vec::new();
+        if let Some(arr) = item["thinking"].as_array() {
+            for level in arr {
+                if let Some(s) = level.as_str().filter(|s| !s.is_empty()) {
+                    efforts.push(s.to_owned());
+                }
+            }
+        } else if let Some(arr) = item["thinking"]["efforts"].as_array() {
+            for level in arr {
+                if let Some(s) = level.as_str().filter(|s| !s.is_empty()) {
+                    efforts.push(s.to_owned());
+                }
+            }
+        }
+        let default_effort = item["thinking"]["defaultLevel"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let label = if let Some(provider) = item["provider"].as_str().filter(|s| !s.is_empty()) {
+            format!("{name} ({provider})")
+        } else {
+            name
+        };
+        catalog.models.push(Model {
+            id,
+            name: label,
+            efforts,
+            default_effort,
+            service_tiers: Vec::new(),
+        });
+    }
+    catalog
+}
+
+fn parse_omp_default_model(config_yml: &str) -> Option<String> {
+    let mut in_roles = false;
+    for line in config_yml.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            in_roles = trimmed == "modelRoles:";
+            continue;
+        }
+        if in_roles && let Some(rest) = trimmed.strip_prefix("default:") {
+            let value = rest.trim().trim_matches(['"', '\'']);
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// `kiro-cli chat --list-models -f json`: JSON model catalog (`models` +

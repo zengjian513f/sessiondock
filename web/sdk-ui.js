@@ -446,7 +446,7 @@ const SdkUI = {
 
   canSteer(view) {
     const source=view.uid.split(':')[0];
-    return ['codex','kiro'].includes(source) || ['droid','agy'].includes(source) && !!view.capabilities?.steer;
+    return ['codex','kiro'].includes(source) || ['droid','agy','omp'].includes(source) && !!view.capabilities?.steer;
   },
 
   agySteerBlocked(view) {
@@ -500,7 +500,7 @@ const SdkUI = {
   },
 
   bindSteerSend(view) {
-    if (!['codex', 'kiro', 'droid', 'agy'].includes(view.uid.split(':')[0])) return;
+    if (!['codex', 'kiro', 'droid', 'agy', 'omp'].includes(view.uid.split(':')[0])) return;
     const button = view.pane.querySelector('#sdk-send'), generation = view.generation;
     const controller = new AbortController(), {signal} = controller;
     const state = view.steerSend = {ctrl:false, held:false, controller};

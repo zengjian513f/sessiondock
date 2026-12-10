@@ -269,7 +269,7 @@ pub fn editor_text(
     match source {
         "claude" => driver::inspect(capture).text,
         "codex" => driver::inspect_codex(capture).text,
-        "agy" | "kiro" | "codebuddy" | "droid" => super::input::native_editor(source, capture),
+        "agy" | "kiro" | "codebuddy" | "droid" | "omp" => super::input::native_editor(source, capture),
         _ => None,
     }
 }

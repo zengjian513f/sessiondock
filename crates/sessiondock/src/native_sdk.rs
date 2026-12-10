@@ -27,6 +27,7 @@ enum Provider {
     Codebuddy(Arc<crate::codebuddy_sdk::Bridge>),
     Droid(Arc<crate::droid_sdk::Bridge>),
     Kiro(Arc<crate::kiro_sdk::Bridge>),
+    Omp(Arc<crate::omp_sdk::Bridge>),
 }
 macro_rules! dispatch {
     ($provider:expr, $bridge:ident, $body:expr) => {
@@ -38,6 +39,7 @@ macro_rules! dispatch {
             Provider::Codebuddy($bridge) => $body,
             Provider::Droid($bridge) => $body,
             Provider::Kiro($bridge) => $body,
+            Provider::Omp($bridge) => $body,
         }
     };
 }
@@ -96,6 +98,7 @@ impl NativeSdks {
                 Provider::Claude(bridge) => bridge.resource_process_owners(&identities).await,
                 Provider::Codebuddy(bridge) => bridge.resource_process_owners(&identities).await,
                 Provider::Droid(bridge) => bridge.resource_process_owners(&identities).await,
+                Provider::Omp(bridge) => bridge.resource_process_owners(&identities).await,
                 Provider::Grok(bridge) => bridge.resource_process_owners(&identities).await,
                 Provider::Agy(bridge) => bridge.resource_process_owners(&identities).await,
                 // OpenCode's service handles multiple sessions. Its own PID
@@ -141,6 +144,7 @@ impl NativeSdks {
         register!("claude", claude_sdk, Claude);
         register!("codebuddy", codebuddy_sdk, Codebuddy);
         register!("droid", droid_sdk, Droid);
+        register!("omp", omp_sdk, Omp);
         if let Some(bridge) = crate::kiro_sdk::new(config, shutdown.clone(), kiro_catalog.clone()) {
             providers.insert("kiro", Provider::Kiro(bridge));
         }
@@ -223,6 +227,7 @@ impl NativeSdks {
             "claude" => crate::lifecycle::model::Source::Claude,
             "codebuddy" => crate::lifecycle::model::Source::Codebuddy,
             "droid" => crate::lifecycle::model::Source::Droid,
+            "omp" => crate::lifecycle::model::Source::Omp,
             "grok" => crate::lifecycle::model::Source::Grok,
             "agy" => crate::lifecycle::model::Source::Agy,
             "opencode" => crate::lifecycle::model::Source::Opencode,
@@ -294,6 +299,7 @@ impl NativeSdks {
             "kiro" => Source::Kiro,
             "droid" => Source::Droid,
             "claude" => Source::Claude,
+            "omp" => Source::Omp,
             _ => return Ok(()),
         };
         let uid = if cli_source == Source::Droid {
@@ -599,7 +605,7 @@ impl NativeSdks {
     fn remember_binding(&self, target: &Value, active: bool) -> Result<(), String> {
         if !matches!(
             target["source"].as_str(),
-            Some("agy" | "claude" | "codebuddy" | "droid" | "grok" | "kiro")
+            Some("agy" | "claude" | "codebuddy" | "droid" | "grok" | "kiro" | "omp")
         ) {
             return Ok(());
         }
@@ -753,7 +759,7 @@ impl NativeSdks {
                     && row["request_id"] == input["request_id"]
                     && row["request_id"].is_string()
             }) {
-                if (matches!(source, "droid" | "agy" | "codebuddy")
+                if (matches!(source, "droid" | "agy" | "codebuddy" | "omp")
                     || source == "kiro" && method == "fork")
                     && row
                         .get("action_input")
@@ -925,7 +931,7 @@ impl NativeSdks {
                 row["creation_choices"] = json!({"model":input["model"],"effort":input["effort"],"mode":input["mode"],"autopilot":input["autopilot"],"permission_mode":input["permission_mode"]});
             }
             row["sdk_operation"] = json!(method);
-            if matches!(source, "droid" | "agy" | "codebuddy")
+            if matches!(source, "droid" | "agy" | "codebuddy" | "omp")
                 || source == "kiro" && method == "fork"
             {
                 row["action_input"] = input.clone();
@@ -1127,7 +1133,7 @@ impl NativeSdks {
                     self.save_model_catalog(&key, source, &fp, &live_val);
                 }
             }
-            ("claude" | "codebuddy" | "droid" | "grok", _) => {
+            ("claude" | "codebuddy" | "droid" | "grok" | "omp", _) => {
                 self.save_model_catalog(&key, source, &fp, result);
             }
             _ => {}
@@ -1278,7 +1284,7 @@ impl NativeSdks {
         capabilities["input_queue"] = json!(true);
         capabilities["queue_cancel"] = json!(true);
         capabilities["queue_retry"] = json!(true);
-        if matches!(source, "kiro" | "droid" | "agy") {
+        if matches!(source, "kiro" | "droid" | "agy" | "omp") {
             capabilities["queue_steer"] = json!(true);
         }
     }
@@ -1395,7 +1401,7 @@ impl NativeSdks {
         target: &Value,
         id: &str,
     ) -> Result<Value, String> {
-        if !matches!(target["source"].as_str(), Some("kiro" | "droid" | "agy")) {
+        if !matches!(target["source"].as_str(), Some("kiro" | "droid" | "agy" | "omp")) {
             return Err("此来源不支持将排队输入转为引导".into());
         }
         let _submission = self.submission(target, id).lock_owned().await;
@@ -1694,7 +1700,7 @@ impl NativeSdks {
         }
         // Observe a restored receipt on its original host generation. Opening
         // a new host here would erase the terminal state of the previous one.
-        let observing_host = matches!(source, "kiro" | "claude" | "codebuddy" | "droid")
+        let observing_host = matches!(source, "kiro" | "claude" | "codebuddy" | "droid" | "omp")
             && !first.runtime_state.is_empty();
         if !observing_host {
             let method = if source == "agy" {
@@ -1932,7 +1938,7 @@ fn observed_input(source: &str, row: &input_queue::InputHead, raw: &Value) -> bo
                     item["native_echo"] == true
                         && message_id.is_some_and(|id| item["native_id"] == id)
                 }
-                "codebuddy" | "droid" => {
+                "codebuddy" | "droid" | "omp" => {
                     item["native_echo"] == true && item["request_id"] == row.delivery_id
                 }
                 "opencode" => {

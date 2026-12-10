@@ -187,6 +187,8 @@ pub struct SessionRoots {
     /// CodeBuddy projects root (`~/.codebuddy/projects`, or `SESSIONDOCK_CODEBUDDY_ROOT`).
     pub codebuddy: Option<PathBuf>,
     pub droid: Option<PathBuf>,
+    /// Oh My Pi sessions root (`~/.omp/agent/sessions` by default, or `SESSIONDOCK_OMP_ROOT`).
+    pub omp: Option<PathBuf>,
 }
 
 impl SessionRoots {
@@ -197,7 +199,7 @@ impl SessionRoots {
             .and_then(Path::parent)
     }
 
-    fn discovery_roots(&self) -> [(&'static str, &Option<PathBuf>); 9] {
+    fn discovery_roots(&self) -> [(&'static str, &Option<PathBuf>); 10] {
         [
             ("claude", &self.claude),
             ("codex", &self.codex),
@@ -208,6 +210,7 @@ impl SessionRoots {
             ("kiro", &self.kiro),
             ("codebuddy", &self.codebuddy),
             ("droid", &self.droid),
+            ("omp", &self.omp),
         ]
     }
 }

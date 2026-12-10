@@ -342,7 +342,7 @@ fn inherited_size(entry: &CandidateRef, chain: &[&CandidateRef]) -> u64 {
 fn project_path_index(entries: &Candidates) -> BTreeMap<(&str, &Path), Vec<&str>> {
     let mut paths: BTreeMap<_, Vec<&str>> = BTreeMap::new();
     for (uid, entry) in entries {
-        if matches!(entry.source, "claude" | "codebuddy") && !entry.is_agent() {
+        if matches!(entry.source, "claude" | "codebuddy" | "omp") && !entry.is_agent() {
             paths
                 .entry((entry.source, entry.path.as_path()))
                 .or_default()
@@ -357,16 +357,20 @@ fn project_owner(
     paths: &BTreeMap<(&str, &Path), Vec<&str>>,
     entry: &CandidateRef,
 ) -> Result<String, Unowned> {
-    let expected = owner_path(&entry.path);
+    let expected = if entry.source == "omp" {
+        super::summary::omp_owner_path(&entry.path)
+    } else {
+        owner_path(&entry.path)
+    };
     let matches = expected.as_ref().and_then(|owner| {
         paths
             .get(&(entry.source, owner.as_path()))
             .map(Vec::as_slice)
     });
-    let source = if entry.source == "codebuddy" {
-        "CodeBuddy"
-    } else {
-        "Claude"
+    let source = match entry.source {
+        "codebuddy" => "CodeBuddy",
+        "omp" => "OMP",
+        _ => "Claude",
     };
     match matches {
         Some([owner]) => Ok((*owner).to_owned()),
@@ -440,7 +444,7 @@ impl<'a> Graph<'a> {
             let Some(agent) = &entry.summary.agent else {
                 continue;
             };
-            let owner = if matches!(entry.source, "claude" | "codebuddy") {
+            let owner = if matches!(entry.source, "claude" | "codebuddy" | "omp") {
                 project_owner(&project_paths, entry)
             } else {
                 graph.agent_owner(entry)
@@ -774,7 +778,7 @@ impl<'a> Graph<'a> {
 fn native_scope(entry: &CandidateRef) -> Result<NativeScope, SessionError> {
     if !matches!(
         entry.source,
-        "claude" | "codex" | "grok" | "opencode" | "agy" | "kiro" | "codebuddy" | "droid"
+        "claude" | "codex" | "grok" | "opencode" | "agy" | "kiro" | "codebuddy" | "droid" | "omp"
     ) {
         return Err(unsupported("此数据源尚不支持原生操作范围"));
     }

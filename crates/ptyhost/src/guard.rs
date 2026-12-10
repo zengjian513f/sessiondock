@@ -174,7 +174,7 @@ pub fn prepare<'a>(request: &'a Value, metadata: &Value) -> Result<Prepared<'a>,
         || !identifier(instance, 128)
         || !matches!(
             source,
-            "claude" | "codex" | "grok" | "opencode" | "agy" | "kiro" | "codebuddy" | "droid"
+            "claude" | "codex" | "grok" | "opencode" | "agy" | "kiro" | "codebuddy" | "droid" | "omp"
         )
         || metadata["instance_id"] != instance
         || metadata["source"] != source
@@ -267,6 +267,7 @@ fn prepare_launch<'a>(request: &'a Value, metadata: &Value) -> Result<Prepared<'
                 | "kiro"
                 | "codebuddy"
                 | "droid"
+                | "omp"
                 | "shell"
         )
         || metadata["instance_id"] != instance

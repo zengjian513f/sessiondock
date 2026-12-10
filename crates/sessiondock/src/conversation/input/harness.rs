@@ -10,6 +10,7 @@ pub(super) fn editor(source: &str, capture: &ScreenCapture) -> Option<String> {
         "kiro" => kiro(&rows, &raw, cursor, capture.cursor.0),
         "codebuddy" => codebuddy(&rows, &raw, cursor, capture.cursor.0),
         "droid" => droid(&rows, &raw, cursor),
+        "omp" => omp(&rows, &raw, cursor, capture.cursor.0),
         _ => None,
     }
 }
@@ -110,6 +111,71 @@ fn codebuddy(rows: &[String], raw: &[&str], cursor: usize, x: u16) -> Option<Str
         return None;
     }
     body(&rows[upper + 1..lower], "> ")
+}
+
+/// Oh My Pi (omp v19.4.11) TUI composer recognition.
+/// Verified layout: status/context bar containing `π` and `──` directly above the
+/// `╰─ ` (or boxed `│ ` / `❯ `) editor row, with optional dim shortcut hint on the right.
+fn omp(rows: &[String], raw: &[&str], cursor: usize, x: u16) -> Option<String> {
+    if cursor >= rows.len() {
+        return None;
+    }
+    let header = rows[..cursor]
+        .iter()
+        .rposition(|line| line.contains('π') && line.contains("──"))?;
+    let start = (header + 1..=cursor).find(|&i| {
+        let trimmed = rows[i].trim_start();
+        trimmed.starts_with("╰─")
+            || trimmed.starts_with("❯ ")
+            || trimmed.starts_with("› ")
+            || trimmed.starts_with("> ")
+    })?;
+    let trimmed_first = rows[start].trim_start();
+    let (marker, min_x) = if trimmed_first.starts_with("╰─ ") {
+        ("╰─ ", 3u16)
+    } else if trimmed_first.starts_with("╰─") {
+        ("╰─", 2u16)
+    } else if trimmed_first.starts_with("❯ ") {
+        ("❯ ", 2u16)
+    } else if trimmed_first.starts_with("› ") {
+        ("› ", 2u16)
+    } else {
+        ("> ", 2u16)
+    };
+    if x < min_x {
+        return None;
+    }
+    let end = rows
+        .iter()
+        .rposition(|row| !row.trim().is_empty())?
+        .max(cursor);
+    let mut lines = Vec::new();
+    let first_rest = rows[start]
+        .trim_start()
+        .strip_prefix(marker)?
+        .trim_end();
+    // Strip right-aligned dim shortcut hints such as `⇧⇥  to change thinking effort`
+    // when the cursor is at the start of an empty editor row.
+    let first_clean = if cursor == start
+        && x <= min_x + 2
+        && first_rest.contains("to change thinking effort")
+        && raw
+            .get(start)
+            .is_some_and(|line| driver::styled_cells(line, |_, s| s.dim || s.foreground).iter().any(|&v| v))
+    {
+        ""
+    } else {
+        first_rest
+    };
+    lines.push(first_clean.to_owned());
+    for row in &rows[start + 1..=end] {
+        let trimmed = row.trim();
+        if trimmed.is_empty() || rule(row) {
+            break;
+        }
+        lines.push(row.trim_start_matches('│').trim().to_owned());
+    }
+    Some(lines.join("\n").trim_end().to_owned())
 }
 
 fn droid_footer(row: &str) -> bool {

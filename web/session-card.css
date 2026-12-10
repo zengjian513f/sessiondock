@@ -57,6 +57,7 @@
 .sd-session-card [data-source="kiro"] { color: var(--kiro, #7c3aed); }
 .sd-session-card [data-source="codebuddy"] { color: var(--codebuddy, #0d9488); }
 .sd-session-card [data-source="droid"] { color: var(--droid, #c66b32); }
+.sd-session-card [data-source="omp"] { color: var(--omp, #e11d48); }
 
 /* Labdesk keeps its live-title marker inside the title link. Place it over the icon. */
 .sd-session-card .t .session-title { position: static; padding-inline-start: 0; color: var(--text); font-size: inherit; font-weight: inherit; }

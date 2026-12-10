@@ -141,7 +141,7 @@ fn classify_with(source: &str, capture: &ScreenCapture, check: Check) -> InputSt
         }
         "grok" => (grok_composer(capture), false, false),
         "opencode" => (opencode_editor(capture), false, false),
-        "agy" | "kiro" | "codebuddy" | "droid" => {
+        "agy" | "kiro" | "codebuddy" | "droid" | "omp" => {
             let text = native_editor(source, capture);
             (
                 text.is_some(),

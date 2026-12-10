@@ -47,7 +47,7 @@ pub const ANCESTRY_DEPTH: usize = 16;
 /// CLI-ancestor and tmux-host walk depth.
 const CLI_ANCESTOR_DEPTH: usize = 12;
 
-const KEYWORDS: [&str; 7] = [
+const KEYWORDS: [&str; 8] = [
     "claude",
     "codex",
     "grok",
@@ -55,8 +55,9 @@ const KEYWORDS: [&str; 7] = [
     "kiro",
     "codebuddy",
     "droid",
+    "omp",
 ];
-const CLI_NAMES: [&str; 11] = [
+const CLI_NAMES: [&str; 12] = [
     "claude",
     "codex",
     "grok",
@@ -68,6 +69,7 @@ const CLI_NAMES: [&str; 11] = [
     "codebuddy-code",
     "cbc",
     "droid",
+    "omp",
 ];
 /// Environment identity a CLI sets for its tool children.
 const ENV_FAMILY: [(&str, &str); 3] = [
@@ -92,12 +94,13 @@ pub const SPAWN_ENV_KEYS: [&str; 5] = [
     "GROK_SESSION_ID",
     "CLAUDE_PID",
 ];
-const SESSION_FILE_MARKERS: [&str; 5] = [
+const SESSION_FILE_MARKERS: [&str; 6] = [
     "/.codex/sessions/",
     "/.claude/projects/",
     "/.grok/",
     "/.codebuddy/projects/",
     "/.factory/sessions/",
+    "/.omp/agent/sessions/",
 ];
 
 /// Where session files may live: the literal home markers plus the
@@ -242,6 +245,8 @@ pub fn cli_family(argv0: &str) -> Option<&'static str> {
         Some("kiro")
     } else if head.eq_ignore_ascii_case("droid") {
         Some("droid")
+    } else if head.eq_ignore_ascii_case("omp") {
+        Some("omp")
     } else if head.eq_ignore_ascii_case("codebuddy")
         || head.eq_ignore_ascii_case("codebuddy-code")
         || head.eq_ignore_ascii_case("cbc")

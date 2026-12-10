@@ -257,6 +257,14 @@ fn choice_args(spec: &LaunchSpec) -> Vec<String> {
                 args.extend(["--reasoning-effort".into(), effort.into()]);
             }
         }
+        Source::Omp => {
+            if let Some(model) = model {
+                args.extend(["--model".into(), model.into()]);
+            }
+            if let Some(effort) = effort {
+                args.extend(["--thinking".into(), effort.into()]);
+            }
+        }
         Source::Droid | Source::Opencode | Source::Shell => {}
     }
     args
@@ -723,9 +731,11 @@ impl Launcher {
                 Launch::Resume { sid, .. } => {
                     let defaults: &[&str] = match spec.source() {
                         Source::Codex => &["resume", SID_PLACEHOLDER],
-                        Source::Droid | Source::Claude | Source::Grok | Source::Codebuddy => {
-                            &["--resume", SID_PLACEHOLDER]
-                        }
+                        Source::Droid
+                        | Source::Claude
+                        | Source::Grok
+                        | Source::Codebuddy
+                        | Source::Omp => &["--resume", SID_PLACEHOLDER],
                         Source::Opencode => &["--session", SID_PLACEHOLDER],
                         Source::Agy => &["--conversation", SID_PLACEHOLDER],
                         Source::Kiro => {

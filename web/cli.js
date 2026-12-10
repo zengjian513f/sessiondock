@@ -139,6 +139,7 @@ const SESSIONDOCK_CLIS = Object.freeze({
   kiro: new SessionDockCli('kiro', 'Kiro', 'i-kiro', 'var(--kiro)'),
   codebuddy: new SessionDockCli('codebuddy', 'CodeBuddy', 'i-codebuddy', 'var(--codebuddy)'),
   droid: new SessionDockCli('droid', 'Droid', 'i-droid', 'var(--droid)'),
+  omp: new SessionDockCli('omp', 'OMP', 'i-omp', 'var(--omp)'),
   agy: new SessionDockCli('agy', 'Agy', 'i-agy', 'var(--agy)'),
   grok: new SessionDockCli('grok', 'Grok', 'i-grok', 'var(--grok)'),
   claude: new ClaudeCli(),
@@ -154,7 +155,7 @@ function sessionSourceOf(sourceOrUid) {
   const value = String(sourceOrUid || '');
   let source = value.split(':', 1)[0];
   if (source === 'tmux') {
-    source = value.match(/^tmux:sessiondock-(claude|codex|grok|opencode|agy|kiro|codebuddy|droid)-/)?.[1] || source;
+    source = value.match(/^tmux:sessiondock-(claude|codex|grok|opencode|agy|kiro|codebuddy|droid|omp)-/)?.[1] || source;
   }
   return source;
 }

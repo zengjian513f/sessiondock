@@ -17,6 +17,7 @@ pub enum Source {
     Kiro,
     Codebuddy,
     Droid,
+    Omp,
 }
 
 impl Source {
@@ -31,6 +32,7 @@ impl Source {
             "kiro" => Some(Self::Kiro),
             "codebuddy" => Some(Self::Codebuddy),
             "droid" => Some(Self::Droid),
+            "omp" => Some(Self::Omp),
             _ => None,
         }
     }
@@ -46,6 +48,7 @@ impl Source {
             Self::Kiro => "kiro",
             Self::Codebuddy => "codebuddy",
             Self::Droid => "droid",
+            Self::Omp => "omp",
         }
     }
 }

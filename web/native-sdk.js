@@ -6,7 +6,7 @@ const NATIVE_SDK_SOURCES = Object.freeze({
   claude: {source: 'claude', title: 'Claude'}, grok: {source: 'grok', title: 'Grok'},
   opencode: {source: 'opencode', title: 'OpenCode'}, agy: {source: 'agy', title: 'Agy'},
   kiro: {source: 'kiro', title: 'Kiro'}, codebuddy: {source: 'codebuddy', title: 'CodeBuddy'},
-  droid: {source: 'droid', title: 'Droid'},
+  droid: {source: 'droid', title: 'Droid'}, omp: {source: 'omp', title: 'OMP'},
 });
 
 // Shallowly isolate top-level snapshot containers mutated by UI state while
@@ -340,7 +340,7 @@ const NativeSdkView = {
   uid: '', agent: null, pane: null, generation: 0, connected: false,
   available(uid, agent) {
     const source = String(uid || '').split(':')[0];
-    return !(agent && ['claude', 'kiro', 'codebuddy'].includes(source))
+    return !(agent && ['claude', 'kiro', 'codebuddy', 'omp'].includes(source))
       && (HUB_MODE ? hubSdkViewAvailable(source, nodeOf(uid)) : nativeSdkAvailable(source));
   },
   layoutToolbar() { NativeSdkControls.layout(this); },
@@ -1409,7 +1409,7 @@ const NativeSdkView = {
 
   async send(operation = 'turn') {
     if (!this.input || !this.pane) return;
-    const source = this.uid.split(':')[0], composerSteer = ['kiro', 'droid', 'agy'].includes(source);
+    const source = this.uid.split(':')[0], composerSteer = ['kiro', 'droid', 'agy', 'omp'].includes(source);
     if (operation === 'steer' && composerSteer && (!this.running || SdkUI.agySteerBlocked(this))) operation = 'turn';
     const steer = operation === 'steer', auditUid = this.uid;
     if (steer && (!composerSteer || !this.running || !this.capabilities.steer)) {

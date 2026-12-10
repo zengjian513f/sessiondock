@@ -41,6 +41,7 @@ pub(crate) mod model_cache;
 mod native_replay;
 pub(crate) mod native_sdk;
 mod observe;
+pub(crate) mod omp_sdk;
 pub(crate) mod opencode_sdk;
 pub mod operator_cli;
 pub(crate) mod polls;
@@ -408,6 +409,7 @@ fn build_app(
                     &config.roots.codex,
                     &config.roots.grok,
                     &config.roots.kiro,
+                    &config.roots.omp,
                 ]
                 .into_iter()
                 .flatten()
@@ -467,7 +469,8 @@ fn build_app(
         "agy",
         "kiro",
         "codebuddy",
-        "droid"
+        "droid",
+        "omp"
     ]);
     capabilities["conversation_path_completion"] = capabilities["conversation_send"].clone();
     capabilities["session_delete_tree"] = serde_json::json!(
@@ -477,7 +480,8 @@ fn build_app(
             && (config.roots.codex.is_some()
                 || config.roots.claude.is_some()
                 || config.roots.grok.is_some()
-                || config.roots.droid.is_some())
+                || config.roots.droid.is_some()
+                || config.roots.omp.is_some())
     );
     let voice = voice::VoiceService::from_env();
     capabilities["voice_input"] = serde_json::json!(voice.is_some());

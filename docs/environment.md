@@ -18,14 +18,18 @@ constructors; this is not an inventory of every environment variable read by CLI
 | `SESSIONDOCK_BUG_REPORT_WORKER` | `bug_report_worker` | no (default) | Saving diagnostics does not implicitly authorize a CLI worker; SESSIONDOCK_BUG_REPORT_WORKER must be true or false | no | [bug-report.md](bug-report.md), [capabilities.md](capabilities.md) |
 | `SESSIONDOCK_BIND` | `bind` | no (default) | invalid SESSIONDOCK_BIND | isolated_server | [hub.md](hub.md), [runbook-dev.md](runbook-dev.md) |
 | `SESSIONDOCK_WEB_DIR` | `web_dir` | no (default) |  | isolated_server | [deploy-hub.md](deploy-hub.md), [hub.md](hub.md), [release.md](release.md), [runbook-dev.md](runbook-dev.md) |
-| `SESSIONDOCK_CLAUDE_ROOT` | `roots.claude` | no (Option) | nonempty; directory when present; missing roots are retried | isolated_server | [liveness.md](liveness.md), [read-model.md](read-model.md) |
-| `SESSIONDOCK_CODEX_ROOT` | `roots.codex` | no (Option) | nonempty; directory when present; missing roots are retried | isolated_server | [codex-names.md](codex-names.md), [codex-sdk.md](codex-sdk.md), [read-model.md](read-model.md) |
-| `SESSIONDOCK_GROK_ROOT` | `roots.grok` | no (Option) | nonempty; directory when present; missing roots are retried | isolated_server | [read-model.md](read-model.md) |
-| `SESSIONDOCK_OPENCODE_ROOT` | `roots.opencode` | no (Option) | nonempty; directory when present; missing roots are retried | no | [opencode.md](opencode.md) |
-| `SESSIONDOCK_AGY_ROOT` | `roots.agy` | no (Option) | nonempty; directory when present; missing roots are retried | no | [agy.md](agy.md), [read-model.md](read-model.md) |
-| `SESSIONDOCK_CODEBUDDY_ROOT` | `roots.codebuddy` | no (Option) | empty disables; otherwise a directory (missing roots are retried); default `$HOME/.codebuddy/projects` | no | [codebuddy.md](codebuddy.md) |
+| `SESSIONDOCK_CLAUDE_ROOT` | `?` | no (default) | must not be empty; must be a directory | isolated_server | [liveness.md](liveness.md), [read-model.md](read-model.md) |
+| `SESSIONDOCK_CODEX_ROOT` | `?` | no (default) | must not be empty; must be a directory | isolated_server | [codex-names.md](codex-names.md), [read-model.md](read-model.md) |
+| `SESSIONDOCK_GROK_ROOT` | `?` | no (default) | must not be empty; must be a directory | isolated_server | [read-model.md](read-model.md) |
+| `SESSIONDOCK_OPENCODE_ROOT` | `?` | no (default) | must not be empty; must be a directory | no | [opencode.md](opencode.md) |
+| `SESSIONDOCK_AGY_ROOT` | `?` | no (default) | must not be empty; must be a directory | no | [agy.md](agy.md), [read-model.md](read-model.md) |
+| `SESSIONDOCK_KIRO_ROOT` | `?` | no (default) |  | no | [kiro.md](kiro.md) |
+| `SESSIONDOCK_CODEBUDDY_ROOT` | `?` | no (default) |  | no | [codebuddy.md](codebuddy.md) |
+| `SESSIONDOCK_DROID_ROOT` | `?` | no (default) |  | no | [droid-sdk.md](droid-sdk.md) |
+| `SESSIONDOCK_OMP_ROOT` | `?` | no (default) |  | no | [omp-sdk.md](omp-sdk.md), [omp.md](omp.md) |
 | `SESSIONDOCK_PTYHOST_DIR` | `ptyhost_dir` | no (Option) | Opt-in isolated terminal transport; must not be empty; must be a directory | isolated_server | [capabilities.md](capabilities.md), [lifecycle-http.md](lifecycle-http.md), [processes.md](processes.md), [runbook-dev.md](runbook-dev.md), [terminal-ownership.md](terminal-ownership.md) |
-| `SESSIONDOCK_STATE_DIR` | `state_dir` | no (Option) | SessionDock-owned preferences and grants; must not be empty; must be a directory | isolated_server | [capabilities.md](capabilities.md), [codex-sdk.md](codex-sdk.md), [diagnostics.md](diagnostics.md), [logging.md](logging.md), [quotas.md](quotas.md), [runbook-dev.md](runbook-dev.md) |
+| `SESSIONDOCK_STATE_DIR` | `state_dir` | no (Option) | SessionDock-owned preferences and grants; must not be empty; must be a directory | isolated_server | [agy.md](agy.md), [capabilities.md](capabilities.md), [claude-sdk.md](claude-sdk.md), [codex-sdk.md](codex-sdk.md), [diagnostics.md](diagnostics.md), [frontend-migration-surfaces.md](frontend-migration-surfaces.md), [logging.md](logging.md), [quotas.md](quotas.md), [runbook-dev.md](runbook-dev.md) |
+| `SESSIONDOCK_KIRO_PROJECTION_ROOT` | `roots` | no (default) |  | no | [kiro.md](kiro.md) |
 | `SESSIONDOCK_LIFECYCLE_DIR` | `lifecycle_dir` | no (Option) | Creation receipts directory | isolated_server | [capabilities.md](capabilities.md), [lifecycle-http.md](lifecycle-http.md) |
 | `SESSIONDOCK_LAUNCHER_CONFIG` | `launcher_config` | no (Option) | Server-owned adapter/launcher JSON, not browser input | isolated_server | [lifecycle-http.md](lifecycle-http.md) |
 | `SESSIONDOCK_AUDIT_DIR` | `audit_dir` | no (Option) | Write budgets (jobs, bytes, chunk, expiry); production defaults | isolated_server | [capabilities.md](capabilities.md), [deploy-hub.md](deploy-hub.md), [diagnostics.md](diagnostics.md), [hub.md](hub.md), [logging.md](logging.md) |
@@ -36,7 +40,8 @@ constructors; this is not an inventory of every environment variable read by CLI
 | `SESSIONDOCK_PROC_ROOT` | `proc_root` | no (default) | Process table to scan; `/proc` by default and a synthetic tree in tests | no | [liveness.md](liveness.md), [process-links.md](process-links.md) |
 | `SESSIONDOCK_GROK_ACTIVE` | `grok_active` | no (Option) | Optional override for `~/.grok/active_sessions.json` | no | [liveness.md](liveness.md) |
 | `SESSIONDOCK_OPENCODE_DB` | `opencode_db` | no (Option) | OpenCode's session database (`opencode.db`), opened read-only and mirrored into `roots.opencode` (`sessions::opencode`) | no | [opencode.md](opencode.md) |
-| `SESSIONDOCK_AGY_HOME` | `agy_home` | no (Option) | Agy native data directory, read-only; paired with the private agy mirror root; SESSIONDOCK_AGY_HOME and SESSIONDOCK_AGY_ROOT are set together | no | [agy.md](agy.md), [lifecycle-http.md](lifecycle-http.md), [liveness.md](liveness.md), [read-model.md](read-model.md) |
+| `SESSIONDOCK_AGY_HOME` | `agy_home` | no (Option) | Agy native data directory, read-only; paired with the private agy mirror root | no | [agy.md](agy.md), [lifecycle-http.md](lifecycle-http.md), [liveness.md](liveness.md), [read-model.md](read-model.md) |
+| `SESSIONDOCK_AGY_TRANSCRIPT_HOME` | `agy_transcript_home` | no (Option) | Explicit read-only fallback for full transcripts of catalogued Agy sessions | no | [agy.md](agy.md) |
 | `SESSIONDOCK_SHELL_ENV_COMMAND` | `shell_env_command` | no (Option) | Login-shell wrapper the service itself was started through (`SESSIONDOCK_SHELL_ENV_COMMAND`); enables `/api/shell-env` | no | [shell-env.md](shell-env.md) |
 | `SESSIONDOCK_SHELL_ENV_WATCH` | `shell_env_watch` | no (default) | Startup files whose change triggers an immediate recheck (`SESSIONDOCK_SHELL_ENV_WATCH`, `:`-separated) | no | [shell-env.md](shell-env.md) |
 | `SESSIONDOCK_NODE_BIND` | `node_bind` | no (Option) | Second listener for Hub traffic; invalid SESSIONDOCK_NODE_BIND | no | [deploy-hub.md](deploy-hub.md), [deploy-macos.md](deploy-macos.md), [hub.md](hub.md), [security-model.md](security-model.md) |
@@ -64,6 +69,7 @@ constructors; this is not an inventory of every environment variable read by CLI
 
 | Variable | Field | Required | Validation | Set by tests | Docs |
 | --- | --- | --- | --- | --- | --- |
+| `SESSIONDOCK_HUB_SNAPSHOT_INTERVAL_SECS` | `snapshot_interval` | no (default) | SESSIONDOCK_HUB_SNAPSHOT_INTERVAL_SECS: maximum periodic save frequency; invalid SESSIONDOCK_HUB_SNAPSHOT_INTERVAL_SECS; SESSIONDOCK_HUB_SNAPSHOT_INTERVAL_SECS must be positive | no | [hub.md](hub.md) |
 | `SESSIONDOCK_HUB_BIND` | `bind` | no (default) | `SESSIONDOCK_HUB_BIND`, default `127.0.0.1:8742`; loopback only; invalid SESSIONDOCK_HUB_BIND; the hub has no authentication of its own; SESSIONDOCK_HUB_BIND must be a loopback address | no | [deploy-hub.md](deploy-hub.md), [hub.md](hub.md) |
 | `SESSIONDOCK_PUBLIC_HOSTS` | `public_hosts` | no (default) | `SESSIONDOCK_PUBLIC_HOSTS`: authorities accepted besides loopback when the hub page sits behind the authenticated reverse proxy (same rule and parser as the node, `config::parse_public_hosts`) | no | [deploy-hub.md](deploy-hub.md), [hub.md](hub.md) |
 | `SESSIONDOCK_HUB_NODES` | `nodes_file` | no (default) | `SESSIONDOCK_HUB_NODES`: the registry file (`hub-nodes.json`) | no | [deploy-hub.md](deploy-hub.md), [hub.md](hub.md) |

@@ -199,6 +199,9 @@ enum NodeKind {
     ProjectSubagents(&'static str),
     DroidRoot,
     DroidProject,
+    OmpRoot,
+    OmpProject,
+    OmpSession,
     CodexDir,
     GrokRoot,
     GrokProject,
@@ -435,6 +438,7 @@ fn root_kind(source: &'static str) -> NodeKind {
     match source {
         "claude" | "codebuddy" => NodeKind::ProjectRoot(source),
         "droid" => NodeKind::DroidRoot,
+        "omp" => NodeKind::OmpRoot,
         "codex" => NodeKind::CodexDir,
         "grok" => NodeKind::GrokRoot,
         "opencode" | "agy" => NodeKind::MirrorRoot(source),
@@ -793,6 +797,44 @@ fn refresh_node(
                 local_recheck |= file_alias;
                 node.items.clear();
                 collect_jsonl_files("droid", root, &node.path, listed, &mut node.items);
+                node.clear_children();
+            }
+            NodeKind::OmpRoot => {
+                let dir = preopened.expect("omp root");
+                let (subs, dir_sym) = list_subdirs(dir, &node.path, true);
+                local_recheck |= dir_sym;
+                node.items.clear();
+                let desired = subs
+                    .into_iter()
+                    .map(|(n, is_sym)| (n, NodeKind::OmpProject, inherited_recheck || is_sym))
+                    .collect();
+                sync_children(node, desired, inotify);
+                refresh_children(node, root, Some(dir), false, inotify, inherited_recheck)?;
+            }
+            NodeKind::OmpProject => {
+                let dir = preopened.expect("omp project");
+                let (listed, file_alias) = list_files(dir, &node.path);
+                let (subs, dir_sym) = list_subdirs(dir, &node.path, true);
+                local_recheck |= file_alias || dir_sym;
+                node.items.clear();
+                let listed = listed
+                    .into_iter()
+                    .filter(|(name, _)| !name.starts_with('.'))
+                    .collect();
+                collect_jsonl_files("omp", root, &node.path, listed, &mut node.items);
+                let desired = subs
+                    .into_iter()
+                    .map(|(n, is_sym)| (n, NodeKind::OmpSession, inherited_recheck || is_sym))
+                    .collect();
+                sync_children(node, desired, inotify);
+                refresh_children(node, root, Some(dir), false, inotify, inherited_recheck)?;
+            }
+            NodeKind::OmpSession => {
+                let dir = preopened.expect("omp session subagents");
+                let (listed, file_alias) = list_files(dir, &node.path);
+                local_recheck |= file_alias;
+                node.items.clear();
+                super::collect_omp_subagents(root, &node.path, &listed, &mut node.items);
                 node.clear_children();
             }
             NodeKind::CodexDir => {

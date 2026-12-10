@@ -311,7 +311,8 @@ def main():
                     row = next(row for row in listed["sessions"] if row["uid"] == uid)
                     assert row["name"] == receipt["name"] and row["instance_id"] == receipt["instance_id"] and row["sid"] == receipt["declared_sid"], row
                     assert listed["resume_sources"] == {"claude": True, "codex": True, "grok": False,
-                        "opencode": False, "agy": False, "kiro": False, "codebuddy": False}, listed
+                        "opencode": False, "agy": False, "kiro": False, "codebuddy": False,
+                        "droid": False, "omp": False}, listed
 
                     # ---- Resume the synthetic Codex session with the existing console button.
                     page.locator(f'#side .item[data-uid="{codex_uid}"]').click()

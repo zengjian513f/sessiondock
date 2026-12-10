@@ -731,6 +731,7 @@ impl Index {
             kiro: freeze(roots.kiro),
             codebuddy: freeze(roots.codebuddy),
             droid: freeze(roots.droid),
+            omp: freeze(roots.omp),
         };
         Self {
             roots,
@@ -1216,6 +1217,7 @@ fn discover_walk(roots: &SessionRoots) -> Result<Vec<Discovered>, SessionError> 
         match source {
             "claude" | "codebuddy" => walk.project_sessions(&dir, source)?,
             "droid" => walk.droid(&dir)?,
+            "omp" => walk.omp(&dir)?,
             "codex" => walk.codex(&dir, PathBuf::new())?,
             "opencode" | "agy" => walk.database_mirror(&dir, source)?,
             "kiro" => walk.database_mirror(&dir, "kiro")?,
@@ -1414,6 +1416,37 @@ fn collect_subagents(
     }
 }
 
+fn collect_omp_subagents(
+    root: &Path,
+    dir_path: &Path,
+    listed: &[(String, Stamp)],
+    out: &mut Vec<Discovered>,
+) {
+    for (name, stamp) in listed {
+        if name.starts_with('.') || stamp.size == 0 {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".jsonl") else {
+            continue;
+        };
+        if stem.is_empty() {
+            continue;
+        }
+        let path = dir_path.join(name);
+        out.push(Discovered {
+            source: "omp",
+            root: root.to_path_buf(),
+            data: path.clone(),
+            path,
+            summary_path: None,
+            stamp: Some(*stamp),
+            summary_stamp: None,
+            events_stamp: None,
+            agent_id: Some(stem.to_owned()),
+        });
+    }
+}
+
 impl Walk<'_> {
     /// `<root>/<project>/<sid>.jsonl` and `<root>/<project>/<sid>/subagents/agent-*.jsonl`.
     fn project_sessions(&mut self, root: &Dir, source: &'static str) -> Result<(), SessionError> {
@@ -1464,6 +1497,31 @@ impl Walk<'_> {
                 files(&project_dir, &project_path),
                 self.found,
             );
+        }
+        Ok(())
+    }
+
+    /// `<root>/<encoded-cwd>/<ts>_<sid>.jsonl` and `<root>/<encoded-cwd>/<ts>_<sid>/<agent>.jsonl`.
+    fn omp(&mut self, root: &Dir) -> Result<(), SessionError> {
+        for project in subdirectories(root, self.root) {
+            let project_path = self.root.join(&project);
+            let Ok(project_dir) = Dir::open_ambient_dir(&project_path, ambient_authority()) else {
+                continue;
+            };
+            let listed = files(&project_dir, &project_path)
+                .into_iter()
+                .filter(|(name, _)| !name.starts_with('.'))
+                .collect();
+            collect_jsonl_files("omp", self.root, &project_path, listed, self.found);
+            for session in subdirectories(&project_dir, &project_path) {
+                let session_path = project_path.join(&session);
+                let Ok(session_dir) = Dir::open_ambient_dir(&session_path, ambient_authority())
+                else {
+                    continue;
+                };
+                let sub_listed = files(&session_dir, &session_path);
+                collect_omp_subagents(self.root, &session_path, &sub_listed, self.found);
+            }
         }
         Ok(())
     }

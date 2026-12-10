@@ -160,6 +160,7 @@ impl VerifiedNativeBinding {
             "kiro" => Source::Kiro,
             "codebuddy" => Source::Codebuddy,
             "droid" => Source::Droid,
+            "omp" => Source::Omp,
             _ => return Err(Error::InvalidBinding),
         };
         if source != receipt.spec().source()
@@ -1792,6 +1793,7 @@ fn host_source(source: Source) -> ptyhost_client::Source {
         Source::Kiro => ptyhost_client::Source::Kiro,
         Source::Codebuddy => ptyhost_client::Source::Codebuddy,
         Source::Droid => ptyhost_client::Source::Droid,
+        Source::Omp => ptyhost_client::Source::Omp,
         Source::Shell => ptyhost_client::Source::Shell,
     }
 }

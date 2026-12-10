@@ -79,6 +79,7 @@ pub fn source_label(source: Source) -> &'static str {
         Source::Kiro => "Kiro",
         Source::Codebuddy => "CodeBuddy",
         Source::Droid => "Droid",
+        Source::Omp => "OMP",
         Source::Shell => "SSH",
     }
 }
@@ -93,6 +94,7 @@ pub fn source_name(source: Source) -> &'static str {
         Source::Kiro => "kiro",
         Source::Codebuddy => "codebuddy",
         Source::Droid => "droid",
+        Source::Omp => "omp",
         Source::Shell => "shell",
     }
 }

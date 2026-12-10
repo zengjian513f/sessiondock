@@ -70,6 +70,7 @@ struct Roots {
     kiro: Option<PathBuf>,
     codebuddy: Option<PathBuf>,
     droid: Option<PathBuf>,
+    omp: Option<PathBuf>,
 }
 
 impl From<Roots> for SessionRoots {
@@ -84,6 +85,7 @@ impl From<Roots> for SessionRoots {
             kiro: r.kiro,
             codebuddy: r.codebuddy,
             droid: r.droid,
+            omp: r.omp,
         }
     }
 }

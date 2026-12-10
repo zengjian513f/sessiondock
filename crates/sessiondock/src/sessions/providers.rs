@@ -9,6 +9,7 @@ pub(super) mod envelopes;
 mod grok;
 mod image_content;
 pub(crate) mod kiro;
+pub(crate) mod omp;
 mod opencode;
 mod tools;
 
@@ -317,6 +318,7 @@ pub(super) fn parse_options_with_media<'a>(
             "kiro" => parser.kiro(record, *end),
             "codebuddy" => parser.codebuddy(record, *end),
             "droid" => parser.droid(record, *end),
+            "omp" => parser.omp(record, *end),
             _ => Err("未知原生数据源".to_owned()),
         };
         if let Err(reason) = result {
@@ -325,6 +327,9 @@ pub(super) fn parse_options_with_media<'a>(
     }
     if source == "codebuddy" {
         parser.codebuddy_phases();
+    }
+    if source == "omp" {
+        parser.omp_phases();
     }
     // Non-fatal: the session stays supported; the row reports what was skipped.
     meta["migration_warnings"] = json!(parser.skipped.warnings());
@@ -410,6 +415,9 @@ fn metadata(
     }
     if source == "droid" {
         return droid::metadata(path, records, fallback);
+    }
+    if source == "omp" {
+        return omp::metadata(path, records, fallback);
     }
     let filename = path
         .file_stem()

@@ -663,6 +663,7 @@ fn source_of(scope: &crate::sessions::NativeScope) -> Option<Source> {
         "kiro" => Some(Source::Kiro),
         "codebuddy" => Some(Source::Codebuddy),
         "droid" => Some(Source::Droid),
+        "omp" => Some(Source::Omp),
         _ => None,
     }
 }

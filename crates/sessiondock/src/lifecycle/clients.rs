@@ -315,12 +315,13 @@ fn version(profile: &CliProfile) -> (bool, String) {
 /// The first `1.2.3`-shaped word of a `--version` line: `2.1.285 (Claude
 /// Code)`, `codex-cli 0.159.2`, `grok 1.0.34 (…) [stable]`, `opencode v2.0.18`.
 pub fn version_number(line: &str) -> Option<String> {
-    line.split_whitespace().find_map(|word| {
-        let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        let word = word.strip_prefix(['v', 'V']).unwrap_or(word);
-        (word.starts_with(|c: char| c.is_ascii_digit()) && word.contains('.'))
-            .then(|| word.to_owned())
-    })
+    line.split(|c: char| c.is_whitespace() || c == '/')
+        .find_map(|word| {
+            let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            let word = word.strip_prefix(['v', 'V']).unwrap_or(word);
+            (word.starts_with(|c: char| c.is_ascii_digit()) && word.contains('.'))
+                .then(|| word.to_owned())
+        })
 }
 
 /// The newest version on the channel each CLI's own updater follows:
@@ -415,6 +416,28 @@ fn latest(profile: &CliProfile) -> Option<String> {
                                 .and_then(version_number)
                         })
                         .flatten()
+                })
+        }
+        Source::Omp => {
+            let outcome = run(profile, &["update", "--check"], LATEST_TIMEOUT).ok()?;
+            if !outcome.status.is_some_and(|status| status.success()) {
+                return None;
+            }
+            let output = outcome.output;
+            output
+                .lines()
+                .find(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower.contains("available")
+                        || lower.contains("latest")
+                        || lower.contains("new version")
+                        || lower.contains("up to date")
+                        || lower.contains("up-to-date")
+                })
+                .and_then(|line| {
+                    line.split(|c: char| c.is_whitespace() || c == '/')
+                        .rev()
+                        .find_map(version_number)
                 })
         }
         Source::Kiro | Source::Shell => None,

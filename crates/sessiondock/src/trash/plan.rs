@@ -119,6 +119,7 @@ impl Plan {
                 "grok" => roots.grok.as_ref(),
                 "codebuddy" => roots.codebuddy.as_ref(),
                 "droid" => roots.droid.as_ref(),
+                "omp" => roots.omp.as_ref(),
                 _ => None,
             }
             .ok_or_else(no_root)?
@@ -158,7 +159,7 @@ impl Plan {
                 // CodeBuddy trash moves the main transcript only.
                 push(origin.clone(), FileRole::Data)?;
             }
-            "claude" | "codex" => {
+            "claude" | "codex" | "omp" => {
                 push(origin.clone(), FileRole::Data)?;
                 for item in row["agent_items"].as_array().into_iter().flatten() {
                     let path = PathBuf::from(text(item, "path"));
