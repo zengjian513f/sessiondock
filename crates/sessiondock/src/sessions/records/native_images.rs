@@ -198,6 +198,36 @@ pub(crate) fn prepare_with_replay(
         }
         Some(node)
     }
+    if source == "codex" && kind(&root) == "event_msg" {
+        let completed = get(&root, "payload").map(kind) == Some("item_completed");
+        let mut item_path = Vec::new();
+        if let Some(item) = routed(&mut root, &["payload", "item"], &mut item_path) {
+            let generated = completed
+                && kind(item) == "Extension"
+                && get(item, "kind").and_then(text) == Some("image_gen.generation")
+                && get(item, "status").and_then(text) == Some("completed");
+            if !generated {
+                // Do not read back any retained span in a duplicate/telemetry item.
+                *item = Node::Null;
+            } else if let Node::Object(fields) = item
+                && matches!(fields.get("result"), Some(Node::String(Text::Span(_))))
+                && let Some(Node::String(Text::Span(span))) = fields.shift_remove("result")
+                && let Ok(image) = make_span(SpanImage {
+                    mime: "image/png".into(),
+                    payload_digest: *span.digest(),
+                    span,
+                    encoded_offset: 0,
+                    plan: None,
+                })
+            {
+                sidecars.push(Sidecar {
+                    image: Some(image),
+                    tool_error: None,
+                    path: item_path,
+                });
+            }
+        }
+    }
     if !route.is_empty()
         && let Some(node) = routed(&mut root, route, &mut path)
     {

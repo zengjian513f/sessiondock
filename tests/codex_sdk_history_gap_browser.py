@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Join a full active Codex replay to real paginated history without moving old input."""
 import argparse
+from base64 import b64encode
 from pathlib import Path
+from struct import pack
 import tempfile
 from types import SimpleNamespace
+import zlib
 
 from playwright.sync_api import expect, sync_playwright
 from codex_sdk_browser import THREAD, build, server
 from codex_sdk_status_browser import StatusDaemon
 from history_fixtures import BINARY, codex_row, encoded
 from hub_fixtures import Hub, free_port
+from media_browser import PNG, image
 from node_auth_fixtures import TOKEN, node_env
 from sdk_selection_fixtures import snapshots
 from sdk_ui_fixtures import start_sdk
@@ -240,6 +244,122 @@ def exercise_tail_streaming(browser, base, events, shots, label, corpus):
         print(f'PASS {label} {width} {theme}: reply stays mounted across mismatched rollout user ID and grows in place', flush=True)
 
 
+def generated_png():
+    def chunk(kind, data):
+        return pack('>I', len(data)) + kind + data + pack('>I', zlib.crc32(kind + data))
+
+    palette = bytes.fromhex('f1f5f9 dbeafe ccfbf1 ede9fe')
+    bands = ((64, 0), (488, 1), (24, 0), (392, 2), (24, 0), (480, 3), (64, 0))
+    panel = b'\0' + b''.join(bytes([color]) * width for width, color in bands)
+    margin = bytes(1537)
+    pixels = margin * 80 + panel * 864 + margin * 80
+    # Keep a large physical result string, as in a native generation record.
+    return b64encode(b'\x89PNG\r\n\x1a\n'
+                     + chunk(b'IHDR', pack('>IIBBBBB', 1536, 1024, 8, 3, 0, 0, 0))
+                     + chunk(b'PLTE', palette)
+                     + chunk(b'IDAT', zlib.compress(pixels, level=0))
+                     + chunk(b'IEND', b'')).decode()
+
+
+def exercise_generated_image(browser, base, events, shots, label, corpus):
+    png = generated_png()
+    path = corpus.paths['sdk']
+    for width, theme in [(1440, 'light'), (1440, 'dark'), (390, 'light'), (390, 'dark')]:
+        turn = f'image-{label}-{width}-{theme}'
+        result_id = f'exec-{turn}'
+        prompt = f'画一张网络结构对比图 · {label} {width} {theme}'
+        reply = f'三种网络共享输入，分别提取不同长度的历史特征。 · {label} {width} {theme}'
+        context = browser.new_context(viewport={'width': width, 'height': 960},
+                                      color_scheme=theme, service_workers='block')
+        page = context.new_page()
+        events.packet = {'type': 'snapshot', 'seq': 0, 'raw': {
+            'items': [], 'summary': {'settings': {}, 'queue': [], 'status': {'type': 'idle'}}}}
+        context.route('**/api/codex-sdk/open', lambda r: r.fulfill(json={'ok': True, 'raw': {}}))
+        context.route('**/api/codex-sdk/events?*', lambda r: r.continue_(url=events.url))
+        page.goto(base, wait_until='domcontentloaded')
+        page.locator('#side .item[data-uid^="codex:"]').first.click()
+        start_sdk(page)
+        history = page.locator('.sdk-history')
+        previous_images = history.locator('.generated-image img').count()
+
+        def emit(method, **raw):
+            events.publish({'seq': events.packet['seq'] + 1, 'method': method, 'raw': {'turnId': turn, **raw}})
+
+        def append(*rows):
+            with path.open('ab') as native:
+                native.write(b''.join(encoded(row) for row in rows))
+
+        def message(role, text, phase=None):
+            return codex_row('response_item', {'type': 'message', 'role': role, 'turn_id': turn, 'phase': phase,
+                'content': [{'type': 'input_text' if role == 'user' else 'output_text', 'text': text}]})
+
+        def completed(**fields):
+            return codex_row('event_msg', {'type': 'item_completed', 'turn_id': turn,
+                'item': {'type': 'Extension', 'kind': 'image_gen.generation', 'status': 'completed', **fields}})
+
+        emit('turn/started', turn={'id': turn, 'status': 'inProgress'})
+        emit('item/completed', item={'id': f'{turn}-sdk-u', 'type': 'userMessage',
+                                   'content': [{'type': 'text', 'text': prompt}]})
+        append(codex_row('event_msg', {'type': 'task_started', 'turn_id': turn}),
+               message('user', prompt), message('assistant', '我先核对实盘配置。', 'commentary'),
+               codex_row('response_item', {'type': 'custom_tool_call', 'turn_id': turn, 'name': 'exec',
+                                          'call_id': 'draw', 'input': 'synthetic drawing request'}),
+               completed(id=result_id, result=png, savedPath='/synthetic/missing-generated.png'),
+               codex_row('response_item', {'type': 'custom_tool_call_output', 'turn_id': turn, 'call_id': 'draw',
+                   'output': [{'type': 'input_text', 'text': 'Script completed'}, image('codex', png)]}))
+        emit('item/completed', item={'id': result_id, 'type': 'imageGeneration', 'status': 'completed',
+                                    'savedPath': '/synthetic/missing-generated.png'})
+        live = page.locator('.sdk-live .generated-image img')
+        expect(live).to_be_visible()
+        live.scroll_into_view_if_needed()
+        page.wait_for_function("document.querySelector('.sdk-live .generated-image img')?.naturalWidth === 1536")
+        if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-image-live.png'))
+
+        append(completed(id=f'{turn}-small', result=PNG),
+               completed(id='failed-image', status='failed', result=PNG),
+               completed(id='other-extension', kind='synthetic.other', result=PNG),
+               message('assistant', reply, 'final_answer'),
+               codex_row('event_msg', {'type': 'task_complete', 'turn_id': turn, 'last_agent_message': reply}))
+        emit('turn/completed', turn={'id': turn, 'status': 'completed'})
+
+        def visible_image(box):
+            panel = box.locator('.generated-image img')
+            expect(panel).to_have_count(previous_images + 2)
+            first = panel.nth(previous_images)
+            first.scroll_into_view_if_needed()
+            expect(first).to_be_visible()
+            assert first.evaluate("img => img.closest('.turn-process') === null")
+            page.wait_for_function("img => img.naturalWidth === 1536 && img.naturalHeight === 1024",
+                                   arg=first.element_handle())
+            small = panel.last
+            small.scroll_into_view_if_needed()
+            page.wait_for_function("img => img.naturalWidth === 2", arg=small.element_handle())
+            assert small.evaluate("img => img.getBoundingClientRect().width <= img.naturalWidth + 2")
+            first.evaluate("img => img.closest('.generated-image').previousElementSibling?.scrollIntoView()")
+            return first
+
+        expect(history.get_by_text(reply, exact=True)).to_be_visible()
+        expect(history.locator('.turn-process.folded')).to_have_count(previous_images // 2 + 1)
+        visible_image(history)
+        expect(live).to_have_count(0)
+        if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-image-sdk.png'))
+
+        page.reload(wait_until='domcontentloaded')
+        visible_image(history)
+        page.locator('#a-chat').click()
+        first = visible_image(page.locator('#msgs'))
+        if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-image-chat.png'))
+        with page.expect_popup() as opened:
+            first.click()
+        full_image = opened.value
+        full_image.wait_for_load_state()
+        assert '/api/' in full_image.url and '/media/' in full_image.url
+        assert full_image.locator('img').evaluate('img => img.naturalWidth') == 1536
+        full_image.close()
+        context.close()
+        print(f'PASS {label} {width} {theme}: generated image loads live, with folded tools, after reload and in chat', flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--binary', type=Path, default=BINARY)
@@ -262,6 +382,7 @@ def main():
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
+            run(browser, repeated_input_rows()[:1], exercise_generated_image)
             run(browser, repeated_input_rows(), exercise_repeated_input)
             rows, items = corpus_rows()
             run(browser, rows, lambda b, base, events, shots, label, _: exercise(b, base, events, items, shots, label))

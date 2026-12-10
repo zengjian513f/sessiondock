@@ -11,14 +11,21 @@ use std::io::{self, BufRead, BufReader, Cursor, Read};
 const SMALL: usize = budgets::INLINE_STRING_BYTES;
 mod replay_source;
 
-// This reader serves timeline projection and checkpoint validation. These
-// Codex payload fields are never used for display, media or native identity.
-// The scanner still validates their JSON and the index observes every byte.
+// Keep the fields used by Codex image generation. Other item data duplicates
+// response items or is telemetry. The scanner still validates every byte.
+const CODEX_ITEM: Projection = Projection::Fields(&[
+    ("type", Projection::All),
+    ("kind", Projection::All),
+    ("status", Projection::All),
+    ("id", Projection::All),
+    ("result", Projection::Fields(&[])),
+]);
+
 const CODEX_HISTORY: Projection = Projection::Except(&[(
     "payload",
     Some(Projection::Except(&[
         ("encrypted_content", None),
-        ("item", None),
+        ("item", Some(CODEX_ITEM)),
         ("replacement_history", None),
         ("replacement_history_metadata", None),
         ("retained_context", None),

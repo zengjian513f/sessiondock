@@ -732,6 +732,32 @@ impl Parser<'_> {
                         json!({"reason": payload["reason"], "duration_ms": payload["duration_ms"]}),
                     );
                 }
+                "item_completed"
+                    if payload["item"]["type"] == "Extension"
+                        && payload["item"]["kind"] == "image_gen.generation" =>
+                {
+                    let item = &payload["item"];
+                    if item["status"] == "completed"
+                        && let Some(image) = self
+                            .media
+                            .as_ref()
+                            .and_then(|context| context.lookup(item))
+                            .or_else(|| {
+                                item["result"]
+                                    .as_str()
+                                    .and_then(crate::media::NativeImage::from_generated_png)
+                            })
+                    {
+                        self.emit_media(
+                            end,
+                            "event",
+                            "生成的图片".into(),
+                            &ts,
+                            json!({"event_kind":"generated_image", "counted":false, "native_item_id":item["id"]}),
+                            vec![image],
+                        )?;
+                    }
+                }
                 // These notifications duplicate response_item or are telemetry.
                 "user_message" | "agent_message" | "agent_reasoning" | "token_count" => {}
                 // e.g. item_completed: skipped like the reference adapter.

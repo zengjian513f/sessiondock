@@ -15,6 +15,15 @@ Claude preserves separate content-block events. Codex and Grok keep their
 content array in one event and add `[图片]` only when no text remains. Typed media
 is retained independently of this display grouping.
 
+DELTA (BUG-20261210-033927-f549dd): Codex completed `image_gen.generation`
+extension items with inline PNG results appear in the main conversation, including
+when the turn's tools are folded. The native rollout supplies the bytes
+through the usual opaque media URL. In an active SDK turn, the bridge's
+`imageGeneration` item joins that history event by native item ID. Tool
+outputs retain their own media. The browser exercises live and persisted
+display, reload and full-size image opening on node and Hub.
+[Codex history browser](../tests/codex_sdk_history_gap_browser.py)
+
 Tool result strings and nested stringified envelopes are searched recursively
 without SessionDock-specific depth, candidate-count or replay-work quotas.
 Ordinary user text is not image authority.

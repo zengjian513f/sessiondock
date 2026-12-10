@@ -125,6 +125,11 @@ pub struct NativeImage {
     source: Arc<ImageSource>,
 }
 impl NativeImage {
+    pub(crate) fn from_generated_png(encoded: &str) -> Option<Self> {
+        decoded_length(encoded).ok()?;
+        Self::embedded(Mime::Png, encoded).ok()
+    }
+
     pub fn from_block(block: &Value) -> Option<Self> {
         Self::parse(block).ok().flatten()
     }

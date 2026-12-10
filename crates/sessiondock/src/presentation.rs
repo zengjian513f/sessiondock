@@ -623,6 +623,13 @@ impl<'a> Planner<'a> {
                 false,
             ),
         };
+        let generated = |i: usize| self.metas[i].raw["event_kind"] == "generated_image";
+        let (images, process) = if process.iter().copied().any(generated) {
+            let (images, folded) = process.iter().copied().partition(|&i| generated(i));
+            (images, Cow::Owned(folded))
+        } else {
+            (Vec::new(), process)
+        };
         let plan_items = self.plan_items(&process, false);
         let size = plan_items
             .iter()
@@ -656,6 +663,7 @@ impl<'a> Planner<'a> {
             .collect();
         out.push(json!({"turn":{"items":process.as_ref(),"plan":plan,"key":self.key(ids,opts.native),
             "summary":self.summary(&process, opts.native),"hasConclusion":!final_ids.is_empty(),"inferred":inferred,"interrupted":stopped}}));
+        out.extend(self.messages(&images, false));
         out.extend(self.messages(final_ids, false));
         out.extend(tail);
         out

@@ -1876,6 +1876,10 @@ sd-mermaid:is(:not([data-ready]), [data-view="source"], :not([data-view]):has(ma
   display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 360px));
   gap: 10px; margin: 10px 0 4px;
 }
+.generated-image .media-gallery {
+  grid-template-columns: minmax(0, 720px); margin: 6px 0 12px;
+}
+.generated-image .media-link { align-items: flex-start; }
 .media-link {
   display: flex; flex-direction: column; gap: 4px; color: var(--muted);
   text-decoration: none; font-size: 11px; min-width: 0;

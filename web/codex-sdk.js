@@ -82,6 +82,7 @@ const CodexSdkView = {
     clearTimeout(this.limitsRetryTimer);
     this.limitsRead?.abort(); this.limitsRead = null; this.limitsRetryTimer = 0; this.limitsRetryDelay = 1000;
     this.items.clear(); this.nodes.clear(); this.requests.clear();
+    this.generatedImages = null;
     this.turn = null; this.replayOmitted = new Set(); this.summary = this.cachedUsage = this.limits = this.limitsRecordedAt = null; this.limitsFresh = false;
     this.models = [];
     this._questionHistoryData = this._questionHistoryMessages = this._questionHistoryBase = null;
@@ -516,6 +517,9 @@ const CodexSdkView = {
     let tailComplete = this.turnTailComplete();
     const turnId = this.turn?.id;
     const items = turnId ? [...this.items.values()] : [];
+    this.generatedImages = new Map(turnId ? messages
+      .filter(message => message.event_kind === 'generated_image' && message.turn_id === turnId)
+      .map(message => [message.native_item_id, message]) : []);
     const replayUser = items.find(item => item.type === 'userMessage');
     // Compaction can precede the first user item, including in a manual turn
     // with no user item at all. The rollout checkpoint has no turn id.
@@ -549,7 +553,8 @@ const CodexSdkView = {
       let joined = false;
       for (let i = start; i < messages.length; i++) {
         const message = messages[i], index = indices.get(message.native_item_id);
-        if ((message.turn_id && message.turn_id !== turnId) || index == null || !itemMessage(items[index])) continue;
+        if ((message.turn_id && message.turn_id !== turnId) || index == null
+            || !itemMessage(items[index], this.generatedImages.get(message.native_item_id))) continue;
         this.replayOmitted = new Set(items.slice(0, index).map(item => item.id));
         this.messageTimeReplayStart = i;
         messages = messages.slice(0, i);
@@ -803,9 +808,11 @@ const CodexSdkView = {
         item.sdk_turn_id ??= raw.turnId;
         if (item.type === 'contextCompaction')
           item.status = method === 'item/started' ? 'inProgress' : 'completed';
+        if (item.type === 'imageGeneration' && method === 'item/completed') this.scheduleHistory();
       }
       const old = item?.id ? this.nodes.get(item.id) : null;
-      const preview = !item?.id || this.replayOmitted?.has(item.id) || item.questions?.length ? null : itemMessage(item);
+      const preview = !item?.id || this.replayOmitted?.has(item.id) || item.questions?.length
+        ? null : itemMessage(item, this.generatedImages?.get(item.id));
       if (!old || (preview && old.dataset.role === preview.role
           && (old._updateMessage || item.type === 'commandExecution'))) {
         if (this.summary) this.summary.retry_error = null;
@@ -938,7 +945,8 @@ const CodexSdkView = {
   paintItem(item, appended = false, appendGroup = null) {
     const streamDelta = appended ? this.streamOutputDeltas.get(item.id) : undefined;
     this.streamOutputDeltas.delete(item.id);
-    let message = this.replayOmitted?.has(item.id) || item.questions?.length ? null : itemMessage(item);
+    let message = this.replayOmitted?.has(item.id) || item.questions?.length
+      ? null : itemMessage(item, this.generatedImages?.get(item.id));
     const old = this.nodes.get(item.id);
     if (!message) { old?.remove(); this.nodes.delete(item.id); return; }
     message = SdkUI.messageTime(this, {...message, id: item.id, turn_id: this.turn?.id,
@@ -1288,7 +1296,7 @@ function sdkTurnProgress(turn, items) {
 
 /** app-server ThreadItem → 消息模式的消息对象，由同一个 msgNode 渲染。 */
 
-function itemMessage(item) {
+function itemMessage(item, generatedImage) {
   const done = ['completed', 'failed', 'declined'].includes(item.status);
   const failed = item.status === 'failed' || item.status === 'declined';
   switch (item.type) {
@@ -1331,6 +1339,8 @@ function itemMessage(item) {
       return {role: 'tool', name: 'web_search', summary: `搜索 ${item.query || item.action?.query || item.action?.url || ''}`,
         text: SDK_JSON(item.action || item.query)};
     case 'imageView': return {role: 'tool', name: 'view_image', summary: `查看图片 ${item.path || ''}`, text: item.path || ''};
+    // The image URL comes from the rollout's media projection.
+    case 'imageGeneration': return generatedImage || null;
     case 'enteredReviewMode': return {role: 'assistant', text: `开始审查：${item.review || ''}`};
     case 'exitedReviewMode': return item.review ? {role: 'assistant', text: item.review} : null;
     case 'contextCompaction': return item.status === 'completed' || item.completedAtMs > 0

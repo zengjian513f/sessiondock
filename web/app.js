@@ -9800,10 +9800,12 @@ function planTurnSegment(messages, promptEnd,
   if (!conclusion && !foldable) return planMessages(messages, {openTail});
   // 中断时最后一条助手状态后面还可能有工具结果。它们仍属于过程；把这条
   // 状态提升到合集后作为“末次进展”，既不丢工具，也不把工具散回顶层。
-  const process = conclusion?.interrupted
+  const steps = conclusion?.interrupted
     ? [...body.slice(0, conclusion.start),
        ...body.slice(conclusion.end, conclusion.tailStart)]
     : conclusion ? body.slice(0, conclusion.start) : body;
+  const images = steps.filter(m => m.event_kind === 'generated_image');
+  const process = images.length ? steps.filter(m => m.event_kind !== 'generated_image') : steps;
   const processPlan = planMessages(process);
   const finalBlock = conclusion ? body.slice(conclusion.start, conclusion.end) : [];
   const rest = conclusion ? body.slice(conclusion.tailStart ?? conclusion.end) : [];
@@ -9832,6 +9834,7 @@ function planTurnSegment(messages, promptEnd,
             inferred: !!conclusion?.inferred,
             interrupted: !!conclusion?.interrupted},
      open: !S.compactTurns},
+    ...planMessages(images),
     ...planMessages(finalBlock),
     ...tail,
   ];
@@ -11947,6 +11950,13 @@ function formatDuration(ms) {
 }
 
 function eventNode(m) {
+  if (m.event_kind === 'generated_image') {
+    const node = el('div', 'generated-image');
+    node.dataset.role = 'event';
+    node.dataset.counted = 'false';
+    node.innerHTML = mediaGallery(m.media?.map(item => ({...item, alt: m.text})), m.media_more);
+    return node;
+  }
   if (m.subtask_outcome && m.event_status === 'failed') {
     const n = el('div', 'msg tool-msg subtask-outcome');
     n.dataset.role = 'event';
