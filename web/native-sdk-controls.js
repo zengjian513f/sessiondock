@@ -801,8 +801,13 @@ const NativeSdkControls = {
     if(source==='opencode')return item.native_id || (/^message:(.+)$/.exec(item.turn_id || '')?.[1]) || null;
     if(source==='kiro')return item.message_id || item.id || null;
     if(source==='claude')return item.native_id || item.turn_id || item.id || null;
-    if(source==='codebuddy'||source==='droid')return item.native_id || null;
+    if(source==='codebuddy'||source==='droid'||source==='omp')return item.native_id || null;
     return null;
+  },
+  historyJoinIdentity(view,item) {
+    if (!item || item.role !== 'user') return null;
+    if (view.uid.startsWith('omp:')) return item.native_ts || item.native_id || null;
+    return this.messageIdentity(view, item);
   },
   decorate(view,node,item) {
     if(item?.role!=='user' || node.querySelector(':scope > .message-header .sdk-bubble-menu'))return;

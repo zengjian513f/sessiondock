@@ -11704,6 +11704,10 @@ function messageBodyNode(m) {
       return n;
     }
   }
+  if (m.role === 'system' && !m.error && !m.interrupted) {
+    const card = systemCardNode(m);
+    if (card) return card;
+  }
   if (m.changes?.length) return fileChangeNode(m);
   if (m.role === 'question') return questionNode(m);
   if (TOOL_ROLES.has(m.role)) {
@@ -11935,6 +11939,120 @@ function messageBodyNode(m) {
       m.system_timestamp].filter(Boolean).join('\n');
     n.appendChild(state);
   }
+  return n;
+}
+
+const SYSTEM_ENVELOPE_LABELS = {
+  'system-reminder': '系统提醒',
+  'system-notice': '系统通知',
+  'environment_context': '环境上下文',
+  'user_instructions': '规则与指令',
+  'project_instructions': '项目指令',
+  'INSTRUCTIONS': '规则与指令',
+  'user_info': '用户信息',
+  'local-command-caveat': '本地命令',
+  'local-command-stdout': '命令输出',
+  'recommended_plugins': '插件提示',
+  'task-notification': '任务通知',
+};
+
+function parseSystemEnvelope(text) {
+  const trimmed = String(text || '').trim();
+  const match = /^<([A-Za-z][A-Za-z0-9_-]*)>\r?\n?([\s\S]*?)\r?\n?<\/\1>$/.exec(trimmed);
+  if (!match || !Object.hasOwn(SYSTEM_ENVELOPE_LABELS, match[1])) return null;
+  const tag = match[1];
+  const body = match[2].trim();
+  let label = SYSTEM_ENVELOPE_LABELS[tag];
+  let preview = '';
+  if (tag === 'system-notice' && (/^Background job\b/i.test(body) || body.includes('<task-result'))) {
+    label = '后台任务通知';
+  }
+  for (const line of body.split(/\r?\n/)) {
+    const clean = line.trim();
+    if (clean && !/^<\/?[A-Za-z][A-Za-z0-9_-]*(?:\s[^>]*)?\/?>$/.test(clean)) {
+      preview = clean;
+      break;
+    }
+  }
+  return {tag, label, body, preview: preview || body.slice(0, 120)};
+}
+
+function systemCardNode(m) {
+  const rawText = String(m.text || '');
+  if (!rawText.trim()) return null;
+  // Keep explicit error prefixes prominently expanded.
+  if (/^\[(?:OMP|Agy|Claude|Codex|Grok|Kiro|Droid|CodeBuddy|OpenCode)\s*(?:错误|Error)/i.test(rawText.trim())) {
+    return null;
+  }
+  const env = parseSystemEnvelope(rawText);
+  const nativeType = m.native_type || '';
+  const knownLabels = {
+    SYSTEM_MESSAGE: '系统消息',
+    USER_SETTINGS_CHANGE: '设置变更',
+    AGY_USER_METADATA: '附加信息',
+    ADDITIONAL_METADATA: '附加信息',
+    branch_summary: '分支摘要',
+    custom_message: env ? env.label : '系统消息',
+  };
+  const displayBody = env ? env.body : rawText;
+  const label = nativeType
+    ? (knownLabels[nativeType] || `附加信息 · ${nativeType}`)
+    : (env ? env.label : '系统消息');
+  const previewText = env
+    ? env.preview
+    : (displayBody.trim().split(/\r?\n/).find(line => line.trim()) || '').trim();
+
+  const n = el('div', 'msg system-card');
+  n.dataset.role = 'system';
+  if (nativeType) n.dataset.nativeType = nativeType;
+  if (m.counted === false) n.dataset.counted = 'false';
+  if (env) n.dataset.systemTag = env.tag;
+
+  const toggle = el('button', 'system-card-toggle');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', 'false');
+  const badge = el('span', 'system-card-badge native-message-state', label);
+  const tip = [nativeType, m.custom_type && `类型：${m.custom_type}`, env && `<${env.tag}>`,
+    m.system_sender && `来源：${m.system_sender}`,
+    m.system_priority && `优先级：${m.system_priority}`,
+    m.system_timestamp].filter(Boolean).join('\n');
+  if (tip) badge.title = tip;
+  const preview = el('span', 'system-card-preview', previewText);
+  const caret = el('span', 'system-card-caret', '▸');
+  caret.setAttribute('aria-hidden', 'true');
+  toggle.append(badge, preview, caret);
+
+  const body = el('div', 'mb system-card-body');
+  body.hidden = true;
+  body.textContent = displayBody;
+  let expanded = false, painted = false;
+  const linkContext = {uid: S.sel, agent: S.agent, attachments: false, cwd: labdeskBase ? labdeskSessionCwd() : ''};
+  const setOpen = (open, mark = true) => {
+    expanded = Boolean(open);
+    toggle.setAttribute('aria-expanded', String(expanded));
+    n.classList.toggle('open', expanded);
+    caret.textContent = expanded ? '▾' : '▸';
+    body.hidden = !expanded;
+    if (expanded && !painted) {
+      body.innerHTML = md(displayBody, true, m.media, linkContext);
+      painted = true;
+    }
+    if (mark) n._searchManuallyCollapsed = !expanded;
+    if (mark && expanded && n.isConnected && S.term) { markMatches(n); updateMatchNav(); }
+  };
+  toggle.onclick = () => setOpen(!expanded, true);
+  bindSearchDisclosure(n, () => displayBody, () => expanded, () => setOpen(true, false));
+  n.toggleAttribute('data-search-disclosure', true);
+  n.append(toggle, body);
+  n._updateMessage = next => {
+    const nextEnv = parseSystemEnvelope(next.text);
+    const nextBody = nextEnv ? nextEnv.body : String(next.text || '');
+    preview.textContent = nextEnv
+      ? nextEnv.preview
+      : (nextBody.trim().split(/\r?\n/).find(line => line.trim()) || '').trim();
+    if (expanded) body.innerHTML = md(nextBody, true, next.media, linkContext);
+    else { body.textContent = nextBody; painted = false; }
+  };
   return n;
 }
 

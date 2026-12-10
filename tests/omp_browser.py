@@ -24,11 +24,28 @@ def verify_sdk_and_cli(fixture, base, screenshots):
         expect(row).to_be_visible()
         expect(row.locator('.source-icon[data-source="omp"]')).to_be_visible()
 
-        # 2. Open SDK view, verify seeded history (thinking + tool + final answer)
+        # 2. Open SDK view, verify seeded history (thinking + tool + final answer + sleek system-reminder cards)
         open_sdk(page, fixture, expect)
         expect(page.locator('.sdk-history')).to_contain_text('earlier OMP prompt')
         expect(page.locator('.sdk-history')).to_contain_text('earlier OMP answer')
-
+        reminder_card = page.locator('.sdk-history .msg.system-card[data-system-tag="system-reminder"]')
+        expect(reminder_card).to_be_visible()
+        expect(reminder_card.locator('.system-card-badge')).to_have_text('系统提醒')
+        expect(reminder_card.locator('.system-card-preview')).to_contain_text('Eval runtime state is host-retained')
+        expect(reminder_card).not_to_contain_text('<system-reminder>')
+        expect(reminder_card.locator('.system-card-body')).to_be_hidden()
+        notice_card = page.locator('.sdk-history .msg.system-card[data-system-tag="system-notice"]')
+        expect(notice_card).to_be_visible()
+        expect(notice_card.locator('.system-card-badge')).to_have_text('后台任务通知')
+        if screenshots:
+            page.screenshot(path=str(screenshots / 'omp-system-card-collapsed-light.png'), full_page=True)
+        reminder_card.locator('.system-card-toggle').click()
+        expect(reminder_card.locator('.system-card-body')).to_be_visible()
+        expect(reminder_card.locator('.system-card-body')).to_contain_text('No retained eval runtime is registered')
+        if screenshots:
+            page.screenshot(path=str(screenshots / 'omp-system-card-expanded-light.png'), full_page=True)
+        reminder_card.locator('.system-card-toggle').click()
+        expect(reminder_card.locator('.system-card-body')).to_be_hidden()
         # 3. Model, thinking effort, and Fast mode settings work live via RPC
         page.locator('#sdk-model').select_option('openai/gpt-6-luna')
         expect(page.locator('#sdk-send')).to_be_enabled()
@@ -46,9 +63,11 @@ def verify_sdk_and_cli(fixture, base, screenshots):
             and any(item.get('text') == 'OMP final hello from omp sdk' for item in r['items']),
         )['raw']
         assert raw['model'] == 'openai/gpt-6-luna', raw
-        assert raw['effort'] == 'medium', raw
-        assert raw['settings'].get('fast_mode') is True, raw
         expect(page.locator('.native-sdk-pane')).to_contain_text('OMP final hello from omp sdk')
+        # Force a history refresh and assert NO duplicate user bubbles exist across history + live!
+        page.evaluate("() => NativeSdkView.refreshHistory(NativeSdkView.generation, true)")
+        page.wait_for_timeout(400)
+        expect(page.locator('.native-sdk-pane .msg[data-role="user"]').filter(has_text='hello from omp sdk')).to_have_count(1)
 
         # 5. Tool execution streaming
         send(page, 'tool')

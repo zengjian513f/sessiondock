@@ -219,13 +219,11 @@ impl Parser<'_> {
             "custom_message" => {
                 let text = content_text(&record["content"]);
                 if !text.trim().is_empty() {
-                    self.emit(
-                        end,
-                        "system",
-                        text,
-                        &ts,
-                        json!({"native_type": "custom_message"}),
-                    );
+                    let mut extra = json!({"counted": false, "native_type": "custom_message"});
+                    if let Some(ct) = record["customType"].as_str().filter(|s| !s.is_empty()) {
+                        extra["custom_type"] = json!(ct);
+                    }
+                    self.emit(end, "system", text, &ts, extra);
                 }
             }
             "message" => {
@@ -249,6 +247,12 @@ impl Parser<'_> {
                             let mut extra = json!({});
                             if message["steering"] == true {
                                 extra["steering"] = json!(true);
+                            }
+                            if let Some(ms) = message["timestamp"]
+                                .as_u64()
+                                .or_else(|| message["timestamp"].as_i64().and_then(|v| u64::try_from(v).ok()))
+                            {
+                                extra["native_ts"] = json!(format!("ts:{ms}"));
                             }
                             self.emit(end, "user", text, &msg_ts, extra);
                         }

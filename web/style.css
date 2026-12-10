@@ -1559,6 +1559,63 @@ pre.event-detail-body { white-space: pre-wrap; overflow-wrap: anywhere; font-fam
 .native-settings > .event-details { margin: 0; min-width: 0; }
 .native-settings summary { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; list-style-position: inside; }
 
+/* 统一系统提醒、通知与附加信息折叠卡（全 agent 共用） */
+.msg.system-card:not(.message-with-header),
+.msg.system-card > .message-bubble {
+  width: 100%; max-width: min(100%, 920px); padding: 0;
+  border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--panel-2) 90%, var(--bubble-system));
+  box-shadow: none;
+  overflow: hidden;
+}
+.msg.system-card.message-with-header {
+  width: 100%; max-width: min(100%, 920px);
+}
+.system-card-toggle {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0;
+  padding: 6px 10px; border: 0; background: transparent; color: var(--muted);
+  font: inherit; font-size: 12px; line-height: 1.4; text-align: left; cursor: pointer;
+  transition: background-color .12s, color .12s;
+}
+.system-card-toggle:hover {
+  background: var(--hover); color: var(--text);
+}
+.system-card-toggle:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+.system-card-badge.native-message-state {
+  flex: none; margin: 0; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--border) 90%, transparent);
+  background: color-mix(in srgb, var(--panel) 78%, var(--bubble-system));
+  color: var(--muted); font-size: 11px; font-weight: 500; line-height: 1.5;
+  white-space: nowrap; text-align: left;
+}
+.msg.system-card[data-system-tag="system-reminder"] .system-card-badge,
+.msg.system-card[data-system-tag="system-notice"] .system-card-badge {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+  background: color-mix(in srgb, var(--accent) 9%, var(--panel));
+  color: color-mix(in srgb, var(--accent) 78%, var(--text));
+}
+.system-card-preview {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--muted); font-size: 12px;
+}
+.system-card-toggle:hover .system-card-preview,
+.msg.system-card.open .system-card-preview { color: var(--text); }
+.system-card-caret {
+  flex: none; color: var(--muted); font-size: 11px; opacity: .75;
+}
+.system-card-body {
+  padding: 9px 12px 10px; border-top: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  background: color-mix(in srgb, var(--panel) 88%, var(--bubble-system));
+  color: var(--text); font-size: 12.5px; line-height: 1.55;
+  max-height: 420px; overflow: auto;
+}
+.system-card-body > :first-child { margin-top: 0; }
+.system-card-body > :last-child { margin-bottom: 0; }
+.system-card-body pre { font-size: 11.5px; }
+
 /* 连续工具调用合并成的组 */
 .msg.grp {
   width: 100%; max-width: 100%; border: 0; border-radius: 0; background: transparent;

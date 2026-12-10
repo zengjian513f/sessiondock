@@ -201,6 +201,10 @@ pub(super) fn observe_at(
                 "user" => {
                     milestone = true;
                     let text = content_text(&message["content"]);
+                    let native_ts = message["timestamp"]
+                        .as_u64()
+                        .or_else(|| message["timestamp"].as_i64().and_then(|v| u64::try_from(v).ok()))
+                        .map(|ms| format!("ts:{ms}"));
                     if message["steering"] == true {
                         for receipt in live.accepted.values_mut() {
                             if receipt["operation"] == "steer" && receipt["consumed"] != true {
@@ -217,6 +221,9 @@ pub(super) fn observe_at(
                         {
                             if let Some(item) = live.items.get_mut(i) {
                                 item["native_id"] = json!(msg_id);
+                                if let Some(ts_key) = &native_ts {
+                                    item["native_ts"] = json!(ts_key);
+                                }
                                 item["optimistic"] = json!(false);
                                 item["native_echo"] = json!(true);
                             }
@@ -225,18 +232,19 @@ pub(super) fn observe_at(
                         }
                     }
                     if !matched_optimistic && !text.is_empty() {
-                        upsert_item(
-                            &mut live,
-                            json!({
-                                "id": msg_id,
-                                "native_id": msg_id,
-                                "role": "user",
-                                "text": text,
-                                "content": text,
-                                "steering": message["steering"] == true,
-                                "received_at": received_at
-                            }),
-                        );
+                        let mut item = json!({
+                            "id": msg_id,
+                            "native_id": msg_id,
+                            "role": "user",
+                            "text": text,
+                            "content": text,
+                            "steering": message["steering"] == true,
+                            "received_at": received_at
+                        });
+                        if let Some(ts_key) = native_ts {
+                            item["native_ts"] = json!(ts_key);
+                        }
+                        upsert_item(&mut live, item);
                     }
                 }
                 "assistant" => {

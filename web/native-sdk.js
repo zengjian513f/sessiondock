@@ -1251,9 +1251,9 @@ const NativeSdkView = {
       if (slots.size) messages = messages.flatMap((message, index) => [...(slots.get(index) || []), message])
         .concat(slots.get(cut) || []);
     } else if (first) {
-      const identity = NativeSdkControls.messageIdentity(this, first);
+      const identity = NativeSdkControls.historyJoinIdentity(this, first);
       const at = messages.findIndex(message => message.role === 'user' && identity
-        && NativeSdkControls.messageIdentity(this, message) === identity);
+        && NativeSdkControls.historyJoinIdentity(this, message) === identity);
       if (at >= 0) { cut = at; messages = messages.slice(0, at); }
     }
     const observed = observedConversationActivity(this.historyData?.activity, this.uid, this.agent).activity;

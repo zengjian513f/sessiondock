@@ -114,6 +114,22 @@ def seed_records(sid, cwd):
                 'timestamp': 1796889665000,
             },
         },
+        {
+            'type': 'custom_message',
+            'customType': 'eval-runtime-state',
+            'id': 'cm1',
+            'parentId': 'a2',
+            'timestamp': '2026-12-10T08:01:06.000Z',
+            'content': '<system-reminder>\nEval runtime state is host-retained, not reconstructed from transcript text.\nNo retained eval runtime is registered in this process.\n</system-reminder>',
+        },
+        {
+            'type': 'custom_message',
+            'customType': 'async-result',
+            'id': 'cm2',
+            'parentId': 'cm1',
+            'timestamp': '2026-12-10T08:01:07.000Z',
+            'content': '<system-notice>\nBackground job MapSessionDockProviders has completed.\nResume your work using the result below.\n</system-notice>',
+        },
     ]
 
 
@@ -476,9 +492,10 @@ def fake_cli():
             emit({'type': 'agent_start'})
             emit({'type': 'turn_start'})
             msg_seq += 1
-            umid = f'u-{msg_seq}'
-            user_msg = {'role': 'user', 'content': [{'type': 'text', 'text': text}], 'attribution': 'user', 'timestamp': 1796890000000}
-            append_jsonl({'type': 'message', 'id': umid, 'timestamp': '2026-12-10T08:30:59.000Z', 'message': user_msg})
+            umid = f'msg-{msg_seq}'
+            entry_id = f'entry-{msg_seq:08x}'
+            user_msg = {'role': 'user', 'content': [{'type': 'text', 'text': text}], 'attribution': 'user', 'timestamp': 1796890000000 + msg_seq * 1000}
+            append_jsonl({'type': 'message', 'id': entry_id, 'timestamp': '2026-12-10T08:30:59.000Z', 'message': user_msg})
             emit({'type': 'message_start', 'messageId': umid, 'message': user_msg})
             emit({'type': 'message_end', 'messageId': umid, 'message': user_msg})
             if text == 'approval':
