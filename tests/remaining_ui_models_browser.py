@@ -29,8 +29,8 @@ def main():
   with isolated_server(Corpus(root),a.binary,host_dir=root/'host',lifecycle_dir=root/'ledger',launcher_config=launcher,state_dir=root/'state',audit_dir=root/'audit',extra_env={'SESSIONDOCK_BUG_REPORT_DIR':str(root/'reports'),'SESSIONDOCK_BUG_REPORT_REPO':str(root/'work'),'SESSIONDOCK_BUG_REPORT_WORKER':'true'}) as (base,_):
    browser=pw.chromium.launch(headless=True)
    try:
-    for width in [1280,390]:
-     context=browser.new_context(viewport={'width':width,'height':900});page=context.new_page();page.goto(base,wait_until='networkidle');page.wait_for_function('T.listLoaded')
+    for width,theme in [(1280,'light'),(1280,'dark'),(390,'light'),(390,'dark')]:
+     context=browser.new_context(viewport={'width':width,'height':900},color_scheme=theme);page=context.new_page();page.goto(base,wait_until='networkidle');page.wait_for_function('T.listLoaded')
      choose_mode(page,'claude','cli')
      for s in ['codex','grok','opencode','agy']:page.locator(f'[data-agent-start-mode="{s}"]').select_option('cli')
      page.locator('#settings-dialog .modal-close').click();open_dialog(page)
@@ -40,7 +40,9 @@ def main():
       else:expect(page.locator('#new-model')).to_be_visible()
      done('sd.new.source sd.new.source-agy','Click every source including Agy and shell; model visibility follows source',width)
      page.locator('input[name=new-source][value=opencode]').locator('..').click();expect(page.locator('#new-model')).to_be_enabled()
-     page.locator('#new-model').click();expect(page.locator('#new-model-menu')).to_be_visible();page.locator('#new-session-dialog h2').click();expect(page.locator('#new-model-menu')).to_be_hidden()
+     page.locator('#new-model').click();expect(page.locator('#new-model-menu')).to_be_visible()
+     page.screenshot(path=str(a.output/f'new-{width}-{theme}.png'))
+     page.locator('#new-session-dialog h2').click();expect(page.locator('#new-model-menu')).to_be_hidden()
      done('sd.new.model-outside','Pointer outside model popover closes it',width)
      cwd=page.locator('#new-cwd');hit_fill(cwd, str(root/'work/al'))
      expect(page.locator('#new-cwd-options [data-cwd-option]')).to_have_count(2)
@@ -56,12 +58,13 @@ def main():
       radio=page.locator(f'#bug-report-source input[value={source}]');radio.locator("..").click();expect(radio).to_be_checked();expect(page.locator('#bug-report-model')).to_be_visible()
       done('sd.report.source-'+source,'Actual source selection refreshes visible model picker using fake CLI catalog',width)
      expect(page.locator('#bug-report-model')).to_be_enabled();page.locator('#bug-report-model').click()
-     search=page.locator('#bug-report-model-search');expect(search).to_be_visible();hit_fill(search, 'zeta')
+     search=page.locator('#bug-report-model-search');expect(search).to_be_visible();hit_fill(search, 'ZETA  prov')
      expect(page.locator('#bug-report-model-options [role=option]')).to_have_count(1)
+     page.screenshot(path=str(a.output/f'report-{width}-{theme}-filtered.png'))
      search.press('ArrowDown');search.press('Enter');expect(page.locator('#bug-report-model-label')).to_have_text('prov/zeta-1')
      page.locator('#bug-report-model').press('ArrowDown');page.keyboard.press('Escape');expect(page.locator('#bug-report-model-menu')).to_be_hidden();expect(page.locator('#bug-report-dialog')).to_be_visible()
      done('sd.report.model-search sd.report.model-keyboard','Search filters actual catalog; ArrowDown/Enter selects; Escape closes only picker',width)
-     page.screenshot(path=str(a.output/f'models-{width}.png'));context.close()
+     page.screenshot(path=str(a.output/f'report-{width}-{theme}.png'));context.close()
    finally:browser.close()
  print('PASS remaining model/directory controls',flush=True)
 

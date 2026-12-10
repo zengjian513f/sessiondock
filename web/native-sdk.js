@@ -614,6 +614,7 @@ const NativeSdkView = {
       if (!this.current(generation)) return;
       this.models = nativeSdkModelCatalog(response.raw || response, '').models;
       this.paintPickers();
+      this.layoutToolbar();
       if (this.raw?.pending_launch) this.paintStatus();
     } catch { /* A failed catalog does not prevent sending with native settings. */ }
   },
@@ -645,7 +646,8 @@ const NativeSdkView = {
       model.selectedOptions[0].textContent += '（上次使用）';
     }
     model.title = model.selectedOptions[0]?.textContent || '模型';
-    model.closest('label').hidden = !this.models.length && !modelName;
+    model.closest('.sdk-model').hidden = !this.models.length && !modelName;
+    this.syncModelPicker();
     const kiroEffortUnavailable = this.uid.startsWith('kiro:') &&
       (this.raw?.capabilities?.effort !== true || selected?.hasEffort === false);
     const efforts = kiroEffortUnavailable ? [] : selected?.supportedReasoningEfforts || selected?.efforts || [];

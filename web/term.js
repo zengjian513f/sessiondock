@@ -1579,7 +1579,6 @@ function scheduleCwdCompletions() {
 // ---- 模型与推理强度选择器：每台机器、每个来源的 CLI 自己的列表 ----
 // 新建会话和报告问题各用一个实例（元素 id 前缀不同）。两个控件始终在原位，
 // 读取中/不可用时只是禁用并换文字，不改布局。
-const MODEL_SEARCH_MIN = 10;
 const modelCatalogs = new Map();
 
 function agyEffortLabel(value, fallback = value) {
@@ -1671,10 +1670,10 @@ function fetchModelCatalog(node, source, options = {}) {
 function createModelPicker(prefix, {source, node, storeKey}) {
   const el = name => document.getElementById(`${prefix}-${name}`);
   const button = el('model'), label = el('model-label'), menu = el('model-menu');
-  const search = el('model-search'), box = el('model-options'), select = el('effort');
+  const select = el('effort');
   const refreshBtn = el('model-refresh');
   const tierSelect = el('service-tier');
-  const picker = {catalog: null, key: '', model: '', effort: '', rows: [], active: -1, seq: 0};
+  const picker = {catalog: null, key: '', model: '', effort: '', seq: 0};
   const tierKey = () => `${storeKey}Tier.${picker.key}|${picker.model}`;
   const info = id => picker.catalog?.models.find(model => model.id === id
     || model.variants && Object.values(model.variants).includes(id)) || null;
@@ -1781,70 +1780,6 @@ function createModelPicker(prefix, {source, node, storeKey}) {
       ...(picker.effort ? {effort: picker.effort} : {}),
       ...(tierSelect.value ? {service_tier: tierSelect.value} : {})};
   };
-  picker.close = (focus = false) => {
-    if (menu.hidden) return;
-    if (menu.matches(':popover-open')) menu.hidePopover();
-    menu.hidden = true;
-    button.setAttribute('aria-expanded', 'false');
-    if (focus) button.focus();
-  };
-  const setActive = (index, scroll = true) => {
-    const options = [...box.querySelectorAll('[data-model-option]')];
-    picker.active = options.length ? (index + options.length) % options.length : -1;
-    options.forEach((option, i) => option.classList.toggle('active', i === picker.active));
-    const active = options[picker.active];
-    for (const target of [search, box]) {
-      if (active) target.setAttribute('aria-activedescendant', active.id);
-      else target.removeAttribute('aria-activedescendant');
-    }
-    if (active && scroll) active.scrollIntoView({block: 'nearest'});
-  };
-  const render = () => {
-    const query = search.value.trim().toLocaleLowerCase();
-    const all = picker.catalog.models;
-    picker.rows = query ? all.filter(model => model.id
-      && `${model.id} ${model.name || ''}`.toLocaleLowerCase().includes(query)) : all;
-    box.replaceChildren();
-    picker.rows.forEach((model, index) => {
-      const option = document.createElement('button');
-      option.type = 'button';
-      option.id = `${prefix}-model-option-${index}`;
-      option.className = 'new-model-option';
-      option.dataset.modelOption = String(index);
-      option.setAttribute('role', 'option');
-      option.setAttribute('aria-selected', String(model.id === picker.model));
-      option.tabIndex = -1;
-      option.title = model.id;
-      const name = document.createElement('span');
-      name.textContent = model.name || model.id;
-      option.appendChild(name);
-      if (model.id && model.name && model.name !== model.id) {
-        const id = document.createElement('small');
-        id.textContent = model.id;
-        option.appendChild(id);
-      }
-      box.appendChild(option);
-    });
-    if (!picker.rows.length) {
-      const empty = document.createElement('div');
-      empty.className = 'new-model-empty';
-      empty.textContent = '没有匹配的模型';
-      box.appendChild(empty);
-    }
-    const selected = picker.rows.findIndex(model => model.id === picker.model);
-    setActive(query ? 0 : Math.max(0, selected), !query);
-  };
-  const open = () => {
-    if (!picker.catalog?.models.length) return;
-    search.hidden = picker.catalog.models.length <= MODEL_SEARCH_MIN;
-    search.value = '';
-    menu.hidden = false;
-    menu.showPopover();
-    button.setAttribute('aria-expanded', 'true');
-    render();
-    place();
-    (search.hidden ? box : search).focus();
-  };
   // 浮层与模型+强度这一组等宽，下方放不下时翻到上方。getBoundingClientRect 是缩放后的
   // 像素，写回 style 前除以界面缩放。
   const place = () => {
@@ -1859,40 +1794,15 @@ function createModelPicker(prefix, {source, node, storeKey}) {
     const top = up ? pick.top - gap - menu.getBoundingClientRect().height : pick.bottom + gap;
     menu.style.top = `${top / zoom}px`;
   };
-  addEventListener('resize', () => { if (!menu.hidden) place(); });
-  addEventListener('scroll', e => { if (!menu.hidden && !menu.contains(e.target)) place(); }, true);
-  const choose = index => {
-    const model = picker.rows[index];
-    if (!model) return;
-    picker.apply(model.id, undefined, true);
-    picker.close(true);
-  };
-  button.onclick = () => (menu.hidden ? open() : picker.close());
-  button.onkeydown = e => {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); open(); }
-  };
-  search.oninput = render;
-  menu.onkeydown = e => {
-    if (e.isComposing) return;
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      setActive(picker.active + (e.key === 'ArrowDown' ? 1 : -1));
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      choose(picker.active);
-    } else if (e.key === 'Escape') {
-      // 只收起下拉，不关闭整个对话框。
-      e.preventDefault();
-      e.stopPropagation();
-      picker.close(true);
-    } else if (e.key === 'Tab') {
-      picker.close();
-    }
-  };
-  box.onclick = e => {
-    const option = e.target.closest('[data-model-option]');
-    if (option) choose(Number(option.dataset.modelOption));
-  };
+  const options = ConversationUI.bindModelPicker(button, menu, {
+    models: () => picker.catalog?.models || [],
+    selected: () => picker.model,
+    choose: id => picker.apply(id, undefined, true),
+    place,
+  });
+  picker.close = options.close;
+  addEventListener('resize', () => { if (options.isOpen()) place(); });
+  addEventListener('scroll', e => { if (options.isOpen() && !menu.contains(e.target)) place(); }, true);
   select.onchange = e => picker.apply(picker.model, e.currentTarget.value, true);
   tierSelect.onchange = () => store.set(tierKey(), tierSelect.value);
   if (refreshBtn) refreshBtn.onclick = () => picker.refresh({force: true});

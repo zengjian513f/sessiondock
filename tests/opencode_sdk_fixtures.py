@@ -29,7 +29,7 @@ MODEL = {'providerID': 'synthetic', 'id': 'fake-opencode', 'variant': 'low'}
 
 
 class FakeOpenCode:
-    def __init__(self, root):
+    def __init__(self, root, *, preview_models=0):
         self.stream_release = threading.Event()
         self.root = Path(root)
         self.cwd = self.root / 'work'
@@ -49,6 +49,7 @@ class FakeOpenCode:
         self.shell_logs = {}
         self.background_unavailable = False
         self.forks = 0
+        self.preview_models = preview_models
         self.lose_ack = None
         self.lock = threading.RLock()
         self.closed = threading.Event()
@@ -220,7 +221,9 @@ class FakeOpenCode:
                  'capabilities': {'input': ['text', 'image'], 'output': ['text'], 'tools': True},
                  'native_catalog_metadata': 'x' * 600000},
                 {'id': 'catalog-tail', 'providerID': 'synthetic', 'name': 'Large catalog tail',
-                 'variants': [{'id': 'low', 'name': 'Low'}], 'enabled': True}]}
+                 'variants': [{'id': 'low', 'name': 'Low'}], 'enabled': True},
+                *[{'id': f'preview-{i}', 'providerID': 'synthetic', 'name': f'Synthetic Preview {i}',
+                   'enabled': True} for i in range(self.preview_models)]]}
         if path == '/api/agent':
             return 200, {'data': [{'id': 'build', 'name': 'Build', 'mode': 'primary', 'hidden': False},
                                    {'id': 'plan', 'name': 'Plan', 'mode': 'primary', 'hidden': False}]}

@@ -94,6 +94,119 @@ const ConversationUI = {
     }
   },
 
+  modelSearchNeeded(count) { return count > 10; },
+
+  bindModelPicker(button, menu, {models, selected, choose, place, onClose}) {
+    const search = menu.querySelector('.new-model-search');
+    const box = menu.querySelector('.new-model-options');
+    const isOpen = () => menu.matches(':popover-open');
+    let all = [], rows = [], options = [], active = -1;
+    const setActive = index => {
+      options[active]?.classList.remove('active');
+      active = options.length ? (index + options.length) % options.length : -1;
+      const option = options[active];
+      option?.classList.add('active');
+      for (const target of [search, box]) {
+        if (option) target.setAttribute('aria-activedescendant', option.id);
+        else target.removeAttribute('aria-activedescendant');
+      }
+      option?.scrollIntoView({block: 'nearest'});
+    };
+    const render = (previous) => {
+      const keywords = search.value.toLocaleLowerCase().match(/\S+/g) || [];
+      rows = all.filter(model => {
+        const name = `${model.id} ${model.name || ''}`.toLocaleLowerCase();
+        return keywords.every(keyword => name.includes(keyword));
+      });
+      const choice = selected();
+      const content = document.createDocumentFragment();
+      options = rows.map(({id, name}, index) => {
+        const option = el('button', 'new-model-option');
+        option.type = 'button';
+        option.id = `${button.id}-option-${index}`;
+        option.dataset.modelOption = String(index);
+        option.setAttribute('role', 'option');
+        option.setAttribute('aria-selected', String(id === choice));
+        option.tabIndex = -1;
+        option.title = id;
+        option.append(el('span', '', name || id));
+        if (name && name !== id) option.append(el('small', '', id));
+        content.append(option);
+        return option;
+      });
+      if (!options.length) content.append(el('div', 'new-model-empty', '没有匹配的模型'));
+      box.replaceChildren(content);
+      place();
+      const target = previous ?? (keywords.length ? null : choice);
+      setActive(Math.max(0, rows.findIndex(row => row.id === target)));
+    };
+    const close = (focus = false) => {
+      if (!isOpen()) return;
+      menu.hidePopover();
+      if (focus) button.focus();
+    };
+    const open = () => {
+      if (button.disabled || isOpen()) return;
+      all = models();
+      if (!all.length) return;
+      search.hidden = !this.modelSearchNeeded(all.length);
+      search.value = '';
+      menu.showPopover();
+      render();
+      (search.hidden ? box : search).focus();
+    };
+    const select = index => {
+      const model = rows[index];
+      if (!model) return;
+      close(true);
+      choose(model.id);
+    };
+    menu.addEventListener('beforetoggle', event => {
+      const opening = event.newState === 'open';
+      button.setAttribute('aria-expanded', String(opening));
+      if (!opening) onClose?.();
+    });
+    button.onclick = () => isOpen() ? close() : open();
+    button.onkeydown = event => {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); open(); }
+    };
+    search.oninput = () => render();
+    menu.onkeydown = event => {
+      if (event.isComposing) return;
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault();
+        setActive(active + (event.key === 'ArrowDown' ? 1 : -1));
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        select(active);
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        close(true);
+      } else if (event.key === 'Tab') {
+        close(true);
+      }
+    };
+    box.onclick = event => {
+      const option = event.target.closest('[data-model-option]');
+      if (option) select(Number(option.dataset.modelOption));
+    };
+    return {
+      close, isOpen,
+      refresh() {
+        if (!isOpen()) return;
+        const next = models();
+        if (next.length !== all.length || next.some(({id, name}, i) => id !== all[i].id || name !== all[i].name)) {
+          all = next;
+          render(rows[active]?.id);
+        } else {
+          const choice = selected();
+          options.forEach((option, i) => option.setAttribute('aria-selected', String(rows[i].id === choice)));
+        }
+      },
+    };
+  },
+
   bindPopover(button, menu, scope) {
     // A conversation status button can be replaced while its menu survives.
     // Keep one listener on the menu and point it at the current trigger.
@@ -114,7 +227,7 @@ const ConversationUI = {
   },
 
   closePopovers(scope) {
-    for (const menu of scope?.querySelectorAll('.sdk-toolbar-menu, .sdk-bubble-menu') || [])
+    for (const menu of scope?.querySelectorAll('.sdk-toolbar-menu, .sdk-bubble-menu, #sdk-model-menu') || [])
       if (menu.matches(':popover-open')) menu.hidePopover();
   },
 

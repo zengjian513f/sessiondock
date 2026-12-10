@@ -598,9 +598,9 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
   border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text);
   box-shadow: 0 12px 32px rgba(0, 0, 0, .22);
 }
-.new-model-menu[hidden] { display: none; }
+.new-model-menu[hidden], .model-options-menu:not(:popover-open) { display: none; }
 .new-model-search {
-  height: 32px; padding: 0 9px; border: 1px solid var(--border); border-radius: 6px;
+  flex: none; height: 32px; padding: 0 9px; border: 1px solid var(--border); border-radius: 6px;
   background: var(--panel-2); color: var(--text); font: 12.5px/1 var(--sans); outline: none;
 }
 .new-model-search:focus { border-color: var(--accent); }
@@ -612,7 +612,10 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
   background: transparent; color: var(--text); text-align: left; font: 12.5px/1.4 var(--sans); cursor: pointer;
 }
 .new-model-option > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.new-model-option > small { flex: none; margin-left: auto; color: var(--muted); font: 11px/1.4 var(--terminal-font); }
+.new-model-option > small {
+  flex: none; max-width: 55%; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--muted); font: 11px/1.4 var(--terminal-font);
+}
 .new-model-option:is(:hover, .active) { background: var(--hover); }
 .new-model-option[aria-selected="true"] { color: var(--accent); font-weight: 600; }
 .new-model-empty { padding: 12px 8px; color: var(--muted); font-size: 12px; text-align: center; }
@@ -2920,16 +2923,18 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 .sdk-pickers > .new-effort { position: relative; flex: none; min-width: 0; }
 .sdk-pickers > .sdk-model { width: var(--sdk-model-width, 160px); }
 .sdk-pickers > .sdk-model-fit { width: auto; }
-.sdk-pickers > .sdk-model-fit > select { width: auto; max-width: var(--sdk-model-width, 160px); }
+.sdk-pickers > .sdk-model-fit > :is(select, .sdk-model-pick) { width: auto; max-width: var(--sdk-model-width, 160px); }
 .sdk-pickers > .sdk-effort { width: var(--sdk-effort-width, 72px); }
 .sdk-pickers > .sdk-native-setting { width: 112px; }
 .native-sdk-pane { --sdk-model-width: clamp(72px, calc(100vw - 240px), 160px); }
 .sdk-pickers > .sdk-mode { width: 96px; }
 .sdk-pickers > .sdk-tier { width: 84px; }
-.sdk-pickers .new-effort > select {
+.sdk-pickers .new-effort > :is(select, .sdk-model-pick) {
   box-sizing: border-box; height: calc(var(--sdk-status-row-height) - 2px); width: 100%;
   padding: 0 6px; font: inherit; text-overflow: ellipsis;
 }
+.sdk-model-pick { border-color: transparent; }
+.sdk-model[hidden], .sdk-model > [hidden] { display: none; }
 .sdk-pickers > .btn { flex: none; height: var(--sdk-status-row-height); min-height: 0; padding: 0 8px; white-space: nowrap; }
 #sdk-more { width: var(--sdk-status-row-height); padding: 0; font-size: 16px; line-height: 1; }
 .sdk-pickers > .sdk-policy { width: 128px; }
@@ -3039,7 +3044,7 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 .sdk-toolbar-menu > .new-effort { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: auto; min-height: 30px; border: 0; border-radius: 0; background: transparent; }
 .sdk-toolbar-menu > .new-effort[hidden] { display: none; }
 .sdk-toolbar-menu > .new-effort > .sdk-picker-label { flex: none; color: var(--text); white-space: nowrap; }
-.sdk-toolbar-menu > .new-effort > select { flex: none; width: 128px; box-sizing: border-box; height: 28px; padding: 3px 6px; border: 1px solid var(--border); border-radius: 6px; font: inherit; }
+.sdk-toolbar-menu > .new-effort > :is(select, .sdk-model-pick) { flex: none; width: 128px; box-sizing: border-box; height: 28px; padding: 3px 6px; border: 1px solid var(--border); border-radius: 6px; font: inherit; }
 /* Overflowed pickers come first; separate them from overflowed actions only when both exist. */
 .sdk-native-menu > .new-effort:not([hidden]) ~ #sdk-actions:has(> :not([hidden])) { padding-top: 8px; margin-top: 8px; border-top: 1px solid var(--border); }
 .sdk-inline-usage { display: grid; gap: 12px; min-width: 0; }

@@ -248,7 +248,14 @@ const SdkUI = {
           <div class="new-model-menu sdk-toolbar-menu sdk-status-menu" id="sdk-status-menu" popover="auto" role="dialog" aria-label="完整状态"></div>
           <div class="sdk-gauges" aria-label="用量"></div>
           <div class="sdk-options"><div class="sdk-pickers">
-            <label class="new-effort sdk-model sdk-model-fit" title="模型" hidden><span class="visually-hidden">模型</span><select id="sdk-model" aria-label="模型"></select></label>
+            <div class="new-effort sdk-model sdk-model-fit" title="模型" hidden>
+              <span class="visually-hidden">模型</span><select id="sdk-model" aria-label="模型"></select>
+              <button type="button" id="sdk-model-pick" class="new-pick sdk-model-pick" aria-label="模型" aria-haspopup="listbox" aria-expanded="false" aria-controls="sdk-model-menu" hidden><span></span><i aria-hidden="true">⌄</i></button>
+              <div id="sdk-model-menu" class="new-model-menu model-options-menu" popover="auto">
+                <input id="sdk-model-search" class="new-model-search" type="search" placeholder="搜索模型" aria-label="搜索模型" autocomplete="off" spellcheck="false" aria-controls="sdk-model-options">
+                <div id="sdk-model-options" class="new-model-options" role="listbox" aria-label="模型" tabindex="-1"></div>
+              </div>
+            </div>
             <label class="new-effort sdk-effort" title="推理强度" hidden><span class="visually-hidden">推理强度</span><select id="sdk-effort" aria-label="推理强度"></select></label>
             <button class="btn" id="sdk-more" type="button" title="更多设置与操作" aria-label="会话操作" aria-expanded="false" aria-controls="sdk-more-menu">⋯</button>
             <div class="new-model-menu sdk-toolbar-menu" id="sdk-more-menu" popover="auto" aria-label="会话操作"></div>
@@ -322,6 +329,7 @@ const SdkUI = {
       getUid: () => view.uid || '',
     });
     this.bindSteerSend(view);
+    this.bindModelPicker(view);
     queueMicrotask(() => { if (typeof paintTransferFreezeControls === 'function') paintTransferFreezeControls(); });
     for (const kind of ['model', 'effort']) {
       pane.querySelector(`#sdk-${kind}`).onchange = async event => {
@@ -331,6 +339,51 @@ const SdkUI = {
         catch (error) { if (view.current(generation)) view.setFeedback(`设置失败：${error.message}`, true); }
       };
     }
+  },
+
+  bindModelPicker(view) {
+    const pane = view.pane;
+    const select = pane.querySelector('#sdk-model');
+    const button = pane.querySelector('#sdk-model-pick');
+    const label = button.firstElementChild;
+    const menu = pane.querySelector('#sdk-model-menu');
+    const choices = () => [...select.options].filter(option => option.value && !option.hidden && !option.disabled);
+    const place = () => ConversationUI.placePopover(menu, button);
+    const picker = ConversationUI.bindModelPicker(button, menu, {
+      models: () => choices().map(option => ({id: option.value, name: option.textContent})),
+      selected: () => select.value,
+      choose: id => {
+        if (select.disabled || select.value === id) return;
+        select.value = id;
+        select.dispatchEvent(new Event('change', {bubbles: true}));
+      },
+      place,
+      onClose: () => view.layoutToolbar(),
+    });
+    pane.querySelector('#sdk-more-menu').addEventListener('scroll', () => {
+      if (picker.isOpen()) place();
+    });
+    view.syncModelPicker = () => {
+      const count = select.options.length - (select.options[0]?.hidden ? 1 : 0);
+      const searchable = ConversationUI.modelSearchNeeded(count);
+      if (button.hidden === searchable) {
+        const focused = document.activeElement === (searchable ? select : button) || picker.isOpen();
+        select.hidden = searchable;
+        button.hidden = !searchable;
+        if (!searchable) picker.close();
+        if (focused) (searchable ? button : select).focus();
+      }
+      if (!searchable) return;
+      const text = select.selectedOptions[0]?.textContent || '选择模型';
+      if (label.textContent !== text) label.textContent = text;
+      button.title = select.title;
+      button.setAttribute('aria-label', `模型：${text}`);
+      button.disabled = select.disabled;
+      if (select.hasAttribute('aria-busy')) button.setAttribute('aria-busy', 'true');
+      else button.removeAttribute('aria-busy');
+      if (button.disabled) picker.close();
+      else picker.refresh();
+    };
   },
 
   operationLogs: null,
@@ -1688,9 +1741,12 @@ const SdkUI = {
     const trigger = view.pane.querySelector('#sdk-more');
     const list = controls.filter(Boolean);
     const rowWidth = row.clientWidth;
+    if (row.dataset.footerWidth && Number(row.dataset.footerWidth) !== rowWidth) view.closeToolbarMenus();
+    // Reparenting overflow controls would dismiss their nested popover and lose the search.
+    if (row.querySelector('#sdk-model-menu:popover-open')) return;
     const controlsMetaKey = JSON.stringify([rowWidth, row.querySelector('.composer-run-action')?.hidden,
       [...menu.querySelectorAll('.sdk-control-note, .sdk-reset, .sdk-other-quotas')].map(n => [n.hidden, n.textContent]),
-      list.map(n => [n.hidden, n.textContent, n.querySelector('select')?.value])]);
+      list.map(n => [n.hidden, n.querySelector('#sdk-model')?.textContent ?? n.textContent, n.querySelector('select')?.value])]);
     const background = row.querySelector('.sdk-background-status:not([hidden])');
     const signature = JSON.stringify([view.notice.textContent, background?.textContent, gauges.textContent,
       row.querySelector(':scope > .sdk-credits')?.textContent,
@@ -1699,7 +1755,6 @@ const SdkUI = {
     if (row.dataset.footerLayout === signature) return;
     row.dataset.footerLayout = signature;
     if (gauges.tabIndex !== 0) gauges.tabIndex = 0;
-    if (row.dataset.footerWidth && Number(row.dataset.footerWidth) !== rowWidth) view.closeToolbarMenus();
     row.dataset.footerWidth = rowWidth;
     const actionsBox = view.pane.querySelector('#sdk-actions');
     const overflow = control => control.classList.contains('sdk-action') ? actionsBox : menu;
@@ -1731,6 +1786,7 @@ const SdkUI = {
       }
     }
     // Start with status, usage and ⋯; optional controls never displace usage.
+    const focusedModel = row.querySelector('#sdk-model-pick:focus');
     if (trigger.hidden) trigger.hidden = false;
     for (const control of list) {
       if (!control.matches('.new-effort')) continue;
@@ -1821,6 +1877,9 @@ const SdkUI = {
       menu.hidePopover();
       view.input?.focus();
     }
+    if (focusedModel && document.activeElement !== focusedModel) {
+      (focusedModel.getClientRects().length ? focusedModel : trigger).focus({preventScroll: true});
+    }
     let nextOverflowWidth = Infinity;
     for (let i = keep; i < list.length; i++) {
       if (!list[i].hidden) { nextOverflowWidth = (widths[i] || 0) + pickersGap; break; }
@@ -1865,6 +1924,7 @@ function sdkSyncSettings(view) {
     select.disabled = unavailable || pending;
     if (pending) select.setAttribute('aria-busy', 'true'); else select.removeAttribute('aria-busy');
   }
+  view.syncModelPicker?.();
   const button = view.pane.querySelector('#sdk-send');
   button.disabled = unavailable || pending || !!view.stopped || !!CodexSdkCompose.states.get(view)?.sending
     || button.hasAttribute('aria-busy');

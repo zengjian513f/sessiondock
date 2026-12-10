@@ -57,7 +57,7 @@ def pictures(page, uid, directory, prefix):
         for theme in ('light', 'dark'):
             page.emulate_media(color_scheme=theme)
             page.screenshot(path=str(directory / f'{prefix}-{width}-{theme}.png'), full_page=True)
-            if not page.locator('#sdk-model').is_visible():
+            if not page.locator('#sdk-model:visible, #sdk-model-pick:visible').is_visible():
                 page.locator('#sdk-more').click()
                 page.screenshot(path=str(directory / f'{prefix}-{width}-{theme}-menu.png'), full_page=True)
                 page.keyboard.press('Escape')

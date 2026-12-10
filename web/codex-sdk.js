@@ -475,7 +475,7 @@ const CodexSdkView = {
       modelSelect.append(new Option(modelName, modelName));
     ConversationUI.selectValue(modelSelect, modelName, '选择模型');
     modelSelect.title = modelName || '模型';
-    modelSelect.closest('label').hidden = false;
+    modelSelect.closest('.sdk-model').hidden = false;
     const select = this.pane.querySelector('#sdk-effort');
     const model = this.models.find(row => row.model === modelName);
     let chosen = sdkSettingValue(this, 'effort', this.summary?.settings?.effort || '');
