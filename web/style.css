@@ -606,16 +606,23 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
 .new-model-search:focus { border-color: var(--accent); }
 .new-model-search[hidden] { display: none; }
 .new-model-options { flex: 0 1 auto; min-height: 0; max-height: 240px; overflow: auto; }
+.model-options-menu .new-model-options {
+  max-height: 288px; overflow-x: hidden; overscroll-behavior: contain;
+  scrollbar-width: thin; scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+}
 .new-model-option {
   display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0;
   padding: 6px 8px; border: 0; border-radius: 5px;
   background: transparent; color: var(--text); text-align: left; font: 12.5px/1.4 var(--sans); cursor: pointer;
 }
 .new-model-option > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.new-model-option > small {
-  flex: none; max-width: 55%; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: var(--muted); font: 11px/1.4 var(--terminal-font);
+.model-options-menu .new-model-option {
+  flex-direction: column; align-items: stretch; gap: 1px;
 }
+.model-options-menu .new-model-option > :is(span, small) {
+  overflow: visible; white-space: normal; overflow-wrap: anywhere;
+}
+.model-options-menu .new-model-option > small { color: var(--muted); font-size: 11px; font-weight: 400; }
 .new-model-option:is(:hover, .active) { background: var(--hover); }
 .new-model-option[aria-selected="true"] { color: var(--accent); font-weight: 600; }
 .new-model-empty { padding: 12px 8px; color: var(--muted); font-size: 12px; text-align: center; }

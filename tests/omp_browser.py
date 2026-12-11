@@ -8,14 +8,58 @@ from pathlib import Path
 
 from claude_sdk_browser import open_sdk, post, send, snapshot, wait_snapshot
 from history_fixtures import BINARY
-from omp_sdk_fixtures import OmpFixture
+from omp_sdk_fixtures import GATEWAY_MODELS, OmpFixture
+from sdk_usage_fixtures import close_more, reveal
+
+
+def check_model_picker(browser, fixture, base, screenshots):
+    from playwright.sync_api import expect
+
+    model = GATEWAY_MODELS[1]
+    for width, theme in [(1793, 'dark'), (1793, 'light'), (390, 'light'), (390, 'dark')]:
+        page = browser.new_page(viewport={'width': width, 'height': 900}, color_scheme=theme)
+        page.goto(base, wait_until='domcontentloaded')
+        open_sdk(page, fixture, expect)
+        expect(page.locator('html')).to_have_attribute('data-theme', theme)
+        trigger = reveal(page, '#sdk-model-pick')
+        trigger.click()
+        menu = page.locator('#sdk-model-menu')
+        search = page.locator('#sdk-model-search')
+        choices = page.locator('#sdk-model-options')
+        expect(search).to_be_focused()
+        search.press_sequentially('vercel')
+        expect(choices.get_by_role('option')).to_have_count(len(GATEWAY_MODELS))
+        row = choices.locator(f'[title="{model["selector"]}"]')
+        expect(row.locator('span')).to_have_text(f'{model["name"]} ({model["provider"]})')
+        expect(row.locator('small')).to_have_text(model['selector'])
+        if screenshots:
+            prefix = screenshots / f'omp-model-{width}-{theme}'
+            page.screenshot(path=f'{prefix}-page.png')
+            menu.screenshot(path=f'{prefix}-menu.png')
+        name, identifier = row.locator('span'), row.locator('small')
+        name_box, id_box = name.bounding_box(), identifier.bounding_box()
+        assert id_box['y'] >= name_box['y'] + name_box['height'], (name_box, id_box)
+        for label in (name, identifier):
+            assert label.evaluate('el => el.scrollWidth <= el.clientWidth'), label.text_content()
+        assert choices.evaluate('el => el.scrollHeight > el.clientHeight && el.scrollWidth === el.clientWidth')
+        expect(choices).to_have_css('scrollbar-width', 'thin')
+        menu_box = menu.bounding_box()
+        assert 0 <= menu_box['x'] and menu_box['x'] + menu_box['width'] <= width
+        search.press('ArrowUp')
+        expect(choices.get_by_role('option').last).to_have_class('new-model-option active')
+        assert choices.evaluate('el => el.scrollTop > 0')
+        search.press('Escape')
+        expect(menu).to_be_hidden()
+        expect(trigger).to_be_focused()
+        close_more(page)
+        page.close()
 
 
 def verify_sdk_and_cli(fixture, base, screenshots):
     from playwright.sync_api import expect, sync_playwright
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True, ignore_default_args=['--hide-scrollbars'])
         page = browser.new_page(viewport={'width': 1280, 'height': 900}, color_scheme='light')
         page.goto(base, wait_until='networkidle')
 
@@ -47,7 +91,12 @@ def verify_sdk_and_cli(fixture, base, screenshots):
         reminder_card.locator('.system-card-toggle').click()
         expect(reminder_card.locator('.system-card-body')).to_be_hidden()
         # 3. Model, thinking effort, and Fast mode settings work live via RPC
-        page.locator('#sdk-model').select_option('openai/gpt-6-luna')
+        check_model_picker(browser, fixture, base, screenshots)
+        reveal(page, '#sdk-model-pick').click()
+        page.locator('#sdk-model-search').fill('luna openai')
+        page.locator('#sdk-model-options').get_by_role('option').click()
+        expect(page.locator('#sdk-model')).to_have_value('openai/gpt-6-luna')
+        close_more(page)
         expect(page.locator('#sdk-send')).to_be_enabled()
         page.locator('#sdk-effort').select_option('medium')
         expect(page.locator('#sdk-send')).to_be_enabled()

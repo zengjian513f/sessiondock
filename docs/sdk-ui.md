@@ -231,8 +231,10 @@ Codex 压缩完成沿用原生检查点的顺序，后续工具、答复和用�
 DELTA（BUG-20261210-092313-3cb8ff）：SDK 底栏（含 ⋯）有超过 10 个可选模型时，
 打开列表即显示搜索框。新建会话和报告问题复用同一匹配规则：以空白分隔关键词，
 模型名称和 ID 须合计命中全部关键词，忽略大小写和词序。选择结果走原有模型设置或创建流程。
-验收见 [SDK 模型](../tests/native_model_browser.py)、[新建会话模型](../tests/new_session_model_browser.py)
-和[报告问题模型](../tests/remaining_ui_models_browser.py)。
+三个入口的自绘列表均在名称下方显示不同于名称的完整模型 ID。
+长名称与 ID 随可用宽度换行，列表可纵向滚动。
+验收见 [SDK 模型](../tests/native_model_browser.py)、[OMP 长目录](../tests/omp_browser.py)、
+[新建会话模型](../tests/new_session_model_browser.py)和[报告问题模型](../tests/remaining_ui_models_browser.py)。
 
 | 颜色 | 状态 | 圆点动画 |
 | --- | --- | --- |

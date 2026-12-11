@@ -233,6 +233,32 @@ class OmpFixture(CodebuddyFixture):
             yield base
 
 
+GATEWAY_MODELS = [
+    {
+        'kind': 'chat',
+        'provider': 'vercel-ai-gateway',
+        'id': f'alibaba/qwen3-{slug}',
+        'selector': f'vercel-ai-gateway/alibaba/qwen3-{slug}',
+        'name': f'Qwen {name}',
+        'thinking': ['low', 'medium', 'high'],
+    }
+    for slug, name in [
+        ('14b', '3 14B'),
+        ('235b-a22b-instruct-preview', '3 235B A22B Instruct Preview'),
+        ('30b-a3b', '3 30B A3B'),
+        ('32b', '3 32B'),
+        ('6-max-preview', '3.6 Max Preview'),
+        ('vl-235b-a22b', '3 VL 235B A22B'),
+        ('coder-480b-a35b-instruct', '3 Coder 480B A35B Instruct'),
+        ('coder-30b-a3b', '3 Coder 30B A3B'),
+        ('coder-plus', '3 Coder Plus'),
+        ('next-80b-a3b-thinking', '3 Next 80B A3B Thinking'),
+        ('instruct-8b', '3 Instruct 8B'),
+        ('omni-30b-a3b-thinking', '3 Omni 30B A3B Thinking'),
+    ]
+]
+
+
 MODELS = [
     {
         'provider': 'google-ai-ultra',
@@ -256,6 +282,7 @@ MODELS = [
         'contextWindow': 200000,
         'maxTokens': 32768,
     },
+    *GATEWAY_MODELS,
 ]
 
 

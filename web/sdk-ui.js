@@ -348,7 +348,7 @@ const SdkUI = {
     const label = button.firstElementChild;
     const menu = pane.querySelector('#sdk-model-menu');
     const choices = () => [...select.options].filter(option => option.value && !option.hidden && !option.disabled);
-    const place = () => ConversationUI.placePopover(menu, button);
+    const place = () => ConversationUI.placePopover(menu, button, 360);
     const picker = ConversationUI.bindModelPicker(button, menu, {
       models: () => choices().map(option => ({id: option.value, name: option.textContent})),
       selected: () => select.value,
