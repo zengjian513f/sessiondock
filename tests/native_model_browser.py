@@ -117,6 +117,29 @@ def exercise_model_search(browser, base, corpus, fake, theme, width, screenshots
         trigger.press('ArrowUp')
         expect(search).to_be_focused()
         expect(menu.get_by_role('option')).to_have_count(11)
+        # Favorites float to the top under a 收藏 group; the star is a preference,
+        # not a model choice, and unfavoriting restores the catalog order.
+        first_row = menu.locator('.new-model-row').first.locator('.new-model-option')
+        expect(first_row).to_have_attribute('title', catalog[0])
+        star = menu.locator(f'.new-model-row:has(> .new-model-option[title="fake-luna"]) > .new-model-favorite')
+        expect(star).to_have_attribute('aria-pressed', 'false')
+        expect(menu.locator('.new-model-group')).to_have_count(0)
+        star.click()
+        expect(first_row).to_have_attribute('title', 'fake-luna')
+        expect(menu.locator('.new-model-group').first).to_have_text('收藏')
+        expect(menu.locator('.new-model-group').nth(1)).to_have_text('全部模型')
+        expect(star).to_have_attribute('aria-pressed', 'true')
+        expect(select).to_have_value(catalog[0])
+        expect(menu).to_be_visible()
+        if screenshots:
+            page.screenshot(path=str(screenshots / f'{width}-{theme}-model-favorite.png'))
+        search.press('Escape')
+        trigger.click()
+        expect(first_row).to_have_attribute('title', 'fake-luna')
+        star.click()
+        expect(first_row).to_have_attribute('title', catalog[0])
+        expect(menu.locator('.new-model-group')).to_have_count(0)
+        search.focus()
         if screenshots:
             page.screenshot(path=str(screenshots / f'{width}-{theme}-model-list.png'))
         assert menu.bounding_box()['y'] + menu.bounding_box()['height'] <= trigger.bounding_box()['y']
@@ -156,10 +179,27 @@ def exercise_model_search(browser, base, corpus, fake, theme, width, screenshots
         page.reload(wait_until='domcontentloaded')
         expect(select).to_have_value(chosen)
         assert fake.settings['model'] == chosen
+        # The star is a page preference: it survives a reload and stays first.
+        expect(select.locator('option')).to_have_count(11)
+        if not trigger.is_visible():
+            more.click()
+            expect(overflow.locator('#sdk-model-pick')).to_be_visible()
+        trigger.click()
+        menu.locator(f'.new-model-row:has(> .new-model-option[title="{chosen}"]) > .new-model-favorite').click()
+        search.press('Escape')
+        page.reload(wait_until='domcontentloaded')
+        expect(select.locator('option')).to_have_count(11)
+        if not trigger.is_visible():
+            more.click()
+            expect(overflow.locator('#sdk-model-pick')).to_be_visible()
+        trigger.click()
+        expect(menu.locator('.new-model-row').first.locator('.new-model-option')).to_have_attribute('title', chosen)
+        expect(menu.locator('.new-model-favorite.on')).to_have_count(1)
+        search.press('Escape')
         assert not errors, errors
     finally:
         context.close()
-    print(f'PASS SDK model search: {width}px {theme}, 10/11 choices, live refresh, Escape, native settings and reload', flush=True)
+    print(f'PASS SDK model search: {width}px {theme}, 10/11 choices, favorites, live refresh, Escape, native settings and reload', flush=True)
 
 
 def pick_opencode_model(page, query, model, screenshots=None):

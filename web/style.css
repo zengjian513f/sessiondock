@@ -625,6 +625,26 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
 .model-options-menu .new-model-option > small { color: var(--muted); font-size: 11px; font-weight: 400; }
 .new-model-option:is(:hover, .active) { background: var(--hover); }
 .new-model-option[aria-selected="true"] { color: var(--accent); font-weight: 600; }
+/* 模型行：选项按钮 + 收藏星；收藏优先显示，菜单内分组标题不参与键盘选择。 */
+.new-model-row { display: flex; align-items: center; gap: 2px; border-radius: 5px; }
+.new-model-row > .new-model-option { flex: 1 1 auto; }
+.new-model-row > .new-model-option:is(:hover, .active) { background: transparent; }
+.new-model-row:has(> .new-model-option:is(:hover, .active)) { background: var(--hover); }
+.new-model-favorite {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 26px; height: 26px; margin-inline-end: 3px; padding: 0;
+  border: 0; border-radius: 5px; background: transparent;
+  color: var(--muted); cursor: pointer; opacity: .5;
+}
+.new-model-favorite:is(:hover, :focus-visible) { background: var(--hover); color: var(--star); opacity: 1; }
+.new-model-favorite:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.new-model-favorite.on { color: var(--star); opacity: 1; }
+.new-model-favorite > .ui-icon { width: 13px; height: 13px; }
+.new-model-group {
+  position: sticky; top: 0; z-index: 1; padding: 5px 8px 3px;
+  background: var(--panel); color: var(--muted);
+  font-size: 10.5px; font-weight: 600; letter-spacing: .04em;
+}
 .new-model-empty { padding: 12px 8px; color: var(--muted); font-size: 12px; text-align: center; }
 .new-effort {
   display: flex; align-items: center; flex: 1 1 0; min-width: 0;

@@ -233,6 +233,9 @@ DELTA（BUG-20261210-092313-3cb8ff）：SDK 底栏（含 ⋯）有超过 10 个�
 模型名称和 ID 须合计命中全部关键词，忽略大小写和词序。选择结果走原有模型设置或创建流程。
 三个入口的自绘列表均在名称下方显示不同于名称的完整模型 ID。
 长名称与 ID 随可用宽度换行，列表可纵向滚动。
+DELTA：三个自绘模型列表的每一行都可收藏（行尾星标，`aria-pressed`）。收藏按 CLI 来源
+保存在页面偏好 `modelFavorites`，不改变模型选择；收藏项在「收藏」分组置顶并保持目录内顺序，
+其余留在「全部模型」。取消收藏恢复原顺序。星标是选项按钮的兄弟控件，不关闭弹层、不触发选择。
 验收见 [SDK 模型](../tests/native_model_browser.py)、[OMP 长目录](../tests/omp_browser.py)、
 [新建会话模型](../tests/new_session_model_browser.py)和[报告问题模型](../tests/remaining_ui_models_browser.py)。
 

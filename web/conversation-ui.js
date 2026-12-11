@@ -96,11 +96,45 @@ const ConversationUI = {
 
   modelSearchNeeded(count) { return count > 10; },
 
-  bindModelPicker(button, menu, {models, selected, choose, place, onClose}) {
+  // Favorite models are a page preference, scoped per CLI source so the same
+  // catalog ID never leaks a star across sources. Favorites sort first in every
+  // model menu; `store` writes the documented `sessiondock.*` preference keys.
+  modelFavorites: {
+    all() {
+      try {
+        const saved = store.get('modelFavorites', {});
+        return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+      } catch { return {}; }
+    },
+    ids(scope) {
+      return new Set(Array.isArray(this.all()[scope]) ? this.all()[scope] : []);
+    },
+    toggle(scope, id) {
+      if (!scope || !id) return false;
+      const all = this.all(), ids = new Set(Array.isArray(all[scope]) ? all[scope] : []);
+      const on = !ids.delete(id);
+      if (on) ids.add(id);
+      all[scope] = [...ids];
+      try { store.set('modelFavorites', all); } catch {}
+      return on;
+    },
+    signature(scope) {
+      return [...this.ids(scope)].sort().join('\u0000');
+    },
+  },
+
+  bindModelPicker(button, menu, {models, selected, choose, place, onClose, favoriteScope}) {
     const search = menu.querySelector('.new-model-search');
     const box = menu.querySelector('.new-model-options');
     const isOpen = () => menu.matches(':popover-open');
-    let all = [], rows = [], options = [], active = -1;
+    const scopeKey = () => {
+      try {
+        const value = typeof favoriteScope === 'function' ? favoriteScope() : favoriteScope || '';
+        return String(value || '');
+      } catch { return ''; }
+    };
+    const favoritesApi = this.modelFavorites;
+    let all = [], rows = [], options = [], active = -1, renderedFavorites = '';
     const setActive = index => {
       options[active]?.classList.remove('active');
       active = options.length ? (index + options.length) % options.length : -1;
@@ -112,15 +146,24 @@ const ConversationUI = {
       }
       option?.scrollIntoView({block: 'nearest'});
     };
-    const render = (previous) => {
+    const render = (previous, focusFavorite = null) => {
       const keywords = search.value.toLocaleLowerCase().match(/\S+/g) || [];
+      const scope = scopeKey(), favorites = favoritesApi.ids(scope);
+      renderedFavorites = `${scope}\u0000${favoritesApi.signature(scope)}`;
       rows = all.filter(model => {
         const name = `${model.id} ${model.name || ''}`.toLocaleLowerCase();
         return keywords.every(keyword => name.includes(keyword));
       });
+      // Favorites float to the top; Array#sort is stable, so catalog order stays.
+      rows.sort((a, b) => Number(favorites.has(b.id)) - Number(favorites.has(a.id)));
+      const favoriteCount = scope ? rows.filter(row => favorites.has(row.id)).length : 0;
       const choice = selected();
       const content = document.createDocumentFragment();
       options = rows.map(({id, name}, index) => {
+        if (favoriteCount && index === 0) content.append(el('div', 'new-model-group', '收藏'));
+        if (favoriteCount && index === favoriteCount && index < rows.length)
+          content.append(el('div', 'new-model-group', '全部模型'));
+        const row = el('div', 'new-model-row');
         const option = el('button', 'new-model-option');
         option.type = 'button';
         option.id = `${button.id}-option-${index}`;
@@ -131,7 +174,20 @@ const ConversationUI = {
         option.title = id;
         option.append(el('span', '', name || id));
         if (name && name !== id) option.append(el('small', '', id));
-        content.append(option);
+        row.append(option);
+        if (scope) {
+          const on = favorites.has(id);
+          const favorite = el('button', 'new-model-favorite');
+          favorite.type = 'button';
+          favorite.dataset.modelFavorite = String(index);
+          favorite.classList.toggle('on', on);
+          favorite.setAttribute('aria-pressed', String(on));
+          favorite.title = on ? '取消收藏' : '收藏模型';
+          favorite.setAttribute('aria-label', `${on ? '取消收藏' : '收藏'}模型：${name || id}`);
+          favorite.innerHTML = uiIcon(on ? 'star-filled' : 'star');
+          row.append(favorite);
+        }
+        content.append(row);
         return option;
       });
       if (!options.length) content.append(el('div', 'new-model-empty', '没有匹配的模型'));
@@ -139,6 +195,18 @@ const ConversationUI = {
       place();
       const target = previous ?? (keywords.length ? null : choice);
       setActive(Math.max(0, rows.findIndex(row => row.id === target)));
+      if (focusFavorite) {
+        const index = rows.findIndex(row => row.id === focusFavorite);
+        box.querySelector(`[data-model-favorite="${index}"]`)?.focus();
+      }
+    };
+    // The star is a sibling of the option button, so it never selects the model
+    // or closes the menu; the rebuilt list keeps the chosen star focused.
+    const toggleFavorite = index => {
+      const model = rows[index];
+      if (!model) return;
+      favoritesApi.toggle(scopeKey(), model.id);
+      render(model.id, model.id);
     };
     const close = (focus = false) => {
       if (!isOpen()) return;
@@ -173,6 +241,8 @@ const ConversationUI = {
     search.oninput = () => render();
     menu.onkeydown = event => {
       if (event.isComposing) return;
+      // The star is a nested control: Enter/Space must toggle it, not choose a model.
+      if ((event.key === 'Enter' || event.key === ' ') && event.target.closest?.('.new-model-favorite')) return;
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
         setActive(active + (event.key === 'ArrowDown' ? 1 : -1));
@@ -188,6 +258,13 @@ const ConversationUI = {
       }
     };
     box.onclick = event => {
+      const favorite = event.target.closest('[data-model-favorite]');
+      if (favorite) {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleFavorite(Number(favorite.dataset.modelFavorite));
+        return;
+      }
       const option = event.target.closest('[data-model-option]');
       if (option) select(Number(option.dataset.modelOption));
     };
@@ -196,7 +273,8 @@ const ConversationUI = {
       refresh() {
         if (!isOpen()) return;
         const next = models();
-        if (next.length !== all.length || next.some(({id, name}, i) => id !== all[i].id || name !== all[i].name)) {
+        if (next.length !== all.length || next.some(({id, name}, i) => id !== all[i].id || name !== all[i].name)
+            || `${scopeKey()}\u0000${favoritesApi.signature(scopeKey())}` !== renderedFavorites) {
           all = next;
           render(rows[active]?.id);
         } else {

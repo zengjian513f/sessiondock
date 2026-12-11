@@ -352,6 +352,7 @@ const SdkUI = {
     const picker = ConversationUI.bindModelPicker(button, menu, {
       models: () => choices().map(option => ({id: option.value, name: option.textContent})),
       selected: () => select.value,
+      favoriteScope: () => view.uid.split(':')[0],
       choose: id => {
         if (select.disabled || select.value === id) return;
         select.value = id;

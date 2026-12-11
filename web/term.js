@@ -1798,6 +1798,7 @@ function createModelPicker(prefix, {source, node, storeKey}) {
     models: () => picker.catalog?.models || [],
     selected: () => picker.model,
     choose: id => picker.apply(id, undefined, true),
+    favoriteScope: () => source(),
     place,
   });
   picker.close = options.close;
