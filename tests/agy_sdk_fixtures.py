@@ -33,6 +33,11 @@ def emit(value):
     print(json.dumps(value,ensure_ascii=False),flush=True)
 def option(name):
     return args[args.index(name)+1] if name in args else None
+def model_catalog():
+    path=root/'models.tsv'
+    if path.exists():
+        return path.read_text()
+    return 'synthetic-agy-low\tSynthetic Agy (Low)\nsynthetic-agy-high\tSynthetic Agy (High)'
 record({'kind':'launch','argv':args,'cwd':os.getcwd(),'pid':os.getpid()})
 if '--version' in args:print('1.4.2');sys.exit(0)
 if option('-p')=='/usage':
@@ -45,7 +50,7 @@ if option('-p')=='/usage':
     groups=json.loads((root/'quota-groups.json').read_text()) if (root/'quota-groups.json').exists() else [{'name':'Agy Standard','buckets':[{'id':'standard','window':'5h','remaining_fraction':remaining,'reset_time':'2026-10-20T00:00:00Z'}]}]
     emit({'status':'SUCCESS','num_turns':0,'command':{'name':'usage','data':{'groups':groups}}});sys.exit(0)
 if 'models' in args:
-    print((root/'models.tsv').read_text() if (root/'models.tsv').exists() else 'synthetic-agy-low\tSynthetic Agy (Low)\nsynthetic-agy-high\tSynthetic Agy (High)');sys.exit(0)
+    print(model_catalog());sys.exit(0)
 assert not sys.stdin.isatty(), 'SDK must not use a PTY'
 assert '--dangerously-skip-permissions' not in args, 'bridge must not auto-approve'
 assert option('--input-format')=='stream-json' and option('--output-format')=='stream-json', args
@@ -225,8 +230,10 @@ class ControlHandler(BaseHTTPRequestHandler):
         payload=json.loads(body)
         if self.path.endswith('/GetCascadeModelConfigData'):
             assert self.headers.get('x-codeium-csrf-token')==option('--csrf_token')
-            models=(root/'models.tsv').read_text().splitlines()
-            rows=[{'modelId':row.split('\t')[0],'modelOrAlias':{'model':'MODEL_TEST_'+str(i)}} for i,row in enumerate(models)]
+            if (root/'model-catalog-truncated').exists():
+                self.send_response(200);self.end_headers();self.wfile.write(b'{truncated');return
+            models=[row.split('\t') for row in model_catalog().splitlines()]
+            rows=[{'modelId':row[0],'label':row[1],'modelOrAlias':{'model':'MODEL_TEST_'+str(i)}} for i,row in enumerate(models)]
             self.send_response(200);self.end_headers();self.wfile.write(json.dumps({'clientModelConfigs':rows}).encode());return
         if self.path.endswith('/ForkConversation'):
             assert self.headers.get('x-codeium-csrf-token')==option('--csrf_token')
@@ -276,10 +283,24 @@ class ControlHandler(BaseHTTPRequestHandler):
             assert payload.get('deliveryStrategy')=='MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION',payload
             assert isinstance(payload.get('clientMessageId'),str) and payload['clientMessageId'],payload
             assert isinstance(payload.get('items'),list) and len(payload['items'])==1,payload
+            planner=payload.get('cascadeConfig',{}).get('plannerConfig',{})
+            enum=planner.get('planModel')
+            if (root/'executor-needs-model').exists() and not enum:
+                # Agy acknowledges asynchronous input before constructing its executor.
+                record({'kind':'executor-error','request_id':payload['clientMessageId'],
+                        'error':'failed to construct executor: plan model not specified'})
+                self.send_response(400 if payload.get('blocking') else 200)
+                self.end_headers();self.wfile.write(b'{}');return
+            global control_model
+            if enum:
+                assert planner['requestedModel']=={'model':enum},planner
+                model_index=int(enum.removeprefix('MODEL_TEST_'))
+                control_model=model_catalog().splitlines()[model_index].split('\t')[0]
             if 'item' in payload['items'][0]:
                 command={'item':{'slashCommand':{'info':{'name':'compact','type':'SLASH_COMMAND_TYPE_SYSTEM'}}}}
                 assert payload['items']==[command] and payload['blocking'] and payload['propagateError'],payload
-                record({'kind':'compact','sid':sid,'pid':os.getpid(),'request_id':payload['clientMessageId']})
+                record({'kind':'compact','sid':sid,'pid':os.getpid(),'request_id':payload['clientMessageId'],
+                        'plan_model':enum,'model':control_model})
                 until=time.monotonic()+20
                 while (root/'compact-hold').exists() and time.monotonic()<until:
                     threading.Event().wait(0.02)
@@ -289,17 +310,11 @@ class ControlHandler(BaseHTTPRequestHandler):
                     (root/'context-usage.json').write_text(json.dumps({
                         'estimatedTokensUsed':32000,'maxContextTokens':256000,'estimatedAfterCompaction':True}))
                 self.send_response(200);self.end_headers();self.wfile.write(b'{}');return
-            global control_model
-            if payload.get('cascadeConfig'):
-                planner=payload['cascadeConfig']['plannerConfig']
-                enum=planner['planModel']
-                assert planner['requestedModel']=={'model':enum},planner
-                model_index=int(enum.removeprefix('MODEL_TEST_'))
-                control_model=(root/'models.tsv').read_text().splitlines()[model_index].split('\t')[0]
             steer_text=payload['items'][0]['text']
             mode=(root/'steer-mode').read_text().strip() if (root/'steer-mode').exists() else ''
             record({'kind':'steer','sid':sid,'pid':os.getpid(),'text':steer_text,
-                    'request_id':payload['clientMessageId'],'delivery_strategy':payload['deliveryStrategy'],'mode':mode,'model':control_model})
+                    'request_id':payload['clientMessageId'],'delivery_strategy':payload['deliveryStrategy'],
+                    'mode':mode,'model':control_model,'plan_model':enum})
             while (root/'steer-delay').exists():threading.Event().wait(0.02)
             if steer_text=='reject steer' or mode=='reject':
                 self.send_response(503);self.end_headers();self.wfile.write(b'{}');return

@@ -341,13 +341,19 @@ async fn compact(
     let first = echo::first_native_step(process, live)
         .await
         .ok_or("agy_sdk_compact_unavailable: 无法读取原生会话的当前检查点。")?;
-    {
+    let model = {
         let mut data = live.data.lock().unwrap();
+        let model = data
+            .runtime
+            .as_ref()
+            .and_then(|turn| LaunchSettings::active_for_turn(turn).model)
+            .or_else(|| data.observed_model.clone());
         data.compact = json!({"state":"compacting"});
         live.publish(&mut data);
-    }
+        model
+    };
     let result = async {
-        native.compact(&request).await?;
+        native.compact(&request, model.as_deref()).await?;
         if !echo::compacted_since(process, live, first).await {
             return Err("agy_sdk_compact_no_checkpoint: Agy 未写入新的压缩检查点。".into());
         }

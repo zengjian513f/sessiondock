@@ -22,7 +22,7 @@ from playwright.sync_api import expect, sync_playwright
 from agy_effort_browser import choose
 from agy_history_browser import execute, record, system_record, write_transcript
 from agy_sdk_browser import check_startup_interrupt, resize_sdk, send
-from agy_sdk_fixtures import AgyFixture, SID, TITLE
+from agy_sdk_fixtures import AgyFixture, MODEL, SID, TITLE
 from claude_sdk_browser import open_sdk, wait_snapshot
 from history_fixtures import BINARY, REPO, Corpus, claude_row, isolated_server
 from hub_fixtures import Hub
@@ -782,9 +782,75 @@ def check_waiting_steer(page, fixture, uid, shots, label):
     page.emulate_media(color_scheme='light')
 
 
+def check_executor_rebuild(page, fixture, uid, shots, label):
+    root = fixture.root
+    (root / 'init-model').write_text('Synthetic Agy (Low)')
+    (root / 'native-echo-store').touch()
+    status = root / 'foreground-status'
+    status.write_text('RUNNING')
+    needs_model = root / 'executor-needs-model'
+    box = page.locator('#sdk-input')
+    messages = page.locator('.sdk-msgs')
+
+    def steer(text):
+        box.fill(text)
+        with page.expect_response('**/api/native-sdk/steer') as response:
+            box.press('Control+Enter')
+        return response.value
+
+    send(page, 'hold:executor-steer')
+    expect(messages).to_contain_text('Agy running executor-steer')
+    assert fixture.inputs('hold:executor-steer')[0]['model'] is None
+    needs_model.touch()
+    text = '引导沿用原生默认模型'
+    accepted = steer(text)
+    assert accepted.ok, accepted.text()
+    delivery, = fixture.steers(text)
+    assert (delivery['model'], delivery['plan_model']) == (MODEL, 'MODEL_TEST_0'), delivery
+    expect(messages).to_contain_text('Agy steered: ' + text)
+    expect(box).to_have_value('')
+
+    catalog_failure = root / 'model-catalog-truncated'
+    catalog_failure.touch()
+    text = '目录查询失败的引导'
+    steer(text)
+    catalog_failure.unlink()
+    failure = page.locator('.sdk-queue [data-queue-origin="bridge"]').filter(has_text=text)
+    expect(failure).to_contain_text('模型目录查询失败')
+    assert not fixture.steers(text)
+    expect(box).to_have_value(text)
+    capture(page, shots, f'{label}-catalog-failed-wide-light')
+    failure.get_by_role('button', name='撤销', exact=True).click()
+    expect(failure).to_have_count(0)
+    fixture.release('executor-steer')
+    wait_snapshot(page, uid, lambda raw: not raw['running'])
+
+    choose(page, 'model', 'synthetic-agy')
+    choose(page, 'effort', 'high')
+    send(page, 'hold:executor-fifo')
+    expect(messages).to_contain_text('Agy running executor-fifo')
+    active, = fixture.inputs('hold:executor-fifo')
+    assert active['model'] == 'synthetic-agy-high', active
+    status.write_text('IDLE')
+    wait_snapshot(page, uid, lambda raw: raw['foreground_idle'])
+    expect(page.locator('#sdk-send')).to_have_text('发送')
+    text = '后台等待时沿用已选择的模型'
+    receipt = send(page, text)
+    expect(messages).to_contain_text('Agy steered: ' + text)
+    delivery, = fixture.steers(text)
+    assert delivery['pid'] == active['pid'] and delivery['sid'] == active['sid'], delivery
+    assert delivery['request_id'] == receipt['request_id'], (delivery, receipt)
+    assert (delivery['model'], delivery['plan_model']) == ('synthetic-agy-high', 'MODEL_TEST_1'), delivery
+    assert not fixture.inputs(text) and not (root / 'release/executor-fifo').exists()
+    assert not any(row['kind'] == 'executor-error' for row in fixture.events())
+    capture(page, shots, f'{label}-executor-fifo-delivered')
+    fixture.release('executor-fifo')
+    wait_snapshot(page, uid, lambda raw: not raw['running'])
+
+
 def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
           restart_server=None, stream_recovery_only=False, cancel_rewind_only=False, model_switch_only=False,
-          waiting_only=False):
+          waiting_only=False, executor_rebuild_only=False):
     errors = []
     page.set_default_timeout(15000)
     page.on('pageerror', lambda error: (print('PAGEERROR', error, flush=True), errors.append(error.stack or str(error))))
@@ -800,6 +866,11 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
     button = page.locator('#sdk-send')
     messages = page.locator('.sdk-msgs')
     expect(button).to_have_text('发送')
+
+    if executor_rebuild_only:
+        check_executor_rebuild(page, fixture, uid, shots, label)
+        assert not errors, errors
+        return
 
     if waiting_only:
         check_waiting_steer(page, fixture, uid, shots, label)
@@ -994,7 +1065,8 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
     expect(box).to_have_value('')
     wait_snapshot(page, uid, lambda raw: any(item.get('status') == 'native_queued' and item.get('text') == 'ack pending ' + label for item in raw.get('steers', [])))
     expect(page.locator('.native-sdk-pane').get_by_text('ack pending ' + label, exact=True)).to_have_count(1)
-    expect(page.locator('.sdk-queue .native-message-state').filter(has_text='原生已接收引导')).to_be_visible()
+    expect(page.locator('.sdk-queue .native-message-state').filter(
+        has_text='引导已接收 · 等待当前步骤结束')).to_be_visible()
     capture(page, shots, f'{label}-ack-pending-wide-light')
     consume_gate.unlink()
     wait_snapshot(page, uid, lambda raw: any(item.get('native_echo') and item.get('content') == 'ack pending ' + label for item in raw['items']) and not any(item.get('text') == 'ack pending ' + label for item in raw.get('steers', [])))
@@ -1129,6 +1201,8 @@ def main():
                        help='Exercise a model change while a native turn is still running')
     scope.add_argument('--waiting-only', action='store_true',
                        help='Exercise pending Agy steer receipts and native consumption')
+    scope.add_argument('--executor-rebuild-only', action='store_true',
+                       help='Exercise Agy controls when the native executor needs its model again')
     args = parser.parse_args()
     os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', str(Path.home() / '.cache/ms-playwright'))
     if args.frontend:
@@ -1141,12 +1215,15 @@ def main():
             options['executable_path'] = os.environ['PLAYWRIGHT_CHROMIUM_EXECUTABLE']
         browser = pw.chromium.launch(**options)
         try:
-            cases = (True, False)
-            if args.model_switch_only:
-                cases = (True,)
+            cases = ('executor-rebuild', 'model-switch', 'full')
+            if args.executor_rebuild_only:
+                cases = ('executor-rebuild',)
+            elif args.model_switch_only:
+                cases = ('model-switch',)
             elif args.stream_recovery_only or args.cancel_rewind_only or args.waiting_only:
-                cases = (False,)
-            for model_switch, hub_mode in product(cases, (False, True)):
+                cases = ('full',)
+            for case, hub_mode in product(cases, (False, True)):
+                model_switch = case == 'model-switch'
                 with tempfile.TemporaryDirectory(prefix='sessiondock-agy-steer-') as directory, ExitStack() as stack:
                     root = Path(directory).resolve()
                     stack.callback(stop_private_sdkhosts, root)
@@ -1213,12 +1290,13 @@ def main():
                             shots.mkdir(parents=True, exist_ok=True)
                         check(context.new_page(), base, fixture, shots, label, restart_server=restart_cb,
                               stream_recovery_only=args.stream_recovery_only, cancel_rewind_only=args.cancel_rewind_only,
-                              model_switch_only=model_switch, waiting_only=args.waiting_only)
+                              model_switch_only=model_switch, waiting_only=args.waiting_only,
+                              executor_rebuild_only=case == 'executor-rebuild')
                     finally:
                         context.close()
         finally:
             browser.close()
-    scope_name = ('waiting receipt' if args.waiting_only else 'model switch' if args.model_switch_only else 'cancel and rewind' if args.cancel_rewind_only
+    scope_name = ('executor rebuild' if args.executor_rebuild_only else 'waiting receipt' if args.waiting_only else 'model switch' if args.model_switch_only else 'cancel and rewind' if args.cancel_rewind_only
                   else 'stalled SDK stream' if args.stream_recovery_only else 'steer')
     print(f"PASS Agy {scope_name} Chromium Node + Hub", flush=True)
 

@@ -1901,6 +1901,11 @@ impl NativeSdks {
 }
 
 fn uncertain(error: &str) -> bool {
+    // An Agy model catalog failure happens before the input RPC, even if the
+    // catalog query itself timed out or had a transport error.
+    if error.starts_with("agy_sdk_model_unavailable:") {
+        return false;
+    }
     let error = error.to_ascii_lowercase();
     [
         "disconnect",

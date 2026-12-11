@@ -11,7 +11,7 @@ import tempfile
 from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
-from agy_sdk_browser import select_sdk, send
+from agy_sdk_browser import resize_sdk, select_sdk, send
 from agy_sdk_fixtures import AgyFixture
 from hub_fixtures import Hub, free_port
 from node_auth_fixtures import TOKEN, node_env
@@ -40,15 +40,14 @@ def exercise_compaction(page, fixture, footer, screenshots):
     expect(footer.get_by_role('progressbar',name='上下文 已用')).to_have_attribute('aria-valuetext','101.6%')
     assert not any(row['kind']=='compact' for row in fixture.events())
     for width,theme in [(1280,'light'),(390,'dark')]:
-        page.set_viewport_size({'width':width,'height':900})
+        resize_sdk(page, uid, width)
         page.emulate_media(color_scheme=theme)
-        if not page.locator('#sdk-input').is_visible():
-            page.locator(f'#side .item[data-uid="{uid}"]').click()
         expect(compact_button(page)).to_be_enabled()
         page.screenshot(path=str(screenshots/f'agy-over-context-{width}-{theme}.png'),full_page=True)
         page.keyboard.press('Escape')
     page.locator('#sdk-input').fill('压缩时保留草稿')
     (fixture.root/'compact-hold').touch()
+    (fixture.root/'executor-needs-model').touch()
     with page.expect_response('**/api/native-sdk/compact') as compacted:
         compact_button(page).click()
         expect(page.locator('.native-sdk-pane .sdk-status')).to_contain_text('压缩中')
@@ -70,7 +69,7 @@ def exercise_compaction(page, fixture, footer, screenshots):
     with page.expect_response('**/api/native-sdk/compact') as failed:
         page.locator('#sdk-send').click()
     assert not failed.value.ok
-    expect(page.locator('.sdk-input-feedback')).to_contain_text('Agy 未写入新的压缩检查点')
+    expect(page.locator('.sdk-input-feedback[role="status"]')).to_contain_text('Agy 未写入新的压缩检查点')
     expect(page.locator('#sdk-input')).to_have_value('/compact')
     (fixture.root/'compact-no-checkpoint').unlink()
     with page.expect_response('**/api/native-sdk/compact') as retried:
@@ -80,6 +79,8 @@ def exercise_compaction(page, fixture, footer, screenshots):
     assert page.evaluate('S.sel')==uid and len(fixture.inputs())==inputs
     compactions=[row for row in fixture.events() if row['kind']=='compact']
     assert len(compactions)==3 and {row['pid'] for row in compactions}=={pid},compactions
+    assert {(row['model'],row['plan_model']) for row in compactions}=={('gemini-synthetic','MODEL_TEST_0')},compactions
+    (fixture.root/'executor-needs-model').unlink()
     page.set_viewport_size({'width':1280,'height':900})
     page.emulate_media(color_scheme='light')
 

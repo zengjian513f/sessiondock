@@ -1,7 +1,7 @@
 //! The local Connect session-control endpoints used by Agy's interactive UI.
 //! Credentials and the log belong to this exact bridge runtime, never another CLI.
 use crate::hub::client::{Client, Request, Target};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     io,
     io::Write,
@@ -136,37 +136,25 @@ impl Control {
         text: &str,
         model: Option<&str>,
     ) -> Result<(), String> {
-        let mut body = json!({
+        let body = json!({
             "cascadeId": sid,
             "items": [{"text": text}],
             "deliveryStrategy": "MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION",
             "clientMessageId": request_id,
         });
-        if let Some(model) = model {
-            // Resolve IDs in this runtime's catalog; never guess protobuf model enums.
-            let catalog = self
-                .request(pid, "GetCascadeModelConfigData", json!({}))
-                .await?;
-            let selected=catalog["clientModelConfigs"].as_array()
-                .and_then(|models| models.iter().find(|entry| entry["modelId"]==model))
-                .map(|entry| &entry["modelOrAlias"])
-                .filter(|entry| entry.is_object())
-                .ok_or_else(|| format!("agy_sdk_model_unavailable: 当前原生实例的模型目录没有 {model}；消息未发送。"))?;
-            let mut planner = json!({"requestedModel":selected});
-            if let Some(model) = selected.get("model") {
-                planner["planModel"] = model.clone();
-            }
-            body["cascadeConfig"] = json!({"plannerConfig":planner});
-        }
-        self.request(pid, "SendUserCascadeMessage", body)
+        self.send_cascade_message(pid, body, model, Duration::from_secs(5))
             .await
-            .map(|_| ())
     }
 
-    pub async fn compact(&self, pid: u32, sid: &str, request_id: &str) -> Result<(), String> {
-        self.request_with_timeout(
+    pub async fn compact(
+        &self,
+        pid: u32,
+        sid: &str,
+        request_id: &str,
+        model: Option<&str>,
+    ) -> Result<(), String> {
+        self.send_cascade_message(
             pid,
-            "SendUserCascadeMessage",
             json!({
                 "cascadeId": sid,
                 "items": [{"item": {"slashCommand": {"info": {
@@ -177,10 +165,63 @@ impl Control {
                 "blocking": true,
                 "propagateError": true,
             }),
+            model,
             Duration::from_secs(120),
         )
         .await
-        .map(|_| ())
+    }
+
+    async fn send_cascade_message(
+        &self,
+        pid: u32,
+        mut body: Value,
+        model: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if let Some(model) = model {
+            // The native executor can be gone even though the CLI and its stream
+            // are alive. Include the model on every invocation that knows it.
+            let catalog = self
+                .request(pid, "GetCascadeModelConfigData", json!({}))
+                .await
+                .map_err(|error| {
+                    format!("agy_sdk_model_unavailable: 原生模型目录查询失败，消息未发送。{error}")
+                })?;
+            let unavailable = || {
+                format!(
+                    "agy_sdk_model_unavailable: 当前原生实例的模型目录无法解析 {model}；消息未发送。"
+                )
+            };
+            let models = catalog["clientModelConfigs"]
+                .as_array()
+                .ok_or_else(unavailable)?;
+            let entry = models
+                .iter()
+                .find(|entry| entry["modelId"] == model)
+                .or_else(|| {
+                    // A native transcript can report the display label instead of the ID.
+                    let mut labels = models.iter().filter(|entry| entry["label"] == model);
+                    let entry = labels.next()?;
+                    labels.next().is_none().then_some(entry)
+                })
+                .ok_or_else(unavailable)?;
+            let selected = &entry["modelOrAlias"];
+            let mut planner = json!({"requestedModel":selected});
+            if let Some(plan_model) = selected.get("model").filter(|value| {
+                value.as_i64().is_some_and(|value| value != 0)
+                    || value
+                        .as_str()
+                        .is_some_and(|value| !value.is_empty() && value != "MODEL_UNSPECIFIED")
+            }) {
+                planner["planModel"] = plan_model.clone();
+            } else if selected["alias"].is_null() {
+                return Err(unavailable());
+            }
+            body["cascadeConfig"] = json!({"plannerConfig":planner});
+        }
+        self.request_with_timeout(pid, "SendUserCascadeMessage", body, timeout)
+            .await
+            .map(|_| ())
     }
 
     pub async fn state(

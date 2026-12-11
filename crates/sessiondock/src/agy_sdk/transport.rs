@@ -632,7 +632,7 @@ impl Native {
             .and_then(|control| control.cancelled_request(turn, foreground))
     }
 
-    pub async fn compact(&mut self, request_id: &str) -> Result<(), String> {
+    pub async fn compact(&mut self, request_id: &str, model: Option<&str>) -> Result<(), String> {
         let control = self
             .control
             .as_ref()
@@ -644,7 +644,7 @@ impl Native {
             return Err("agy_sdk_compact_busy: 请等待 Agy 前台空闲后再压缩。".into());
         }
         control
-            .compact(self.pid, &self.sid, request_id)
+            .compact(self.pid, &self.sid, request_id, model)
             .await
             .map_err(|error| self.process.redact(&error))
     }

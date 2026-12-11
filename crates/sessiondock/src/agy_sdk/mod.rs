@@ -63,7 +63,8 @@ struct Data {
     cancel_error: Option<String>,
     cancelling: bool,
     model: Option<String>,
-    // Observed native state is presentation evidence, not a launch override.
+    // The native selection can fill in a continuation's model without becoming
+    // an explicit setting for future launches.
     observed_model: Option<String>,
     effort: Option<String>,
     error: Option<String>,
@@ -1602,8 +1603,10 @@ async fn execute(
                         steer.after_cancel=cancelling;
                     }
                     let active_launch=LaunchSettings::active_for_turn(turn);
-                    let model_change=continuation_launch.as_ref().filter(|selected| selected.model!=active_launch.model);
-                    let answer=native.steer(&steer.id,&steer.text,model_change.and_then(|selected| selected.model.as_deref())).await;
+                    let model=continuation_launch.as_ref().and_then(|selected| selected.model.clone())
+                        .or(active_launch.model)
+                        .or_else(|| live.data.lock().unwrap().observed_model.clone());
+                    let answer=native.steer(&steer.id,&steer.text,model.as_deref()).await;
                     log_turn(if answer.is_ok() {"info"} else {"warn"},"agy.sdk.steer",live,turn,json!({
                         "native_pid":native.pid(),"steer_id":steer.id,"method":"SendUserCascadeMessage",
                         "sent":answer.is_ok(),"fifo":steer.fifo,"stdout_offset":native.stdout_offset,"input_bytes":steer.text.len()}));
