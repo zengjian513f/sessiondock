@@ -131,7 +131,6 @@ const NativeSdkControls = {
         : '压缩上下文：压缩早期对话历史以释放上下文空间（/compact）'],
       ['unrevert','撤销回退','撤销回退：取消当前暂存的对话回退，恢复被隐藏的消息'],
       ['revert_commit','提交回退','提交回退：永久移除已暂存回退的对话记录，不修改工作区文件'],
-      ['shell','运行命令','运行命令：在会话工作目录直接执行 Shell 命令，不经过模型推理（等同输入 !命令）'],
       ['command','原生命令','原生命令：选择并执行当前原生服务注册的斜杠命令'],
       ['permissions','权限规则','权限规则：查看或编辑当前会话的 OpenCode 原生权限规则 JSON'],
     ];
@@ -139,7 +138,7 @@ const NativeSdkControls = {
     if (source === 'agy' && !view.agent) actionDefs.unshift(['swarm-board','Swarm 看板','查看 Swarm 成员和帖子']);
     for (const [method,label,tooltip] of actionDefs) {
       const button = el('button','new-model-option sdk-action'); button.type = 'button';button.dataset.sdkAction = method;button.title=tooltip;button.setAttribute('aria-label',label);
-      button.innerHTML=uiIcon(({compact:'compact',unrevert:'undo',revert_commit:'continue',steer:'continue',shell:'terminal',command:'list',permissions:'settings','swarm-board':'list'})[method]);button.append(el('span','sdk-action-label',label));
+      button.innerHTML=uiIcon(({compact:'compact',unrevert:'undo',revert_commit:'continue',steer:'continue',command:'list',permissions:'settings','swarm-board':'list'})[method]);button.append(el('span','sdk-action-label',label));
       if (method === 'swarm-board') {
         button.setAttribute('aria-haspopup', 'dialog');
         button.onclick = () => AgySwarmBoard.open(view);
@@ -602,7 +601,6 @@ const NativeSdkControls = {
         const response=await view.request('api/native-sdk/commands',{uid:view.uid});const rows=response.commands || response.raw?.commands || response.raw?.data || response.raw || [];
         const modal=SdkUI.form('原生命令','选择原生服务提供的命令。','运行');const select=document.createElement('select');select.setAttribute('aria-label','原生命令');for(const row of Array.isArray(rows)?rows:[])select.add(new Option(row.name,row.name));const input=document.createElement('textarea');input.setAttribute('aria-label','命令参数');modal.fields.append(select,input);modal.form.onsubmit=event=>{event.preventDefault();if(select.value)modal.finish({name:select.value,text:input.value});};body=await modal.answer;if(!body)return false;
       }
-      if(method==='shell' && !body.command){const modal=SdkUI.form('运行命令','在会话工作目录由原生接口直接运行 Shell 命令，不经过模型推理，使用该来源的实际权限策略。','运行');const input=document.createElement('textarea');input.setAttribute('aria-label','命令');modal.fields.append(input);modal.form.onsubmit=event=>{event.preventDefault();if(input.value.trim())modal.finish(input.value);};body.command=await modal.answer;if(!body.command)return false;}
       if(method==='revert' && !body.message_id){
         const select=document.createElement('select');select.setAttribute('aria-label','回退消息');
         const messages=new Map();
@@ -738,7 +736,7 @@ const NativeSdkControls = {
     if (agySwarm && command === 'swarm' && arg && arg !== 'board') return false;
     if(['usage','context','status','help'].includes(command)){
       if(command==='usage' || command==='context')void this.loadUsage(view,true);
-      if(command==='help')view.setNotice('网页命令：/usage、/context、/status、/model ID、/effort 档位、/mode 模式、/plan、/stop、/new、/rename 名称、/fork、/compact、/revert、/rewind、/shell 命令。会话操作按原生能力开放。'
+      if(command==='help')view.setNotice('网页命令：/usage、/context、/status、/model ID、/effort 档位、/mode 模式、/plan、/stop、/new、/rename 名称、/fork、/compact、/revert、/rewind；!命令（或 /shell 命令）直接执行 Shell。会话操作按原生能力开放。'
         + (agySwarm ? ' Agy：/swarm 任务、/swarm board。' : ''));
       else if(command==='status'){const menu=view.pane.querySelector('#sdk-status-menu');menu.showPopover();ConversationUI.placePopover(menu,view.notice);}
       // /usage and /context refresh the always-visible footer; no menu opens.
@@ -762,7 +760,10 @@ const NativeSdkControls = {
       success=true;
     }else if(command==='compact' && arg && view.uid.startsWith('agy:')){
       view.setFeedback('用法：/compact（无需参数）',true);
-    }else if(['fork','compact','revert','rewind','shell'].includes(command))success=await this.action(view,command,{...(command==='shell'?{command:arg}:command==='fork'&&arg?(view.uid.startsWith('kiro:')?{messageId:arg}:{before:arg}):{}),...(view.uid.startsWith('droid:') || command==='revert' && view.uid.startsWith('agy:')?{command_text:text}:{})});
+    }else if(command==='shell'){
+      if(!arg)view.setFeedback('用法：!命令 或 /shell 命令（在会话工作目录直接执行，不经过模型推理）',true);
+      else success=await this.action(view,'shell',{command:arg});
+    }else if(['fork','compact','revert','rewind'].includes(command))success=await this.action(view,command,{...(command==='fork'&&arg?(view.uid.startsWith('kiro:')?{messageId:arg}:{before:arg}):{}),...(view.uid.startsWith('droid')||command==='revert'&&view.uid.startsWith('agy:')?{command_text:text}:{})});
     else view.setFeedback(`此网页尚未映射 /${command}，输入已保留。普通文字请去掉开头的 /。`,true);
     if(success && view.input?.value===text){view.input.value='';view.fitInput();CodexSdkCompose.input(view);}
     return true;

@@ -31,6 +31,6 @@
 | 压缩（`compact`） | `compact`；监听 `manual_compaction_*` / `auto_compaction_*` 更新状态栏 |
 | 分支（`fork`） | `fork` 或 `branch`（带 `entryId`） |
 | 用量（`usage`） | `get_session_stats`（累计 token、费用与 `contextUsage`）+ 每轮 `message_end.usage` |
-| Shell（`shell`） | `bash` |
+| Shell（`shell`） | `bash`；唯一入口是输入框 `!命令`（`/shell` 等价），结果投影为一行命令/输出工具卡 |
 | 流式输出 | `agent_start`/`agent_end`、`turn_start`/`turn_end`、`message_update`（`thinking_*`/`text_*`/`toolcall_*`）、`tool_execution_start`/`update`/`end` |
 | 子代理 | `subagents: false`；原生子代理 JSONL 通过读模型只读查看 |

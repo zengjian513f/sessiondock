@@ -320,9 +320,12 @@ def main():
                     snapshot("r => r.compact?.state === 'success' && r.usage.context === null")
                     compaction = [r for r in native.received if r[0] == 'POST' and r[1].endswith('/compact')]
                     assert compaction[-1][2]['delivery'] == 'steer'
-                    action('shell')
-                    page.locator('textarea[aria-label="命令"]').fill('printf synthetic-shell')
-                    page.locator('#sdk-action-dialog button[type="submit"]').click()
+                    expect(page.locator('[data-sdk-action="shell"]')).to_have_count(0)
+                    page.locator('#sdk-input').fill('!printf synthetic-shell')
+                    with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/shell')
+                                              and response.request.method == 'POST') as shell_sent:
+                        page.locator('#sdk-send').click()
+                    assert shell_sent.value.ok, shell_sent.value.text()
                     snapshot("r => r.items.some(m => m.tool_name === 'shell' && m.output === 'synthetic shell output')")
                     assert not any(r[0] == 'POST' and r[1].endswith('/prompt') and 'printf synthetic-shell' in r[2]['text'] for r in native.received)
 
@@ -385,10 +388,9 @@ def main():
                     # HTTP acknowledgement. Same-ID retries must not execute it
                     # again, including fork which has no native request-ID slot.
                     native.lose_ack = 'shell'
-                    action('shell')
-                    page.locator('textarea[aria-label="命令"]').fill('lost-ack-shell')
+                    page.locator('#sdk-input').fill('!lost-ack-shell')
                     with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/shell')) as lost:
-                        page.locator('#sdk-action-dialog button[type="submit"]').click()
+                        page.locator('#sdk-send').click()
                     assert not lost.value.ok
                     shell_retry = lost.value.request.post_data_json
                     retry = page.request.post(base + '/api/native-sdk/shell', data=shell_retry)
@@ -396,6 +398,8 @@ def main():
                     native_shells = [r for r in native.received if r[0] == 'POST' and r[1].endswith('/shell')
                                      and r[2]['command'] == 'lost-ack-shell']
                     assert len(native_shells) == 1, native_shells
+                    assert page.locator('#sdk-input').input_value() == '!lost-ack-shell'
+                    page.locator('#sdk-input').fill('')
                     native.lose_ack = 'fork'
                     with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/fork')) as lost:
                         page.locator('.sdk-history .msg[data-role="assistant"], .sdk-live .msg[data-role="assistant"]').last.get_by_role('button', name='从此处创建分支', exact=True).click()

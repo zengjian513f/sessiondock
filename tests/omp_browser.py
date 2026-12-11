@@ -103,6 +103,19 @@ def verify_sdk_and_cli(fixture, base, screenshots):
         page.locator('#native-sdk-fast_mode').select_option('true')
         expect(page.locator('#sdk-send')).to_be_enabled()
 
+        # 3b. Direct shell has one entry: the `!` prefix. No footer button/dialog.
+        expect(page.locator('[data-sdk-action="shell"]')).to_have_count(0)
+        page.locator('#sdk-input').fill('!echo hi')
+        page.locator('#sdk-send').click()
+        page.wait_for_function(
+            """() => [...document.querySelectorAll('.sdk-live .msg[data-role="tool"]')]
+              .some(node => (node.textContent || '').includes('omp-shell-ok'))"""
+        )
+        expect(page.locator('#sdk-input')).to_have_value('')
+        assert any(f.get('type') == 'bash' and f.get('command') == 'echo hi' for f in fixture.frames()), \
+            'OMP shell did not use native bash'
+        assert not any(f.get('type') == 'prompt' and 'echo hi' in f.get('message', '') for f in fixture.frames())
+
         # 4. Ordinary SDK turn + streaming thinking + text + usage
         send(page, 'hello from omp sdk')
         raw = wait_snapshot(

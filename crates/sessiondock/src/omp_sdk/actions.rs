@@ -394,10 +394,39 @@ impl Bridge {
                 let raw = session
                     .control(json!({"type": "bash", "command": command}))
                     .await?;
+                let output = raw["output"].as_str().unwrap_or("").to_owned();
+                let exit_code = raw["exitCode"].as_i64();
+                let cancelled = raw["cancelled"] == true;
+                let is_error = cancelled || exit_code.is_some_and(|code| code != 0);
+                // The RPC bash result is not written to the native transcript, so
+                // project this one command into the live rows; the `!command`
+                // entry in the composer is the only UI surface for it.
+                {
+                    let mut live = lock(&session.live);
+                    live.items.push(json!({
+                        "id": format!("shell:{id}"),
+                        "role": "tool",
+                        "name": "shell",
+                        "summary": format!("$ {command}"),
+                        "input": {"command": command},
+                        "text": command,
+                        "status": if is_error { "error" } else { "done" },
+                        "error": is_error,
+                        "counted": false,
+                        "result": {
+                            "role": "tool_result",
+                            "text": output,
+                            "exit_code": exit_code,
+                            "error": is_error
+                        },
+                        "received_at": crate::sdk_message_time::now()
+                    }));
+                    session.publish(&mut live);
+                }
                 Ok(json!({
                     "uid": session.current_uid(),
-                    "output": raw["output"],
-                    "cancelled": raw["cancelled"],
+                    "output": output,
+                    "cancelled": cancelled,
                     "native": raw
                 }))
             }

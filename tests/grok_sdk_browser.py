@@ -294,9 +294,9 @@ def exercise(browser, base, fixture, screenshots):
     select(page,uid)
     watch(page,uid)
 
-    reveal(page,'[data-sdk-action="shell"]').click()
-    page.get_by_role("textbox",name="命令",exact=True).fill("printf direct-native-shell")
-    page.get_by_role("button",name="运行",exact=True).click()
+    expect(page.locator('[data-sdk-action="shell"]')).to_have_count(0)
+    page.locator("#sdk-input").fill("!printf direct-native-shell")
+    page.locator("#sdk-send").click()
     shell_id = page.wait_for_function('''() => {
         const raw = window.__grokSnapshot;
         return !raw?.running && raw?.items.find(item => item.tool_result?.output === 'Grok direct shell output')?.id;
