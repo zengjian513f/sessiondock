@@ -8,6 +8,7 @@ Desktop/mobile and light/dark. No PTY, native CLI, account or production data.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 from pathlib import Path
 import tempfile
@@ -220,6 +221,41 @@ def discard_empty(browser, base, fake, root, label, entry, screenshots):
     context.close()
 
 
+def revalidate_catalog(browser, base, fake, catalog_path, screenshots):
+    context = browser.new_context(service_workers="block", viewport={"width": 1280, "height": 900})
+    context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(base + "/") else route.abort())
+    page = context.new_page()
+    page.goto(base, wait_until="domcontentloaded")
+    page.wait_for_function("T.listLoaded")
+    starts = len(fake.methods("thread/start"))
+    turns = len(fake.methods("turn/start"))
+    reads = len(fake.methods("model/list"))
+    cancel = page.locator("#new-session-dialog .modal-cancel")
+    model = page.locator("#new-model")
+    open_dialog(page)
+    model.click()
+    expect(page.get_by_role("option", name="Fake Luna")).to_be_visible()
+    expect(page.get_by_role("option", name="Fake Astra")).to_have_count(0)
+    page.keyboard.press("Escape")
+    cancel.click()
+
+    # The background probe writes through to disk without a refresh click.
+    fake.wait_for(lambda: json.loads(catalog_path.read_text())["updated_at_ms"] > 0)
+    open_dialog(page)
+    model.click()
+    option = page.get_by_role("option", name="Fake Astra")
+    expect(option).to_be_visible()
+    if screenshots:
+        page.screenshot(path=str(screenshots / "catalog-revalidated.png"), full_page=True)
+    option.click()
+    expect(page.locator("#new-model-label")).to_have_text("Fake Astra")
+    expect(page.locator("#new-effort")).to_have_value("high")
+    assert len(fake.methods("model/list")) == reads + 1
+    assert len(fake.methods("thread/start")) == starts
+    assert len(fake.methods("turn/start")) == turns
+    context.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
@@ -235,6 +271,9 @@ def main():
         corpus = build(root)
         port = free_port()
         environment = node_env(root, port, "127.0.0.0/8")
+        state = root / "state"
+        state.mkdir()
+        environment["SESSIONDOCK_STATE_DIR"] = str(state)
         app_socket = "ws://127.0.0.1:0" if args.transport == "ws" else root / "app.sock"
         token = "synthetic-codex-loopback-token" if args.transport == "ws" else None
         if token:
@@ -263,8 +302,24 @@ def main():
                             browser.close()
                 finally:
                     hub.stop()
+            catalog_path = state / "models/codex-sdk.json"
+            # Cold SessionDock with a stale disk cache, same native app-server.
+            catalog = json.loads(catalog_path.read_text())
+            catalog["updated_at_ms"] = 0
+            catalog_path.write_text(json.dumps(catalog))
+            fake.extra_models = [{
+                "id": "fake-astra", "model": "fake-astra", "displayName": "Fake Astra",
+                "hidden": False, "isDefault": False, "defaultReasoningEffort": "high",
+                "supportedReasoningEfforts": [{"reasoningEffort": "high", "description": "deep"}],
+            }]
+            with server(corpus, args.binary, fake.socket_path, environment) as base, sync_playwright() as playwright:
+                browser = playwright.chromium.launch(headless=True)
+                try:
+                    revalidate_catalog(browser, base, fake, catalog_path, args.screenshots)
+                finally:
+                    browser.close()
     print("PASS SDK default: node/Hub create, lost-response retry, no rollout before first input, "
-          "reload, first SEND, approval, stable native identity, desktop/mobile light/dark")
+          "reload, first SEND, approval, stable native identity, desktop/mobile light/dark, catalog revalidation")
 
 
 if __name__ == "__main__":

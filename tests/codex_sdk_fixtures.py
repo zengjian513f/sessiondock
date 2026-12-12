@@ -33,6 +33,7 @@ class FakeAppServer:
         self.created = {}
         self.settings = {"model": "fake-sol", "effort": "high"}
         self.service_tiers = {}
+        self.extra_models = []
         self.rollout_root = rollout.parent
         self.received = []          # every client message, in order
         self.loop = asyncio.new_event_loop()
@@ -231,7 +232,8 @@ class FakeAppServer:
                 {"id": "fake-luna", "model": "fake-luna", "displayName": "Fake Luna", "hidden": False, "isDefault": False,
                  "supportedReasoningEfforts": [{"reasoningEffort": "medium", "description": "mid"}],
                  "serviceTiers": self.service_tiers.get("fake-luna", []),
-                 "defaultReasoningEffort": "medium"}], "nextCursor": None})
+                 "defaultReasoningEffort": "medium"},
+                *self.extra_models], "nextCursor": None})
         elif method == "account/rateLimits/read":
             bucket = self._bucket()
             await reply({"rateLimits": bucket, "rateLimitsByLimitId": {"codex": bucket},

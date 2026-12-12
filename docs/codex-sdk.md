@@ -383,7 +383,7 @@ a native turn directly.
 | POST `/api/codex-sdk/queue` `{uid, agent?, id, action}` | `cancel`, `retry`, or explicit `steer` of one queued input (`expectedTurnId`); `dismiss` acknowledges an unconsumed receipt from a terminal turn without resending or cancelling input |
 | POST `/api/codex-sdk/interrupt` `{uid}` | `turn/interrupt` for the in-flight turn (`409 codex_sdk_idle` without one) |
 | POST `/api/codex-sdk/respond` `{uid, key, result}` | JSON-RPC result for one open server request (`409 codex_sdk_request_gone` once resolved or from an older connection) |
-| GET `/api/codex-sdk/models?uid=&refresh=` | `model/list` on the selected provider connection (cached 5 minutes per connection and persisted across restarts under `<SESSIONDOCK_STATE_DIR>/models/codex-sdk.json` when `uid` is omitted; `refresh=1` forces a fresh `model/list`) |
+| GET `/api/codex-sdk/models?uid=&refresh=` | `model/list` on the selected provider connection. The memory cache lasts 5 minutes. Without `uid`, the node can serve the saved catalog immediately from `<SESSIONDOCK_STATE_DIR>/models/codex-sdk.json`. A read of a saved catalog older than 5 minutes also queries the running app-server in the background. Once that succeeds with a nonempty list, the next open uses it. `refresh=1` bypasses both caches and waits for `model/list`. |
 | GET `/api/codex-sdk/limits?uid=` | `account/rateLimits/read`: windows, credits and earned reset cards (account-wide) |
 | POST `/api/codex-sdk/reset-credit` `{uid, credit_id?, idempotency_key}` | `account/rateLimitResetCredit/consume` for the chosen card, then a fresh read; returns `{outcome, limits}` |
 | POST `/api/codex-sdk/turns` `{uid, cursor?}` | `thread/turns/list`, newest first, with summary items and native pagination |

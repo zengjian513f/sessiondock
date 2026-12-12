@@ -273,6 +273,7 @@ pub(crate) struct Inner {
     stopped: Mutex<HashSet<String>>,
     models: Mutex<HashMap<u64, (Instant, Value)>>,
     model_cache_path: Option<PathBuf>,
+    model_refresh: Arc<tokio::sync::Mutex<()>>,
     account_read: tokio::sync::Mutex<Option<(Instant, AccountRead)>>,
     creates: Mutex<HashMap<String, CreateReceipt>>,
     receipts: receipts::Receipts,
@@ -367,6 +368,7 @@ impl CodexSdk {
                 stopped: Mutex::new(HashSet::new()),
                 models: Mutex::new(HashMap::new()),
                 model_cache_path,
+                model_refresh: Arc::new(tokio::sync::Mutex::new(())),
                 account_read: tokio::sync::Mutex::new(None),
                 creates: Mutex::new(HashMap::new()),
                 receipts,
@@ -645,20 +647,47 @@ impl CodexSdk {
                 return Ok(value);
             }
             if let Some(path) = &self.inner.model_cache_path
-                && let Some((_, value)) = crate::model_cache::load(path, &fp)
+                && let Some((updated_at, value)) = crate::model_cache::load(path, &fp)
                 && crate::model_cache::has_models(&value)
             {
+                if Duration::from_millis(crate::model_cache::now_ms().saturating_sub(updated_at))
+                    >= MODEL_CACHE
+                    && let Ok(refresh_guard) = self.inner.model_refresh.clone().try_lock_owned()
+                {
+                    // Keep opening the dialog fast even if the native server is
+                    // slow to return a fresh catalog or temporarily unavailable.
+                    let inner = self.inner.clone();
+                    tokio::spawn(async move {
+                        let _guard = refresh_guard;
+                        if let Ok(connection) = inner.provider_connection("openai", false).await {
+                            let _ = inner.fetch_models(connection, true, Some(&fp)).await;
+                        }
+                    });
+                }
                 return Ok(value);
             }
         }
-        let connection = if let Some(id) = thread_id {
-            self.inner.thread_connection(id).await?
-        } else {
-            self.inner.provider_connection("openai", true).await?
-        };
+        if let Some(id) = thread_id {
+            let connection = self.inner.thread_connection(id).await?;
+            return self.inner.fetch_models(connection, refresh, None).await;
+        }
+        let _guard = self.inner.model_refresh.lock().await;
+        let connection = self.inner.provider_connection("openai", true).await?;
+        self.inner
+            .fetch_models(connection, refresh, Some(&fp))
+            .await
+    }
+}
+
+impl Inner {
+    async fn fetch_models(
+        &self,
+        connection: Arc<Connection>,
+        refresh: bool,
+        fingerprint: Option<&str>,
+    ) -> Result<Value, RpcError> {
         if !refresh
             && let Some((at, value)) = self
-                .inner
                 .models
                 .lock()
                 .expect("models")
@@ -669,21 +698,19 @@ impl CodexSdk {
             return Ok(value);
         }
         let value = connection.request("model/list", json!({})).await?;
-        let mut cache = self.inner.models.lock().expect("models");
+        if fingerprint.is_some() && !crate::model_cache::has_models(&value) {
+            return Ok(value);
+        }
+        let mut cache = self.models.lock().expect("models");
         cache.retain(|_, (at, _)| at.elapsed() < MODEL_CACHE);
         cache.insert(connection.generation(), (Instant::now(), value.clone()));
         drop(cache);
-        if thread_id.is_none()
-            && crate::model_cache::has_models(&value)
-            && let Some(path) = &self.inner.model_cache_path
-        {
-            let _ = crate::model_cache::save(path, &fp, &value);
+        if let (Some(path), Some(fingerprint)) = (&self.model_cache_path, fingerprint) {
+            let _ = crate::model_cache::save(path, fingerprint, &value);
         }
         Ok(value)
     }
-}
 
-impl Inner {
     async fn start(
         self: &Arc<Self>,
         request_id: &str,
