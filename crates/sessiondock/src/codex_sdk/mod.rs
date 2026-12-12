@@ -273,7 +273,7 @@ pub(crate) struct Inner {
     stopped: Mutex<HashSet<String>>,
     models: Mutex<HashMap<u64, (Instant, Value)>>,
     model_cache_path: Option<PathBuf>,
-    model_refresh: Arc<tokio::sync::Mutex<()>>,
+    model_refresh: Arc<tokio::sync::Mutex<Option<Instant>>>,
     account_read: tokio::sync::Mutex<Option<(Instant, AccountRead)>>,
     creates: Mutex<HashMap<String, CreateReceipt>>,
     receipts: receipts::Receipts,
@@ -368,7 +368,7 @@ impl CodexSdk {
                 stopped: Mutex::new(HashSet::new()),
                 models: Mutex::new(HashMap::new()),
                 model_cache_path,
-                model_refresh: Arc::new(tokio::sync::Mutex::new(())),
+                model_refresh: Arc::new(tokio::sync::Mutex::new(None)),
                 account_read: tokio::sync::Mutex::new(None),
                 creates: Mutex::new(HashMap::new()),
                 receipts,
@@ -652,10 +652,11 @@ impl CodexSdk {
             {
                 if Duration::from_millis(crate::model_cache::now_ms().saturating_sub(updated_at))
                     >= MODEL_CACHE
-                    && let Ok(refresh_guard) = self.inner.model_refresh.clone().try_lock_owned()
+                    && let Ok(mut refresh_guard) = self.inner.model_refresh.clone().try_lock_owned()
+                    && refresh_guard.is_none_or(|at| at.elapsed() >= MODEL_CACHE)
                 {
-                    // Keep opening the dialog fast even if the native server is
-                    // slow to return a fresh catalog or temporarily unavailable.
+                    // All dialogs share one attempt per cache window, including failures.
+                    *refresh_guard = Some(Instant::now());
                     let inner = self.inner.clone();
                     tokio::spawn(async move {
                         let _guard = refresh_guard;
@@ -671,7 +672,8 @@ impl CodexSdk {
             let connection = self.inner.thread_connection(id).await?;
             return self.inner.fetch_models(connection, refresh, None).await;
         }
-        let _guard = self.inner.model_refresh.lock().await;
+        let mut refresh_guard = self.inner.model_refresh.lock().await;
+        *refresh_guard = Some(Instant::now());
         let connection = self.inner.provider_connection("openai", true).await?;
         self.inner
             .fetch_models(connection, refresh, Some(&fp))

@@ -34,6 +34,7 @@ class FakeAppServer:
         self.settings = {"model": "fake-sol", "effort": "high"}
         self.service_tiers = {}
         self.extra_models = []
+        self.models_available = True
         self.rollout_root = rollout.parent
         self.received = []          # every client message, in order
         self.loop = asyncio.new_event_loop()
@@ -223,6 +224,9 @@ class FakeAppServer:
             await reply({"thread": {"id": self.thread_id, "path": str(self.rollout), "status": {"type": "idle"}, "turns": [], "name": None},
                          "model": self.settings["model"], "reasoningEffort": self.settings["effort"]})
         elif method == "model/list":
+            if not self.models_available:
+                await self.send(writer, {"id": mid, "error": {"code": -32000, "message": "catalog unavailable"}})
+                return
             await reply({"data": [
                 {"id": "fake-sol", "model": "fake-sol", "displayName": "Fake Sol", "hidden": False, "isDefault": True,
                  "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "fast"},

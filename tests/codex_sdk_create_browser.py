@@ -239,8 +239,27 @@ def revalidate_catalog(browser, base, fake, catalog_path, screenshots):
     page.keyboard.press("Escape")
     cancel.click()
 
-    # The background probe writes through to disk without a refresh click.
-    fake.wait_for(lambda: json.loads(catalog_path.read_text())["updated_at_ms"] > 0)
+    fake.wait_for(lambda: len(fake.methods("model/list")) > reads)
+    if fake.models_available:
+        # The background probe writes through to disk without a refresh click.
+        fake.wait_for(lambda: json.loads(catalog_path.read_text())["updated_at_ms"] > 0)
+    else:
+        for _ in range(3):
+            open_dialog(page)
+            model.click()
+            expect(page.get_by_role("option", name="Fake Luna")).to_be_visible()
+            page.keyboard.press("Escape")
+            cancel.click()
+        assert len(fake.methods("model/list")) == reads + 1, "A failed automatic probe was retried"
+        assert json.loads(catalog_path.read_text())["updated_at_ms"] == 0
+        # An explicit retry can recover before the automatic retry window ends.
+        fake.models_available = True
+        reads += 1
+        open_dialog(page)
+        refresh = page.locator("#new-model-refresh")
+        refresh.click()
+        expect(refresh).to_be_enabled()
+        cancel.click()
     open_dialog(page)
     model.click()
     option = page.get_by_role("option", name="Fake Astra")
@@ -306,20 +325,22 @@ def main():
             # Cold SessionDock with a stale disk cache, same native app-server.
             catalog = json.loads(catalog_path.read_text())
             catalog["updated_at_ms"] = 0
-            catalog_path.write_text(json.dumps(catalog))
             fake.extra_models = [{
                 "id": "fake-astra", "model": "fake-astra", "displayName": "Fake Astra",
                 "hidden": False, "isDefault": False, "defaultReasoningEffort": "high",
                 "supportedReasoningEfforts": [{"reasoningEffort": "high", "description": "deep"}],
             }]
-            with server(corpus, args.binary, fake.socket_path, environment) as base, sync_playwright() as playwright:
-                browser = playwright.chromium.launch(headless=True)
-                try:
-                    revalidate_catalog(browser, base, fake, catalog_path, args.screenshots)
-                finally:
-                    browser.close()
+            for available in (True, False):
+                catalog_path.write_text(json.dumps(catalog))
+                fake.models_available = available
+                with server(corpus, args.binary, fake.socket_path, environment) as base, sync_playwright() as playwright:
+                    browser = playwright.chromium.launch(headless=True)
+                    try:
+                        revalidate_catalog(browser, base, fake, catalog_path, args.screenshots if available else None)
+                    finally:
+                        browser.close()
     print("PASS SDK default: node/Hub create, lost-response retry, no rollout before first input, "
-          "reload, first SEND, approval, stable native identity, desktop/mobile light/dark, catalog revalidation")
+          "reload, first SEND, approval, stable native identity, desktop/mobile light/dark, catalog revalidation and retry cooldown")
 
 
 if __name__ == "__main__":
