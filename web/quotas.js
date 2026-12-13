@@ -6,7 +6,13 @@ async function initQuotas(container) {
   const refresh = container.querySelector('#quota-refresh');
   const tabs = container.querySelector('#quota-tabs');
   const viewport = container.querySelector('.quota-body');
-  const cycles = initCycleUsage(()=>render());
+  let publishing = false, renderQueued = false;
+  function scheduleRender() {
+    if(stopped || publishing || renderQueued)return;
+    renderQueued=true;
+    queueMicrotask(()=>{if(renderQueued)render();});
+  }
+  const cycles = initCycleUsage(scheduleRender);
   const names = {codex:'Codex', kiro:'Kiro', agy:'Agy', claude:'Claude Code', droid:'Droid'};
   let nodes = [], hub = false, stopped = false;
   let selected = 'codex';
@@ -53,11 +59,15 @@ async function initQuotas(container) {
     }
     for(const attr of [...current.attributes])if(!next.hasAttribute(attr.name))current.removeAttribute(attr.name);
     for(const attr of next.attributes)if(current.getAttribute(attr.name)!==attr.value)current.setAttribute(attr.name,attr.value);
-    const children=[...current.childNodes], used=new Set();
+    const children=[...current.childNodes], used=new Set(), keyed=new Map();
     const key=node=>node.nodeType===Node.ELEMENT_NODE ? node.dataset.key || node.id : null;
+    for(const node of children) {
+      const identity=key(node);
+      if(identity && !keyed.has(identity))keyed.set(identity,node);
+    }
     for(const [index,child] of [...next.childNodes].entries()) {
       const identity=key(child);
-      const old=identity ? children.find(node=>key(node)===identity) : children[index];
+      const old=identity ? keyed.get(identity) : children[index];
       const match=old && !used.has(old) && key(old)===identity && old.nodeType===child.nodeType && old.nodeName===child.nodeName;
       const target=match?old:child;
       if(match)update(old,child);
@@ -105,6 +115,7 @@ async function initQuotas(container) {
     }
   }
   function render() {
+    renderQueued=false;
     if(stopped)return;
     const sources=Object.keys(names).filter(source=>nodes.some(node=>node.clients?.some(client=>client.source===source && client.installed)));
     const previous=selected;
@@ -207,10 +218,15 @@ async function initQuotas(container) {
   const accountKey=(node,source)=>`${hub ? node.id : ''}:${source}`;
   function accept(node,data) {
     node.data=data;node.error=null;
-    for(const quota of data.agents || [])UsageUI.publishQuota(accountKey(node,quota.source),quota);
+    publishing=true;
+    try {
+      for(const quota of data.agents || [])UsageUI.publishQuota(accountKey(node,quota.source),quota);
+    } finally {
+      publishing=false;
+    }
     render();
   }
-  UsageUI.watchQuota(root,null,()=>render());
+  UsageUI.watchQuota(root,null,scheduleRender);
   async function load(collect=false) {
     refresh.disabled=true;status.textContent='正在查询额度…';
     try {
@@ -231,8 +247,7 @@ async function initQuotas(container) {
           if(clients.status==='fulfilled') node.clients=clients.value.clients || [];
           if(quotas.status==='fulfilled') {accept(node,quotas.value);}
           else if(collect) throw quotas.reason;
-          else node.error=quotas.reason.message;
-          render();
+          else {node.error=quotas.reason.message;render();}
           // Each node refreshes after its own cached read, without waiting for peers.
           if(!collect && !stopped) {
             accept(node,await request(base+'/refresh?cached=true','POST'));

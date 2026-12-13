@@ -86,7 +86,12 @@ const ConversationUI = {
   selectValue(select, value, label) {
     select.querySelector('option[value=""]')?.remove();
     if (value) {
-      if (![...select.options].some(option => option.value === value)) select.append(new Option(value, value));
+      const options = select.options;
+      let found = false;
+      for (let i = 0; i < options.length; i++) {
+        if (options[i].value === value) { found = true; break; }
+      }
+      if (!found) select.append(new Option(value, value));
       select.value = value;
     } else {
       const placeholder = new Option(label, ''); placeholder.disabled = placeholder.hidden = true;
@@ -100,26 +105,63 @@ const ConversationUI = {
   // catalog ID never leaks a star across sources. Favorites sort first in every
   // model menu; `store` writes the documented `sessiondock.*` preference keys.
   modelFavorites: {
-    all() {
+    _cache: null,
+    _scopes: new Map(),
+    _listening: false,
+    _empty: Object.freeze({set: new Set(), signature: ''}),
+    _invalidate() {
+      this._cache = null;
+      this._scopes.clear();
+    },
+    _ensureListener() {
+      if (this._listening || typeof addEventListener !== 'function') return;
+      this._listening = true;
+      addEventListener('storage', () => this._invalidate());
+    },
+    _data() {
+      this._ensureListener();
+      if (this._cache) return this._cache;
       try {
         const saved = store.get('modelFavorites', {});
-        return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
-      } catch { return {}; }
+        this._cache = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
+      } catch {
+        this._cache = {};
+      }
+      return this._cache;
+    },
+    _scopeEntry(scope) {
+      if (!scope) return this._empty;
+      this._data();
+      let entry = this._scopes.get(scope);
+      if (!entry) {
+        const raw = this._cache[scope];
+        const set = new Set(Array.isArray(raw) ? raw : []);
+        const signature = set.size ? [...set].sort().join('\u0000') : '';
+        entry = {set, signature};
+        this._scopes.set(scope, entry);
+      }
+      return entry;
+    },
+    all() {
+      return {...this._data()};
     },
     ids(scope) {
-      return new Set(Array.isArray(this.all()[scope]) ? this.all()[scope] : []);
+      return new Set(this._scopeEntry(scope).set);
     },
     toggle(scope, id) {
       if (!scope || !id) return false;
-      const all = this.all(), ids = new Set(Array.isArray(all[scope]) ? all[scope] : []);
+      const all = {...this._data()};
+      const ids = new Set(Array.isArray(all[scope]) ? all[scope] : []);
       const on = !ids.delete(id);
       if (on) ids.add(id);
       all[scope] = [...ids];
-      try { store.set('modelFavorites', all); } catch {}
+      this._cache = all;
+      this._scopes.delete(scope);
+      try { store.set('modelFavorites', all); } catch { this._invalidate(); }
       return on;
     },
     signature(scope) {
-      return [...this.ids(scope)].sort().join('\u0000');
+      return this._scopeEntry(scope).signature;
     },
   },
 
@@ -134,12 +176,116 @@ const ConversationUI = {
       } catch { return ''; }
     };
     const favoritesApi = this.modelFavorites;
-    let all = [], rows = [], options = [], active = -1, renderedFavorites = '';
+    const rowCache = new Map();
+    const favGroupNode = el('div', 'new-model-group', '收藏');
+    const allGroupNode = el('div', 'new-model-group', '全部模型');
+    const emptyNode = el('div', 'new-model-empty', '没有匹配的模型');
+    let allSource = null, all = [], rows = [], options = [], active = -1, activeOption = null, renderedFavorites = '';
+    const sameModels = next => {
+      if (next === allSource && next.length === all.length
+          && (!all.length || (next[0]?.id === all[0].id && next[all.length - 1]?.id === all[all.length - 1].id))) {
+        return true;
+      }
+      if (next.length !== all.length) return false;
+      for (let i = 0; i < next.length; i++) {
+        if (next[i].id !== all[i].id || (next[i].name || '') !== all[i].rawName) return false;
+      }
+      return true;
+    };
+    const setModels = next => {
+      if (sameModels(next)) {
+        allSource = next;
+        return false;
+      }
+      allSource = next;
+      all = new Array(next.length);
+      for (let i = 0; i < next.length; i++) {
+        const item = next[i];
+        const id = item.id;
+        const rawName = item.name || '';
+        all[i] = {
+          id,
+          name: item.name,
+          rawName,
+          searchText: `${id} ${rawName}`.toLocaleLowerCase(),
+        };
+      }
+      if (rowCache.size > all.length + 32) {
+        const keep = new Set();
+        for (let i = 0; i < all.length; i++) keep.add(all[i].id);
+        for (const key of rowCache.keys()) {
+          if (!keep.has(key)) rowCache.delete(key);
+        }
+      }
+      return true;
+    };
+    const ensureRow = (id, name) => {
+      let entry = rowCache.get(id);
+      const rawName = name || '';
+      const displayName = rawName || id;
+      const wantSmall = Boolean(rawName && rawName !== id);
+      if (!entry) {
+        const row = el('div', 'new-model-row');
+        const option = el('button', 'new-model-option');
+        option.type = 'button';
+        option.id = '';
+        option.dataset.modelOption = '';
+        option.setAttribute('role', 'option');
+        option.setAttribute('aria-selected', 'false');
+        option.tabIndex = -1;
+        option.title = id;
+        const titleSpan = el('span', '', displayName);
+        option.append(titleSpan);
+        let idSmall = null;
+        if (wantSmall) {
+          idSmall = el('small', '', id);
+          option.append(idSmall);
+        }
+        row.append(option);
+        entry = {
+          row,
+          option,
+          titleSpan,
+          idSmall,
+          smallAttached: wantSmall,
+          renderedName: rawName,
+          favorite: null,
+          favUse: null,
+          favAttached: false,
+          on: null,
+          ariaLabelDirty: false,
+          index: -1,
+          selected: null,
+        };
+        rowCache.set(id, entry);
+        return entry;
+      }
+      if (entry.renderedName !== rawName) {
+        entry.renderedName = rawName;
+        entry.titleSpan.textContent = displayName;
+        if (wantSmall && !entry.smallAttached) {
+          if (!entry.idSmall) entry.idSmall = el('small', '', id);
+          entry.option.append(entry.idSmall);
+          entry.smallAttached = true;
+        } else if (!wantSmall && entry.smallAttached) {
+          entry.idSmall.remove();
+          entry.smallAttached = false;
+        }
+        entry.ariaLabelDirty = true;
+      }
+      return entry;
+    };
     const setActive = index => {
-      options[active]?.classList.remove('active');
+      if (activeOption) {
+        activeOption.classList.remove('active');
+        activeOption = null;
+      }
       active = options.length ? (index + options.length) % options.length : -1;
-      const option = options[active];
-      option?.classList.add('active');
+      const option = active >= 0 ? options[active] : null;
+      if (option) {
+        option.classList.add('active');
+        activeOption = option;
+      }
       for (const target of [search, box]) {
         if (option) target.setAttribute('aria-activedescendant', option.id);
         else target.removeAttribute('aria-activedescendant');
@@ -147,57 +293,117 @@ const ConversationUI = {
       option?.scrollIntoView({block: 'nearest'});
     };
     const render = (previous, focusFavorite = null) => {
-      const keywords = search.value.toLocaleLowerCase().match(/\S+/g) || [];
-      const scope = scopeKey(), favorites = favoritesApi.ids(scope);
-      renderedFavorites = `${scope}\u0000${favoritesApi.signature(scope)}`;
-      rows = all.filter(model => {
-        const name = `${model.id} ${model.name || ''}`.toLocaleLowerCase();
-        return keywords.every(keyword => name.includes(keyword));
-      });
-      // Favorites float to the top; Array#sort is stable, so catalog order stays.
-      rows.sort((a, b) => Number(favorites.has(b.id)) - Number(favorites.has(a.id)));
-      const favoriteCount = scope ? rows.filter(row => favorites.has(row.id)).length : 0;
-      const choice = selected();
-      const content = document.createDocumentFragment();
-      options = rows.map(({id, name}, index) => {
-        if (favoriteCount && index === 0) content.append(el('div', 'new-model-group', '收藏'));
-        if (favoriteCount && index === favoriteCount && index < rows.length)
-          content.append(el('div', 'new-model-group', '全部模型'));
-        const row = el('div', 'new-model-row');
-        const option = el('button', 'new-model-option');
-        option.type = 'button';
-        option.id = `${button.id}-option-${index}`;
-        option.dataset.modelOption = String(index);
-        option.setAttribute('role', 'option');
-        option.setAttribute('aria-selected', String(id === choice));
-        option.tabIndex = -1;
-        option.title = id;
-        option.append(el('span', '', name || id));
-        if (name && name !== id) option.append(el('small', '', id));
-        row.append(option);
-        if (scope) {
-          const on = favorites.has(id);
-          const favorite = el('button', 'new-model-favorite');
-          favorite.type = 'button';
-          favorite.dataset.modelFavorite = String(index);
-          favorite.classList.toggle('on', on);
-          favorite.setAttribute('aria-pressed', String(on));
-          favorite.title = on ? '取消收藏' : '收藏模型';
-          favorite.setAttribute('aria-label', `${on ? '取消收藏' : '收藏'}模型：${name || id}`);
-          favorite.innerHTML = uiIcon(on ? 'star-filled' : 'star');
-          row.append(favorite);
+      if (activeOption) {
+        activeOption.classList.remove('active');
+        activeOption = null;
+      }
+      active = -1;
+      const query = search.value;
+      const keywords = query ? query.toLocaleLowerCase().match(/\S+/g) || [] : [];
+      const kwLen = keywords.length;
+      const scope = scopeKey();
+      const favEntry = favoritesApi._scopeEntry(scope);
+      const favorites = favEntry.set;
+      const hasFavs = Boolean(scope && favorites.size);
+      renderedFavorites = `${scope}\u0000${favEntry.signature}`;
+      const favRows = hasFavs ? [] : null;
+      const otherRows = [];
+      for (let i = 0; i < all.length; i++) {
+        const model = all[i];
+        if (kwLen) {
+          const text = model.searchText;
+          let matched = true;
+          for (let k = 0; k < kwLen; k++) {
+            if (!text.includes(keywords[k])) { matched = false; break; }
+          }
+          if (!matched) continue;
         }
-        content.append(row);
-        return option;
-      });
-      if (!options.length) content.append(el('div', 'new-model-empty', '没有匹配的模型'));
-      box.replaceChildren(content);
+        if (hasFavs && favorites.has(model.id)) favRows.push(model);
+        else otherRows.push(model);
+      }
+      // Favorites float to the top while preserving catalog order in each partition.
+      const favoriteCount = hasFavs ? favRows.length : 0;
+      rows = favoriteCount ? (otherRows.length ? favRows.concat(otherRows) : favRows) : otherRows;
+      const choice = selected();
+      const expectedNodes = [];
+      options = new Array(rows.length);
+      for (let index = 0; index < rows.length; index++) {
+        const {id, name} = rows[index];
+        if (favoriteCount && index === 0) expectedNodes.push(favGroupNode);
+        if (favoriteCount && index === favoriteCount) expectedNodes.push(allGroupNode);
+        const entry = ensureRow(id, name);
+        const option = entry.option;
+        if (entry.index !== index) {
+          const indexStr = String(index);
+          option.id = `${button.id}-option-${indexStr}`;
+          option.dataset.modelOption = indexStr;
+          if (entry.favorite) entry.favorite.dataset.modelFavorite = indexStr;
+          entry.index = index;
+        }
+        const isSelected = id === choice;
+        if (entry.selected !== isSelected) {
+          entry.selected = isSelected;
+          option.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+        }
+        if (scope) {
+          let fav = entry.favorite;
+          if (!fav) {
+            fav = el('button', 'new-model-favorite');
+            fav.type = 'button';
+            fav.dataset.modelFavorite = String(index);
+            fav.innerHTML = uiIcon('star');
+            entry.favorite = fav;
+            entry.favUse = fav.querySelector('use');
+          } else if (fav.dataset.modelFavorite !== String(index)) {
+            fav.dataset.modelFavorite = String(index);
+          }
+          if (!entry.favAttached) {
+            entry.row.append(fav);
+            entry.favAttached = true;
+          }
+          const on = hasFavs && favorites.has(id);
+          if (entry.on !== on || entry.ariaLabelDirty) {
+            entry.on = on;
+            entry.ariaLabelDirty = false;
+            fav.classList.toggle('on', on);
+            fav.setAttribute('aria-pressed', on ? 'true' : 'false');
+            fav.title = on ? '取消收藏' : '收藏模型';
+            fav.setAttribute('aria-label', `${on ? '取消收藏' : '收藏'}模型：${name || id}`);
+            if (entry.favUse) entry.favUse.setAttribute('href', on ? '#i-star-filled' : '#i-star');
+            else fav.innerHTML = uiIcon(on ? 'star-filled' : 'star');
+          }
+        } else if (entry.favAttached) {
+          entry.favorite.remove();
+          entry.favAttached = false;
+        }
+        expectedNodes.push(entry.row);
+        options[index] = option;
+      }
+      if (!options.length) expectedNodes.push(emptyNode);
+      let sameDom = box.childElementCount === expectedNodes.length;
+      if (sameDom) {
+        let child = box.firstElementChild;
+        for (let i = 0; i < expectedNodes.length; i++, child = child.nextElementSibling) {
+          if (child !== expectedNodes[i]) { sameDom = false; break; }
+        }
+      }
+      if (!sameDom) box.replaceChildren(...expectedNodes);
       place();
-      const target = previous ?? (keywords.length ? null : choice);
-      setActive(Math.max(0, rows.findIndex(row => row.id === target)));
+      const target = previous ?? (kwLen ? null : choice);
+      let targetIdx = 0;
+      if (target != null) {
+        for (let i = 0; i < rows.length; i++) {
+          if (rows[i].id === target) { targetIdx = i; break; }
+        }
+      }
+      setActive(targetIdx);
       if (focusFavorite) {
-        const index = rows.findIndex(row => row.id === focusFavorite);
-        box.querySelector(`[data-model-favorite="${index}"]`)?.focus();
+        for (let i = 0; i < rows.length; i++) {
+          if (rows[i].id === focusFavorite) {
+            rowCache.get(focusFavorite)?.favorite?.focus();
+            break;
+          }
+        }
       }
     };
     // The star is a sibling of the option button, so it never selects the model
@@ -215,8 +421,9 @@ const ConversationUI = {
     };
     const open = () => {
       if (button.disabled || isOpen()) return;
-      all = models();
-      if (!all.length) return;
+      const next = models();
+      if (!next.length) return;
+      setModels(next);
       search.hidden = !this.modelSearchNeeded(all.length);
       search.value = '';
       menu.showPopover();
@@ -273,13 +480,21 @@ const ConversationUI = {
       refresh() {
         if (!isOpen()) return;
         const next = models();
-        if (next.length !== all.length || next.some(({id, name}, i) => id !== all[i].id || name !== all[i].name)
-            || `${scopeKey()}\u0000${favoritesApi.signature(scopeKey())}` !== renderedFavorites) {
-          all = next;
-          render(rows[active]?.id);
+        const scope = scopeKey();
+        const favSig = `${scope}\u0000${favoritesApi._scopeEntry(scope).signature}`;
+        const prevActiveId = rows[active]?.id;
+        if (setModels(next) || favSig !== renderedFavorites) {
+          render(prevActiveId);
         } else {
           const choice = selected();
-          options.forEach((option, i) => option.setAttribute('aria-selected', String(rows[i].id === choice)));
+          for (let i = 0; i < rows.length; i++) {
+            const id = rows[i].id, isSelected = id === choice;
+            const entry = rowCache.get(id);
+            if (entry && entry.selected !== isSelected) {
+              entry.selected = isSelected;
+              entry.option.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+            }
+          }
         }
       },
     };

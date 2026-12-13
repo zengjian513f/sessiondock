@@ -318,7 +318,7 @@ pub(super) fn parse_options_with_media<'a>(
     if source == "codebuddy" {
         parser.codebuddy_phases();
     }
-    if source == "omp" {
+    if source == "omp" && !parser.unretained {
         parser.omp_phases();
     }
     // Non-fatal: the session stays supported; the row reports what was skipped.
@@ -778,12 +778,14 @@ impl Parser<'_> {
         match payload["type"].as_str().unwrap_or("") {
             "message" => {
                 let native_role = payload["role"].as_str().unwrap_or("user");
+                if native_role == "developer" {
+                    return Ok(());
+                }
                 let role = match native_role {
-                    "developer" => "system",
                     "tool" => "tool_result",
                     other => other,
                 };
-                let text = if native_role == "user" {
+                if native_role == "user" {
                     let native_content = &payload["content"];
                     let content = envelopes::codex_title_content(native_content);
                     // Codex can persist a user-role record made entirely of
@@ -795,17 +797,10 @@ impl Parser<'_> {
                     {
                         return Ok(());
                     }
-                    visible_text(&content)
-                } else {
-                    visible_text(&payload["content"])
-                };
-                let text = if native_role == "user" {
-                    strip_codex_abort_prefix(&text)
-                } else {
-                    text
-                };
-                if codex_internal(payload, &text) {
-                    return Ok(());
+                    let text = strip_codex_abort_prefix(&visible_text(&content));
+                    if codex_internal(payload, &text) {
+                        return Ok(());
+                    }
                 }
                 let phase = match payload["phase"].as_str() {
                     Some("final_answer") => Some("final"),
@@ -1073,7 +1068,12 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn reused_tool(&mut self, end: u64, name: &str, call_id: &str) -> Option<Arc<Value>> {
+    pub(super) fn reused_tool(
+        &mut self,
+        end: u64,
+        name: &str,
+        call_id: &str,
+    ) -> Option<Arc<Value>> {
         if self.previous_events.is_empty()
             || self.unretained
             || is_question(name)
@@ -1106,7 +1106,7 @@ impl Parser<'_> {
         None
     }
 
-    fn reused_output(
+    pub(super) fn reused_output(
         &mut self,
         end: u64,
         call_id: &str,
@@ -1382,7 +1382,7 @@ impl Parser<'_> {
     }
 }
 
-fn same_turn(message: &Value, turn: &str) -> bool {
+pub(super) fn same_turn(message: &Value, turn: &str) -> bool {
     if turn.is_empty() {
         message.get("turn_id").is_none()
     } else {

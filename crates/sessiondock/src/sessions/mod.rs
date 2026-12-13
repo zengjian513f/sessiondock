@@ -2315,9 +2315,21 @@ fn timestamp(nanos: u128) -> String {
 }
 
 pub(crate) fn stamp(path: &Path) -> Result<FileStamp, SessionError> {
-    let file =
-        fs::File::open(path).map_err(|_| SessionError::new(503, "已配置的会话文件暂时不可读取"))?;
-    file_stamp(&file)
+    #[cfg(windows)]
+    {
+        let file = fs::File::open(path)
+            .map_err(|_| SessionError::new(503, "已配置的会话文件暂时不可读取"))?;
+        file_stamp(&file)
+    }
+    #[cfg(not(windows))]
+    {
+        let metadata = fs::metadata(path)
+            .map_err(|_| SessionError::new(503, "已配置的会话文件暂时不可读取"))?;
+        if !metadata.is_file() {
+            return Err(SessionError::new(403, "会话输入必须是普通文件"));
+        }
+        Ok(metadata_stamp(&metadata))
+    }
 }
 
 pub(super) fn file_stamp(file: &fs::File) -> Result<FileStamp, SessionError> {
@@ -2389,6 +2401,51 @@ pub(crate) fn trusted_path(root: &Path, path: &Path) -> Result<(), SessionError>
     Ok(())
 }
 
+fn stamp_data_file(
+    source: &str,
+    root: &Path,
+    path: &Path,
+    data: &Path,
+) -> Result<Option<FileStamp>, SessionError> {
+    if matches!(source, "grok" | "opencode" | "agy" | "kiro") {
+        trusted_path(root, path)?;
+        let Ok(metadata) = fs::metadata(data) else {
+            return Ok(None);
+        };
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        trusted_path(root, data)?;
+        #[cfg(not(windows))]
+        {
+            Ok(Some(metadata_stamp(&metadata)))
+        }
+        #[cfg(windows)]
+        {
+            stamp(data).map(Some)
+        }
+    } else {
+        trusted_path(root, data)?;
+        stamp(data).map(Some)
+    }
+}
+
+fn check_regular_file(path: &Path) -> Result<(), SessionError> {
+    #[cfg(windows)]
+    {
+        stamp(path).map(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        let metadata = fs::metadata(path)
+            .map_err(|_| SessionError::new(503, "已配置的会话文件暂时不可读取"))?;
+        if !metadata.is_file() {
+            return Err(SessionError::new(403, "会话输入必须是普通文件"));
+        }
+        Ok(())
+    }
+}
+
 fn stamp_candidate_files(
     source: &str,
     root: &Path,
@@ -2396,18 +2453,7 @@ fn stamp_candidate_files(
     data: &Path,
     summary: Option<&Path>,
 ) -> Result<(Option<FileStamp>, Option<FileStamp>), SessionError> {
-    let has_data = if matches!(source, "grok" | "opencode" | "agy" | "kiro") {
-        trusted_path(root, path)?;
-        fs::metadata(data).is_ok_and(|metadata| metadata.is_file())
-    } else {
-        true
-    };
-    let data_stamp = if has_data {
-        trusted_path(root, data)?;
-        Some(stamp(data)?)
-    } else {
-        None
-    };
+    let data_stamp = stamp_data_file(source, root, path, data)?;
     let summary_stamp = match summary {
         Some(summary) => {
             trusted_path(root, summary)?;
@@ -2434,14 +2480,12 @@ pub(crate) fn restamp(candidate: &Candidate) -> Result<Candidate, SessionError> 
 }
 
 fn search_data_stamp(entry: &CandidateRef) -> Result<Option<FileStamp>, SessionError> {
-    Ok(stamp_candidate_files(
-        entry.source,
-        &entry.root,
-        &entry.path,
-        &entry.data,
-        entry.summary_path.as_deref(),
-    )?
-    .0)
+    let data_stamp = stamp_data_file(entry.source, &entry.root, &entry.path, &entry.data)?;
+    if let Some(summary) = entry.summary_path.as_deref() {
+        trusted_path(&entry.root, summary)?;
+        check_regular_file(summary)?;
+    }
+    Ok(data_stamp)
 }
 
 fn claude_subagent_id<'a>(source: &str, data: &'a Path) -> Option<&'a str> {

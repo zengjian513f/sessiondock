@@ -1,7 +1,7 @@
 //! File capabilities are revalidated against the current selected native view.
 use super::*;
 use crate::files::{CheckedImage, FileError, FileVersion, ScopedFiles};
-use std::{cell::RefCell, io::Read};
+use std::cell::RefCell;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct FileGrant {
@@ -138,12 +138,10 @@ impl PreparedImage {
             }
             PreparedSource::File(checked) => {
                 let mut checked = checked.borrow_mut();
-                checked.verify().map_err(|_| MediaError::Invalid)?;
                 let mut bytes = vec![0; length];
                 checked
-                    .read_exact(&mut bytes)
+                    .read_into_exact(&mut bytes)
                     .map_err(|_| MediaError::Invalid)?;
-                checked.verify().map_err(|_| MediaError::Invalid)?;
                 if checked.remaining() != 0 {
                     return Err(MediaError::Invalid);
                 }

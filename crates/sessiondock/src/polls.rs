@@ -33,7 +33,7 @@ use crate::{
     lifecycle::model::Record,
     runtime::{
         Generation, RuntimeSnapshot,
-        procscan::{Scan, SessionRow, parse_created},
+        procscan::{ActiveProcesses, Scan, SessionRow},
     },
     terminal::final_screen,
 };
@@ -144,6 +144,7 @@ struct FinalScreensCache {
 }
 
 type TopologyCache = (Arc<Value>, Arc<[SessionRow]>);
+type ActiveProcessesCache = (Arc<Scan>, Arc<[SessionRow]>, Arc<ActiveProcesses>);
 type AttributionCache = (
     Arc<Scan>,
     Arc<[SessionRow]>,
@@ -156,6 +157,7 @@ pub struct PollCache {
     live: Mutex<Option<LiveEntry>>,
     topology: Mutex<Option<TopologyCache>>,
     catalog_doc: Mutex<Option<Arc<CatalogDocCache>>>,
+    active_processes: Mutex<Option<ActiveProcessesCache>>,
     attribution: Mutex<Option<AttributionCache>>,
     catalog_wire: Mutex<Option<CatalogWireEntry>>,
     term_list: Mutex<Option<TermEntry>>,
@@ -309,7 +311,7 @@ impl PollCache {
                 source: row.source.clone(),
                 sid: row.sid.clone(),
                 title: titles.get(row.uid.as_str()).map(|s| (*s).to_owned()),
-                created: parse_created(&row.created),
+                created: row.created_ts(),
             };
             identities.insert((row.source.clone(), row.sid.clone()), row.uid.clone());
             by_uid.insert(row.uid.clone(), session.clone());
@@ -327,6 +329,26 @@ impl PollCache {
         built
     }
 
+    /// Cached `Scan::active_processes` result for an unchanged `(scan, rows)` pair.
+    pub fn active_processes(
+        &self,
+        scan: &Arc<Scan>,
+        rows: &Arc<[SessionRow]>,
+    ) -> Arc<ActiveProcesses> {
+        {
+            let cache = lock(&self.active_processes);
+            if let Some((cached_scan, cached_rows, active)) = cache.as_ref()
+                && Arc::ptr_eq(cached_scan, scan)
+                && Arc::ptr_eq(cached_rows, rows)
+            {
+                return active.clone();
+            }
+        }
+        let active = Arc::new(scan.active_processes(rows));
+        *lock(&self.active_processes) = Some((scan.clone(), rows.clone(), active.clone()));
+        active
+    }
+
     /// Cached `Scan::attribution_processes` result for an unchanged `(scan, rows)` pair.
     pub fn attribution(
         &self,
@@ -342,7 +364,8 @@ impl PollCache {
                 return owned.clone();
             }
         }
-        let owned = Arc::new(scan.attribution_processes(rows));
+        let active = self.active_processes(scan, rows);
+        let owned = Arc::new(scan.attribution_from_active(rows, &active));
         *lock(&self.attribution) = Some((scan.clone(), rows.clone(), owned.clone()));
         owned
     }

@@ -52,11 +52,8 @@ impl CheckedReader {
 }
 impl Read for CheckedReader {
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        if output.is_empty() {
-            return Ok(0);
-        }
-        self.target.verify().map_err(std::io::Error::other)?;
-        if self.remaining == 0 {
+        if output.is_empty() || self.remaining == 0 {
+            self.target.verify().map_err(std::io::Error::other)?;
             return Ok(0);
         }
         let count = output
@@ -132,12 +129,38 @@ impl CheckedImage {
     pub(crate) fn verify(&self) -> Result<(), FileError> {
         self.reader.target.verify()
     }
+    pub(crate) fn read_into_exact(&mut self, mut output: &mut [u8]) -> std::io::Result<()> {
+        self.verify().map_err(std::io::Error::other)?;
+        if output.len() as u64 > self.reader.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "授权文件在传输完成前结束",
+            ));
+        }
+        let mut file = self.reader.target.file().map_err(std::io::Error::other)?;
+        while !output.is_empty() {
+            match file.read(output) {
+                Ok(0) => {
+                    self.verify().map_err(std::io::Error::other)?;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "授权文件在传输完成前结束",
+                    ));
+                }
+                Ok(read) => {
+                    self.reader.remaining -= read as u64;
+                    output = &mut output[read..];
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        self.verify().map_err(std::io::Error::other)?;
+        Ok(())
+    }
 }
 impl Read for CheckedImage {
     fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        if output.is_empty() {
-            self.verify().map_err(std::io::Error::other)?;
-        }
         self.reader.read(output)
     }
 }

@@ -288,6 +288,25 @@ fn edited_rows(old: &Baseline, rows: &[(usize, &Value)], edits: &Edits) -> Optio
                     .collect(),
             });
         }
+        let start = fields
+            .iter()
+            .map(|(i, _)| *i)
+            .min()
+            .expect("non-empty edited fields");
+        let suffix = before[start..]
+            .iter()
+            .rev()
+            .zip(rows[start..].iter().rev())
+            .take_while(|(a, (_, b))| *a == *b)
+            .count();
+        return Some(Change::Splice {
+            start,
+            delete: before.len() - start - suffix,
+            values: rows[start..rows.len() - suffix]
+                .iter()
+                .map(|(_, row)| (*row).clone())
+                .collect(),
+        });
     }
     collection(
         before,

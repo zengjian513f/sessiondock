@@ -52,13 +52,50 @@ fn real_proc_nonroot_euid(_root: &std::path::Path) -> Option<u32> {
 }
 
 #[cfg(unix)]
-fn pid_matches_uid(root: &std::path::Path, pid: u32, uid: u32) -> bool {
+fn stat_proc_uid(tree: &ProcTree, pid: u32) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(root.join(pid.to_string())).is_ok_and(|meta| meta.uid() == uid)
+    if tree.root == std::path::Path::new("/proc") {
+        let pid_str = super::PidStr::new(pid);
+        let digits = pid_str.as_str().as_bytes();
+        let mut buf = [0u8; 20];
+        buf[..6].copy_from_slice(b"/proc/");
+        buf[6..6 + digits.len()].copy_from_slice(digits);
+        let path = std::str::from_utf8(&buf[..6 + digits.len()]).ok()?;
+        std::fs::metadata(path).ok().map(|meta| meta.uid())
+    } else {
+        std::fs::metadata(tree.pid_dir(pid))
+            .ok()
+            .map(|meta| meta.uid())
+    }
+}
+
+#[cfg(unix)]
+fn pid_matches_uid(tree: &ProcTree, pid: u32, expected_uid: u32) -> bool {
+    let ticks = tree.start_ticks_of(pid);
+    if let (Some(shared), Some(ticks)) = (&tree.shared_memo, ticks)
+        && let Some(&(cached_ticks, cached_uid)) = super::lock(shared).pid_uids.get(&pid)
+        && cached_ticks == ticks
+    {
+        return cached_uid == expected_uid;
+    }
+    let Some(actual_uid) = stat_proc_uid(tree, pid) else {
+        return false;
+    };
+    if let (Some(shared), Some(ticks)) = (&tree.shared_memo, ticks) {
+        let mature = tree
+            .started_at(pid)
+            .is_none_or(|started| tree.opened_epoch - started >= 2.0);
+        if actual_uid == expected_uid || mature {
+            super::lock(shared)
+                .pid_uids
+                .insert(pid, (ticks, actual_uid));
+        }
+    }
+    actual_uid == expected_uid
 }
 
 #[cfg(not(unix))]
-fn pid_matches_uid(_root: &std::path::Path, _pid: u32, _uid: u32) -> bool {
+fn pid_matches_uid(_tree: &ProcTree, _pid: u32, _expected_uid: u32) -> bool {
     true
 }
 
@@ -198,24 +235,19 @@ impl ProcTree {
                     .is_some_and(|cmd| infrastructure(self, *pid, &cmd))
             })
             .collect();
-        let by_sid: HashMap<_, _> = sessions
+        let by_sid: HashMap<(&str, &str), &str> = sessions
             .iter()
             .filter(|row| {
                 live.contains(row.uid.as_str())
                     && !row.sid.is_empty()
                     && matches!(row.source.as_str(), "claude" | "codex" | "grok")
             })
-            .map(|row| {
-                (
-                    (row.source.as_str(), row.sid.to_ascii_lowercase()),
-                    row.uid.as_str(),
-                )
-            })
+            .map(|row| ((row.source.as_str(), row.sid_lower()), row.uid.as_str()))
             .collect();
         if by_pid.is_empty() && by_sid.is_empty() {
             return Vec::new();
         }
-        let mut working = BTreeSet::new();
+        let mut working: BTreeSet<&str> = BTreeSet::new();
         let mut ancestor_memo = HashMap::new();
         let mut seen = HashSet::new();
         let mut chain = Vec::new();
@@ -238,9 +270,9 @@ impl ProcTree {
             match self.resolve_ancestor(pid, &by_pid, &mut ancestor_memo, &mut seen, &mut chain) {
                 AncestorOutcome::Owner(uid) => {
                     if live.contains(uid) {
-                        working.insert(uid.to_owned());
+                        working.insert(uid);
                         if working.len() == live.len() {
-                            return working.into_iter().collect();
+                            return working.into_iter().map(str::to_owned).collect();
                         }
                     }
                 }
@@ -254,12 +286,12 @@ impl ProcTree {
         }
         if !by_sid.is_empty()
             && !detached_candidates.is_empty()
-            && !by_sid.values().all(|uid| working.contains(*uid))
+            && !by_sid.values().all(|uid| working.contains(uid))
         {
             let filter_uid = real_proc_nonroot_euid(self.root());
             for pid in detached_candidates {
                 if let Some(expected_uid) = filter_uid
-                    && !pid_matches_uid(self.root(), pid, expected_uid)
+                    && !pid_matches_uid(self, pid, expected_uid)
                 {
                     continue;
                 }
@@ -267,20 +299,23 @@ impl ProcTree {
                 // Thread identity precedes the Codex root; an unresolved
                 // subagent may still use its known root session.
                 let owner = SPAWN_ENV.iter().find_map(|(key, source)| {
-                    let sid = env.get(*key)?.to_ascii_lowercase();
-                    by_sid.get(&(*source, sid)).copied()
+                    let sid = env.get(*key)?;
+                    if sid.bytes().all(|b| !b.is_ascii_uppercase()) {
+                        by_sid.get(&(*source, sid.as_str())).copied()
+                    } else {
+                        let lower = sid.to_ascii_lowercase();
+                        by_sid.get(&(*source, lower.as_str())).copied()
+                    }
                 });
                 if let Some(uid) = owner.filter(|uid| live.contains(uid))
-                    && working.insert(uid.to_owned())
+                    && working.insert(uid)
                     && (working.len() == live.len()
-                        || by_sid
-                            .values()
-                            .all(|candidate| working.contains(*candidate)))
+                        || by_sid.values().all(|candidate| working.contains(candidate)))
                 {
                     break;
                 }
             }
         }
-        working.into_iter().collect()
+        working.into_iter().map(str::to_owned).collect()
     }
 }

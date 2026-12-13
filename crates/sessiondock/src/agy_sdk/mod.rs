@@ -1042,9 +1042,10 @@ async fn admit_turn(
         &carryover,
     )?;
     if turn.runtime_id.is_empty() {
-        for item in data.items.iter_mut() {
+        for idx in 0..data.items.len() {
+            let item = &data.items[idx];
             if item["role"] == "user" && is_control_input(item) && item["native_id"].is_null() {
-                item["status"] = json!("unknown");
+                data.items.edit_metadata(idx)["status"] = json!("unknown");
             }
         }
     }
@@ -1087,90 +1088,115 @@ async fn actor(
                         None => std::future::pending().await,
                     }
                 }=>{
-                    match line {
-                        Ok(Some(line))=>{
-                            let turn=live.data.lock().unwrap().runtime.clone();
-                            if let Some(turn)=turn && turn.rewound_foreground.is_none()
-                                && let Ok(event)=serde_json::from_str::<Value>(&line)
-                                && runtime.native.as_ref().unwrap().check_event(&event).is_ok()
-                            {
-                                if event["event"]=="step_update" {
-                                    let native=runtime.native.as_ref().unwrap();
-                                    log_step(&live,&turn,native,&event["step_update"],true);
-                                    project_frame(&process,&live,&turn,&event["step_update"],native.received_at.clone()).await;
-                                    runtime.transcript.observe(&event["step_update"]);
-                                    runtime.transcript.refresh(&process,&live,&turn).await;
-                                } else if event["event"]=="result" {
-                                    echo::refresh(&process,&live,&turn).await;
-                                    runtime.transcript.refresh(&process,&live,&turn).await;
-                                    let value=&event["result"];
-                                    let status=value["status"].as_str().unwrap_or("INVALID");
-                                    let evidence=transcript::conflicting_result(&process,&live,&turn.id,value).await;
-                                    let conflict=evidence["conflict"]==true;
-                                    let historical_error=evidence["historical_error"]==true;
-                                    let retried_error=evidence["retried_error"]==true;
-                                    let recovered_ok=status=="SUCCESS" || historical_error || retried_error;
-                                    log_turn("warn","agy.sdk.idle_result",&live,&turn,json!({
-                                        "native_pid":runtime.native.as_ref().unwrap().pid(),
-                                        "stdout_offset":runtime.native.as_ref().unwrap().stdout_offset,
-                                        "success":status=="SUCCESS",
-                                        "conflict":conflict,
-                                        "historical_error":historical_error,
-                                        "retried_error":retried_error,
-                                        "effective_status":if recovered_ok {"SUCCESS"} else {"ERROR"},
-                                        "error_present":value["error"].is_string(),
-                                        "evidence":evidence}));
-                                    if historical_error {
-                                        live.diagnostic(format!("\nAgy idle result.status=ERROR (prior turn; current native response completed): {}\n",process.redact(value["error"].as_str().unwrap_or_default())));
-                                    } else if retried_error {
-                                        live.diagnostic(format!("\nAgy idle result.status=ERROR (transient API retry recovered; current native response completed): {}\n",process.redact(value["error"].as_str().unwrap_or_default())));
-                                    } else if conflict {
-                                        live.diagnostic(format!("\nAgy idle result.status=ERROR: {}\n",process.redact(value["error"].as_str().unwrap_or_default())));
+                    let mut next = Some(line);
+                    let mut coalesced = 0usize;
+                    let mut dirty_publish = false;
+                    while let Some(line) = next.take() {
+                        match line {
+                            Ok(Some(line))=>{
+                                let turn=live.data.lock().unwrap().runtime.clone();
+                                if let Some(turn)=turn && turn.rewound_foreground.is_none()
+                                    && let Ok(event)=serde_json::from_str::<Value>(&line)
+                                    && runtime.native.as_ref().unwrap().check_event(&event).is_ok()
+                                {
+                                    if event["event"]=="step_update" {
+                                        let step=&event["step_update"];
+                                        let will_refresh_transcript=!runtime.transcript.is_empty()
+                                            || (matches!(
+                                                step["step_type"].as_str(),
+                                                Some("user_input"|"agent_response"|"system_message"|"error_message")
+                                            ) && step["state"]=="DONE");
+                                        let (received_at,has_more)={
+                                            let native=runtime.native.as_ref().unwrap();
+                                            log_step(&live,&turn,native,step,true);
+                                            (native.received_at.clone(),native.has_buffered_line())
+                                        };
+                                        let defer_publish=coalesced+1<64 && !will_refresh_transcript && has_more;
+                                        project_frame(&process,&live,&turn,step,received_at,!defer_publish).await;
+                                        dirty_publish=defer_publish;
+                                        runtime.transcript.observe(step);
+                                        runtime.transcript.refresh(&process,&live,&turn).await;
+                                    } else if event["event"]=="result" {
+                                        flush_dirty_publish(&live,&mut dirty_publish);
+                                        echo::refresh(&process,&live,&turn).await;
+                                        runtime.transcript.refresh(&process,&live,&turn).await;
+                                        let value=&event["result"];
+                                        let status=value["status"].as_str().unwrap_or("INVALID");
+                                        let evidence=transcript::conflicting_result(&process,&live,&turn.id,value).await;
+                                        let conflict=evidence["conflict"]==true;
+                                        let historical_error=evidence["historical_error"]==true;
+                                        let retried_error=evidence["retried_error"]==true;
+                                        let recovered_ok=status=="SUCCESS" || historical_error || retried_error;
+                                        log_turn("warn","agy.sdk.idle_result",&live,&turn,json!({
+                                            "native_pid":runtime.native.as_ref().unwrap().pid(),
+                                            "stdout_offset":runtime.native.as_ref().unwrap().stdout_offset,
+                                            "success":status=="SUCCESS",
+                                            "conflict":conflict,
+                                            "historical_error":historical_error,
+                                            "retried_error":retried_error,
+                                            "effective_status":if recovered_ok {"SUCCESS"} else {"ERROR"},
+                                            "error_present":value["error"].is_string(),
+                                            "evidence":evidence}));
+                                        if historical_error {
+                                            live.diagnostic(format!("\nAgy idle result.status=ERROR (prior turn; current native response completed): {}\n",process.redact(value["error"].as_str().unwrap_or_default())));
+                                        } else if retried_error {
+                                            live.diagnostic(format!("\nAgy idle result.status=ERROR (transient API retry recovered; current native response completed): {}\n",process.redact(value["error"].as_str().unwrap_or_default())));
+                                        } else if conflict {
+                                            live.diagnostic(format!("\nAgy idle result.status=ERROR: {}\n",process.redact(value["error"].as_str().unwrap_or_default())));
+                                        }
+                                        let mut data=live.data.lock().unwrap();
+                                        if value["usage"].is_object() { data.usage=value["usage"].clone(); }
+                                        if conflict {
+                                            data.error=Some("agy_sdk_result_conflict: 输入已被原生读取，中断后已有完整回复，但原生最终回执仍报告旧中断；请核对会话结果，不要直接重发。".into());
+                                            data.error_kind=Some("uncertain");
+                                        } else if !recovered_ok {
+                                            let detail=value["error"].as_str().filter(|text|!text.trim().is_empty()).unwrap_or("原生后台任务失败");
+                                            data.error=Some(format!("agy_sdk_native_{status}: {}",process.redact(detail)));
+                                            data.error_kind=Some("turn");
+                                        }
+                                        live.publish(&mut data);
                                     }
-                                    let mut data=live.data.lock().unwrap();
-                                    if value["usage"].is_object() { data.usage=value["usage"].clone(); }
-                                    if conflict {
-                                        data.error=Some("agy_sdk_result_conflict: 输入已被原生读取，中断后已有完整回复，但原生最终回执仍报告旧中断；请核对会话结果，不要直接重发。".into());
-                                        data.error_kind=Some("uncertain");
-                                    } else if !recovered_ok {
-                                        let detail=value["error"].as_str().filter(|text|!text.trim().is_empty()).unwrap_or("原生后台任务失败");
-                                        data.error=Some(format!("agy_sdk_native_{status}: {}",process.redact(detail)));
-                                        data.error_kind=Some("turn");
+                                    let runtime_native_offset=runtime.native.as_ref().unwrap().stdout_offset;
+                                    if let Some(runtime)=live.data.lock().unwrap().runtime.as_mut() {
+                                        runtime.stdout_offset=runtime_native_offset;
                                     }
-                                    live.publish(&mut data);
                                 }
-                                let runtime_native_offset=runtime.native.as_ref().unwrap().stdout_offset;
-                                if let Some(runtime)=live.data.lock().unwrap().runtime.as_mut() {
-                                    runtime.stdout_offset=runtime_native_offset;
+                                coalesced += 1;
+                                if coalesced < 64
+                                    && runtime.native.as_ref().is_some_and(Native::has_buffered_line)
+                                {
+                                    next = Some(runtime.native.as_mut().unwrap().next_line().await);
                                 }
                             }
-                        }
-                        ended @ (Ok(None)|Err(_))=>{
-                            let mut native=runtime.native.take().unwrap();
-                            let status=match native.exit_status().await {
-                                Ok(Some(status))=>status.to_string(),
-                                Ok(None)=>"原生进程尚未退出".into(),
-                                Err(error)=>process.redact(&error),
-                            };
-                            let reason=match ended {
-                                Err(error)=>format!("读取原生输出失败：{}",process.redact(&error.to_string())),
-                                _=>"原生输出已结束".into(),
-                            };
-                            let error=format!("agy_sdk_runtime_closed: {reason}（{status}）；下次发送将启动同一会话的新运行实例。");
-                            live.diagnostic(native.diagnostics().await);
-                            let mut data=live.data.lock().unwrap();
-                            data.runtime=None;
-                            data.diagnostics.push_str(&format!("\n{error}\n"));
-                            // EOF describes the runtime, not the completed turn.
-                            // In particular, replaying an old exited host must
-                            // retain its conflicting-result evidence and kind.
-                            if data.error.is_none() {
-                                data.error=Some(error);
-                                data.error_kind=Some("transport");
+                            ended @ (Ok(None)|Err(_))=>{
+                                flush_dirty_publish(&live,&mut dirty_publish);
+                                let mut native=runtime.native.take().unwrap();
+                                let status=match native.exit_status().await {
+                                    Ok(Some(status))=>status.to_string(),
+                                    Ok(None)=>"原生进程尚未退出".into(),
+                                    Err(error)=>process.redact(&error),
+                                };
+                                let reason=match ended {
+                                    Err(error)=>format!("读取原生输出失败：{}",process.redact(&error.to_string())),
+                                    _=>"原生输出已结束".into(),
+                                };
+                                let error=format!("agy_sdk_runtime_closed: {reason}（{status}）；下次发送将启动同一会话的新运行实例。");
+                                live.diagnostic(native.diagnostics().await);
+                                let mut data=live.data.lock().unwrap();
+                                data.runtime=None;
+                                data.diagnostics.push_str(&format!("\n{error}\n"));
+                                // EOF describes the runtime, not the completed turn.
+                                // In particular, replaying an old exited host must
+                                // retain its conflicting-result evidence and kind.
+                                if data.error.is_none() {
+                                    data.error=Some(error);
+                                    data.error_kind=Some("transport");
+                                }
+                                live.publish(&mut data);
                             }
-                            live.publish(&mut data);
                         }
                     }
+                    flush_dirty_publish(&live,&mut dirty_publish);
                     continue;
                 },
                 _=tokio::time::sleep(std::time::Duration::from_millis(350)), if !runtime.transcript.is_empty() || echo::pending(&live,None)=>{
@@ -1266,11 +1292,12 @@ async fn actor(
                     data.error = None;
                     data.error_kind = None;
                     data.compact = Value::Null;
-                    if let Some(item) = data
+                    if let Some(idx) = data
                         .items
-                        .find_mut(|item| item["request_id"] == turn.id && item["role"] == "user")
+                        .iter()
+                        .rposition(|item| item["request_id"] == turn.id && item["role"] == "user")
                     {
-                        item["status"] = json!("running");
+                        data.items.edit_metadata(idx)["status"] = json!("running");
                     }
                     live.publish(&mut data);
                 }
@@ -1317,12 +1344,12 @@ async fn actor(
                 data.cancel_error = None;
                 data.cancelling = false;
                 data.outstanding = data.outstanding.saturating_sub(1);
-                if let Some(item) = data
+                if let Some(idx) = data
                     .items
-                    .iter_mut()
-                    .find(|item| item["request_id"] == turn.id && item["role"] == "user")
+                    .iter()
+                    .rposition(|item| item["request_id"] == turn.id && item["role"] == "user")
                 {
-                    item["status"] = json!(if outcome.is_ok() {
+                    data.items.edit_metadata(idx)["status"] = json!(if outcome.is_ok() {
                         "completed"
                     } else if conflict {
                         "unknown"
@@ -1331,12 +1358,13 @@ async fn actor(
                     });
                 }
                 if !retained || runtime.native.is_none() {
-                    for item in data.items.iter_mut() {
+                    for idx in 0..data.items.len() {
+                        let item = &data.items[idx];
                         if item["role"] == "user"
                             && is_control_input(item)
                             && item["native_id"].is_null()
                         {
-                            item["status"] = json!("unknown");
+                            data.items.edit_metadata(idx)["status"] = json!("unknown");
                         }
                     }
                 }
@@ -1676,87 +1704,114 @@ async fn execute(
                 None=>{ native.terminate().await;return Err("agy_sdk_shutdown".into()); }
             },
             line=native.next_line()=>{
-                let line=match line { Ok(Some(line))=>line, Ok(None)=>{
-                    log_turn("info","agy.sdk.output_closed",live,turn,json!({
-                        "native_pid":native.pid(),"stdout_offset":native.stdout_offset,"result_seen":result.is_some()}));
-                    break
-                }, Err(error)=>{
-                    log_turn("warn","agy.sdk.read_failed",live,turn,json!({
-                        "native_pid":native.pid(),"stdout_offset":native.stdout_offset,"io_kind":format!("{:?}",error.kind())}));
-                    native.terminate().await;return Err(format!("agy_sdk_read: {error}"));
-                } };
-                let event:Value=match serde_json::from_str(&line) {Ok(event)=>event,Err(_)=>{native.terminate().await;return Err("agy_sdk_invalid_ndjson".into());}};
-                if let Err(error)=native.check_event(&event) {native.terminate().await;return Err(error);}
-                match event["event"].as_str() {
-                    Some("step_update")=>{
-                        let step=&event["step_update"];
-                        log_step(live,turn,native,step,false);
-                        if turn.rewound_foreground.is_none() {
-                            saw_assistant |= project_frame(process,live,turn,step,native.received_at.clone()).await;
-                            transcript.observe(step);
-                            saw_assistant |= transcript.refresh(process,live,turn).await;
-                        } else {
-                            // The old stream can still send abandoned bodies. New
-                            // input evidence and conversation text come from SQLite
-                            // and the native transcript until this stream ends.
+                let mut next=Some(line);
+                let mut coalesced=0usize;
+                let mut dirty_publish=false;
+                let mut eof_closed=false;
+                while let Some(line)=next.take() {
+                    let line=match line { Ok(Some(line))=>line, Ok(None)=>{
+                        flush_dirty_publish(live,&mut dirty_publish);
+                        log_turn("info","agy.sdk.output_closed",live,turn,json!({
+                            "native_pid":native.pid(),"stdout_offset":native.stdout_offset,"result_seen":result.is_some()}));
+                        eof_closed=true;
+                        break
+                    }, Err(error)=>{
+                        flush_dirty_publish(live,&mut dirty_publish);
+                        log_turn("warn","agy.sdk.read_failed",live,turn,json!({
+                            "native_pid":native.pid(),"stdout_offset":native.stdout_offset,"io_kind":format!("{:?}",error.kind())}));
+                        native.terminate().await;return Err(format!("agy_sdk_read: {error}"));
+                    } };
+                    let event:Value=match serde_json::from_str(&line) {Ok(event)=>event,Err(_)=>{flush_dirty_publish(live,&mut dirty_publish);native.terminate().await;return Err("agy_sdk_invalid_ndjson".into());}};
+                    if let Err(error)=native.check_event(&event) {flush_dirty_publish(live,&mut dirty_publish);native.terminate().await;return Err(error);}
+                    match event["event"].as_str() {
+                        Some("step_update")=>{
+                            let step=&event["step_update"];
+                            log_step(live,turn,native,step,false);
+                            if turn.rewound_foreground.is_none() {
+                                let will_refresh_transcript=!transcript.is_empty()
+                                    || (matches!(
+                                        step["step_type"].as_str(),
+                                        Some("user_input"|"agent_response"|"system_message"|"error_message")
+                                    ) && step["state"]=="DONE");
+                                let defer_publish=coalesced+1<64 && !will_refresh_transcript && native.has_buffered_line();
+                                saw_assistant |= project_frame(process,live,turn,step,native.received_at.clone(),!defer_publish).await;
+                                dirty_publish=defer_publish;
+                                transcript.observe(step);
+                                saw_assistant |= transcript.refresh(process,live,turn).await;
+                            } else {
+                                flush_dirty_publish(live,&mut dirty_publish);
+                                // The old stream can still send abandoned bodies. New
+                                // input evidence and conversation text come from SQLite
+                                // and the native transcript until this stream ends.
+                                echo::refresh(process,live,turn).await;
+                            }
+                        }
+                        Some("result")=>{
+                            flush_dirty_publish(live,&mut dirty_publish);
                             echo::refresh(process,live,turn).await;
+                            saw_assistant |= transcript.refresh(process,live,turn).await;
+                            let value=&event["result"];
+                            if value["usage"].is_object() { let mut data=live.data.lock().unwrap();data.usage=value["usage"].clone();live.publish(&mut data); }
+                            if turn.rewound_foreground.as_deref() == Some(&foreground) {
+                                return Ok(());
+                            }
+                            if turn.rewound_foreground.is_none() && !saw_assistant && value["response"].as_str().is_some_and(|text|!text.trim().is_empty()) {
+                                let mut data=live.data.lock().unwrap();
+                                insert_before_pending_users(&mut data.items,json!({"id":format!("agy:result:{}",turn.id),"role":"assistant","content":value["response"],"phase":"final","native":value,"received_at":native.received_at}));
+                                live.publish(&mut data);
+                            }
+                            let status=value["status"].as_str().unwrap_or("INVALID");
+                            let interrupted=cancelled.as_deref()==Some(&foreground);
+                            // A delayed stream receipt can include output from
+                            // several foreground invocations. Read its native
+                            // evidence from the new input after a cancellation.
+                            let result_request=if (cancelled.is_some() || turn.rewound_foreground.is_some()) && !interrupted
+                                && live.data.lock().unwrap().consumed(&foreground) { &foreground } else { &turn.id };
+                            let evidence=transcript::conflicting_result(process,live,result_request,value).await;
+                            let conflict=!interrupted && evidence["conflict"]==true;
+                            let historical_error=!interrupted && evidence["historical_error"]==true;
+                            let retried_error=!interrupted && evidence["retried_error"]==true;
+                            let recovered_ok=status=="SUCCESS" || historical_error || retried_error;
+                            log_turn(if status=="SUCCESS" {"info"} else {"warn"},"agy.sdk.result",live,turn,json!({
+                                "native_pid":native.pid(),"stdout_offset":native.stdout_offset,
+                                "status":match status {"SUCCESS"|"ERROR"|"INTERRUPTED"|"CANCELED"=>status,_=>"INVALID"},
+                                "error_present":value["error"].is_string(),
+                                "response_bytes":value["response"].as_str().map(str::len).unwrap_or(0),
+                                "interrupted":interrupted,"saw_assistant":saw_assistant,
+                                "conflict":conflict,"historical_error":historical_error,"retried_error":retried_error,
+                                "effective_status":if recovered_ok {"SUCCESS"} else {"ERROR"},
+                                "evidence":evidence}));
+                            if historical_error {
+                                live.diagnostic(format!("\nAgy result.status=ERROR (prior turn; current native response completed): {}\n",process.redact(value["error"].as_str().unwrap_or_default())));
+                            } else if retried_error {
+                                live.diagnostic(format!("\nAgy result.status=ERROR (transient API retry recovered; current native response completed): {}\n",process.redact(value["error"].as_str().unwrap_or_default())));
+                            }
+                            if conflict {
+                                live.diagnostic(format!("\nAgy result.status=ERROR: {}\n",process.redact(value["error"].as_str().unwrap_or_default())));
+                                return Err("agy_sdk_result_conflict: 输入已被原生读取，中断后已有完整回复，但原生最终回执仍报告旧中断；请核对会话结果，不要直接重发。".into());
+                            }
+                            let detail=value["error"].as_str().filter(|text|!text.trim().is_empty()).unwrap_or(status);
+                            result=Some(if recovered_ok {Ok(())} else {Err(format!("agy_sdk_native_{status}: {}",process.redact(detail)))});
+                            if turn.persistent {
+                                if interrupted { return Err("agy_sdk_interrupted: 已取消当前 Agy 回合；子代理、后台任务及运行时保留。".into()); }
+                                return result.take().unwrap();
+                            }
                         }
-                    }
-                    Some("result")=>{
-                        echo::refresh(process,live,turn).await;
-                        saw_assistant |= transcript.refresh(process,live,turn).await;
-                        let value=&event["result"];
-                        if value["usage"].is_object() { let mut data=live.data.lock().unwrap();data.usage=value["usage"].clone();live.publish(&mut data); }
-                        if turn.rewound_foreground.as_deref() == Some(&foreground) {
-                            return Ok(());
-                        }
-                        if turn.rewound_foreground.is_none() && !saw_assistant && value["response"].as_str().is_some_and(|text|!text.trim().is_empty()) {
+                        _=>{
                             let mut data=live.data.lock().unwrap();
-                            insert_before_pending_users(&mut data.items,json!({"id":format!("agy:result:{}",turn.id),"role":"assistant","content":value["response"],"phase":"final","native":value,"received_at":native.received_at}));
-                            live.publish(&mut data);
-                        }
-                        let status=value["status"].as_str().unwrap_or("INVALID");
-                        let interrupted=cancelled.as_deref()==Some(&foreground);
-                        // A delayed stream receipt can include output from
-                        // several foreground invocations. Read its native
-                        // evidence from the new input after a cancellation.
-                        let result_request=if (cancelled.is_some() || turn.rewound_foreground.is_some()) && !interrupted
-                            && live.data.lock().unwrap().consumed(&foreground) { &foreground } else { &turn.id };
-                        let evidence=transcript::conflicting_result(process,live,result_request,value).await;
-                        let conflict=!interrupted && evidence["conflict"]==true;
-                        let historical_error=!interrupted && evidence["historical_error"]==true;
-                        let retried_error=!interrupted && evidence["retried_error"]==true;
-                        let recovered_ok=status=="SUCCESS" || historical_error || retried_error;
-                        log_turn(if status=="SUCCESS" {"info"} else {"warn"},"agy.sdk.result",live,turn,json!({
-                            "native_pid":native.pid(),"stdout_offset":native.stdout_offset,
-                            "status":match status {"SUCCESS"|"ERROR"|"INTERRUPTED"|"CANCELED"=>status,_=>"INVALID"},
-                            "error_present":value["error"].is_string(),
-                            "response_bytes":value["response"].as_str().map(str::len).unwrap_or(0),
-                            "interrupted":interrupted,"saw_assistant":saw_assistant,
-                            "conflict":conflict,"historical_error":historical_error,"retried_error":retried_error,
-                            "effective_status":if recovered_ok {"SUCCESS"} else {"ERROR"},
-                            "evidence":evidence}));
-                        if historical_error {
-                            live.diagnostic(format!("\nAgy result.status=ERROR (prior turn; current native response completed): {}\n",process.redact(value["error"].as_str().unwrap_or_default())));
-                        } else if retried_error {
-                            live.diagnostic(format!("\nAgy result.status=ERROR (transient API retry recovered; current native response completed): {}\n",process.redact(value["error"].as_str().unwrap_or_default())));
-                        }
-                        if conflict {
-                            live.diagnostic(format!("\nAgy result.status=ERROR: {}\n",process.redact(value["error"].as_str().unwrap_or_default())));
-                            return Err("agy_sdk_result_conflict: 输入已被原生读取，中断后已有完整回复，但原生最终回执仍报告旧中断；请核对会话结果，不要直接重发。".into());
-                        }
-                        let detail=value["error"].as_str().filter(|text|!text.trim().is_empty()).unwrap_or(status);
-                        result=Some(if recovered_ok {Ok(())} else {Err(format!("agy_sdk_native_{status}: {}",process.redact(detail)))});
-                        if turn.persistent {
-                            if interrupted { return Err("agy_sdk_interrupted: 已取消当前 Agy 回合；子代理、后台任务及运行时保留。".into()); }
-                            return result.take().unwrap();
+                            let id=format!("agy:event:{}:{}",turn.id,data.seq);
+                            data.items.push(json!({"id":id,"role":"system","content":event.to_string(),"native":event,"received_at":native.received_at}));live.publish(&mut data);
+                            dirty_publish=false;
                         }
                     }
-                    _=>{
-                        let mut data=live.data.lock().unwrap();
-                        let id=format!("agy:event:{}:{}",turn.id,data.seq);
-                        data.items.push(json!({"id":id,"role":"system","content":event.to_string(),"native":event,"received_at":native.received_at}));live.publish(&mut data);
+                    coalesced+=1;
+                    if coalesced<64 && native.has_buffered_line() {
+                        next=Some(native.next_line().await);
                     }
+                }
+                flush_dirty_publish(live,&mut dirty_publish);
+                if eof_closed {
+                    break;
                 }
             }
         }
@@ -1883,19 +1938,28 @@ fn write_adapter(path: &std::path::Path, value: &impl serde::Serialize) -> io::R
     result
 }
 
+fn flush_dirty_publish(live: &Live, dirty_publish: &mut bool) {
+    if *dirty_publish {
+        let mut data = live.data.lock().unwrap();
+        live.publish(&mut data);
+        *dirty_publish = false;
+    }
+}
+
 async fn project_frame(
     process: &ProcessConfig,
     live: &Live,
     turn: &Turn,
     step: &Value,
     received: Option<String>,
+    publish_now: bool,
 ) -> bool {
     if step["step_type"] == "tool"
         && let Some(index) = step["step_index"].as_i64()
     {
         let id = format!("agy:{}:step:{index}", live.sid);
         let known =
-            live.data.lock().unwrap().items.iter().any(|item| {
+            live.data.lock().unwrap().items.iter().rev().any(|item| {
                 item["id"] == id && item["call_id"].is_string() && item["ts"].is_string()
             });
         if !known {
@@ -1917,14 +1981,24 @@ async fn project_frame(
                 {
                     step["created_at"] = time.to_rfc3339().into();
                 }
-                return project(live, turn, &step, received);
+                return project_with_publish(live, turn, &step, received, publish_now);
             }
         }
     }
-    project(live, turn, step, received)
+    project_with_publish(live, turn, step, received, publish_now)
 }
 
 fn project(live: &Live, turn: &Turn, step: &Value, received: Option<String>) -> bool {
+    project_with_publish(live, turn, step, received, true)
+}
+
+fn project_with_publish(
+    live: &Live,
+    turn: &Turn,
+    step: &Value,
+    received: Option<String>,
+    publish_now: bool,
+) -> bool {
     let time = crate::sdk_message_time::MessageTime::new(step, received);
     let mut data = live.data.lock().unwrap();
     if data.active.is_some() {
@@ -1939,7 +2013,11 @@ fn project(live: &Live, turn: &Turn, step: &Value, received: Option<String>) -> 
     let thinking = step["transcript"]["thinking"]
         .as_str()
         .filter(|text| !text.trim().is_empty());
-    if let Some(index) = data.items.iter().position(|item| item["id"] == thinking_id) {
+    if let Some(index) = data
+        .items
+        .iter()
+        .rposition(|item| item["id"] == thinking_id)
+    {
         let streaming_change = step["state"]
             .as_str()
             .map(|state| state == "ACTIVE")
@@ -1983,7 +2061,7 @@ fn project(live: &Live, turn: &Turn, step: &Value, received: Option<String>) -> 
         let mut item = json!({"id":thinking_id,"role":"thinking","content":thinking,"request_id":turn.id,
             "native_type":"PLANNER_RESPONSE","sdk_streaming":step["state"]=="ACTIVE"});
         time.stamp(&mut item);
-        if let Some(pos) = data.items.iter().position(|item| item["id"] == native_id) {
+        if let Some(pos) = data.items.iter().rposition(|item| item["id"] == native_id) {
             data.items.insert(pos, item);
         } else {
             insert_before_pending_users(&mut data.items, item);
@@ -1996,16 +2074,18 @@ fn project(live: &Live, turn: &Turn, step: &Value, received: Option<String>) -> 
         && !step["text_delta"]
             .as_str()
             .is_some_and(|text| !text.is_empty())
-        && !data.items.iter().any(|item| item["id"] == native_id)
+        && !data.items.iter().rev().any(|item| item["id"] == native_id)
     {
-        live.publish(&mut data);
+        if publish_now {
+            live.publish(&mut data);
+        }
         return false;
     }
     let mut saw_assistant = false;
     if kind == "user_input" {
         echo::project_user(&mut data, turn, step, &native_id, &time);
     } else {
-        let index = if let Some(index) = data.items.iter().position(|item| item["id"] == native_id)
+        let index = if let Some(index) = data.items.iter().rposition(|item| item["id"] == native_id)
         {
             index
         } else {
@@ -2110,7 +2190,9 @@ fn project(live: &Live, turn: &Turn, step: &Value, received: Option<String>) -> 
             item["content"] = json!(step.to_string());
         }
     }
-    live.publish(&mut data);
+    if publish_now {
+        live.publish(&mut data);
+    }
     saw_assistant
 }
 

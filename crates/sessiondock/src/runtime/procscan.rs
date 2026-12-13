@@ -427,6 +427,8 @@ struct CachedSpawnEnv {
 #[derive(Default)]
 struct SharedScanMemo {
     spawn_env: HashMap<u32, CachedSpawnEnv>,
+    #[cfg(unix)]
+    pid_uids: HashMap<u32, (u64, u32)>,
 }
 
 fn hash_str(text: &str) -> u64 {
@@ -504,36 +506,54 @@ fn read_proc_file(path: &Path, out: &mut Vec<u8>) -> std::io::Result<()> {
     }
 }
 
+fn host_ticks_per_second() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        static TICKS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *TICKS.get_or_init(|| {
+            std::fs::read("/proc/self/auxv")
+                .map(|bytes| ProcClock::parse_auxv(&bytes))
+                .unwrap_or(ProcClock::DEFAULT_TICKS)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ProcClock::DEFAULT_TICKS
+    }
+}
+
+fn load_proc_clock(root: &Path) -> Option<ProcClock> {
+    let boot_time = std::fs::read_to_string(root.join("stat"))
+        .ok()
+        .and_then(|stat| ProcClock::parse_boot_time(&stat))?;
+    Some(ProcClock {
+        boot_time,
+        ticks_per_second: host_ticks_per_second(),
+    })
+}
+
+fn proc_clock_for(root: &Path) -> Option<ProcClock> {
+    if root == Path::new("/proc") {
+        static REAL_PROC_CLOCK: std::sync::OnceLock<Option<ProcClock>> = std::sync::OnceLock::new();
+        *REAL_PROC_CLOCK.get_or_init(|| load_proc_clock(root))
+    } else {
+        load_proc_clock(root)
+    }
+}
+
 impl ProcTree {
     pub fn open(root: PathBuf) -> Self {
         Self::open_with_memo(root, None)
     }
 
     fn open_with_memo(root: PathBuf, shared_memo: Option<Arc<Mutex<SharedScanMemo>>>) -> Self {
-        let boot_time = std::fs::read_to_string(root.join("stat"))
-            .ok()
-            .and_then(|stat| ProcClock::parse_boot_time(&stat));
-        let ticks_per_second = {
-            #[cfg(target_os = "linux")]
-            {
-                std::fs::read("/proc/self/auxv")
-                    .map(|bytes| ProcClock::parse_auxv(&bytes))
-                    .unwrap_or(ProcClock::DEFAULT_TICKS)
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                ProcClock::DEFAULT_TICKS
-            }
-        };
+        let clock = proc_clock_for(&root);
         let opened_epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64());
         Self {
             root,
-            clock: boot_time.map(|boot_time| ProcClock {
-                boot_time,
-                ticks_per_second,
-            }),
+            clock,
             opened_epoch,
             pids: Mutex::new(None),
             shared_memo,
@@ -1000,8 +1020,24 @@ pub struct Scan {
     pub tree: Arc<ProcTree>,
 }
 
+fn build_identity_key(source: &str, sid: &str) -> Box<str> {
+    if sid.is_empty() {
+        return Box::from("");
+    }
+    let sid_lower = sid.to_ascii_lowercase();
+    if matches!(source, "agy" | "kiro" | "opencode") {
+        let mut out = String::with_capacity(source.len() + 1 + sid_lower.len());
+        out.push_str(source);
+        out.push(':');
+        out.push_str(&sid_lower);
+        out.into_boxed_str()
+    } else {
+        sid_lower.into_boxed_str()
+    }
+}
+
 /// The list-row fields the scan pairs processes with.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct SessionRow {
     pub uid: String,
     pub source: String,
@@ -1015,7 +1051,25 @@ pub struct SessionRow {
     /// Claude row whose JSONL this session continued into (the row's
     /// `continued_in` uid); the continued session inherits this row's pane.
     pub continued_in: Option<String>,
+    identity_key: Box<str>,
+    created_ts: Option<f64>,
 }
+
+impl PartialEq for SessionRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.uid == other.uid
+            && self.source == other.source
+            && self.sid == other.sid
+            && self.agent_ids == other.agent_ids
+            && self.path == other.path
+            && self.cwd == other.cwd
+            && self.created == other.created
+            && self.forked_from_id == other.forked_from_id
+            && self.continued_in == other.continued_in
+    }
+}
+
+impl Eq for SessionRow {}
 
 impl SessionRow {
     pub fn from_value(row: &Value) -> Option<Self> {
@@ -1024,15 +1078,20 @@ impl SessionRow {
         if uid.is_empty() {
             return None;
         }
+        let source = text("source");
+        let sid = row["sid"]
+            .as_str()
+            .filter(|sid| !sid.is_empty())
+            .or_else(|| row["session_id"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let created = text("created");
+        let identity_key = build_identity_key(&source, &sid);
+        let created_ts = parse_created(&created);
         Some(Self {
             uid: uid.to_owned(),
-            source: text("source"),
-            sid: row["sid"]
-                .as_str()
-                .filter(|sid| !sid.is_empty())
-                .or_else(|| row["session_id"].as_str())
-                .unwrap_or("")
-                .to_owned(),
+            source,
+            sid,
             path: text("path"),
             agent_ids: row["agent_items"]
                 .as_array()
@@ -1044,12 +1103,14 @@ impl SessionRow {
                 .as_str()
                 .filter(|cwd| !cwd.is_empty())
                 .map(str::to_owned),
-            created: text("created"),
+            created,
             forked_from_id: text("forked_from_id"),
             continued_in: row["continued_in"]
                 .as_str()
                 .filter(|target| !target.is_empty())
                 .map(str::to_owned),
+            identity_key,
+            created_ts,
         })
     }
 
@@ -1060,6 +1121,24 @@ impl SessionRow {
             .flatten()
             .filter_map(Self::from_value)
             .collect()
+    }
+
+    pub(crate) fn identity_key(&self) -> &str {
+        &self.identity_key
+    }
+
+    pub(crate) fn sid_lower(&self) -> &str {
+        match self.source.as_str() {
+            "agy" | "kiro" | "opencode" if !self.sid.is_empty() => self
+                .identity_key
+                .split_once(':')
+                .map_or(&self.identity_key, |(_, rest)| rest),
+            _ => &self.identity_key,
+        }
+    }
+
+    pub(crate) fn created_ts(&self) -> Option<f64> {
+        self.created_ts
     }
 }
 
@@ -1076,7 +1155,10 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
     let entries = tree.pids();
     if let Some(shared) = &tree.shared_memo {
         let alive: std::collections::HashSet<u32> = entries.iter().copied().collect();
-        lock(shared).spawn_env.retain(|pid, _| alive.contains(pid));
+        let mut memo = lock(shared);
+        memo.spawn_env.retain(|pid, _| alive.contains(pid));
+        #[cfg(unix)]
+        memo.pid_uids.retain(|pid, _| alive.contains(pid));
     }
     stats.processes = entries.len();
     let mut cmd_buf = Vec::with_capacity(512);
@@ -1448,7 +1530,19 @@ impl Scan {
     /// Accounting/launch evidence includes independently observed ACP owners.
     /// Keep these out of pids_of: observation never grants CLI control rights.
     pub fn attribution_processes(&self, sessions: &[SessionRow]) -> IndexMap<String, Vec<i64>> {
-        let mut owned = self.active_processes(sessions).owned;
+        let active = self.active_processes(sessions);
+        self.attribution_from_active(sessions, &active)
+    }
+
+    pub fn attribution_from_active(
+        &self,
+        sessions: &[SessionRow],
+        active: &ActiveProcesses,
+    ) -> IndexMap<String, Vec<i64>> {
+        let mut owned = active.owned.clone();
+        if self.kiro_acp.is_empty() {
+            return owned;
+        }
         let mut identities: BTreeMap<u32, BTreeSet<&str>> = BTreeMap::new();
         for (sid, pids) in &self.kiro_acp {
             for pid in pids {
@@ -1456,8 +1550,7 @@ impl Scan {
             }
         }
         for session in sessions.iter().filter(|row| row.source == "kiro") {
-            let sid = session.sid.to_ascii_lowercase();
-            if let Some(pids) = self.kiro_acp.get(&sid) {
+            if let Some(pids) = self.kiro_acp.get(session.sid_lower()) {
                 owned.entry(session.uid.clone()).or_default().extend(
                     pids.iter()
                         .filter(|pid| identities[pid].len() == 1)
@@ -1472,17 +1565,19 @@ impl Scan {
     /// JSONL under a Grok session directory (`events.jsonl` for `grok -p`).
     pub(crate) fn session_path_pids(&self, session: &SessionRow) -> BTreeSet<i64> {
         let mut scratch = String::new();
-        self.session_path_pids_with_scratch(session, &mut scratch)
+        let mut found = BTreeSet::new();
+        self.extend_session_path_pids(session, &mut scratch, &mut found);
+        found
     }
 
-    fn session_path_pids_with_scratch(
+    fn extend_session_path_pids(
         &self,
         session: &SessionRow,
         scratch: &mut String,
-    ) -> BTreeSet<i64> {
-        let mut found = BTreeSet::new();
+        found: &mut BTreeSet<i64>,
+    ) {
         if self.paths.is_empty() || session.source == "kiro" || session.path.is_empty() {
-            return found;
+            return;
         }
         if let Some(pids) = self.paths.get(&session.path) {
             found.extend(pids);
@@ -1500,32 +1595,36 @@ impl Scan {
             }
             found.extend(pids);
         }
-        found
     }
 
     /// A bare Claude or Droid in the same-source session's cwd that
     /// started within 5 s before to 30 s after the session was created.
     fn bare_session_pids(&self, session: &SessionRow) -> BTreeSet<i64> {
         let mut found = BTreeSet::new();
+        self.extend_bare_session_pids(session, &mut found);
+        found
+    }
+
+    fn extend_bare_session_pids(&self, session: &SessionRow, found: &mut BTreeSet<i64>) {
         let processes = match session.source.as_str() {
             "claude" => &self.bare_claude,
             "droid" => &self.bare_droid,
-            _ => return found,
+            _ => return,
         };
         if processes.is_empty() {
-            return found;
+            return;
         }
         let Some(cwd) = session.cwd.as_deref() else {
-            return found;
+            return;
         };
-        let Some(created) = parse_created(&session.created) else {
-            return found;
+        let Some(created) = session.created_ts() else {
+            return;
         };
         if !processes
             .values()
             .any(|bare| (-5.0..=30.0).contains(&(created - bare.started)))
         {
-            return found;
+            return;
         }
         let cwd = resolve_path(&expand_user(cwd));
         for (pid, bare) in processes {
@@ -1534,7 +1633,6 @@ impl Scan {
                 found.insert(i64::from(*pid));
             }
         }
-        found
     }
 
     /// Positive pids are CLI main processes, negative related helpers.
@@ -1547,12 +1645,12 @@ impl Scan {
         let mut found = BTreeSet::new();
         if !self.sids.is_empty()
             && !session.sid.is_empty()
-            && let Some(pids) = self.sids.get(&Self::identity_key(session))
+            && let Some(pids) = self.sids.get(session.identity_key())
         {
             found.extend(pids);
         }
-        found.extend(self.session_path_pids_with_scratch(session, scratch));
-        found.extend(self.bare_session_pids(session));
+        self.extend_session_path_pids(session, scratch, &mut found);
+        self.extend_bare_session_pids(session, &mut found);
         if session.source == "codex" {
             // One app-server can hold many independent threads. Its file
             // descriptors never grant permission to terminate that daemon.
@@ -1563,29 +1661,16 @@ impl Scan {
 
     /// A listed Grok session id counts even without a pid.
     pub fn is_live(&self, session: &SessionRow) -> bool {
-        if session.source == "kiro"
-            && self
-                .kiro_acp
-                .contains_key(&session.sid.to_ascii_lowercase())
-        {
+        if session.source == "kiro" && self.kiro_acp.contains_key(session.sid_lower()) {
             return true;
         }
         if matches!(session.source.as_str(), "codex" | "kiro") {
             return !self.pids_of(session).is_empty();
         }
-        let sid = Self::identity_key(session);
-        (!sid.is_empty() && self.sids.contains_key(&sid))
+        let sid = session.identity_key();
+        (!sid.is_empty() && self.sids.contains_key(sid))
             || !self.session_path_pids(session).is_empty()
             || !self.bare_session_pids(session).is_empty()
-    }
-
-    fn identity_key(session: &SessionRow) -> String {
-        let sid = session.sid.to_ascii_lowercase();
-        if matches!(session.source.as_str(), "agy" | "kiro" | "opencode") && !sid.is_empty() {
-            format!("{}:{sid}", session.source)
-        } else {
-            sid
-        }
     }
 
     /// The earliest CLI main process start among `pids`.
@@ -1619,36 +1704,40 @@ impl Scan {
         }
         let mut owned: IndexMap<String, Vec<i64>> = IndexMap::new();
         if !candidates.is_empty() {
-            let rows: HashMap<&str, &SessionRow> = sessions
-                .iter()
-                .map(|session| (session.uid.as_str(), session))
-                .collect();
             let has_shared_pid = candidates.values().any(|uids| uids.len() > 1);
-            let ancestors: HashMap<&str, BTreeSet<String>> = if has_shared_pid {
+            if has_shared_pid {
+                let rows: HashMap<&str, &SessionRow> = sessions
+                    .iter()
+                    .map(|session| (session.uid.as_str(), session))
+                    .collect();
                 let by_sid: HashMap<&str, &SessionRow> = sessions
                     .iter()
                     .filter(|session| session.source == "codex" && !session.sid.is_empty())
                     .map(|session| (session.sid.as_str(), session))
                     .collect();
-                candidates
+                let ancestors: HashMap<&str, BTreeSet<String>> = candidates
                     .values()
                     .filter(|uids| uids.len() > 1)
                     .flat_map(|uids| uids.keys().copied())
                     .filter_map(|uid| Some((uid, codex_ancestor_sids(rows.get(uid)?, &by_sid))))
-                    .collect()
+                    .collect();
+                for (pid, uids) in &candidates {
+                    for uid in uids.keys() {
+                        let superseded = uids.len() > 1
+                            && uids.keys().any(|other| {
+                                uid != other
+                                    && ancestors
+                                        .get(other)
+                                        .is_some_and(|chain| chain.contains(rows[uid].sid.as_str()))
+                            });
+                        if !superseded {
+                            owned.entry((*uid).to_owned()).or_default().push(*pid);
+                        }
+                    }
+                }
             } else {
-                HashMap::new()
-            };
-            for (pid, uids) in &candidates {
-                for uid in uids.keys() {
-                    let superseded = uids.len() > 1
-                        && uids.keys().any(|other| {
-                            uid != other
-                                && ancestors
-                                    .get(other)
-                                    .is_some_and(|chain| chain.contains(rows[uid].sid.as_str()))
-                        });
-                    if !superseded {
+                for (pid, uids) in &candidates {
+                    for uid in uids.keys() {
                         owned.entry((*uid).to_owned()).or_default().push(*pid);
                     }
                 }
@@ -1669,15 +1758,12 @@ impl Scan {
                     return false;
                 }
                 if session.source == "kiro" {
-                    return self
-                        .kiro_acp
-                        .contains_key(&session.sid.to_ascii_lowercase());
+                    return self.kiro_acp.contains_key(session.sid_lower());
                 }
                 if session.source == "codex" || self.sids.is_empty() || session.sid.is_empty() {
                     return false;
                 }
-                let sid = Self::identity_key(session);
-                self.sids.contains_key(&sid)
+                self.sids.contains_key(session.identity_key())
             })
             .map(|session| session.uid.clone())
             .collect();
@@ -1720,6 +1806,9 @@ fn expand_user(path: &str) -> String {
 /// Index rows always carry a zone (`…Z`); a naive
 /// stamp is read as UTC here.
 pub(crate) fn parse_created(created: &str) -> Option<f64> {
+    if created.is_empty() {
+        return None;
+    }
     if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(created) {
         return Some(parsed.timestamp_micros() as f64 / 1e6);
     }

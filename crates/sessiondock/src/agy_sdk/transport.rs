@@ -556,6 +556,10 @@ impl Native {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
+    pub fn has_buffered_line(&self) -> bool {
+        self.output.buffer().contains(&b'\n')
+    }
+
     pub async fn send(&mut self, text: &str, request: &str) -> Result<(), String> {
         let mut bytes = serde_json::to_vec(&json!({"event":"user","message":{"content":text}}))
             .map_err(|_| "agy_sdk_encode")?;

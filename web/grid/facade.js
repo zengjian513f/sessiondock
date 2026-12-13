@@ -148,6 +148,8 @@ export class GridTerm {
     this._focused = false;
     this._blinkOn = true;
     this._blinkTimer = 0;
+    this._lastWriteAt = 0;
+    this._scrollState = null;
     this._renderPending = false;
     this._rafId = 0;
     this._renderCallbacks = [];
@@ -434,41 +436,50 @@ export class GridTerm {
     const chunk = decodeChunk(this._decoder, data);
     let offset = 0, nl;
     while ((nl = chunk.indexOf('\n', offset)) >= 0) {
-      this._pending.push(chunk.slice(offset, nl));
-      const line = this._pending.join('');
-      this._pending = [];
+      let line;
+      if (this._pending.length === 0) {
+        line = chunk.slice(offset, nl);
+      } else {
+        this._pending.push(chunk.slice(offset, nl));
+        line = this._pending.join('');
+        this._pending.length = 0;
+      }
       offset = nl + 1;
-      let msg;
-      try {
-        msg = JSON.parse(line);
-      } catch {
-        this.dropped++;
-        if (!this._parseErrorReported) {
-          this._parseErrorReported = true;
-          this._diagnostic('grid_parse_error', {line_chars: line.length, dropped: this.dropped});
-        }
-        continue;
-      }
-      this.model.apply(msg);
-      if (msg?.t === 'snapshot' && !this._firstSnapshot) {
-        this._firstSnapshot = true;
-        this._diagnostic('snapshot_applied', {
-          seq: msg.seq, cols: this.model.cols, rows: this.model.rows,
-          history_rows: this.model.scrollback.length,
-        });
-      }
-      if (this.model.cols > 0) this._cols = this.model.cols;
-      if (this.model.rows > 0) this._rows = this.model.rows;
-      // OSC 52：宿主模型解码后的剪贴板文本，交给页面的剪贴板策略。
-      if (msg && msg.t === 'clipboard' && typeof msg.text === 'string') {
-        emit(this._clipboardListeners, msg.text);
-      }
+      this._ingestLine(line);
     }
     if (offset < chunk.length) this._pending.push(chunk.slice(offset));
     this._scheduleReflow();
     this._resetBlink();
     this._stickFollow();
     this._scheduleRender(callback);
+  }
+
+  _ingestLine(line) {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      this.dropped++;
+      if (!this._parseErrorReported) {
+        this._parseErrorReported = true;
+        this._diagnostic('grid_parse_error', {line_chars: line.length, dropped: this.dropped});
+      }
+      return;
+    }
+    this.model.apply(msg);
+    if (msg?.t === 'snapshot' && !this._firstSnapshot) {
+      this._firstSnapshot = true;
+      this._diagnostic('snapshot_applied', {
+        seq: msg.seq, cols: this.model.cols, rows: this.model.rows,
+        history_rows: this.model.scrollback.length,
+      });
+    }
+    if (this.model.cols > 0) this._cols = this.model.cols;
+    if (this.model.rows > 0) this._rows = this.model.rows;
+    // OSC 52：宿主模型解码后的剪贴板文本，交给页面的剪贴板策略。
+    if (msg && msg.t === 'clipboard' && typeof msg.text === 'string') {
+      emit(this._clipboardListeners, msg.text);
+    }
   }
 
   resize(cols, rows) {
@@ -700,6 +711,8 @@ export class GridTerm {
     this._keyCapture = null;
     this._scrollbar?.remove();
     this._scrollbar = null;
+    this._scrollThumb = null;
+    this._scrollState = null;
     for (const drop of this._disposers.splice(0)) {
       try { drop(); } catch { /* already removed */ }
     }
@@ -784,6 +797,7 @@ export class GridTerm {
     track.setAttribute('aria-label', '终端历史');
     track.setAttribute('aria-orientation', 'vertical');
     track.setAttribute('aria-controls', this._canvas.id);
+    track.setAttribute('aria-valuemin', '0');
     track.style.cssText = `position:absolute;right:0;top:0;bottom:0;width:${SCROLLBAR_WIDTH}px;`
       + 'background:var(--scroll-track, #222);touch-action:none;user-select:none;';
     const thumb = host.ownerDocument.createElement('div');
@@ -836,17 +850,47 @@ export class GridTerm {
   }
 
   _syncScrollbar() {
-    if (!this._scrollbar) return;
+    const bar = this._scrollbar;
+    if (!bar) return;
+    const hidden = !!this.model.modes.alt;
     const max = this._maxTop();
-    const height = this._scrollbar.clientHeight;
-    const thumbHeight = Math.min(height, Math.max(24, height * this.rows / (max + this.rows)));
-    this._scrollbar.style.visibility = this.model.modes.alt ? 'hidden' : 'visible';
-    this._scrollbar.setAttribute('aria-valuemin', '0');
-    this._scrollbar.setAttribute('aria-valuemax', String(max));
-    this._scrollbar.setAttribute('aria-valuenow', String(this._viewportTop));
-    this._scrollbar.setAttribute('aria-disabled', String(!max));
-    this._scrollThumb.style.height = `${thumbHeight}px`;
-    this._scrollThumb.style.top = `${max ? (height - thumbHeight) * this._viewportTop / max : 0}px`;
+    const now = this._viewportTop;
+    const disabled = !max;
+    let st = this._scrollState;
+    if (!st) {
+      st = this._scrollState = {
+        hidden: null, max: -1, now: -1, disabled: null, thumbH: -1, top: -1,
+      };
+    }
+    if (st.hidden !== hidden) {
+      st.hidden = hidden;
+      bar.style.visibility = hidden ? 'hidden' : 'visible';
+    }
+    if (st.max !== max) {
+      st.max = max;
+      bar.setAttribute('aria-valuemax', String(max));
+    }
+    if (st.now !== now) {
+      st.now = now;
+      bar.setAttribute('aria-valuenow', String(now));
+    }
+    if (st.disabled !== disabled) {
+      st.disabled = disabled;
+      bar.setAttribute('aria-disabled', String(disabled));
+    }
+    if (hidden) return;
+    const height = bar.clientHeight;
+    const rows = this.rows;
+    const thumbHeight = Math.min(height, Math.max(24, height * rows / (max + rows)));
+    const top = max ? (height - thumbHeight) * now / max : 0;
+    if (st.thumbH !== thumbHeight) {
+      st.thumbH = thumbHeight;
+      this._scrollThumb.style.height = `${thumbHeight}px`;
+    }
+    if (st.top !== top) {
+      st.top = top;
+      this._scrollThumb.style.top = `${top}px`;
+    }
   }
 
   _stickFollow() {
@@ -914,12 +958,21 @@ export class GridTerm {
     }
   }
 
+  _nowMs() {
+    return globalThis.performance?.now ? globalThis.performance.now() : Date.now();
+  }
+
   _startBlink() {
-    this._stopBlink();
-    if (!this._cursorBlink) return;
+    if (!this._cursorBlink) {
+      this._stopBlink();
+      return;
+    }
     this._blinkOn = true;
+    this._lastWriteAt = this._nowMs();
+    if (this._blinkTimer) return;
     this._blinkTimer = setInterval(() => {
       if (!this._focused) return;
+      if (this._blinkOn && this._nowMs() - this._lastWriteAt < BLINK_MS) return;
       this._blinkOn = !this._blinkOn;
       this._scheduleRender();
     }, BLINK_MS);
@@ -934,7 +987,8 @@ export class GridTerm {
 
   _resetBlink() {
     this._blinkOn = true;
-    if (this._focused) this._startBlink();
+    this._lastWriteAt = this._nowMs();
+    if (this._focused && this._cursorBlink && !this._blinkTimer) this._startBlink();
   }
 
   _emitData(str) {

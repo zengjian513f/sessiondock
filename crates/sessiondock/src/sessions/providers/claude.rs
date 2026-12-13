@@ -716,20 +716,22 @@ pub(super) fn record(
                     } else {
                         // Classify the native envelope before unwrapping: pasted
                         // protocol-looking text is still literal user content.
-                        if kind == "user" && super::claude_pasted_text(text) != text {
-                            let (text, media) = super::image_content::parts_with_media(
+                        if kind == "user"
+                            && let std::borrow::Cow::Owned(unwrapped) =
+                                crate::sessions::text::claude_pasted_cow(text)
+                            && unwrapped != text
+                        {
+                            let (raw_text, media) = super::image_content::parts_with_media(
                                 &part,
                                 parser.media.as_ref(),
                                 &mut parser.skipped,
                             )?;
-                            parser.emit_media(
-                                end,
-                                &role,
-                                super::claude_pasted_text(&text),
-                                &ts,
-                                json!({}),
-                                media,
-                            )?;
+                            let final_text = if raw_text == text {
+                                unwrapped
+                            } else {
+                                crate::sessions::text::claude_pasted_cow(&raw_text).into_owned()
+                            };
+                            parser.emit_media(end, &role, final_text, &ts, json!({}), media)?;
                         } else {
                             parser.content(end, &role, &part, &ts, phase)?;
                         }

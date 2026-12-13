@@ -108,13 +108,12 @@ struct Edge {
 }
 impl Edge {
     fn verify(&self) -> Result<(), FileError> {
-        let now = self
+        let metadata = self
             .parent
-            .open_dir_nofollow(&self.name)
+            .symlink_metadata(&self.name)
             .map_err(|_| FileError::changed())?;
-        let metadata = now.dir_metadata().map_err(FileError::io)?;
         ordinary(&metadata)?;
-        if identity(&metadata) != self.identity {
+        if !metadata.is_dir() || identity(&metadata) != self.identity {
             return Err(FileError::changed());
         }
         Ok(())

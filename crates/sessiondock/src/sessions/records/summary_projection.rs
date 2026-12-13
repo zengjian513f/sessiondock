@@ -33,16 +33,45 @@ const PAYLOAD: Projection = Fields(&[
     ("agent_role", All),
 ]);
 
+const MESSAGE: Projection = Fields(&[
+    ("role", All),
+    ("type", All),
+    ("kind", All),
+    ("name", All),
+    ("error", All),
+    ("content", All),
+    ("model", All),
+    ("modelId", All),
+    ("provider", All),
+    ("stop_reason", All),
+    ("stopReason", All),
+    ("errorMessage", All),
+]);
+
 const ROOT: &[(&str, Projection)] = &[
     ("type", All),
+    ("kind", All),
+    ("id", All),
+    ("role", All),
     ("ordinal", All),
     ("timestamp", All),
     ("ts", All),
     ("sessionId", All),
     ("cwd", All),
     ("gitBranch", All),
+    ("title", All),
+    ("task", All),
     ("customTitle", All),
     ("aiTitle", All),
+    ("model", All),
+    ("resolvedModel", All),
+    ("parentSession", All),
+    ("forkTrigger", All),
+    ("agent", All),
+    ("parent", All),
+    ("callingSessionId", All),
+    ("error", All),
+    ("providerData", All),
     ("continuedInSessionId", All),
     ("isSidechain", All),
     ("isMeta", All),
@@ -52,10 +81,7 @@ const ROOT: &[(&str, Projection)] = &[
     ("subtype", All),
     // The shared compact predicate only tests whether this is an object.
     ("compactMetadata", Fields(&[])),
-    (
-        "message",
-        Fields(&[("content", All), ("model", All), ("stop_reason", All)]),
-    ),
+    ("message", MESSAGE),
     ("payload", PAYLOAD),
     ("attachment", Fields(&[("type", All)])),
     (

@@ -117,6 +117,14 @@ function sameRow(a, b) {
   return !!a && !!b && rowKey(a) === rowKey(b);
 }
 
+function isPrintableAscii(text) {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) return false;
+  }
+  return true;
+}
+
 /// 一定放得下：按 UTF-16 码元数（≥ 字素数）乘宽度估计，不必拆字素。
 function spansFit(spans, cols) {
   let used = 0;
@@ -360,7 +368,8 @@ export class GridModel {
   }
 
   textOf(row, from = 0, to = Infinity) {
-    return this._sliceText(row, from, to).replace(/ +$/, '');
+    const s = this._sliceText(row, from, to, false);
+    return s.length > 0 && s.charCodeAt(s.length - 1) === 0x20 ? s.replace(/ +$/, '') : s;
   }
 
   selectionText(a, b) {
@@ -591,11 +600,57 @@ export class GridModel {
     return cells;
   }
 
-  _sliceText(row, from, to) {
+  _sliceText(row, from, to, padTrailing = true) {
     if (!row) return '';
     const lo = from == null ? 0 : from;
     const hi = to == null ? Infinity : to;
     if (hi <= lo) return '';
+    const cols = this.rowCols(row);
+    if (!row.cells && lo <= 0 && hi >= cols) {
+      if (!(cols > 0)) return '';
+      const list = Array.isArray(row.spans) ? row.spans : [];
+      let used = 0;
+      let out = '';
+      for (let s = 0; s < list.length; s++) {
+        const span = list[s];
+        const text = span && span[0] != null ? String(span[0]) : '';
+        if (!text) continue;
+        const flags = span && span[3] != null ? span[3] | 0 : 0;
+        const width = flags & FLAG_WIDE ? 2 : 1;
+        if (isPrintableAscii(text)) {
+          const spanCols = text.length * width;
+          if (used + spanCols <= cols) {
+            out += text;
+            used += spanCols;
+            if (used >= cols) return out;
+          } else {
+            const fit = Math.floor((cols - used) / width);
+            if (fit > 0) {
+              out += text.slice(0, fit);
+              used += fit * width;
+            }
+            if (padTrailing && used < cols) out += ' '.repeat(cols - used);
+            return out;
+          }
+        } else {
+          const segs = segmentText(text);
+          const spanCols = segs.length * width;
+          if (used + spanCols <= cols) {
+            out += text;
+            used += spanCols;
+            if (used >= cols) return out;
+          } else {
+            const fit = Math.floor((cols - used) / width);
+            for (let i = 0; i < fit; i++) out += segs[i];
+            used += fit * width;
+            if (padTrailing && used < cols) out += ' '.repeat(cols - used);
+            return out;
+          }
+        }
+      }
+      if (padTrailing && used < cols) out += ' '.repeat(cols - used);
+      return out;
+    }
     const cells = this.cellsOf(row);
     let col = 0;
     let out = '';

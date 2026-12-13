@@ -51,19 +51,28 @@ pub(crate) struct PreparedArcList {
     pub collections: PreparedArcCollections,
 }
 
-fn write_key(out: &mut String, row: &Value, field: &str) -> bool {
+fn write_key(out: &mut String, json_buf: &mut Vec<u8>, row: &Value, field: &str) -> bool {
     let node_id = row.get("node_id").and_then(Value::as_str).unwrap_or("");
     let Some(id) = row.get(field).and_then(Value::as_str) else {
         return false;
     };
     out.clear();
     if field == "sid" {
-        use std::fmt::Write;
-        let _ = write!(
-            out,
-            "{node_id}\n{}",
-            json!([row["source"], id, row["record"]])
-        );
+        json_buf.clear();
+        json_buf.push(b'[');
+        serde_json::to_writer(&mut *json_buf, row.get("source").unwrap_or(&Value::Null))
+            .expect("JSON serializes");
+        json_buf.push(b',');
+        serde_json::to_writer(&mut *json_buf, id).expect("JSON serializes");
+        json_buf.push(b',');
+        serde_json::to_writer(&mut *json_buf, row.get("record").unwrap_or(&Value::Null))
+            .expect("JSON serializes");
+        json_buf.push(b']');
+        let encoded = std::str::from_utf8(json_buf).expect("serde_json outputs UTF-8");
+        out.reserve(node_id.len() + 1 + encoded.len());
+        out.push_str(node_id);
+        out.push('\n');
+        out.push_str(encoded);
         return true;
     }
     out.reserve(node_id.len() + 1 + id.len());
@@ -75,7 +84,8 @@ fn write_key(out: &mut String, row: &Value, field: &str) -> bool {
 
 fn key(row: &Value, field: &str) -> Option<String> {
     let mut out = String::new();
-    write_key(&mut out, row, field).then_some(out)
+    let mut json_buf = Vec::new();
+    write_key(&mut out, &mut json_buf, row, field).then_some(out)
 }
 
 impl Rows {
@@ -90,8 +100,9 @@ impl Rows {
             values: HashMap::with_capacity(items.len()),
         };
         let mut scratch = String::with_capacity(96);
+        let mut json_buf = Vec::new();
         for row in items {
-            if !write_key(&mut scratch, row, field) {
+            if !write_key(&mut scratch, &mut json_buf, row, field) {
                 return None;
             }
             let (id, shared) = match old.and_then(|old| old.values.get_key_value(scratch.as_str()))
@@ -121,8 +132,9 @@ impl Rows {
             values: HashMap::with_capacity(items.len()),
         };
         let mut scratch = String::with_capacity(96);
+        let mut json_buf = Vec::new();
         for row in items {
-            if !write_key(&mut scratch, row, field) {
+            if !write_key(&mut scratch, &mut json_buf, row, field) {
                 return None;
             }
             let (id, shared) = match old.and_then(|old| old.values.get_key_value(scratch.as_str()))
@@ -332,9 +344,20 @@ impl CachedWire {
 struct Snapshot {
     scope: String,
     version: String,
-    rows: BTreeMap<String, Rows>,
+    rows: Arc<BTreeMap<String, Rows>>,
     rows_token: Option<Arc<()>>,
     wire: Option<Arc<CachedWire>>,
+}
+
+fn fresh_version() -> Option<String> {
+    use std::fmt::Write;
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    Some(out)
 }
 
 pub struct Store {
@@ -455,65 +478,83 @@ impl Store {
         input: axum::body::Bytes,
         prepared: Option<PreparedArcList>,
     ) -> Option<axum::body::Bytes> {
+        enum WireHit {
+            Unchanged(axum::body::Bytes),
+            Delta {
+                prev_rows: Arc<BTreeMap<String, Rows>>,
+                prev_version: String,
+                wire: Arc<CachedWire>,
+                base_rows: Arc<BTreeMap<String, Rows>>,
+            },
+            Complete(Arc<CachedWire>),
+        }
+
         let hit = {
             let cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(previous) = cache.iter().rev().find(|entry| entry.scope == scope)
                 && let Some(wire) = previous.wire.as_ref().filter(|w| w.matches(&input))
             {
                 if known == previous.version {
-                    return Some(wire.unchanged.clone());
-                }
-                if let Some(base) = cache
+                    Some(WireHit::Unchanged(wire.unchanged.clone()))
+                } else if let Some(base) = cache
                     .iter()
                     .find(|s| s.scope == scope && s.version == known)
                 {
-                    let delta: BTreeMap<_, _> = previous
-                        .rows
-                        .iter()
-                        .map(|(name, list)| (name.clone(), list.delta(&base.rows[name])))
-                        .collect();
-                    let unchanged = base.rows == previous.rows;
-                    let mut out = wire.envelope.clone();
-                    out.insert(
-                        "list_delta".to_owned(),
-                        json!({"base": known, "collections": delta}),
-                    );
-                    out.insert("list_unchanged".to_owned(), json!(unchanged));
-                    out.insert("list_version".to_owned(), json!(&previous.version));
-                    return Some(axum::body::Bytes::from(
-                        serde_json::to_vec(&Value::Object(out)).expect("JSON serializes"),
-                    ));
+                    Some(WireHit::Delta {
+                        prev_rows: Arc::clone(&previous.rows),
+                        prev_version: previous.version.clone(),
+                        wire: Arc::clone(wire),
+                        base_rows: Arc::clone(&base.rows),
+                    })
+                } else {
+                    Some(WireHit::Complete(Arc::clone(wire)))
                 }
-                Some(wire.clone())
             } else {
                 None
             }
         };
-        if let Some(wire) = hit {
-            return Some(wire.complete());
+        match hit {
+            Some(WireHit::Unchanged(bytes)) => return Some(bytes),
+            Some(WireHit::Delta {
+                prev_rows,
+                prev_version,
+                wire,
+                base_rows,
+            }) => {
+                let delta: BTreeMap<_, _> = prev_rows
+                    .iter()
+                    .map(|(name, list)| (name.clone(), list.delta(&base_rows[name])))
+                    .collect();
+                let unchanged = Arc::ptr_eq(&base_rows, &prev_rows) || base_rows == prev_rows;
+                let mut out = wire.envelope.clone();
+                out.insert(
+                    "list_delta".to_owned(),
+                    json!({"base": known, "collections": delta}),
+                );
+                out.insert("list_unchanged".to_owned(), json!(unchanged));
+                out.insert("list_version".to_owned(), json!(&prev_version));
+                return Some(axum::body::Bytes::from(
+                    serde_json::to_vec(&Value::Object(out)).expect("JSON serializes"),
+                ));
+            }
+            Some(WireHit::Complete(wire)) => return Some(wire.complete()),
+            None => {}
         }
         if let Some(prepared) = prepared
             && !prepared.envelope.contains_key("list_version")
         {
-            return self.reply_from_prepared(
-                scope,
-                known,
-                input,
-                (prepared.rows_token, prepared.envelope),
-                |prev| {
-                    let mut rows = BTreeMap::new();
-                    for (name, field, items) in &prepared.collections {
-                        let prev_rows = prev.and_then(|s| s.rows.get(*name));
-                        let list = Rows::from_arc_slice(items, field, prev_rows)?;
-                        rows.insert((*name).to_owned(), list);
-                    }
-                    Some(rows)
-                },
-            );
+            return self.reply_from_prepared(scope, known, input, prepared);
         }
+
         let mut data = serde_json::from_slice::<Value>(&input).ok()?;
-        let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_idx = cache.iter().rposition(|entry| entry.scope == scope);
+        let prev = {
+            let cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .iter()
+                .rev()
+                .find(|entry| entry.scope == scope)
+                .map(|entry| (Arc::clone(&entry.rows), entry.version.clone()))
+        };
         let terminal = scope
             .split('?')
             .next()
@@ -530,84 +571,154 @@ impl Store {
                 },
             )]
         };
-        let mut rows = BTreeMap::new();
+        let mut built = BTreeMap::new();
         for (name, field) in fields {
-            let prev_rows = prev_idx.and_then(|i| cache[i].rows.get(name));
+            let prev_rows = prev.as_ref().and_then(|(r, _)| r.get(name));
             let Some(list) = Rows::new(&data[name], field, prev_rows) else {
                 // Older nodes may omit optional arrays or row identities.
                 return Some(axum::body::Bytes::from(
                     serde_json::to_vec(&data).expect("JSON serializes"),
                 ));
             };
-            rows.insert(name.to_owned(), list);
+            built.insert(name.to_owned(), list);
         }
-        let same = prev_idx.is_some_and(|i| cache[i].rows == rows);
-        let version = if same {
-            cache[prev_idx.unwrap()].version.clone()
+        let same_as_prev = prev.as_ref().is_some_and(|(r, _)| **r == built);
+        let rows = if same_as_prev {
+            Arc::clone(&prev.as_ref().expect("checked above").0)
         } else {
-            let mut bytes = [0_u8; 16];
-            if getrandom::fill(&mut bytes).is_err() {
+            Arc::new(built)
+        };
+        let expected_version = if same_as_prev {
+            prev.as_ref().expect("checked above").1.clone()
+        } else {
+            let Some(v) = fresh_version() else {
                 return Some(axum::body::Bytes::from(
                     serde_json::to_vec(&data).expect("JSON serializes"),
                 ));
-            }
-            bytes.iter().map(|b| format!("{b:02x}")).collect()
+            };
+            v
         };
-        let new_wire = CachedWire::build(input, &data, &rows, &version);
-        let mut deferred_complete = None;
-        let out = if same
-            && known == version
-            && let Some(wire) = &new_wire
-        {
-            Some(wire.unchanged.clone())
-        } else if let Some(base) = cache
-            .iter()
-            .find(|s| s.scope == scope && s.version == known)
-        {
-            let delta: BTreeMap<_, _> = rows
-                .iter()
-                .map(|(name, list)| (name.clone(), list.delta(&base.rows[name])))
-                .collect();
-            let unchanged = base.rows == rows;
-            for name in rows.keys() {
-                data.as_object_mut().unwrap().remove(name);
-            }
-            data["list_delta"] = json!({"base":known,"collections":delta});
-            data["list_unchanged"] = json!(unchanged);
-            data["list_version"] = json!(&version);
-            Some(axum::body::Bytes::from(
-                serde_json::to_vec(&data).expect("JSON serializes"),
-            ))
-        } else if let Some(wire) = &new_wire {
-            deferred_complete = Some(wire.clone());
-            None
-        } else {
-            data["list_version"] = json!(&version);
-            Some(axum::body::Bytes::from(
-                serde_json::to_vec(&data).expect("JSON serializes"),
-            ))
-        };
-        if same {
-            cache[prev_idx.unwrap()].wire = new_wire;
-        } else {
-            for entry in cache.iter_mut() {
-                if entry.scope == scope {
-                    entry.wire = None;
+        let expected_wire = CachedWire::build(input.clone(), &data, &rows, &expected_version);
+
+        enum JsonCommitPlan {
+            Unchanged(axum::body::Bytes),
+            Delta {
+                rows: Arc<BTreeMap<String, Rows>>,
+                base_rows: Arc<BTreeMap<String, Rows>>,
+                version: String,
+            },
+            Complete(Arc<CachedWire>),
+            RawVersion(String),
+        }
+
+        let plan = {
+            let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            let latest_idx = cache.iter().rposition(|entry| entry.scope == scope);
+            let head_unchanged = match (latest_idx, prev.as_ref()) {
+                (Some(i), Some((p, pv))) => {
+                    Arc::ptr_eq(&cache[i].rows, p) && cache[i].version == *pv
                 }
+                (None, None) => true,
+                _ => false,
+            };
+            let same = if head_unchanged {
+                same_as_prev
+            } else {
+                latest_idx
+                    .is_some_and(|i| Arc::ptr_eq(&cache[i].rows, &rows) || *cache[i].rows == *rows)
+            };
+            let (canonical_rows, version, new_wire) = if same {
+                let idx = latest_idx.expect("same implies latest_idx");
+                let version = cache[idx].version.clone();
+                let canonical_rows = Arc::clone(&cache[idx].rows);
+                let wire = if version == expected_version {
+                    expected_wire
+                } else {
+                    CachedWire::build(input, &data, &canonical_rows, &version)
+                };
+                cache[idx].wire = wire.clone();
+                (canonical_rows, version, wire)
+            } else {
+                let (version, wire) = if same_as_prev {
+                    let Some(v) = fresh_version() else {
+                        drop(cache);
+                        return Some(axum::body::Bytes::from(
+                            serde_json::to_vec(&data).expect("JSON serializes"),
+                        ));
+                    };
+                    let w = CachedWire::build(input, &data, &rows, &v);
+                    (v, w)
+                } else {
+                    (expected_version, expected_wire)
+                };
+                for entry in cache.iter_mut() {
+                    if entry.scope == scope {
+                        entry.wire = None;
+                    }
+                }
+                cache.push_back(Snapshot {
+                    scope: scope.to_owned(),
+                    version: version.clone(),
+                    rows: Arc::clone(&rows),
+                    rows_token: None,
+                    wire: wire.clone(),
+                });
+                while cache.len() > REVISIONS {
+                    cache.pop_front();
+                }
+                (rows, version, wire)
+            };
+            if same
+                && known == version
+                && let Some(wire) = &new_wire
+            {
+                JsonCommitPlan::Unchanged(wire.unchanged.clone())
+            } else if let Some(base) = cache
+                .iter()
+                .find(|s| s.scope == scope && s.version == known)
+            {
+                JsonCommitPlan::Delta {
+                    rows: canonical_rows,
+                    base_rows: Arc::clone(&base.rows),
+                    version,
+                }
+            } else if let Some(wire) = new_wire {
+                JsonCommitPlan::Complete(wire)
+            } else {
+                JsonCommitPlan::RawVersion(version)
             }
-            cache.push_back(Snapshot {
-                scope: scope.to_owned(),
-                version,
+        };
+
+        match plan {
+            JsonCommitPlan::Unchanged(bytes) => Some(bytes),
+            JsonCommitPlan::Delta {
                 rows,
-                rows_token: None,
-                wire: new_wire,
-            });
-            while cache.len() > REVISIONS {
-                cache.pop_front();
+                base_rows,
+                version,
+            } => {
+                let delta: BTreeMap<_, _> = rows
+                    .iter()
+                    .map(|(name, list)| (name.clone(), list.delta(&base_rows[name])))
+                    .collect();
+                let unchanged = Arc::ptr_eq(&base_rows, &rows) || base_rows == rows;
+                for name in rows.keys() {
+                    data.as_object_mut().unwrap().remove(name);
+                }
+                data["list_delta"] = json!({"base":known,"collections":delta});
+                data["list_unchanged"] = json!(unchanged);
+                data["list_version"] = json!(&version);
+                Some(axum::body::Bytes::from(
+                    serde_json::to_vec(&data).expect("JSON serializes"),
+                ))
+            }
+            JsonCommitPlan::Complete(wire) => Some(wire.complete()),
+            JsonCommitPlan::RawVersion(version) => {
+                data["list_version"] = json!(&version);
+                Some(axum::body::Bytes::from(
+                    serde_json::to_vec(&data).expect("JSON serializes"),
+                ))
             }
         }
-        drop(cache);
-        Some(out.unwrap_or_else(|| deferred_complete.expect("complete wire set").complete()))
     }
 
     fn reply_from_prepared(
@@ -615,73 +726,172 @@ impl Store {
         scope: &str,
         known: &str,
         input: axum::body::Bytes,
-        (rows_token, mut envelope): (Arc<()>, serde_json::Map<String, Value>),
-        build_rows: impl FnOnce(Option<&Snapshot>) -> Option<BTreeMap<String, Rows>>,
+        prepared: PreparedArcList,
     ) -> Option<axum::body::Bytes> {
-        let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_idx = cache.iter().rposition(|entry| entry.scope == scope);
-        let Some(rows) = build_rows(prev_idx.map(|i| &cache[i])) else {
-            return Some(input);
-        };
-        let same = prev_idx.is_some_and(|i| cache[i].rows == rows);
-        let version = if same {
-            cache[prev_idx.unwrap()].version.clone()
-        } else {
-            let mut bytes = [0_u8; 16];
-            if getrandom::fill(&mut bytes).is_err() {
-                return Some(input);
-            }
-            bytes.iter().map(|b| format!("{b:02x}")).collect()
-        };
-        let new_wire = CachedWire::from_envelope(input, envelope.clone(), &rows, &version);
-        let mut deferred_complete = None;
-        let out = if same && known == version {
-            Some(new_wire.unchanged.clone())
-        } else if let Some(base) = cache
-            .iter()
-            .find(|s| s.scope == scope && s.version == known)
-        {
-            let delta: BTreeMap<_, _> = rows
+        let PreparedArcList {
+            rows_token,
+            mut envelope,
+            collections,
+        } = prepared;
+        let prev = {
+            let cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            cache
                 .iter()
-                .map(|(name, list)| (name.clone(), list.delta(&base.rows[name])))
-                .collect();
-            let unchanged = base.rows == rows;
-            envelope.insert(
-                "list_delta".to_owned(),
-                json!({"base": known, "collections": delta}),
-            );
-            envelope.insert("list_unchanged".to_owned(), json!(unchanged));
-            envelope.insert("list_version".to_owned(), json!(&version));
-            Some(axum::body::Bytes::from(
-                serde_json::to_vec(&Value::Object(envelope)).expect("JSON serializes"),
-            ))
-        } else {
-            deferred_complete = Some(new_wire.clone());
-            None
+                .rev()
+                .find(|entry| entry.scope == scope)
+                .map(|entry| {
+                    (
+                        Arc::clone(&entry.rows),
+                        entry.version.clone(),
+                        entry.rows_token.clone(),
+                    )
+                })
         };
-        if same {
-            let slot = &mut cache[prev_idx.unwrap()];
-            slot.rows_token = Some(rows_token);
-            slot.wire = Some(new_wire);
-        } else {
-            for entry in cache.iter_mut() {
-                if entry.scope == scope {
-                    entry.wire = None;
+        let (rows, same_as_prev) = match prev.as_ref() {
+            Some((prev_rows, _, Some(prev_tok))) if Arc::ptr_eq(prev_tok, &rows_token) => {
+                (Arc::clone(prev_rows), true)
+            }
+            _ => {
+                let mut built = BTreeMap::new();
+                for (name, field, items) in &collections {
+                    let prev_list = prev.as_ref().and_then(|(r, _, _)| r.get(*name));
+                    let Some(list) = Rows::from_arc_slice(items, field, prev_list) else {
+                        return Some(input);
+                    };
+                    built.insert((*name).to_owned(), list);
                 }
+                let same = prev.as_ref().is_some_and(|(r, _, _)| **r == built);
+                let rows = if same {
+                    Arc::clone(&prev.as_ref().expect("checked above").0)
+                } else {
+                    Arc::new(built)
+                };
+                (rows, same)
             }
-            cache.push_back(Snapshot {
-                scope: scope.to_owned(),
-                version,
-                rows,
-                rows_token: Some(rows_token),
-                wire: Some(new_wire),
-            });
-            while cache.len() > REVISIONS {
-                cache.pop_front();
-            }
+        };
+        let expected_version = if same_as_prev {
+            prev.as_ref().expect("checked above").1.clone()
+        } else {
+            let Some(v) = fresh_version() else {
+                return Some(input);
+            };
+            v
+        };
+        let expected_wire =
+            CachedWire::from_envelope(input.clone(), envelope.clone(), &rows, &expected_version);
+
+        enum PreparedCommitPlan {
+            Unchanged(axum::body::Bytes),
+            Delta {
+                rows: Arc<BTreeMap<String, Rows>>,
+                base_rows: Arc<BTreeMap<String, Rows>>,
+                version: String,
+            },
+            Complete(Arc<CachedWire>),
         }
-        drop(cache);
-        Some(out.unwrap_or_else(|| deferred_complete.expect("complete wire set").complete()))
+
+        let plan = {
+            let mut cache = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+            let latest_idx = cache.iter().rposition(|entry| entry.scope == scope);
+            let head_unchanged = match (latest_idx, prev.as_ref()) {
+                (Some(i), Some((p, pv, _))) => {
+                    Arc::ptr_eq(&cache[i].rows, p) && cache[i].version == *pv
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            let same = if head_unchanged {
+                same_as_prev
+            } else {
+                latest_idx.is_some_and(|i| {
+                    cache[i]
+                        .rows_token
+                        .as_ref()
+                        .is_some_and(|tok| Arc::ptr_eq(tok, &rows_token))
+                        || Arc::ptr_eq(&cache[i].rows, &rows)
+                        || *cache[i].rows == *rows
+                })
+            };
+            let (canonical_rows, version, new_wire) = if same {
+                let idx = latest_idx.expect("same implies latest_idx");
+                let version = cache[idx].version.clone();
+                let canonical_rows = Arc::clone(&cache[idx].rows);
+                let wire = if version == expected_version {
+                    expected_wire
+                } else {
+                    CachedWire::from_envelope(input, envelope.clone(), &canonical_rows, &version)
+                };
+                cache[idx].rows_token = Some(rows_token);
+                cache[idx].wire = Some(Arc::clone(&wire));
+                (canonical_rows, version, wire)
+            } else {
+                let (version, wire) = if same_as_prev {
+                    let Some(v) = fresh_version() else {
+                        drop(cache);
+                        return Some(input);
+                    };
+                    let w = CachedWire::from_envelope(input, envelope.clone(), &rows, &v);
+                    (v, w)
+                } else {
+                    (expected_version, expected_wire)
+                };
+                for entry in cache.iter_mut() {
+                    if entry.scope == scope {
+                        entry.wire = None;
+                    }
+                }
+                cache.push_back(Snapshot {
+                    scope: scope.to_owned(),
+                    version: version.clone(),
+                    rows: Arc::clone(&rows),
+                    rows_token: Some(rows_token),
+                    wire: Some(Arc::clone(&wire)),
+                });
+                while cache.len() > REVISIONS {
+                    cache.pop_front();
+                }
+                (rows, version, wire)
+            };
+            if same && known == version {
+                PreparedCommitPlan::Unchanged(new_wire.unchanged.clone())
+            } else if let Some(base) = cache
+                .iter()
+                .find(|s| s.scope == scope && s.version == known)
+            {
+                PreparedCommitPlan::Delta {
+                    rows: canonical_rows,
+                    base_rows: Arc::clone(&base.rows),
+                    version,
+                }
+            } else {
+                PreparedCommitPlan::Complete(new_wire)
+            }
+        };
+
+        match plan {
+            PreparedCommitPlan::Unchanged(bytes) => Some(bytes),
+            PreparedCommitPlan::Delta {
+                rows,
+                base_rows,
+                version,
+            } => {
+                let delta: BTreeMap<_, _> = rows
+                    .iter()
+                    .map(|(name, list)| (name.clone(), list.delta(&base_rows[name])))
+                    .collect();
+                let unchanged = Arc::ptr_eq(&base_rows, &rows) || base_rows == rows;
+                envelope.insert(
+                    "list_delta".to_owned(),
+                    json!({"base": known, "collections": delta}),
+                );
+                envelope.insert("list_unchanged".to_owned(), json!(unchanged));
+                envelope.insert("list_version".to_owned(), json!(&version));
+                Some(axum::body::Bytes::from(
+                    serde_json::to_vec(&Value::Object(envelope)).expect("JSON serializes"),
+                ))
+            }
+            PreparedCommitPlan::Complete(wire) => Some(wire.complete()),
+        }
     }
 }
 

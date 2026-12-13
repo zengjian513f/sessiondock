@@ -2568,6 +2568,7 @@ function ensureTerm(name) {
     focusRequest: null, resumeFocus: false,
     selectionLocked: false, selectionSnapshot: null, restoringSelection: false,
     codexSideThread: false, sideThreadScanQueued: false,
+    _viewportOffsetPx: null,
   };
   T.views.set(name, view);
   term.open(host);
@@ -2820,11 +2821,19 @@ function setCodexSideThreadState(view, active) {
 }
 
 function scheduleCodexSideThreadScan(view) {
+  if (view.bindingUid && !String(view.bindingUid).startsWith('codex:')) {
+    if (view.codexSideThread) setCodexSideThreadState(view, false);
+    return;
+  }
   if (view.sideThreadScanQueued) return;
   view.sideThreadScanQueued = true;
   queueMicrotask(() => {
     view.sideThreadScanQueued = false;
     if (!T.views.has(view.name)) return;
+    if (view.bindingUid && !String(view.bindingUid).startsWith('codex:')) {
+      if (view.codexSideThread) setCodexSideThreadState(view, false);
+      return;
+    }
     setCodexSideThreadState(view, terminalViewportHasCodexSideThread(view.term));
   });
 }
@@ -2846,10 +2855,13 @@ function writeParsedTermOutput(view, chunk) {
 // blank tail. Short menus fit from the top; tall screens follow their content
 // and cursor. Use parsed cells, not CLI-specific text rules.
 function positionTermViewport(view) {
+  if (!view) return;
+  const keyboardOpen = !view.finalScreen && typeof visualKeyboardOpen === 'function' && visualKeyboardOpen();
+  if (!keyboardOpen && view._viewportOffsetPx === 0) return;
   if (!termPaneRenderable(view)) return;
   const host = view.host, term = view.term, buffer = term.buffer?.active;
   let offset = 0;
-  if (!view.finalScreen && visualKeyboardOpen() && buffer) {
+  if (keyboardOpen && buffer) {
     const screen = host.querySelector('canvas');
     const zoom = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
     const height = (screen?.getBoundingClientRect().height || 0) / zoom;
@@ -2867,7 +2879,11 @@ function positionTermViewport(view) {
     if (cursorInView) offset = Math.min(offset, cursor * cellHeight);
     offset = Math.min(offset, Math.max(0, height - host.clientHeight));
   }
-  host.style.setProperty('--terminal-viewport-offset', `${-offset}px`);
+  const applied = offset ? -offset : 0;
+  if (view._viewportOffsetPx !== applied) {
+    view._viewportOffsetPx = applied;
+    host.style.setProperty('--terminal-viewport-offset', `${applied}px`);
+  }
 }
 
 function termPaneRenderable(view = currentTermViewObject()) {

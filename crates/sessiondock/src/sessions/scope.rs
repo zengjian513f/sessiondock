@@ -58,8 +58,8 @@ pub(super) fn kiro_native_identity(
 pub(crate) fn declared_identity<'a>(
     records: impl Iterator<Item = &'a Value>,
 ) -> (Result<String, SessionError>, Vec<String>) {
-    let mut identity: Option<String> = None;
-    let mut declared = BTreeSet::new();
+    let mut identity: Option<&'a str> = None;
+    let mut declared: BTreeSet<&'a str> = BTreeSet::new();
     let mut error = None;
     for value in records {
         let Some(id) = value.as_str().filter(|id| !id.trim().is_empty()) else {
@@ -68,19 +68,19 @@ pub(crate) fn declared_identity<'a>(
             });
             continue;
         };
-        declared.insert(id.to_owned());
-        if identity.as_deref().is_some_and(|previous| previous != id) {
+        declared.insert(id);
+        if identity.is_some_and(|previous| previous != id) {
             error.get_or_insert_with(|| SessionError::new(409, "原生记录包含冲突的会话 ID"));
         }
-        identity.get_or_insert_with(|| id.to_owned());
+        identity.get_or_insert(id);
     }
     let identity = match error {
         Some(error) => Err(error),
-        None => identity.ok_or_else(|| {
+        None => identity.map(str::to_owned).ok_or_else(|| {
             SessionError::new(501, "原生记录缺少明确会话 ID，不能用文件名或显示名称推断")
         }),
     };
-    (identity, declared.into_iter().collect())
+    (identity, declared.into_iter().map(str::to_owned).collect())
 }
 
 pub(super) fn native_identity(

@@ -423,34 +423,139 @@ const SdkUI = {
     effortLabel = id => UsageUI.effort(id), allowEmptyEffort = false, hideEmptyEffort = false,
   }) {
     const modelSelect = view.pane.querySelector('#sdk-model');
-    modelSelect.replaceChildren();
+    const seenModels = new Set();
+    const modelEntries = [];
+    let modelBaseKey = '';
     for (const row of models) {
-      const id = typeof row === 'string' ? row : row.id || row.model || row.modelId;
-      const text = typeof row === 'string' ? row : row.label || row.displayName || row.name || id;
-      if (id && ![...modelSelect.options].some(option => option.value === id)) modelSelect.add(new Option(text, id));
+      const rawId = typeof row === 'string' ? row : row.id || row.model || row.modelId;
+      if (!rawId) continue;
+      const id = String(rawId);
+      if (seenModels.has(id)) continue;
+      seenModels.add(id);
+      const rawText = typeof row === 'string' ? row : row.label || row.displayName || row.name || id;
+      const text = rawText == null ? '' : String(rawText);
+      modelEntries.push([id, text]);
+      modelBaseKey += `${id}\u0001${text}\u0002`;
     }
-    ConversationUI.selectValue(modelSelect, modelId, '选择模型');
-    afterModel?.(modelSelect);
+    const chosenModelId = modelId ? String(modelId) : '';
+    if (chosenModelId && !seenModels.has(chosenModelId)) {
+      seenModels.add(chosenModelId);
+      modelEntries.push([chosenModelId, chosenModelId]);
+      modelBaseKey += `${chosenModelId}\u0001${chosenModelId}\u0002`;
+    }
+    const hasModelPlaceholder = !chosenModelId;
+    const expectedModelLen = modelEntries.length + (hasModelPlaceholder ? 1 : 0);
+    const modelFullKey = `${hasModelPlaceholder ? '0:' : '1:'}${modelBaseKey}`;
+    if (modelSelect._modelOptionsKey !== modelFullKey || modelSelect.options.length !== expectedModelLen) {
+      const frag = document.createDocumentFragment();
+      const optionNodes = [];
+      const basePickerModels = new Array(modelEntries.length);
+      if (hasModelPlaceholder) {
+        const placeholder = new Option('选择模型', '');
+        placeholder.disabled = placeholder.hidden = true;
+        placeholder._baseText = '选择模型';
+        placeholder._pickerIndex = -1;
+        optionNodes.push(placeholder);
+        frag.appendChild(placeholder);
+      }
+      for (let i = 0; i < modelEntries.length; i++) {
+        const [id, text] = modelEntries[i];
+        const opt = new Option(text, id);
+        opt._baseText = text;
+        opt._pickerIndex = i;
+        optionNodes.push(opt);
+        basePickerModels[i] = {id, name: text};
+        frag.appendChild(opt);
+      }
+      modelSelect.replaceChildren(frag);
+      modelSelect._modelOptionsKey = modelFullKey;
+      modelSelect._modelBaseKey = modelBaseKey;
+      modelSelect._modelBaseLen = expectedModelLen;
+      modelSelect._optionNodes = optionNodes;
+      modelSelect._basePickerModels = basePickerModels;
+      modelSelect._pickerModels = basePickerModels;
+      modelSelect._dirtyOptions = null;
+    } else if (modelSelect._dirtyOptions) {
+      for (const opt of modelSelect._dirtyOptions) {
+        if (opt._baseText !== undefined && opt.textContent !== opt._baseText) {
+          opt.textContent = opt._baseText;
+        }
+      }
+      modelSelect._dirtyOptions = null;
+      modelSelect._pickerModels = modelSelect._basePickerModels;
+    }
+    if (modelSelect.value !== chosenModelId) modelSelect.value = chosenModelId;
+    if (afterModel) {
+      const beforeOpt = modelSelect.selectedOptions[0] || null;
+      afterModel(modelSelect);
+      const afterOpt = modelSelect.selectedOptions[0] || null;
+      let dirty = null;
+      for (const candidate of beforeOpt === afterOpt ? [beforeOpt] : [beforeOpt, afterOpt]) {
+        if (candidate && candidate._baseText !== undefined && candidate.textContent !== candidate._baseText) {
+          (dirty ||= []).push(candidate);
+        }
+      }
+      if (dirty) {
+        modelSelect._dirtyOptions = dirty;
+        const nextPickerModels = modelSelect._basePickerModels.slice();
+        for (const opt of dirty) {
+          if (opt._pickerIndex >= 0) nextPickerModels[opt._pickerIndex] = {id: opt.value, name: opt.textContent};
+        }
+        modelSelect._pickerModels = nextPickerModels;
+      }
+    }
     modelSelect.title = modelTitle ? modelTitle(modelSelect) : (modelId || '模型');
     modelSelect.closest('.sdk-model').hidden = hideEmptyModel;
     if (syncPicker) view.syncModelPicker?.();
+
     const effortSelect = view.pane.querySelector('#sdk-effort');
-    effortSelect.replaceChildren();
+    const seenEfforts = new Set();
+    const effortEntries = [];
     for (const row of efforts) {
-      const id = typeof row === 'string' ? row : row.reasoningEffort || row.id;
-      if (id != null && ![...effortSelect.options].some(option => option.value === id)) {
-        const option = new Option(id ? effortLabel(id) : 'CLI 默认', id);
-        if (row?.description) option.title = row.description;
-        effortSelect.add(option);
-      }
+      const rawId = typeof row === 'string' ? row : row.reasoningEffort || row.id;
+      if (rawId == null) continue;
+      const id = String(rawId);
+      if (!allowEmptyEffort && id === '') continue;
+      if (seenEfforts.has(id)) continue;
+      seenEfforts.add(id);
+      const text = rawId ? String(effortLabel(rawId) ?? '') : 'CLI 默认';
+      const desc = row?.description ? String(row.description) : '';
+      effortEntries.push([id, text, desc]);
     }
     let chosen = chosenEffort;
-    if (chosen && ![...effortSelect.options].some(option => option.value === chosen)) {
+    if (chosen && !seenEfforts.has(String(chosen))) {
       if (switchingModel && !view.settingChoices.has('effort')) chosen = '';
-      else effortSelect.add(new Option(effortLabel(chosen), chosen));
+      else {
+        const id = String(chosen);
+        seenEfforts.add(id);
+        effortEntries.push([id, String(effortLabel(chosen) ?? ''), '']);
+      }
     }
-    if (allowEmptyEffort) effortSelect.value = chosen;
-    else ConversationUI.selectValue(effortSelect, chosen, '选择强度');
+    const hasEffortPlaceholder = !allowEmptyEffort && !chosen;
+    let effortKey = `${allowEmptyEffort ? '1' : '0'}:${hasEffortPlaceholder ? '1' : '0'}:`;
+    for (let i = 0; i < effortEntries.length; i++) {
+      const [id, text, desc] = effortEntries[i];
+      effortKey += `${id}\u0001${text}\u0001${desc}\u0002`;
+    }
+    const expectedEffortLen = effortEntries.length + (hasEffortPlaceholder ? 1 : 0);
+    if (effortSelect._effortOptionsKey !== effortKey || effortSelect.options.length !== expectedEffortLen) {
+      const frag = document.createDocumentFragment();
+      if (hasEffortPlaceholder) {
+        const placeholder = new Option('选择强度', '');
+        placeholder.disabled = placeholder.hidden = true;
+        frag.appendChild(placeholder);
+      }
+      for (let i = 0; i < effortEntries.length; i++) {
+        const [id, text, desc] = effortEntries[i];
+        const option = new Option(text, id);
+        if (desc) option.title = desc;
+        frag.appendChild(option);
+      }
+      effortSelect.replaceChildren(frag);
+      effortSelect._effortOptionsKey = effortKey;
+    }
+    const targetEffort = allowEmptyEffort ? chosen : (chosen || '');
+    if (effortSelect.value !== targetEffort) effortSelect.value = targetEffort;
     effortSelect.title = `推理强度：${effortSelect.selectedOptions[0]?.textContent || '未返回'}`;
     effortSelect.closest('label').hidden = hideEmptyEffort && !efforts.length && !chosen;
   },
@@ -461,10 +566,20 @@ const SdkUI = {
     const button = pane.querySelector('#sdk-model-pick');
     const label = button.firstElementChild;
     const menu = pane.querySelector('#sdk-model-menu');
-    const choices = () => [...select.options].filter(option => option.value && !option.hidden && !option.disabled);
+    const pickerModels = () => {
+      if (select._pickerModels && select._modelBaseLen === select.options.length) return select._pickerModels;
+      const opts = select.options, list = [];
+      for (let i = 0; i < opts.length; i++) {
+        const option = opts[i];
+        if (option.value && !option.hidden && !option.disabled) {
+          list.push({id: option.value, name: option.textContent});
+        }
+      }
+      return list;
+    };
     const place = () => ConversationUI.placePopover(menu, button, 360);
     const picker = ConversationUI.bindModelPicker(button, menu, {
-      models: () => choices().map(option => ({id: option.value, name: option.textContent})),
+      models: pickerModels,
       selected: () => select.value,
       favoriteScope: () => view.uid.split(':')[0],
       choose: id => {
@@ -728,51 +843,86 @@ const SdkUI = {
   },
 
   messageTime(view, message) {
-    const scope = JSON.stringify([view.uid, view.agent]);
-    if (view.messageTimeScope !== scope) {
-      view.messageTimeScope = scope; view.messageTimes = new Map(); view.messageTimeHistory = null;
+    const uid = view.uid ?? null, agent = view.agent ?? null;
+    const isCodex = String(uid || '').startsWith('codex:');
+    if (view._messageTimeUid !== uid || view._messageTimeAgent !== agent || !view.messageTimes) {
+      view._messageTimeUid = uid;
+      view._messageTimeAgent = agent;
+      view.messageTimes = new Map();
+      view.messageTimeHistory = undefined;
     }
-    const keys = row => {
-      const ids = [row.native_item_id, row.native_id, row.message_id, row.id].filter(Boolean);
-      if (row.role === 'user' && !String(view.uid).startsWith('codex:'))
-        ids.push(NativeSdkControls.messageIdentity(view, row));
-      return ids.filter(Boolean).map(id => `${row.role}:${id}`);
-    };
     const validTime = row => {
       const value = row.ts || row.timestamp;
-      return value && Number.isFinite(new Date(value).getTime()) ? value : null;
+      if (!value) return null;
+      const ms = typeof value === 'string' ? Date.parse(value)
+        : (typeof value === 'number' ? value : new Date(value).getTime());
+      return Number.isFinite(ms) ? value : null;
     };
-    const remember = row => {
-      const time = validTime(row);
-      if (time) for (const key of keys(row)) view.messageTimes.set(key, time);
+    const rememberWithTime = (row, time) => {
+      const role = row.role;
+      if (row.native_item_id) view.messageTimes.set(`${role}:${row.native_item_id}`, time);
+      if (row.native_id) view.messageTimes.set(`${role}:${row.native_id}`, time);
+      if (row.message_id) view.messageTimes.set(`${role}:${row.message_id}`, time);
+      if (row.id) view.messageTimes.set(`${role}:${row.id}`, time);
+      if (role === 'user' && !isCodex) {
+        const identity = NativeSdkControls.messageIdentity(view, row);
+        if (identity) view.messageTimes.set(`${role}:${identity}`, time);
+      }
     };
-    const history = view.historyData?.messages || [];
-    const replay = JSON.stringify([view.turn?.id, view.messageTimeReplayStart]);
-    if (view.messageTimeHistory !== history || view.messageTimeReplay !== replay) {
+    const lookupTime = row => {
+      const role = row.role, map = view.messageTimes;
+      let hit;
+      if (row.native_item_id && (hit = map.get(`${role}:${row.native_item_id}`))) return hit;
+      if (row.native_id && (hit = map.get(`${role}:${row.native_id}`))) return hit;
+      if (row.message_id && (hit = map.get(`${role}:${row.message_id}`))) return hit;
+      if (row.id && (hit = map.get(`${role}:${row.id}`))) return hit;
+      if (role === 'user' && !isCodex) {
+        const identity = NativeSdkControls.messageIdentity(view, row);
+        if (identity && (hit = map.get(`${role}:${identity}`))) return hit;
+      }
+      return undefined;
+    };
+    const history = view.historyData?.messages || null;
+    const turnId = view.turn?.id ?? null;
+    const replayStart = view.messageTimeReplayStart ?? null;
+    if (view.messageTimeHistory !== history
+        || view._messageTimeTurnId !== turnId
+        || view._messageTimeReplayStart !== replayStart) {
       view.messageTimeHistory = history;
-      view.messageTimeReplay = replay;
-      view.messageTextTimes = new Map();
-      for (const [index, row] of history.entries()) {
-        remember(row);
-        const time = validTime(row);
-        // The existing replay join also establishes a turn boundary for older
-        // Codex records that omit both item and turn IDs. It does not authorize actions.
-        const turn = row.turn_id || (view.messageTimeReplayStart != null
-          && index >= view.messageTimeReplayStart ? view.turn?.id : null);
-        if (time && turn && row.text) {
-          const key = JSON.stringify([turn, row.role, row.text]);
-          view.messageTextTimes.set(key, view.messageTextTimes.has(key) ? null : time);
+      view._messageTimeTurnId = turnId;
+      view._messageTimeReplayStart = replayStart;
+      view.messageTextTimes = isCodex ? new Map() : null;
+      if (history) {
+        for (let index = 0; index < history.length; index++) {
+          const row = history[index];
+          const time = validTime(row);
+          if (!time) continue;
+          rememberWithTime(row, time);
+          if (isCodex && row.text) {
+            // The existing replay join also establishes a turn boundary for older
+            // Codex records that omit both item and turn IDs. It does not authorize actions.
+            const turn = row.turn_id || (replayStart != null && index >= replayStart ? turnId : null);
+            if (turn) {
+              let byRole = view.messageTextTimes.get(turn);
+              if (!byRole) { byRole = new Map(); view.messageTextTimes.set(turn, byRole); }
+              const roleKey = row.role ?? null;
+              let byText = byRole.get(roleKey);
+              if (!byText) { byText = new Map(); byRole.set(roleKey, byText); }
+              byText.set(row.text, byText.has(row.text) ? null : time);
+            }
+          }
         }
       }
     }
-    let time = validTime(message) || keys(message).map(key => view.messageTimes.get(key)).find(Boolean);
+    let time = validTime(message) || lookupTime(message);
     // Older Codex rollouts omit item IDs. Only reuse an unambiguous matching
     // message inside the same native turn; equal prose in other turns is unrelated.
-    if (!time && message.turn_id && message.text) {
-      time = view.messageTextTimes.get(JSON.stringify([message.turn_id, message.role, message.text]));
+    if (!time && isCodex && message.turn_id && message.text && view.messageTextTimes) {
+      time = view.messageTextTimes.get(message.turn_id)?.get(message.role ?? null)?.get(message.text);
     }
-    const result = time ? {...message, ts: time} : message;
-    remember(result);
+    if (!time) return message;
+    const result = {...message, ts: time};
+    rememberWithTime(result, time);
     return result;
   },
 
@@ -1862,9 +2012,20 @@ const SdkUI = {
     if (row.dataset.footerWidth && Number(row.dataset.footerWidth) !== rowWidth) view.closeToolbarMenus();
     // Reparenting overflow controls would dismiss their nested popover and lose the search.
     if (row.querySelector('#sdk-model-menu:popover-open')) return;
+    const controlMeta = n => {
+      const modelSelect = n.id === 'sdk-model' ? n : n.querySelector('#sdk-model');
+      if (!modelSelect) return [n.hidden, n.textContent, n.querySelector('select')?.value];
+      const pick = n.querySelector('#sdk-model-pick');
+      const selectedText = modelSelect.selectedOptions[0]?.textContent || '';
+      const visibleKey = modelSelect.hidden
+        ? (pick?.firstElementChild?.textContent || '')
+        : (modelSelect._modelBaseLen === modelSelect.options.length && modelSelect._modelBaseKey != null
+          ? modelSelect._modelBaseKey : modelSelect.textContent);
+      return [n.hidden, modelSelect.hidden, pick?.hidden, modelSelect.value, selectedText, visibleKey];
+    };
     const controlsMetaKey = JSON.stringify([rowWidth, row.querySelector('.composer-run-action')?.hidden,
       [...menu.querySelectorAll('.sdk-control-note, .sdk-reset, .sdk-other-quotas')].map(n => [n.hidden, n.textContent]),
-      list.map(n => [n.hidden, n.querySelector('#sdk-model')?.textContent ?? n.textContent, n.querySelector('select')?.value])]);
+      list.map(controlMeta)]);
     const background = row.querySelector('.sdk-background-status:not([hidden])');
     const signature = JSON.stringify([view.notice.textContent, background?.textContent, gauges.textContent,
       row.querySelector(':scope > .sdk-credits')?.textContent,

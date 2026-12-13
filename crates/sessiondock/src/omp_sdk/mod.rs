@@ -121,6 +121,8 @@ struct Live {
     streaming_message: String,
     #[serde(default)]
     streaming_blocks: BTreeMap<u64, Value>,
+    #[serde(skip)]
+    streaming_rows: BTreeMap<u64, (usize, String)>,
     #[serde(skip, default = "live_events")]
     events: crate::sdk_frames::Frames,
 }
@@ -259,6 +261,7 @@ impl Session {
                 stderr: StderrRing::default(),
                 streaming_message: String::new(),
                 streaming_blocks: BTreeMap::new(),
+                streaming_rows: BTreeMap::new(),
                 events,
             }),
         }
@@ -586,4 +589,5 @@ impl_hosted_live!(Live, |s| {
     s.rpc_ready = false;
     s.streaming_message.clear();
     s.streaming_blocks.clear();
+    s.streaming_rows.clear();
 });

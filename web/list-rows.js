@@ -2,7 +2,29 @@
 
 // Apply a session or terminal wire collection delta to its prior rows.
 globalThis.SessionDockListRows = (() => {
-  const rowKey = (row, key) => `${row.node_id || ''}\n${key === 'sid' ? JSON.stringify([row.source, row.sid, row.record ?? null]) : row[key]}`;
+  const cachedRowKeys = new WeakMap();
+  function rowKey(row, key) {
+    const nodeId = row.node_id || '';
+    if (key === 'sid') {
+      const source = row.source, sid = row.sid, record = row.record ?? null;
+      const hit = cachedRowKeys.get(row);
+      if (hit && hit.key === 'sid' && hit.nodeId === nodeId
+          && hit.source === source && hit.sid === sid && hit.record === record) {
+        return hit.id;
+      }
+      const id = `${nodeId}\n${JSON.stringify([source, sid, record])}`;
+      cachedRowKeys.set(row, {key: 'sid', nodeId, source, sid, record, id});
+      return id;
+    }
+    const val = row[key];
+    const hit = cachedRowKeys.get(row);
+    if (hit && hit.key === key && hit.nodeId === nodeId && Object.is(hit.val, val)) {
+      return hit.id;
+    }
+    const id = `${nodeId}\n${val}`;
+    cachedRowKeys.set(row, {key, nodeId, val, id});
+    return id;
+  }
 
   function expandRows(baseline, patch) {
     if (!patch.remove.length && !patch.upsert.length && !patch.order) return baseline.slice();

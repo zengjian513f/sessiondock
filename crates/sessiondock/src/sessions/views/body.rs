@@ -110,7 +110,18 @@ pub(super) fn message_body(
     pages: &PageStore,
 ) -> Result<MessageBody, SessionError> {
     let (head, split, tail) = super::batch_fields_without_presentation(snapshot, &selection);
-    let mut open = Vec::new();
+    let view = &snapshot.view;
+    let msg_bytes = selection.selected.iter().fold(0usize, |acc, item| {
+        let len = view
+            .entry(item.index, item.event)
+            .map_or(256, |entry| entry.message_len);
+        acc.saturating_add(len).saturating_add(1)
+    });
+    let mut open = Vec::with_capacity(
+        msg_bytes
+            .saturating_add(selection.selected.len().saturating_mul(16))
+            .saturating_add(2048),
+    );
     serde_json::to_writer(&mut open, &head).map_err(serialize_error)?;
     // `head` is a non-empty object: drop its brace, continue the object.
     debug_assert_eq!(open.last(), Some(&b'}'));
@@ -169,21 +180,31 @@ pub(crate) fn write_messages(
     let view = &snapshot.view;
     // Per-request projection for the messages that need it, in one batch
     // (one descriptor registration, like the whole-batch projection).
-    let special = selected
-        .iter()
-        .enumerate()
-        .filter(|(_, selected)| {
-            view.entry(selected.index, selected.event)
-                .is_none_or(|entry| entry.special)
-        })
-        .map(|(index, selected)| (index, selected.event))
-        .collect::<Vec<_>>();
-    let projected = media_projection::project(
-        snapshot,
-        &special.iter().map(|(_, event)| *event).collect::<Vec<_>>(),
-        media,
-        files,
-    )?;
+    let mut msg_bytes = 0usize;
+    let mut special = Vec::new();
+    for (index, item) in selected.iter().enumerate() {
+        match view.entry(item.index, item.event) {
+            Some(entry) => {
+                msg_bytes = msg_bytes
+                    .saturating_add(entry.message_len)
+                    .saturating_add(1);
+                if entry.special {
+                    special.push((index, item.event));
+                }
+            }
+            None => {
+                msg_bytes = msg_bytes.saturating_add(256);
+                special.push((index, item.event));
+            }
+        }
+    }
+    out.reserve(msg_bytes.saturating_add(512));
+    let projected = if special.is_empty() {
+        Vec::new()
+    } else {
+        let events: Vec<_> = special.iter().map(|(_, event)| *event).collect();
+        media_projection::project(snapshot, &events, media, files)?
+    };
     let mut projected = special
         .iter()
         .map(|(index, _)| *index)

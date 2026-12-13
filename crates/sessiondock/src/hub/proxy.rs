@@ -87,34 +87,44 @@ const UPLOAD_CHUNK: usize = 64 * 1024;
 /// Offload JSON/SSE `Value` decoding + namespace rewriting onto `client.work`
 /// at or above this threshold (scheduling boundary only; body limits stay 64 MiB).
 const WORK_OFFLOAD_BYTES: usize = 16 * 1024;
-const SSE_OPAQUE_KEYS: [&str; 8] = [
-    "data",
-    "content",
-    "input",
-    "arguments",
-    "raw",
-    "resolved",
-    "legacy",
-    "legacy_delivery",
-];
-const SSE_REWRITE_KEYS: [&str; 16] = [
-    "uid",
-    "from_uid",
-    "to_uid",
-    "continued_in",
-    "current_uid",
-    "target_uid",
-    "parent_uid",
-    "required_uids",
-    "src",
-    "epoch",
-    "child_counts",
-    "nest_parent",
-    "sessions",
-    "results",
-    "session",
-    "meta",
-];
+/// Count of top-level `namespace::OPAQUE_KEYS` preserved verbatim as `&RawValue`.
+const OPAQUE_KEY_COUNT: usize = 8;
+
+fn opaque_key_slot(key: &str) -> Option<usize> {
+    match key {
+        "data" => Some(0),
+        "content" => Some(1),
+        "input" => Some(2),
+        "arguments" => Some(3),
+        "raw" => Some(4),
+        "resolved" => Some(5),
+        "legacy" => Some(6),
+        "legacy_delivery" => Some(7),
+        _ => None,
+    }
+}
+
+fn is_sse_rewrite_key(key: &str) -> bool {
+    matches!(
+        key,
+        "uid"
+            | "from_uid"
+            | "to_uid"
+            | "continued_in"
+            | "current_uid"
+            | "target_uid"
+            | "parent_uid"
+            | "required_uids"
+            | "src"
+            | "epoch"
+            | "child_counts"
+            | "nest_parent"
+            | "sessions"
+            | "results"
+            | "session"
+            | "meta"
+    )
+}
 
 pub const ONE_MACHINE: &str = "操作必须明确指定同一台机器";
 pub const FOREIGN_ATTACHMENT: &str = "附件来自另一台机器";
@@ -686,14 +696,7 @@ fn has_path_decoration(path: &str) -> bool {
         || path.starts_with("/api/messages/")
 }
 
-#[derive(PartialEq, Eq, Hash)]
 struct KeyCow<'a>(Cow<'a, str>);
-
-impl serde::Serialize for KeyCow<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
 
 impl<'de> serde::Deserialize<'de> for KeyCow<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -720,24 +723,13 @@ impl<'de> serde::Deserialize<'de> for KeyCow<'de> {
     }
 }
 
-struct RawTopObject<'a>(IndexMap<KeyCow<'a>, &'a RawValue>);
+struct SsePassthroughCheck(bool);
 
-impl serde::Serialize for RawTopObject<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (k, v) in &self.0 {
-            map.serialize_entry(k, v)?;
-        }
-        map.end()
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for RawTopObject<'de> {
+impl<'de> serde::Deserialize<'de> for SsePassthroughCheck {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct MapVisitor;
         impl<'de> serde::de::Visitor<'de> for MapVisitor {
-            type Value = RawTopObject<'de>;
+            type Value = SsePassthroughCheck;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a JSON object")
             }
@@ -745,45 +737,206 @@ impl<'de> serde::Deserialize<'de> for RawTopObject<'de> {
                 self,
                 mut access: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut map = IndexMap::with_capacity(access.size_hint().unwrap_or(4));
-                while let Some((k, v)) = access.next_entry::<KeyCow<'de>, &'de RawValue>()? {
-                    map.insert(k, v);
+                let mut passthrough = true;
+                while let Some(key) = access.next_key::<KeyCow<'de>>()? {
+                    let raw_val = access.next_value::<&'de RawValue>()?;
+                    if passthrough {
+                        let k = key.0.as_ref();
+                        if opaque_key_slot(k).is_some() {
+                            continue;
+                        }
+                        if is_sse_rewrite_key(k) {
+                            passthrough = false;
+                            continue;
+                        }
+                        let bytes = raw_val.get().trim_ascii_start().as_bytes();
+                        if matches!(bytes.first(), Some(b'{' | b'[')) {
+                            passthrough = false;
+                        }
+                    }
                 }
-                Ok(RawTopObject(map))
+                Ok(SsePassthroughCheck(passthrough))
             }
         }
         deserializer.deserialize_map(MapVisitor)
     }
 }
 
-fn try_passthrough_sse_data(payload: &[u8], path: &str) -> Result<Option<Vec<u8>>, ProxyError> {
+enum SseDataLine {
+    Passthrough(Vec<u8>),
+    Rewrite(Vec<u8>),
+}
+
+fn try_passthrough_sse_data(mut line: Vec<u8>, path: &str) -> Result<SseDataLine, ProxyError> {
+    let payload = &line[6..];
     let trimmed = payload.trim_ascii();
     if trimmed == b"{}" {
-        return Ok(Some(b"data: {}\n".to_vec()));
+        if line == b"data: {}\n" {
+            return Ok(SseDataLine::Passthrough(line));
+        }
+        return Ok(SseDataLine::Passthrough(b"data: {}\n".to_vec()));
     }
     if !has_path_decoration(path) && trimmed.starts_with(b"{") {
-        let top: RawTopObject<'_> = serde_json::from_slice(payload)
+        let SsePassthroughCheck(passthrough) = serde_json::from_slice(payload)
             .map_err(|error| ProxyError::invalid(error.to_string()))?;
-        let passthrough = top.0.iter().all(|(key, raw_val)| {
-            let k = key.0.as_ref();
-            if SSE_OPAQUE_KEYS.contains(&k) {
-                return true;
+        if passthrough && memchr::memchr2(b'\r', b'\n', trimmed).is_none() {
+            let trimmed_len = trimmed.len();
+            if line.ends_with(b"\n") && trimmed_len + 7 == line.len() {
+                return Ok(SseDataLine::Passthrough(line));
             }
-            if SSE_REWRITE_KEYS.contains(&k) {
-                return false;
+            if line.ends_with(b"\r\n") && trimmed_len + 8 == line.len() {
+                line.pop();
+                if let Some(last) = line.last_mut() {
+                    *last = b'\n';
+                }
+                return Ok(SseDataLine::Passthrough(line));
             }
-            let bytes = raw_val.get().trim_ascii_start().as_bytes();
-            !matches!(bytes.first(), Some(b'{' | b'['))
-        });
-        if passthrough {
-            let mut out = Vec::with_capacity(payload.len() + 7);
+            let mut out = Vec::with_capacity(trimmed_len + 7);
             out.extend_from_slice(b"data: ");
-            serde_json::to_writer(&mut out, &top).expect("JSON serializes");
+            out.extend_from_slice(trimmed);
             out.push(b'\n');
-            return Ok(Some(out));
+            return Ok(SseDataLine::Passthrough(out));
         }
     }
-    Ok(None)
+    Ok(SseDataLine::Rewrite(line))
+}
+
+struct PartialTopObject<'a> {
+    map: Map<String, Value>,
+    opaque: [Option<&'a RawValue>; OPAQUE_KEY_COUNT],
+}
+
+struct PartialTopSeed {
+    single_line: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for PartialTopSeed {
+    type Value = PartialTopObject<'de>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct MapVisitor {
+            single_line: bool,
+        }
+        impl<'de> serde::de::Visitor<'de> for MapVisitor {
+            type Value = PartialTopObject<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut map = match access.size_hint() {
+                    Some(capacity) => Map::with_capacity(capacity),
+                    None => Map::new(),
+                };
+                let mut opaque = [None; OPAQUE_KEY_COUNT];
+                while let Some(key) = access.next_key::<KeyCow<'de>>()? {
+                    let k = key.0.as_ref();
+                    if let Some(slot) = opaque_key_slot(k) {
+                        let raw_val = access.next_value::<&'de RawValue>()?;
+                        if self.single_line
+                            && memchr::memchr2(b'\r', b'\n', raw_val.get().as_bytes()).is_some()
+                        {
+                            let parsed: Value = serde_json::from_str(raw_val.get())
+                                .map_err(serde::de::Error::custom)?;
+                            opaque[slot] = None;
+                            map.insert(key.0.into_owned(), parsed);
+                        } else {
+                            opaque[slot] = Some(raw_val);
+                            map.insert(key.0.into_owned(), Value::Null);
+                        }
+                    } else {
+                        let val = access.next_value::<Value>()?;
+                        map.insert(key.0.into_owned(), val);
+                    }
+                }
+                Ok(PartialTopObject { map, opaque })
+            }
+        }
+        deserializer.deserialize_map(MapVisitor {
+            single_line: self.single_line,
+        })
+    }
+}
+
+struct RewrittenTopObject<'a> {
+    map: &'a Map<String, Value>,
+    opaque: &'a [Option<&'a RawValue>; OPAQUE_KEY_COUNT],
+}
+
+impl serde::Serialize for RewrittenTopObject<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut out = serializer.serialize_map(Some(self.map.len()))?;
+        for (key, value) in self.map {
+            if let Some(raw_val) = opaque_key_slot(key.as_str()).and_then(|slot| self.opaque[slot])
+            {
+                out.serialize_entry(key, raw_val)?;
+            } else {
+                out.serialize_entry(key, value)?;
+            }
+        }
+        out.end()
+    }
+}
+
+fn rewrite_payload_into(
+    out: &mut Vec<u8>,
+    payload: &[u8],
+    node: &Node,
+    path: &str,
+    registry: &super::Registry,
+    single_line: bool,
+) -> Result<(), ProxyError> {
+    if payload.trim_ascii_start().first() == Some(&b'{') {
+        let mut deserializer = serde_json::Deserializer::from_slice(payload);
+        let partial = serde::de::DeserializeSeed::deserialize(
+            PartialTopSeed { single_line },
+            &mut deserializer,
+        )
+        .map_err(|error| ProxyError::invalid(error.to_string()))?;
+        deserializer
+            .end()
+            .map_err(|error| ProxyError::invalid(error.to_string()))?;
+        let mut value = public_payload(Value::Object(partial.map), node, path);
+        registry.relocate_nesting(&mut value, &node.id);
+        if let Value::Object(map) = &value {
+            serde_json::to_writer(
+                out,
+                &RewrittenTopObject {
+                    map,
+                    opaque: &partial.opaque,
+                },
+            )
+            .expect("JSON serializes");
+        } else {
+            serde_json::to_writer(out, &value).expect("JSON serializes");
+        }
+        return Ok(());
+    }
+    let value: Value =
+        serde_json::from_slice(payload).map_err(|error| ProxyError::invalid(error.to_string()))?;
+    let mut value = public_payload(value, node, path);
+    registry.relocate_nesting(&mut value, &node.id);
+    serde_json::to_writer(out, &value).expect("JSON serializes");
+    Ok(())
+}
+
+fn rewrite_json_payload(
+    payload: &[u8],
+    node: &Node,
+    path: &str,
+    registry: &super::Registry,
+) -> Result<Vec<u8>, ProxyError> {
+    let mut out = Vec::with_capacity(payload.len() + 64);
+    rewrite_payload_into(&mut out, payload, node, path, registry, false)?;
+    Ok(out)
 }
 
 fn rewrite_sse_payload(
@@ -792,12 +945,9 @@ fn rewrite_sse_payload(
     path: &str,
     registry: &super::Registry,
 ) -> Result<Vec<u8>, ProxyError> {
-    let value: Value =
-        serde_json::from_slice(payload).map_err(|error| ProxyError::invalid(error.to_string()))?;
-    let mut out = b"data: ".to_vec();
-    let mut value = public_payload(value, node, path);
-    registry.relocate_nesting(&mut value, &node.id);
-    out.extend(serde_json::to_vec(&value).expect("JSON serializes"));
+    let mut out = Vec::with_capacity(payload.len() + 64);
+    out.extend_from_slice(b"data: ");
+    rewrite_payload_into(&mut out, payload, node, path, registry, true)?;
     out.push(b'\n');
     Ok(out)
 }
@@ -1005,21 +1155,12 @@ pub async fn proxy(
             let path = forward.path.to_owned();
             let nest_registry = forward.nest_registry;
             let bytes = client
-                .work(move || -> Result<Vec<u8>, ProxyError> {
-                    let value: Value = serde_json::from_slice(&raw)
-                        .map_err(|error| ProxyError::invalid(error.to_string()))?;
-                    let mut value = public_payload(value, &node, &path);
-                    nest_registry.relocate_nesting(&mut value, &node.id);
-                    Ok(serde_json::to_vec(&value).expect("JSON serializes"))
-                })
+                .work(move || rewrite_json_payload(&raw, &node, &path, &nest_registry))
                 .await??;
             return Ok(json_bytes_response(status, bytes));
         }
-        let value: Value =
-            serde_json::from_slice(&raw).map_err(|error| ProxyError::invalid(error.to_string()))?;
-        let mut value = public_payload(value, node, forward.path);
-        forward.nest_registry.relocate_nesting(&mut value, &node.id);
-        return Ok(json_response(status, &value));
+        let bytes = rewrite_json_payload(&raw, node, forward.path, &forward.nest_registry)?;
+        return Ok(json_bytes_response(status, bytes));
     }
     // A node bouncing behind nginx answers HTML 502. Streaming that to the
     // browser made `response.json()` throw `Unexpected token '<'`.
@@ -1052,9 +1193,11 @@ pub async fn proxy(
                     yield Ok::<Bytes, std::io::Error>(Bytes::from(line));
                     continue;
                 }
-                match try_passthrough_sse_data(&line[6..], &path) {
-                    Ok(Some(out)) => yield Ok::<Bytes, std::io::Error>(Bytes::from(out)),
-                    Ok(None) => {
+                match try_passthrough_sse_data(line, &path) {
+                    Ok(SseDataLine::Passthrough(out)) => {
+                        yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
+                    }
+                    Ok(SseDataLine::Rewrite(line)) => {
                         let rewritten = if line.len() >= WORK_OFFLOAD_BYTES {
                             let node = node.clone();
                             let path = path.clone();

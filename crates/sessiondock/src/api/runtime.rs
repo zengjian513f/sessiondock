@@ -3,7 +3,7 @@
 //! merged into the legacy `uids` / `tmux_uids` / `started_at` envelope.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -297,11 +297,7 @@ pub(crate) async fn live_document(state: &AppState, force: bool) -> Result<Value
         .map(|snapshot| {
             rows.iter()
                 .filter(|row| {
-                    row.source == "kiro"
-                        && snapshot
-                            .scan
-                            .kiro_acp
-                            .contains_key(&row.sid.to_ascii_lowercase())
+                    row.source == "kiro" && snapshot.scan.kiro_acp.contains_key(row.sid_lower())
                 })
                 .map(|row| row.uid.clone())
                 .collect()
@@ -381,11 +377,16 @@ pub(crate) async fn live_document(state: &AppState, force: bool) -> Result<Value
     response["sdk_child_uids"] = json!(key.sdk_child_uids);
     response["retained_sdk_uids"] = json!(key.retained_sdk_uids);
     response["external_sdk_uids"] = json!(external_sdk_uids);
-    if let Some(uids) = response["uids"].as_array_mut() {
+    if !key.sdk_uids.is_empty()
+        && let Some(uids) = response["uids"].as_array_mut()
+    {
+        let mut present: HashSet<String> = uids
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
         for uid in &key.sdk_uids {
-            let uid = json!(uid);
-            if !uids.contains(&uid) {
-                uids.push(uid);
+            if present.insert(uid.clone()) {
+                uids.push(json!(uid));
             }
         }
     }
@@ -465,53 +466,82 @@ async fn assemble(
         Ok(snapshot) => {
             let scan = snapshot.scan.clone();
             let sessions = key.rows.clone();
+            let polls = state.polls.clone();
             let metadata = state.metadata.clone();
             let native_sdks = state.native_sdks.clone();
             let handle = tokio::runtime::Handle::current();
             let remote = crate::runtime::process_links::remote_bindings(state).await;
             // Pairing and ancestry walks read the process table: off the reactor.
             let merged = tokio::task::spawn_blocking(move || {
-                let active = scan.active_processes(&sessions);
+                let active = polls.active_processes(&scan, &sessions);
                 if let Some(metadata) = metadata {
-                    let sdk_owners = crate::runtime::spawn::sdk_parent_owners(
-                        &handle,
-                        &native_sdks,
+                    let meta_snapshot = metadata.snapshot();
+                    let pending_discovery = crate::runtime::spawn::has_pending_discovery(
+                        &meta_snapshot,
                         &scan,
                         &sessions,
                         &active.owned,
                     );
-                    if let Err(error) = crate::runtime::spawn::record(
-                        &metadata,
-                        &scan,
-                        &sessions,
-                        &active.owned,
-                        &sdk_owners,
-                    ) {
-                        crate::log::warn(
-                            "runtime.nest_discovery_failed",
-                            serde_json::json!({"error": error.to_string()}),
-                        );
+                    let has_uninitialized = meta_snapshot.has_uninitialized_local_nest_parents();
+                    if pending_discovery
+                        || has_uninitialized
+                        || !meta_snapshot.reported_threads().is_empty()
+                    {
+                        let sdk_owners = if pending_discovery || has_uninitialized {
+                            crate::runtime::spawn::sdk_parent_owners(
+                                &handle,
+                                &native_sdks,
+                                &scan,
+                                &sessions,
+                                &active.owned,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        if let Err(error) = crate::runtime::spawn::record(
+                            &metadata,
+                            &scan,
+                            &sessions,
+                            &active.owned,
+                            &sdk_owners,
+                        ) {
+                            crate::log::warn(
+                                "runtime.nest_discovery_failed",
+                                serde_json::json!({"error": error.to_string()}),
+                            );
+                        }
                     }
                 }
-                let by_uid: HashMap<&str, &SessionRow> = sessions
-                    .iter()
-                    .map(|session| (session.uid.as_str(), session))
-                    .collect();
+                let managed_running_set: HashSet<&str> =
+                    managed_running.iter().map(String::as_str).collect();
+                let by_uid: Option<HashMap<&str, &SessionRow>> = (!managed_running.is_empty()
+                    || !host_uids.is_empty()
+                    || !host_roots.is_empty())
+                .then(|| {
+                    sessions
+                        .iter()
+                        .map(|session| (session.uid.as_str(), session))
+                        .collect()
+                });
                 let mut merged = Merged::default();
                 let live: BTreeSet<&str> = active
                     .uids
                     .iter()
                     .map(String::as_str)
-                    .chain(managed_running.iter().map(String::as_str))
+                    .chain(managed_running_set.iter().copied())
                     .collect();
                 merged.uids = sessions
                     .iter()
                     .filter(|session| live.contains(session.uid.as_str()))
                     .map(|session| session.uid.clone())
                     .collect();
-                for uid in &managed_running {
-                    if !merged.uids.contains(uid) {
-                        merged.uids.push(uid.clone());
+                if let Some(by_uid_map) = &by_uid {
+                    let mut seen_extra: HashSet<&str> = HashSet::new();
+                    for uid in &managed_running {
+                        if !by_uid_map.contains_key(uid.as_str()) && seen_extra.insert(uid.as_str())
+                        {
+                            merged.uids.push(uid.clone());
+                        }
                     }
                 }
                 for uid in &merged.uids {
@@ -521,12 +551,15 @@ async fn assemble(
                     // continued Claude session that inherited the origin's
                     // pane; a grandchild the pane's CLI spawned is not, it
                     // has no console of its own.
-                    if managed_running.contains(uid)
+                    if managed_running_set.contains(uid.as_str())
                         || scan.tree.in_tmux(pids)
                         || scan.tree.hosted(pids, &host_roots)
-                        || by_uid.get(uid.as_str()).is_some_and(|session| {
-                            inherits_pane(&scan, &sessions, session, &host_uids, &host_roots)
-                        })
+                        || by_uid
+                            .as_ref()
+                            .and_then(|map| map.get(uid.as_str()))
+                            .is_some_and(|session| {
+                                inherits_pane(&scan, &sessions, session, &host_uids, &host_roots)
+                            })
                     {
                         merged.tmux_uids.push(uid.clone());
                     }
@@ -537,11 +570,15 @@ async fn assemble(
                         merged.started.insert(uid.clone(), at);
                     }
                 }
-                let mut owners = active.owned.clone();
-                for (uid, pids) in managed_pids {
-                    owners.entry(uid).or_default().extend(pids);
-                }
-                merged.working_uids = scan.tree.working_uids(&sessions, &owners, &live);
+                merged.working_uids = if managed_pids.is_empty() {
+                    scan.tree.working_uids(&sessions, &active.owned, &live)
+                } else {
+                    let mut owners = active.owned.clone();
+                    for (uid, pids) in managed_pids {
+                        owners.entry(uid).or_default().extend(pids);
+                    }
+                    scan.tree.working_uids(&sessions, &owners, &live)
+                };
                 merged.remote_working = scan.tree.remote_working(&remote);
                 merged
             })

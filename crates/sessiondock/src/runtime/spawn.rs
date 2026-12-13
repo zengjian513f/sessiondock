@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use indexmap::IndexMap;
 
-use super::procscan::{ANCESTRY_DEPTH, SPAWN_ENV, Scan, SessionRow, parse_created, resolve_path};
+use super::procscan::{ANCESTRY_DEPTH, SPAWN_ENV, Scan, SessionRow, resolve_path};
 use crate::{
     metadata::{MetadataError, MetadataStore, NestParent},
     state::AppState,
@@ -18,17 +18,17 @@ fn spawn_candidates(
     scan: &Scan,
     pid: u32,
     uid: &str,
-    by_key: &HashMap<(String, String), String>,
-    pid_owner: &HashMap<u32, String>,
+    by_key: &HashMap<(&str, &str), &str>,
+    pid_owner: &HashMap<u32, &str>,
 ) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     let mut current = pid;
     for _ in 0..ANCESTRY_DEPTH {
         if current != pid
-            && let Some(owner) = pid_owner.get(&current)
+            && let Some(&owner) = pid_owner.get(&current)
             && owner != uid
         {
-            found.insert(owner.clone());
+            found.insert(owner.to_owned());
         }
         let Some(parent) = scan.tree.parent(current) else {
             break;
@@ -40,20 +40,27 @@ fn spawn_candidates(
         }
         let env = scan.tree.spawn_env(current);
         for (key, family) in SPAWN_ENV {
-            let value = env.get(key).map(|value| value.to_ascii_lowercase());
-            if let Some(owner) = by_key.get(&(family.to_owned(), value.unwrap_or_default()))
-                && owner != uid
-            {
-                found.insert(owner.clone());
+            if let Some(raw_val) = env.get(key) {
+                let found_owner = if raw_val.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    by_key.get(&(family, raw_val.as_str())).copied()
+                } else {
+                    let lower = raw_val.to_ascii_lowercase();
+                    by_key.get(&(family, lower.as_str())).copied()
+                };
+                if let Some(owner) = found_owner
+                    && owner != uid
+                {
+                    found.insert(owner.to_owned());
+                }
             }
         }
         if let Some(claude_pid) = env
             .get("CLAUDE_PID")
             .and_then(|value| value.parse::<u32>().ok())
-            && let Some(owner) = pid_owner.get(&claude_pid)
+            && let Some(&owner) = pid_owner.get(&claude_pid)
             && owner != uid
         {
-            found.insert(owner.clone());
+            found.insert(owner.to_owned());
         }
         if parent.ppid <= 1 || parent.ppid == current {
             break;
@@ -67,7 +74,7 @@ fn spawn_candidates(
 // In particular an inherited identity must never make a newer session the
 // creator of an older one. Existing display cycles are checked under the metadata writer lock.
 fn newer_than_child(parent: &SessionRow, child: &SessionRow) -> bool {
-    matches!((parse_created(&parent.created), parse_created(&child.created)),
+    matches!((parent.created_ts(), child.created_ts()),
         (Some(parent), Some(child)) if parent > child)
 }
 
@@ -95,7 +102,7 @@ fn spawn_parents_where(
                 row.source == "opencode"
                     && row.cwd.is_some()
                     && allow_child(&row.uid)
-                    && parse_created(&row.created).is_some_and(|created| {
+                    && row.created_ts().is_some_and(|created| {
                         scan.opencode
                             .values()
                             .any(|process| process.started <= created + OPENCODE_BIRTH_SLACK)
@@ -124,7 +131,7 @@ fn spawn_parents_where(
             }
             // A later resume is a new process, not a newly created session.
             !matches!(
-                (parse_created(&row.created), scan.started_at(pids)),
+                (row.created_ts(), scan.started_at(pids)),
                 (Some(created), Some(started)) if created + 1.0 < started
             )
         });
@@ -132,25 +139,25 @@ fn spawn_parents_where(
     if pending_owned.is_empty() && pending_opencode.is_empty() {
         return BTreeMap::new();
     }
-    let by_key: HashMap<(String, String), String> = sessions
+    let by_key: HashMap<(&str, &str), &str> = sessions
         .iter()
         .filter(|session| !session.sid.is_empty())
         .map(|session| {
             (
-                (session.source.clone(), session.sid.to_ascii_lowercase()),
-                session.uid.clone(),
+                (session.source.as_str(), session.sid_lower()),
+                session.uid.as_str(),
             )
         })
         .collect();
-    let mut pid_owner: HashMap<u32, String> = HashMap::new();
+    let mut pid_owner: HashMap<u32, &str> = HashMap::new();
     for (uid, pid) in sdk_owners {
         if *pid > 0 {
-            pid_owner.insert(*pid, uid.clone());
+            pid_owner.insert(*pid, uid.as_str());
         }
     }
     for (uid, pids) in owned {
         for pid in pids.iter().filter(|pid| **pid > 0) {
-            pid_owner.insert(pid.unsigned_abs() as u32, uid.clone());
+            pid_owner.insert(pid.unsigned_abs() as u32, uid.as_str());
         }
     }
     let mut found = BTreeMap::new();
@@ -224,14 +231,14 @@ fn opencode_parent<'a>(
     scan: &Scan,
     child: &SessionRow,
     rows: &HashMap<&str, &'a SessionRow>,
-    by_key: &HashMap<(String, String), String>,
-    pid_owner: &HashMap<u32, String>,
+    by_key: &HashMap<(&str, &str), &str>,
+    pid_owner: &HashMap<u32, &str>,
 ) -> Option<&'a SessionRow> {
     if scan.opencode.is_empty() {
         return None;
     }
     let raw_cwd = child.cwd.as_deref()?;
-    let created = parse_created(&child.created)?;
+    let created = child.created_ts()?;
     if !scan
         .opencode
         .values()
@@ -307,7 +314,7 @@ fn can_initialize_nest_parent(snapshot: &crate::metadata::MetadataSnapshot, uid:
     snapshot.nest_initialized(uid) != Some(true) && snapshot.nest_parent(uid).is_none()
 }
 
-fn has_pending_discovery(
+pub(crate) fn has_pending_discovery(
     snapshot: &crate::metadata::MetadataSnapshot,
     scan: &Scan,
     sessions: &[SessionRow],
@@ -325,7 +332,7 @@ fn has_pending_discovery(
         row.source == "opencode"
             && row.cwd.is_some()
             && can_initialize_nest_parent(snapshot, &row.uid)
-            && parse_created(&row.created).is_some_and(|created| {
+            && row.created_ts().is_some_and(|created| {
                 scan.opencode
                     .values()
                     .any(|process| process.started <= created + OPENCODE_BIRTH_SLACK)
@@ -405,8 +412,13 @@ pub fn prepare_list(
     let sessions: Vec<_> = rows.iter().filter_map(SessionRow::from_value).collect();
     let scan = scanner.scan_blocking();
     let active = scan.active_processes(&sessions);
-    let sdk_owners = if has_pending_discovery(&metadata.snapshot(), &scan, &sessions, &active.owned)
-    {
+    let meta_snapshot = metadata.snapshot();
+    let pending_discovery = has_pending_discovery(&meta_snapshot, &scan, &sessions, &active.owned);
+    let has_uninitialized = meta_snapshot.has_uninitialized_local_nest_parents();
+    if !pending_discovery && !has_uninitialized && meta_snapshot.reported_threads().is_empty() {
+        return Ok(());
+    }
+    let sdk_owners = if pending_discovery || has_uninitialized {
         sdk_parent_owners(handle, native_sdks, &scan, &sessions, &active.owned)
     } else {
         Vec::new()
@@ -430,11 +442,12 @@ async fn tick(state: &AppState) -> Result<(), String> {
         return Ok(());
     };
     let polls = state.polls.clone();
+    let reader_polls = polls.clone();
     let sessions = state
         .reader
         .run_wait(&state.shutdown, move |store| {
             let document = store.recent_document()?;
-            Ok(polls.topology(&document))
+            Ok(reader_polls.topology(&document))
         })
         .await
         .map_err(|error| error.message)?;
@@ -446,13 +459,15 @@ async fn tick(state: &AppState) -> Result<(), String> {
     let native_sdks = state.native_sdks.clone();
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        let active = snapshot.scan.active_processes(&sessions);
-        let sdk_owners = if has_pending_discovery(
-            &metadata.snapshot(),
-            &snapshot.scan,
-            &sessions,
-            &active.owned,
-        ) {
+        let active = polls.active_processes(&snapshot.scan, &sessions);
+        let meta_snapshot = metadata.snapshot();
+        let pending_discovery =
+            has_pending_discovery(&meta_snapshot, &snapshot.scan, &sessions, &active.owned);
+        let has_uninitialized = meta_snapshot.has_uninitialized_local_nest_parents();
+        if !pending_discovery && !has_uninitialized && meta_snapshot.reported_threads().is_empty() {
+            return Ok(());
+        }
+        let sdk_owners = if pending_discovery || has_uninitialized {
             sdk_parent_owners(
                 &handle,
                 &native_sdks,

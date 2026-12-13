@@ -2,6 +2,7 @@
 //! bounded row summaries (`sessions::index::summary`) and full projections
 //! (`sessions::providers`).
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
@@ -105,6 +106,92 @@ pub(in crate::sessions) fn clip_title(text: &str) -> String {
     clip(text, 90)
 }
 
+fn parse_2_digits(bytes: &[u8]) -> Option<u32> {
+    match bytes {
+        &[a @ b'0'..=b'9', b @ b'0'..=b'9'] => Some(u32::from(a - b'0') * 10 + u32::from(b - b'0')),
+        _ => None,
+    }
+}
+
+fn parse_4_digits(bytes: &[u8]) -> Option<i32> {
+    match bytes {
+        &[
+            a @ b'0'..=b'9',
+            b @ b'0'..=b'9',
+            c @ b'0'..=b'9',
+            d @ b'0'..=b'9',
+        ] => Some(
+            i32::from(a - b'0') * 1000
+                + i32::from(b - b'0') * 100
+                + i32::from(c - b'0') * 10
+                + i32::from(d - b'0'),
+        ),
+        _ => None,
+    }
+}
+
+/// Fast path for canonical UTC ISO-8601 / RFC 3339 strings
+/// (`YYYY-MM-DD[T ]HH:MM:SS(\.[0-9]{1,9})?Z`), avoiding heap replacement and
+/// multi-format `chrono` strftime probing while matching millisecond truncation
+/// byte-for-byte. Non-matching shapes return `None` and fall back to `chrono`.
+fn fast_utc_millis(text: &str, allow_space: bool, allow_lower_z: bool) -> Option<String> {
+    let b = text.as_bytes();
+    if !(20..=30).contains(&b.len()) {
+        return None;
+    }
+    let last = b[b.len() - 1];
+    if last != b'Z' && !(allow_lower_z && last == b'z') {
+        return None;
+    }
+    let sep = b[10];
+    if sep != b'T' && !(allow_space && sep == b' ') {
+        return None;
+    }
+    if b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year = parse_4_digits(&b[0..4])?;
+    let month = parse_2_digits(&b[5..7])?;
+    let day = parse_2_digits(&b[8..10])?;
+    NaiveDate::from_ymd_opt(year, month, day)?;
+    let hour = parse_2_digits(&b[11..13])?;
+    let minute = parse_2_digits(&b[14..16])?;
+    let second = parse_2_digits(&b[17..19])?;
+    if hour >= 24 || minute >= 60 || second >= 60 {
+        return None;
+    }
+    let frac = &b[19..b.len() - 1];
+    let (d0, d1, d2) = if frac.is_empty() {
+        (b'0', b'0', b'0')
+    } else {
+        if frac[0] != b'.' || !(2..=10).contains(&frac.len()) {
+            return None;
+        }
+        let digits = &frac[1..];
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        if digits.len() == 3 && sep == b'T' && last == b'Z' {
+            return Some(text.to_owned());
+        }
+        (
+            digits.first().copied().unwrap_or(b'0'),
+            digits.get(1).copied().unwrap_or(b'0'),
+            digits.get(2).copied().unwrap_or(b'0'),
+        )
+    };
+    let mut out = [0u8; 24];
+    out[0..10].copy_from_slice(&b[0..10]);
+    out[10] = b'T';
+    out[11..19].copy_from_slice(&b[11..19]);
+    out[19] = b'.';
+    out[20] = d0;
+    out[21] = d1;
+    out[22] = d2;
+    out[23] = b'Z';
+    String::from_utf8(out.to_vec()).ok()
+}
+
 /// A native timestamp as an RFC 3339 UTC instant with
 /// millisecond precision, or `None` when it is falsy or unparsable.
 pub fn norm_ts(value: &Value) -> Option<String> {
@@ -125,27 +212,40 @@ pub fn norm_ts(value: &Value) -> Option<String> {
             }
             DateTime::from_timestamp_micros(micros as i64)?
         }
-        Value::String(text) => parse_iso(&text.replace('Z', "+00:00"))?,
+        Value::String(text) => {
+            if let Some(formatted) = fast_utc_millis(text, true, false) {
+                return Some(formatted);
+            }
+            let replaced: Cow<'_, str> = if text.contains('Z') {
+                Cow::Owned(text.replace('Z', "+00:00"))
+            } else {
+                Cow::Borrowed(text.as_str())
+            };
+            parse_iso(&replaced)?
+        }
         _ => return None,
     };
     Some(instant.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 pub(in crate::sessions) fn normalized(value: &Value) -> Value {
-    let date = if let Some(number) = value.as_f64() {
+    if let Some(text) = value.as_str() {
+        if let Some(formatted) = fast_utc_millis(text, false, true) {
+            return Value::String(formatted);
+        }
+        return DateTime::parse_from_rfc3339(text)
+            .ok()
+            .map(|dt| Value::String(dt.to_utc().to_rfc3339_opts(SecondsFormat::Millis, true)))
+            .unwrap_or(Value::Null);
+    }
+    let date = value.as_f64().and_then(|number| {
         let seconds = if number > 1e11 {
             number / 1000.0
         } else {
             number
         };
         DateTime::from_timestamp_millis((seconds * 1000.0) as i64)
-    } else if let Some(text) = value.as_str() {
-        DateTime::parse_from_rfc3339(text)
-            .ok()
-            .map(|dt| dt.to_utc())
-    } else {
-        None
-    };
+    });
     date.map(|dt| Value::String(dt.to_rfc3339_opts(SecondsFormat::Millis, true)))
         .unwrap_or(Value::Null)
 }
@@ -251,19 +351,30 @@ pub(in crate::sessions) fn strip_grok_user_query(text: &str) -> String {
 /// Claude's paste envelope repeats its id on the closing tag. Only unwrap a
 /// complete matching pair; unknown/malformed markup and the pasted body stay
 /// literal. This is display normalization, never a change to native input.
-pub(in crate::sessions) fn claude_pasted_text(text: &str) -> String {
+pub(in crate::sessions) fn claude_pasted_cow(text: &str) -> Cow<'_, str> {
+    if !text.contains("<pasted_content ") {
+        return Cow::Borrowed(text);
+    }
     static OPEN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"<pasted_content id="([^"]+)">"#).unwrap());
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::new();
     let mut position = 0;
+    let mut changed = false;
     while let Some(captures) = OPEN.captures_at(text, position) {
         let opening = captures.get(0).unwrap();
         let closing = format!("</pasted_content id=\"{}\">", &captures[1]);
         let Some(offset) = text[opening.end()..].find(&closing) else {
-            out.push_str(&text[position..opening.end()]);
+            if changed {
+                out.push_str(&text[position..opening.end()]);
+            }
             position = opening.end();
             continue;
         };
+        if !changed {
+            out.reserve(text.len());
+            out.push_str(&text[..position]);
+            changed = true;
+        }
         out.push_str(&text[position..opening.start()]);
         let body = &text[opening.end()..opening.end() + offset];
         let body = body
@@ -277,14 +388,24 @@ pub(in crate::sessions) fn claude_pasted_text(text: &str) -> String {
         );
         position = opening.end() + offset + closing.len();
     }
+    if !changed {
+        return Cow::Borrowed(text);
+    }
     out.push_str(&text[position..]);
-    out
+    Cow::Owned(out)
+}
+
+pub(in crate::sessions) fn claude_pasted_text(text: &str) -> String {
+    claude_pasted_cow(text).into_owned()
 }
 
 /// Searches the first 2000 characters.
 pub fn is_injected(text: &str) -> bool {
-    let window: String = text.chars().take(2000).collect();
-    INJECTED.is_match(&window)
+    let end = text
+        .char_indices()
+        .nth(2000)
+        .map_or(text.len(), |(index, _)| index);
+    INJECTED.is_match(&text[..end])
 }
 
 /// A CLI protocol block at the very start.
@@ -311,17 +432,22 @@ pub(in crate::sessions) fn codex_internal(payload: &Value, text: &str) -> bool {
 }
 
 pub(in crate::sessions) fn strip_codex_abort_prefix(text: &str) -> String {
+    const OPEN: &str = "<turn_aborted>";
+    const CLOSE: &str = "</turn_aborted>";
     let mut rest = text;
     loop {
         let trimmed = rest.trim_start();
-        let lower = trimmed.to_ascii_lowercase();
-        if !lower.starts_with("<turn_aborted>") {
+        if !trimmed
+            .get(..OPEN.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(OPEN))
+        {
             break;
         }
-        let Some(end) = lower.find("</turn_aborted>") else {
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(end) = lower.find(CLOSE) else {
             break;
         };
-        rest = trimmed[end + "</turn_aborted>".len()..].trim_start();
+        rest = trimmed[end + CLOSE.len()..].trim_start();
     }
     rest.to_owned()
 }
@@ -427,7 +553,10 @@ pub fn claude_bash_output_matches(text: &str) -> bool {
     py_strip(&remaining).is_empty()
 }
 
-fn strip_paired_tags(text: &str) -> String {
+fn strip_paired_tags(text: &str) -> Cow<'_, str> {
+    if !text.contains('<') {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut position = 0;
     while let Some(captures) = PAIRED_TAG.captures_at(text, position) {
@@ -451,12 +580,16 @@ fn strip_paired_tags(text: &str) -> String {
         }
     }
     out.push_str(&text[position..]);
-    out
+    Cow::Owned(out)
 }
 
 pub fn title_from_text(text: &str) -> String {
     let text = strip_paired_tags(text);
-    let text = SHORT_TAG.replace_all(&text, " ");
+    let text: Cow<'_, str> = if text.contains('<') {
+        SHORT_TAG.replace_all(&text, " ")
+    } else {
+        Cow::Borrowed(&text)
+    };
     for line in py_splitlines(&text) {
         let line = py_strip(line);
         if line.chars().count() >= 4

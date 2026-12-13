@@ -1248,16 +1248,67 @@ function fmtSize(n) {
   if (n < 1048576) return (n / 1024).toFixed(0) + 'K';
   return (n / 1048576).toFixed(1) + 'M';
 }
+const ISO_TIME_CACHE_LIMIT = 16384;
+const parsedIsoTimes = new Map();
+function parseIsoTime(value) {
+  if (!value) return 0;
+  if (typeof value !== 'string') return +new Date(value) || 0;
+  let ts = parsedIsoTimes.get(value);
+  if (ts !== undefined) return ts;
+  ts = +new Date(value) || 0;
+  if (parsedIsoTimes.size >= ISO_TIME_CACHE_LIMIT) {
+    parsedIsoTimes.delete(parsedIsoTimes.keys().next().value);
+  }
+  parsedIsoTimes.set(value, ts);
+  return ts;
+}
+
+let fmtTimeDayKey = '', fmtTimeState = null;
+const FMT_TIME_CACHE_LIMIT = 8192;
+const fmtTimeCache = new Map();
+function currentFmtTimeState() {
+  const nowMs = Date.now();
+  if (fmtTimeState && nowMs >= fmtTimeState.startMs && nowMs < fmtTimeState.endMs) return fmtTimeState;
+  const now = new Date(nowMs);
+  const year = now.getFullYear(), month = now.getMonth(), date = now.getDate();
+  const startMs = new Date(year, month, date).getTime();
+  const endMs = new Date(year, month, date + 1).getTime();
+  const yesterdayStart = new Date(year, month, date - 1).getTime();
+  const dayKey = `${year}-${month}-${date}`;
+  if (dayKey !== fmtTimeDayKey) {
+    fmtTimeDayKey = dayKey;
+    fmtTimeCache.clear();
+  }
+  fmtTimeState = {startMs, endMs, yesterdayStart, year};
+  return fmtTimeState;
+}
 function fmtTime(iso) {
   if (!iso) return '';
-  const d = new Date(iso), now = new Date();
+  const state = currentFmtTimeState();
+  const cacheable = typeof iso === 'string';
+  if (cacheable) {
+    const hit = fmtTimeCache.get(iso);
+    if (hit !== undefined) return hit;
+  }
+  const d = new Date(iso), ts = d.getTime();
   const p = n => String(n).padStart(2, '0');
-  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
-  if (d.toDateString() === now.toDateString()) return '今天 ' + hm;
-  const y = new Date(now - 86400000);
-  if (d.toDateString() === y.toDateString()) return '昨天 ' + hm;
-  if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}-${p(d.getDate())} ${hm}`;
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  let out;
+  if (Number.isNaN(ts)) {
+    out = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  } else {
+    const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+    if (ts >= state.startMs && ts < state.endMs) out = '今天 ' + hm;
+    else if (ts >= state.yesterdayStart && ts < state.startMs) out = '昨天 ' + hm;
+    else if (d.getFullYear() === state.year) out = `${d.getMonth() + 1}-${p(d.getDate())} ${hm}`;
+    else out = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+  if (cacheable && !Number.isNaN(ts)) {
+    if (fmtTimeCache.size >= FMT_TIME_CACHE_LIMIT) {
+      fmtTimeCache.delete(fmtTimeCache.keys().next().value);
+    }
+    fmtTimeCache.set(iso, out);
+  }
+  return out;
 }
 /** 起止时间：同一天只写一次日期前缀；没有结束时间就是还在跑。 */
 function fmtSpan(start, end) {
@@ -1278,7 +1329,19 @@ function shortCwd(p, max = 40) {
   return seg.length > 3 ? `${seg[0]}/${seg[1]}/…/${seg.slice(-2).join('/')}` : p;
 }
 
-const timelinePath = cwd => (cwd || '(未知)').replace(/^\/home\/[^/]+/, '~').replace(/\/+$/, '') || '/';
+const TIMELINE_PATH_CACHE_LIMIT = 8192;
+const timelinePathCache = new Map();
+function timelinePath(cwd) {
+  const key = cwd || '';
+  let hit = timelinePathCache.get(key);
+  if (hit !== undefined) return hit;
+  hit = (key || '(未知)').replace(/^\/home\/[^/]+/, '~').replace(/\/+$/, '') || '/';
+  if (timelinePathCache.size >= TIMELINE_PATH_CACHE_LIMIT) {
+    timelinePathCache.delete(timelinePathCache.keys().next().value);
+  }
+  timelinePathCache.set(key, hit);
+  return hit;
+}
 // Ordered so the first free colors on a fresh screen sit far apart in hue. The
 // second sixteen are softer neighbours of the first, used only when every
 // primary color is already on screen.
@@ -1437,7 +1500,7 @@ $('#side').addEventListener('scroll', scheduleTimelinePaint, {passive: true});
  *  identify a path. Keep the full pool even while filtering the sidebar. */
 let timelinePlanCache = {paths: new Set(), plans: new Map()};
 function timelinePathPlans(rows) {
-  const pathSet = new Set(rows.map(s => timelinePath(s.cwd)));
+  const pathSet = rows instanceof Set ? rows : new Set(rows.map(s => timelinePath(s.cwd)));
   if (pathSet.size === timelinePlanCache.paths.size
       && [...pathSet].every(path => timelinePlanCache.paths.has(path))) return timelinePlanCache.plans;
   const paths = [...pathSet];
@@ -1534,17 +1597,35 @@ function timelineDirectoryMarkup(row) {
     + `<span class="cwd-path" data-path="${esc(path)}">${timelinePathMarkup(timelineFullLabel(path))}</span>`;
 }
 
-let timelineFitContext = null;
+let timelineFitContext = null, timelineMeasureContext = null;
+function currentTimelineFitContext() {
+  const pending = pendingTmuxSessions();
+  const pendingKey = pending.length ? pending.map(s => s.cwd || '').join('\0') : '';
+  if (timelineFitContext
+      && timelineFitContext.sessions === S.sessions
+      && timelineFitContext.results === S.results
+      && timelineFitContext.pendingKey === pendingKey) {
+    return timelineFitContext;
+  }
+  const pathSet = new Set();
+  for (const s of S.sessions) pathSet.add(timelinePath(s.cwd));
+  for (const s of pending) pathSet.add(timelinePath(s.cwd));
+  if (S.results) for (const s of S.results) pathSet.add(timelinePath(s.cwd));
+  timelineFitContext = {
+    sessions: S.sessions,
+    results: S.results,
+    pendingKey,
+    plans: timelinePathPlans(pathSet),
+  };
+  return timelineFitContext;
+}
 function fitTimelineDirectories(elements = null, context = null) {
   if (S.view !== 'date' && S.view !== 'directory') return;
   elements ||= [...document.querySelectorAll('#side .cwd-path')];
   if (!elements.length) return;
-  if (!context) {
-    const rows = [...S.sessions, ...pendingTmuxSessions(), ...(S.results || [])];
-    context = timelineFitContext = {plans: timelinePathPlans(rows)};
-  }
+  context ||= currentTimelineFitContext();
   const {plans} = context;
-  const measure = document.createElement('canvas').getContext('2d');
+  const measure = timelineMeasureContext ||= document.createElement('canvas').getContext('2d');
   const font = getComputedStyle(elements[0]);
   measure.font = `${font.fontWeight} ${font.fontSize} ${font.fontFamily}`;
   const widths = new Map();
@@ -1579,9 +1660,29 @@ function scheduleTimelineFit() {
 new ResizeObserver(scheduleTimelineFit).observe($('#side'));
 document.fonts.ready.then(scheduleTimelineFit);
 
+const DAY_KEY_CACHE_LIMIT = 16384;
+let dayKeyTzOffset = new Date().getTimezoneOffset();
+const dayKeyCache = new Map();
 const dayKey = iso => {
+  const tz = new Date().getTimezoneOffset();
+  if (tz !== dayKeyTzOffset) {
+    dayKeyTzOffset = tz;
+    dayKeyCache.clear();
+  }
+  const cacheable = typeof iso === 'number' || typeof iso === 'string';
+  if (cacheable) {
+    const hit = dayKeyCache.get(iso);
+    if (hit !== undefined) return hit;
+  }
   const d = new Date(iso), p = n => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  const key = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  if (cacheable && !Number.isNaN(d.getTime())) {
+    if (dayKeyCache.size >= DAY_KEY_CACHE_LIMIT) {
+      dayKeyCache.delete(dayKeyCache.keys().next().value);
+    }
+    dayKeyCache.set(iso, key);
+  }
+  return key;
 };
 
 // ---------------------------------------------------------------- 消息缓存
@@ -2948,6 +3049,8 @@ function pendingDraftStartedAt(uid, session) {
 /** SessionDock启动、但还没有对话文件的 tmux，也是一条可重新进入的临时会话。 */
 function pendingTmuxSessions() {
   if (typeof T === 'undefined' || !Array.isArray(T.pending)) return [];
+  const hasDrafts = typeof composerDrafts !== 'undefined' && composerDrafts.size > 0;
+  if (!T.pending.length && !hasDrafts) return [];
   const pending = [...T.pending];
   // A CLI may exit before creating native history (for example after updating).
   // Keep its saved input reachable instead of removing the only recovery entry.
@@ -3086,12 +3189,34 @@ function forkLeaf(session) {
 function forkLeafUid(uid) {
   return forkLeaf(S.sessions.find(s => s.uid === uid))?.uid || uid;
 }
+let sidebarRowMutationRevision = 0;
+let sidebarNativeCache = {
+  sessions: null, childMode: null, openParentsKey: '', mutationRev: -1, openParents: null, rows: [],
+};
 function sidebarSessions() {
   const byUid = indexedSessions().byUid;
-  const openParents = expandedSidebarParentSet();
-  return [...pendingTmuxSessions(),
-    ...(typeof T === 'undefined' ? [] : T.sdkSessions.filter(row => !byUid.has(row.uid))), ...S.sessions]
-    .filter(s => !sessionHidden(s) && sidebarChildVisible(s, openParents));
+  const openParentsKey = S.childMode === 'hidden' && S.lazyOpen.size
+    ? JSON.stringify(expandedSidebarParents()) : '';
+  if (sidebarNativeCache.sessions !== S.sessions
+      || sidebarNativeCache.childMode !== S.childMode
+      || sidebarNativeCache.openParentsKey !== openParentsKey
+      || sidebarNativeCache.mutationRev !== sidebarRowMutationRevision) {
+    const openParents = openParentsKey ? expandedSidebarParentSet() : null;
+    const rows = S.sessions.filter(s => !sessionHidden(s) && sidebarChildVisible(s, openParents));
+    sidebarNativeCache = {
+      sessions: S.sessions, childMode: S.childMode, openParentsKey,
+      mutationRev: sidebarRowMutationRevision, openParents, rows,
+    };
+  }
+  const openParents = sidebarNativeCache.openParents;
+  const pending = pendingTmuxSessions();
+  const sdk = typeof T === 'undefined' || !T.sdkSessions.length ? []
+    : T.sdkSessions.filter(row => !byUid.has(row.uid) && !sessionHidden(row) && sidebarChildVisible(row, openParents));
+  if (!pending.length && !sdk.length) return sidebarNativeCache.rows;
+  const visiblePending = pending.length
+    ? pending.filter(s => !sessionHidden(s) && sidebarChildVisible(s, openParents)) : [];
+  if (!visiblePending.length && !sdk.length) return sidebarNativeCache.rows;
+  return [...visiblePending, ...sdk, ...sidebarNativeCache.rows];
 }
 const sessionScopeActive = s => s.pending || s.sdk_pending || S.live.has(s.uid) || S.liveSdkChildren.has(s.uid);
 const sessionInScope = s => !S.activeOnly || sessionScopeActive(s);
@@ -4971,6 +5096,7 @@ function applySessionStar(uid, starred, starredAt = null) {
 }
 
 function applyForkParentVisibility(uid, visible) {
+  sidebarRowMutationRevision++;
   for (const rows of [S.sessions, S.results || []]) {
     const row = rows.find(session => session.uid === uid);
     if (row?.fork_parent) row.fork_parent_visible = visible;
@@ -5325,6 +5451,7 @@ function nestDescendantUids(uid, list = sidebarSessions(), all = S.sessions) {
 }
 
 function applySessionNest(uid, nestParent) {
+  sidebarRowMutationRevision++;
   for (const rows of [S.sessions, S.results || []]) {
     const row = rows.find(session => session.uid === uid);
     if (!row) continue;
@@ -5383,14 +5510,9 @@ async function pickNestParent(target) {
 /** 一条会话连同它的子代理和它发起的会话，按活动时间倒序、还在跑的在前。 */
 function nestStamp(s, children, memo = new Map()) {
   if (memo.has(s.uid)) return memo.get(s.uid);
-  const times = memo.times ||= new Map();
-  const time = value => {
-    if (!times.has(value)) times.set(value, +new Date(value) || 0);
-    return times.get(value);
-  };
-  let stamp = time(s.updated);
+  let stamp = parseIsoTime(s.updated);
   memo.set(s.uid, stamp);   // 先占位，环再深也只算一遍
-  for (const a of s.agent_items || []) stamp = Math.max(stamp, time(a.updated));
+  for (const a of s.agent_items || []) stamp = Math.max(stamp, parseIsoTime(a.updated));
   for (const c of children.get(s.uid) || []) stamp = Math.max(stamp, nestStamp(c, children, memo));
   memo.set(s.uid, stamp);
   return stamp;
@@ -5405,11 +5527,27 @@ const sidebarGroupClosed = key => sidebarGroupFolds().has(key);
 const sidebarLazy = () => S.childMode === 'hidden' && S.results === null;
 const sidebarNestClosed = uid => sidebarLazy() ? !S.lazyOpen.has(uid) : sidebarNestFolds().has(uid);
 
+const sidebarSearchTextCache = new WeakMap();
 function sidebarSearchText(s, agent = null) {
   const row = agent || s;
-  return [row.title, row.cwd || s.cwd, s.node_name, s.source, SOURCES[s.source]?.name,
-    row.model, agent ? agent.type : s.agent_type,
-    ...(agent ? [agent.id] : [s.sid, s.uid])].join('\n');
+  const isAgent = Boolean(agent);
+  const title = row.title, cwd = row.cwd || s.cwd, nodeName = s.node_name, source = s.source;
+  const sourceName = SOURCES[source]?.name, model = row.model;
+  const kind = isAgent ? agent.type : s.agent_type;
+  const id1 = isAgent ? agent.id : s.sid, id2 = isAgent ? null : s.uid;
+  const hit = sidebarSearchTextCache.get(row);
+  if (hit && hit.isAgent === isAgent && hit.title === title && hit.cwd === cwd
+      && hit.nodeName === nodeName && hit.source === source && hit.sourceName === sourceName
+      && hit.model === model && hit.kind === kind && hit.id1 === id1 && hit.id2 === id2) {
+    return hit.text;
+  }
+  const text = (isAgent
+    ? [title, cwd, nodeName, source, sourceName, model, kind, id1]
+    : [title, cwd, nodeName, source, sourceName, model, kind, id1, id2]).join('\n');
+  sidebarSearchTextCache.set(row, {
+    isAgent, title, cwd, nodeName, source, sourceName, model, kind, id1, id2, text,
+  });
+  return text;
 }
 
 function sidebarMainMatches(s) {
@@ -5420,7 +5558,8 @@ function sidebarMainMatches(s) {
 
 function sidebarAgentItems(s) {
   if (sidebarLazy() && !S.lazyOpen.has(s.uid)) return [];
-  const agents = s.agent_items || [];
+  const agents = s.agent_items;
+  if (!agents || !agents.length) return [];
   if (!S.term) return agents;
   if (S.results !== null) return agents.filter(a => a.hits > 0);
   return agents.filter(a => matchesSearch(sidebarSearchText(s, a)));
@@ -5469,7 +5608,7 @@ function expandRows(s, depth, children, out, seen, memo, sizes = new Map()) {
     row.closed = row.kids > 0 || !!row.inactive;
     return;
   }
-  const when = v => +new Date(v) || 0;
+  const when = parseIsoTime;
   const kids = [
     ...sidebarAgentItems(s).map(agent => ({agent, running: agentRunning(s.uid, agent),
       when: when(agent.updated)})),
@@ -5498,16 +5637,8 @@ const rowKey = row => row.agent ? `${row.s.uid}#${row.agent.id}` : row.s.uid;
 function groupBy(list, {skipClosed = false} = {}) {
   const {children, nested} = S.view === 'group' && S.childMode !== 'hidden'
     ? {children: new Map(), nested: new Set()} : nestTree(list);
-  const memo = new Map(), flatTimes = new Map();
-  const flatStamp = value => {
-    let parsed = flatTimes.get(value);
-    if (parsed === undefined) {
-      parsed = +new Date(value) || 0;
-      flatTimes.set(value, parsed);
-    }
-    return parsed;
-  };
-  const stamp = s => sidebarNested() ? nestStamp(s, children, memo) : flatStamp(s.updated);
+  const memo = new Map();
+  const stamp = s => sidebarNested() ? nestStamp(s, children, memo) : parseIsoTime(s.updated);
   const m = new Map(), latest = new Map(), dates = new Map();
   for (const s of list) {
     if (nested.has(s.uid) || (S.view === 'group' && (!s.group || (globalThis.SessionDockGroups?.available && !globalThis.SessionDockGroups.contains(s.group))))) continue;
@@ -6299,7 +6430,7 @@ function renderSide(suppliedList = null) {
     return;
   }
   sidebarRenderDeferred = false;
-  const allSessions = !suppliedList ? sidebarSessions() : null;
+  const allSessions = sidebarSessions();
   renderSessionCounts(allSessions);
   const side = $('#side');
   const top = side.scrollTop;
@@ -6626,21 +6757,28 @@ function regexCached(text) {
 }
 
 // 本地过滤对每个会话和 agent 行都调用；按查询与影响编译结果的选项缓存（无 g 标志，test 无状态）。
-let literalSearchCache = {term: null, cased: null, word: null, res: []};
-function literalSearchRegexes() {
-  const c = literalSearchCache, cased = !!S.opts.case, word = !!S.opts.word;
-  if (c.term !== S.term || c.cased !== cased || c.word !== word) {
-    const res = searchTerms(S.term).map(term => new RegExp(literalSource(term), cased ? 'u' : 'iu'));
-    literalSearchCache = {term: S.term, cased, word, res};
+const LITERAL_MATCH_CACHE_LIMIT = 16384;
+let literalSearchCache = {term: null, cased: null, word: null, mode: null, res: [], matched: new Map()};
+function literalSearchState() {
+  const c = literalSearchCache, cased = !!S.opts.case, word = !!S.opts.word, mode = S.opts.mode || 'all';
+  if (c.term !== S.term || c.cased !== cased || c.word !== word || c.mode !== mode) {
+    const res = (c.term === S.term && c.cased === cased && c.word === word) ? c.res
+      : searchTerms(S.term).map(term => new RegExp(literalSource(term), cased ? 'u' : 'iu'));
+    literalSearchCache = {term: S.term, cased, word, mode, res, matched: new Map()};
   }
-  return literalSearchCache.res;
+  return literalSearchCache;
 }
 
 function matchesSearch(text) {
   if (S.opts.regex) return hasTerm(text);
-  const res = literalSearchRegexes();
+  const state = literalSearchState();
+  let hit = state.matched.get(text);
+  if (hit !== undefined) return hit;
   const test = re => re.test(text);
-  return S.opts.mode === 'any' ? res.some(test) : res.every(test);
+  hit = state.mode === 'any' ? state.res.some(test) : state.res.every(test);
+  if (state.matched.size >= LITERAL_MATCH_CACHE_LIMIT) state.matched.clear();
+  state.matched.set(text, hit);
+  return hit;
 }
 
 function hasTerm(t) {
@@ -8501,16 +8639,18 @@ function bindDirectoryFilter() {
   const button = $('#directory-filter'), menu = $('#directory-filter-menu');
   const list = $('#directory-filter-list'), all = $('#directory-filter-all'), none = $('#directory-filter-none');
   const query = $('#directory-filter-query'), empty = $('#directory-filter-empty');
-  let paths = [];
+  let paths = [], optionRows = [];
   const filterRows = () => {
     const term = query.value.trim().toLowerCase();
     let matches = 0;
-    for (const row of list.children) {
-      row.hidden = !row.lastElementChild.textContent.toLowerCase().includes(term);
-      if (!row.hidden) matches++;
+    for (let i = 0; i < optionRows.length; i++) {
+      const entry = optionRows[i];
+      const nextHidden = term ? !entry.lowerText.includes(term) : false;
+      if (entry.row.hidden !== nextHidden) entry.row.hidden = nextHidden;
+      if (!nextHidden) matches++;
     }
     empty.hidden = matches > 0;
-    if (!empty.hidden) empty.textContent = list.childElementCount ? '没有匹配的目录' : '暂无会话目录';
+    if (!empty.hidden) empty.textContent = optionRows.length ? '没有匹配的目录' : '暂无会话目录';
     list.scrollTop = 0;
   };
   const updateButton = () => {
@@ -8525,8 +8665,10 @@ function bindDirectoryFilter() {
     }
     S.directories = directories;
     store.set('visibleDirectories', directories === null ? null : [...directories]);
-    for (const checkbox of list.querySelectorAll('input')) {
-      checkbox.checked = directories === null || directories.has(checkbox.value);
+    for (let i = 0; i < optionRows.length; i++) {
+      const checkbox = optionRows[i].checkbox;
+      const nextChecked = directories === null || directories.has(checkbox.value);
+      if (checkbox.checked !== nextChecked) checkbox.checked = nextChecked;
     }
     updateButton();
     renderSide();
@@ -8546,33 +8688,39 @@ function bindDirectoryFilter() {
     }
     return true;
   });
-  const items = () => [query, all, none, ...list.querySelectorAll('.directory-filter-row:not([hidden]) input')];
+  const items = () => {
+    const controls = [query, all, none];
+    for (let i = 0; i < optionRows.length; i++) {
+      if (!optionRows[i].row.hidden) controls.push(optionRows[i].checkbox);
+    }
+    return controls;
+  };
   const listPaths = () => {
     const latest = new Map();
-    const parsedTimes = new Map();
     for (const session of sidebarSessions()) {
       const path = sessionDirectoryFilterKey(session);
-      let time = parsedTimes.get(session.updated);
-      if (time === undefined) {
-        time = Date.parse(session.updated) || 0;
-        parsedTimes.set(session.updated, time);
-      }
+      const time = parseIsoTime(session.updated);
       if (time > (latest.get(path) ?? -Infinity)) latest.set(path, time);
     }
     return [...latest.keys()].sort((a, b) => latest.get(b) - latest.get(a) || a.localeCompare(b));
   };
   const renderOptions = () => {
     const rows = document.createDocumentFragment();
-    for (const path of paths) {
+    const nextRows = new Array(paths.length);
+    for (let i = 0; i < paths.length; i++) {
+      const path = paths[i];
+      const display = path || '(未知)';
       const label = el('label', 'directory-filter-row');
       label.title = filterShortcutHint;
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
       checkbox.value = path;
       checkbox.checked = S.directories === null || S.directories.has(path);
-      label.append(checkbox, el('span', '', path || '(未知)'));
+      label.append(checkbox, el('span', '', display));
       rows.appendChild(label);
+      nextRows[i] = {row: label, checkbox, lowerText: display.toLowerCase()};
     }
+    optionRows = nextRows;
     list.replaceChildren(rows);
   };
   list.onchange = event => {
@@ -8588,6 +8736,7 @@ function bindDirectoryFilter() {
     // The open menu keeps this snapshot even when list sync changes the sidebar.
     paths = measureBrowserWork('directory.catalog', listPaths, {sessions: S.sessions.length});
     query.value = '';
+    optionRows = [];
     list.replaceChildren();
     empty.hidden = paths.length > 0;
     if (!empty.hidden) empty.textContent = '暂无会话目录';
@@ -13352,8 +13501,12 @@ const labdeskBase = SessionDockCapabilities.integration('labdesk');
 const experimentIdPattern = String.raw`(?:([A-Z0-9][A-Z0-9_-]*)-)?([ED]\d+)(?:[ \t]*/[ \t]*(S\d+))?`;
 const RE_EXPERIMENT_ID = new RegExp(`^${experimentIdPattern}$`, 'i');
 const RE_EXPERIMENT_REFERENCE = new RegExp(String.raw`(?<![\w@/\\:.#?&=%-])${experimentIdPattern}(?![\w@/\\#-]|\.\w|:\d)`, 'gi');
+const labdeskNormalizeDir = (path, windows) => `/${windows ? path.toLowerCase() : path}/`
+  .replace(windows ? /[/\\]+/g : /\/+/g, '/');
+const LABDESK_CWD_CACHE_LIMIT = 2048;
 let labdeskProjects = new Map();
 let labdeskProjectsByPrefix = new Map();
+const labdeskProjectByCwd = new Map();
 let labdeskRefreshTimer = null;
 
 function labdeskSessionCwd() {
@@ -13364,14 +13517,13 @@ function labdeskSessionCwd() {
 }
 
 function labdeskProjectForCwd(cwd) {
-  if (!cwd) return;
+  if (!cwd || !labdeskProjects.size) return;
+  if (labdeskProjectByCwd.has(cwd)) return labdeskProjectByCwd.get(cwd);
   const windows = isWindowsDrivePath(cwd) || cwd.startsWith('\\\\');
-  const directoryPath = path => `/${windows ? path.toLowerCase() : path}/`
-    .replace(windows ? /[/\\]+/g : /\/+/g, '/');
-  const path = directoryPath(cwd);
+  const path = labdeskNormalizeDir(cwd, windows);
   let match, lastEnd = -1, lastLength = 0;
-  for (const [project, {directory}] of labdeskProjects) {
-    const dir = directoryPath(directory);
+  for (const [project, entry] of labdeskProjects) {
+    const dir = windows ? entry.winDir : entry.posixDir;
     const start = path.lastIndexOf(dir);
     if (start < 0) continue;
     const end = start + dir.length;
@@ -13384,6 +13536,10 @@ function labdeskProjectForCwd(cwd) {
       match = undefined;
     }
   }
+  if (labdeskProjectByCwd.size >= LABDESK_CWD_CACHE_LIMIT) {
+    labdeskProjectByCwd.delete(labdeskProjectByCwd.keys().next().value);
+  }
+  labdeskProjectByCwd.set(cwd, match);
   return match;
 }
 
@@ -13412,7 +13568,13 @@ async function refreshLabdeskProjects() {
       const {short, dir} = projects_meta[project] || {};
       if (typeof short !== 'string' || !/^[A-Z0-9][A-Z0-9_-]*$/i.test(short)) continue;
       const prefix = short.toUpperCase();
-      projects.set(project, {prefix, directory: typeof dir === 'string' && dir ? dir : project});
+      const directory = typeof dir === 'string' && dir ? dir : project;
+      projects.set(project, {
+        prefix,
+        directory,
+        posixDir: labdeskNormalizeDir(directory, false),
+        winDir: labdeskNormalizeDir(directory, true),
+      });
       // Ambiguous abbreviations cannot safely identify a Labdesk route.
       byPrefix.set(prefix, byPrefix.has(prefix) ? null : project);
     }
@@ -13423,6 +13585,7 @@ async function refreshLabdeskProjects() {
         })) return;
     labdeskProjects = projects;
     labdeskProjectsByPrefix = byPrefix;
+    labdeskProjectByCwd.clear();
     document.querySelectorAll('sd-labdesk-ref').forEach(ref => ref.updateLink());
   } catch {
     // Preserve the last successful list when Labdesk is unavailable.

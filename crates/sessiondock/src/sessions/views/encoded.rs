@@ -35,11 +35,14 @@ pub(crate) struct Entry {
     pub status: bool,
     /// Typed images or text-discovered references: projected per request.
     pub special: bool,
+    pub counted: bool,
     /// Text-discovered image references (`media::discover`), for the page budget.
     pub discovered: usize,
     /// `serde_json::to_vec(&event.message).len()`, without any media field.
     pub message_len: usize,
 }
+
+type DigestCheckpoint = (usize, usize, usize, Sha1);
 
 #[derive(Debug, Default)]
 pub(crate) struct EncodedEvents {
@@ -51,15 +54,19 @@ pub(crate) struct EncodedEvents {
     last_status: Option<usize>,
     ordered: bool,
     /// Sparse states of the same semantic digest used for the committed
-    /// checkpoint. A state includes all entries before its event index.
-    digest_checkpoints: Vec<(usize, Sha1)>,
+    /// checkpoint: `(event_idx, total_len_before, counted_before, digest_state)`.
+    /// A state includes all entries before its event index.
+    digest_checkpoints: Vec<DigestCheckpoint>,
     /// Non-status messages, comma-separated, when retained.
     bytes: Option<Vec<u8>>,
     /// Start of each non-status message in `bytes`, plus a sentinel of
     /// `bytes.len() + 1` so `starts[i + 1] - 1` is always the end of `i`.
     starts: Vec<usize>,
-    /// Status messages, when retained (digest input only).
-    statuses: Option<Vec<Vec<u8>>>,
+    /// Back-to-back status message bytes, when retained (digest input only).
+    status_bytes: Option<Vec<u8>>,
+    /// Start of each status message in `status_bytes`, plus a sentinel of
+    /// `status_bytes.len()` when retained.
+    status_starts: Vec<usize>,
     /// Σ `message_len`: the serialized-message accounting of the view LRU.
     total_len: usize,
     /// `projection_digest` of every event (the committed semantic digest).
@@ -139,15 +146,23 @@ impl EncodedEvents {
         };
         let mut bytes = Vec::with_capacity(byte_cap);
         let mut starts = Vec::with_capacity(if retain { events.len() + 1 } else { 0 });
-        let status_cap = if retain {
-            previous
-                .as_ref()
-                .and_then(|prev| prev.encoded.statuses.as_ref())
-                .map_or(0, Vec::len)
+        let (status_byte_cap, status_starts_cap) = if !retain {
+            (0, 0)
+        } else if let Some(prev) = &previous {
+            (
+                prev.encoded
+                    .status_bytes
+                    .as_ref()
+                    .map_or(0, Vec::len)
+                    .saturating_add(512),
+                prev.encoded.status_starts.len().saturating_add(8),
+            )
         } else {
-            0
+            (0, 1)
         };
-        let mut statuses = Vec::with_capacity(status_cap);
+        let mut status_bytes = Vec::with_capacity(status_byte_cap);
+        let mut status_starts = Vec::with_capacity(status_starts_cap);
+        let mut status_count = 0usize;
         let mut scratch = Vec::new();
         let mut total_len = 0usize;
         let mut digest = Sha1::new();
@@ -164,8 +179,10 @@ impl EncodedEvents {
         if retain
             && let Some(prev) = &previous
             && prev.encoded.ordered
-            && let (Some(prev_bytes), Some(prev_statuses)) =
-                (prev.encoded.bytes.as_ref(), prev.encoded.statuses.as_ref())
+            && let (Some(prev_bytes), Some(prev_status_bytes)) = (
+                prev.encoded.bytes.as_ref(),
+                prev.encoded.status_bytes.as_ref(),
+            )
         {
             let limit = prev
                 .events
@@ -187,48 +204,53 @@ impl EncodedEvents {
             if matched > 0 {
                 entries.extend_from_slice(&prev.encoded.entries[..matched]);
                 let msg_count = prev.encoded.messages.partition_point(|&idx| idx < matched);
-                let status_count = matched - msg_count;
+                status_count = matched - msg_count;
                 messages.extend_from_slice(&prev.encoded.messages[..msg_count]);
                 if msg_count > 0 {
                     starts.extend_from_slice(&prev.encoded.starts[..msg_count]);
                     let byte_len = prev.encoded.starts[msg_count] - 1;
                     bytes.extend_from_slice(&prev_bytes[..byte_len]);
                 }
-                statuses.extend_from_slice(&prev_statuses[..status_count]);
+                if status_count > 0 {
+                    status_starts.extend_from_slice(&prev.encoded.status_starts[..status_count]);
+                    let status_byte_len = prev.encoded.status_starts[status_count];
+                    status_bytes.extend_from_slice(&prev_status_bytes[..status_byte_len]);
+                }
                 first_user = prev.encoded.first_user.filter(|&slot| slot < msg_count);
-                last_status = entries.iter().rposition(|entry| entry.status);
+                last_status = match prev.encoded.last_status {
+                    None => None,
+                    Some(idx) if idx < matched => Some(idx),
+                    Some(_) => entries.iter().rposition(|entry| entry.status),
+                };
                 previous_end = entries[matched - 1].end;
 
                 let cp_count = prev
                     .encoded
                     .digest_checkpoints
-                    .partition_point(|(idx, _)| *idx <= matched);
+                    .partition_point(|(idx, _, _, _)| *idx <= matched);
                 digest_checkpoints.extend_from_slice(&prev.encoded.digest_checkpoints[..cp_count]);
-                let cp_index = if let Some((idx, state)) = digest_checkpoints.last() {
+                let cp_index = if let Some((idx, len_before, counted_before, state)) =
+                    digest_checkpoints.last()
+                {
+                    total_len = *len_before;
+                    counted = *counted_before;
                     digest = state.clone();
                     *idx
                 } else {
                     0
                 };
                 checkpoint_events = cp_index;
-                for (i, (entry, event)) in entries.iter().zip(&events[..matched]).enumerate() {
-                    if !entry.status && event.message["counted"] != false {
-                        counted += 1;
-                    }
-                    if i == cp_index {
-                        checkpoint_bytes = total_len;
-                    }
-                    total_len = total_len.saturating_add(entry.message_len);
-                }
-                if cp_index == matched {
-                    checkpoint_bytes = total_len;
-                }
+                checkpoint_bytes = total_len;
                 for (entry, event) in entries[cp_index..matched]
                     .iter()
                     .zip(&events[cp_index..matched])
                 {
+                    counted += usize::from(entry.counted);
+                    total_len = total_len.saturating_add(entry.message_len);
                     let encoded = if entry.status {
-                        prev_statuses[entry.slot].as_slice()
+                        prev.encoded
+                            .status(entry.slot)
+                            .expect("retained prefix status")
                     } else {
                         prev.encoded
                             .message(entry.slot)
@@ -252,13 +274,17 @@ impl EncodedEvents {
             let reusable = previous.as_ref().and_then(|previous| {
                 let old = previous.events.get(index)?;
                 let entry = previous.encoded.entries.get(index)?;
-                (!status
-                    && !entry.status
+                (entry.status == status
                     && old.end == event.end
                     && same_media(&old.media, &event.media)
                     && same_message(&old.message, &event.message))
                 .then_some(())?;
-                Some((previous.encoded.message(entry.slot)?, *entry))
+                let cached = if status {
+                    previous.encoded.status(entry.slot)?
+                } else {
+                    previous.encoded.message(entry.slot)?
+                };
+                Some((cached, *entry))
             });
             let (encoded, entry) = match reusable {
                 Some((cached, entry)) => (cached, entry),
@@ -270,6 +296,7 @@ impl EncodedEvents {
                     } else {
                         crate::media::discover(&event.message).len()
                     };
+                    let is_counted = !status && event.message["counted"] != false;
                     (
                         scratch.as_slice(),
                         Entry {
@@ -277,6 +304,7 @@ impl EncodedEvents {
                             slot: 0,
                             status,
                             special: !event.media.is_empty() || discovered > 0,
+                            counted: is_counted,
                             discovered,
                             message_len: scratch.len(),
                         },
@@ -293,15 +321,15 @@ impl EncodedEvents {
             total_len = total_len.saturating_add(encoded.len());
             if status {
                 last_status = Some(index);
-                entry.slot = statuses.len();
+                entry.slot = status_count;
+                status_count += 1;
                 if retain {
-                    statuses.push(encoded.to_vec());
-                } else {
-                    statuses.push(Vec::new());
+                    status_starts.push(status_bytes.len());
+                    status_bytes.extend_from_slice(encoded);
                 }
             } else {
                 entry.slot = messages.len();
-                counted += usize::from(event.message["counted"] != false);
+                counted += usize::from(entry.counted);
                 if first_user.is_none() && event.message["role"] == "user" {
                     first_user = Some(entry.slot);
                 }
@@ -320,13 +348,14 @@ impl EncodedEvents {
                 && ordered
                 && (total_len - checkpoint_bytes >= 256 * 1024 || next - checkpoint_events >= 1024)
             {
-                digest_checkpoints.push((next, digest.clone()));
+                digest_checkpoints.push((next, total_len, counted, digest.clone()));
                 checkpoint_bytes = total_len;
                 checkpoint_events = next;
             }
         }
         if retain {
             starts.push(bytes.len() + 1);
+            status_starts.push(status_bytes.len());
         }
         Ok(Self {
             entries,
@@ -338,7 +367,8 @@ impl EncodedEvents {
             digest_checkpoints,
             bytes: retain.then_some(bytes),
             starts,
-            statuses: retain.then_some(statuses),
+            status_bytes: retain.then_some(status_bytes),
+            status_starts,
             total_len,
             digest: format!("{:x}", digest.finalize()),
         })
@@ -411,19 +441,26 @@ impl EncodedEvents {
         Some(&bytes[self.starts[range.start]..self.starts[range.end] - 1])
     }
 
+    fn status(&self, slot: usize) -> Option<&[u8]> {
+        let bytes = self.status_bytes.as_ref()?;
+        let start = *self.status_starts.get(slot)?;
+        let end = *self.status_starts.get(slot + 1)?;
+        Some(&bytes[start..end])
+    }
+
     /// `projection_digest(events, end)` from the cached bytes (`None` when
     /// bytes are not retained; the caller re-serializes then).
     pub(crate) fn digest_upto(&self, events: &[Event], end: u64) -> Option<String> {
-        let statuses = self.statuses.as_ref()?;
+        self.status_bytes.as_ref()?;
         self.bytes.as_ref()?;
         let (start, stop, mut digest) = if self.ordered {
             let stop = self.entries.partition_point(|entry| entry.end <= end);
             let checkpoint = self
                 .digest_checkpoints
-                .partition_point(|(index, _)| *index <= stop);
+                .partition_point(|(index, _, _, _)| *index <= stop);
             let (start, digest) = self.digest_checkpoints[..checkpoint].last().map_or_else(
                 || (0, Sha1::new()),
-                |(index, state)| (*index, state.clone()),
+                |(index, _, _, state)| (*index, state.clone()),
             );
             (start, stop, digest)
         } else {
@@ -436,7 +473,7 @@ impl EncodedEvents {
             digest.update(entry.end.to_le_bytes());
             digest.update((entry.message_len as u64).to_le_bytes());
             if entry.status {
-                digest.update(&statuses[entry.slot]);
+                digest.update(self.status(entry.slot)?);
             } else {
                 digest.update(self.message(entry.slot)?);
             }

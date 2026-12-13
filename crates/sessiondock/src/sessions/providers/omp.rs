@@ -84,7 +84,52 @@ fn content_text(content: &Value) -> String {
 }
 
 impl Parser<'_> {
+    fn omp_unretained(&mut self, record: &Value, end: u64) -> Result<(), String> {
+        if record["type"].as_str() != Some("message") {
+            return Ok(());
+        }
+        let message = &record["message"];
+        match message["role"].as_str().unwrap_or("") {
+            "user" => {
+                let text = content_text(&message["content"]);
+                if !text.is_empty() {
+                    self.emit(end, "user", text, &Value::Null, Value::Null);
+                }
+            }
+            "assistant" => {
+                if let Some(blocks) = message["content"].as_array() {
+                    for block in blocks {
+                        match block["type"].as_str() {
+                            Some("thinking") => {
+                                let thinking = block["thinking"].as_str().unwrap_or("");
+                                if !thinking.trim().is_empty() {
+                                    self.emit(end, "thinking", thinking, &Value::Null, Value::Null);
+                                }
+                            }
+                            Some("text") => {
+                                let text = block["text"].as_str().unwrap_or("");
+                                if !text.is_empty() {
+                                    self.emit(end, "assistant", text, &Value::Null, Value::Null);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let Some(text) = message["content"].as_str()
+                    && !text.is_empty()
+                {
+                    self.emit(end, "assistant", text, &Value::Null, Value::Null);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn omp(&mut self, record: &Value, end: u64) -> Result<(), String> {
+        if self.unretained {
+            return self.omp_unretained(record, end);
+        }
         let kind = record["type"].as_str().unwrap_or("");
         if matches!(
             kind,
@@ -103,6 +148,7 @@ impl Parser<'_> {
         }
         let ts = normalized(&record["timestamp"]);
         let first = self.events.len();
+        let expected_native_id = record.get("id").filter(|v| !v.is_null());
 
         match kind {
             "custom" => {
@@ -242,14 +288,29 @@ impl Parser<'_> {
                                         }
                                     }
                                     Some("toolCall") => {
-                                        let call_id = block["id"].as_str().unwrap_or("").to_owned();
-                                        let name =
-                                            block["name"].as_str().unwrap_or("tool").to_owned();
+                                        let call_id_str = block["id"].as_str().unwrap_or("");
+                                        let name_str = block["name"].as_str().unwrap_or("tool");
+                                        if !call_id_str.is_empty() {
+                                            self.calls.insert(
+                                                call_id_str.to_owned(),
+                                                name_str.to_owned(),
+                                            );
+                                        }
+                                        if let Some(old) =
+                                            self.reused_tool(end, name_str, call_id_str)
+                                            && old["ts"] == msg_ts
+                                            && super::same_turn(&old, &self.turn)
+                                            && old.get("native_id") == expected_native_id
+                                        {
+                                            self.events.push(super::Event {
+                                                end,
+                                                message: old,
+                                                media: Vec::new(),
+                                            });
+                                            continue;
+                                        }
                                         let args =
                                             block.get("arguments").cloned().unwrap_or(Value::Null);
-                                        if !call_id.is_empty() {
-                                            self.calls.insert(call_id.clone(), name.clone());
-                                        }
                                         let text = serde_json::to_string_pretty(&args)
                                             .unwrap_or_else(|_| args.to_string());
                                         self.emit(
@@ -258,8 +319,8 @@ impl Parser<'_> {
                                             text,
                                             &msg_ts,
                                             json!({
-                                                "name": name,
-                                                "call_id": call_id,
+                                                "name": name_str,
+                                                "call_id": call_id_str,
                                                 "args": args
                                             }),
                                         );
@@ -312,49 +373,93 @@ impl Parser<'_> {
                             .map(str::to_owned)
                             .or_else(|| self.calls.get(&call_id).cloned())
                             .unwrap_or_else(|| "tool".to_owned());
-                        let text = content_text(&message["content"]);
                         let is_error = message["isError"] == true;
-                        self.emit(
+                        if let Some(shared) = self.reused_output(
                             end,
-                            "tool_result",
-                            text,
+                            &call_id,
+                            Some(&name),
+                            &message["content"],
+                            is_error,
                             &msg_ts,
-                            json!({
-                                "name": name,
-                                "call_id": call_id,
-                                "error": is_error
-                            }),
-                        );
+                        ) && shared.get("native_id") == expected_native_id
+                        {
+                            self.events.push(super::Event {
+                                end,
+                                message: shared,
+                                media: Vec::new(),
+                            });
+                        } else {
+                            let text = content_text(&message["content"]);
+                            self.emit(
+                                end,
+                                "tool_result",
+                                text,
+                                &msg_ts,
+                                json!({
+                                    "name": name,
+                                    "call_id": call_id,
+                                    "error": is_error
+                                }),
+                            );
+                        }
                     }
                     "bashExecution" => {
                         let cmd = message["command"].as_str().unwrap_or("");
-                        let out = message["output"].as_str().unwrap_or("");
                         let exit_code = message["exitCode"].as_i64();
                         let cancelled = message["cancelled"] == true;
                         let is_error = cancelled || exit_code.is_some_and(|c| c != 0);
                         let call_id = format!("bash:{end}");
-                        self.emit(
+                        if let Some(old) = self.reused_tool(end, "bash", &call_id)
+                            && old["ts"] == msg_ts
+                            && super::same_turn(&old, &self.turn)
+                            && old.get("native_id") == expected_native_id
+                        {
+                            self.events.push(super::Event {
+                                end,
+                                message: old,
+                                media: Vec::new(),
+                            });
+                        } else {
+                            self.emit(
+                                end,
+                                "tool",
+                                json!({"command": cmd}).to_string(),
+                                &msg_ts,
+                                json!({
+                                    "name": "bash",
+                                    "call_id": &call_id,
+                                    "args": {"command": cmd}
+                                }),
+                            );
+                        }
+                        if let Some(shared) = self.reused_output(
                             end,
-                            "tool",
-                            json!({"command": cmd}).to_string(),
+                            &call_id,
+                            Some("bash"),
+                            &message["output"],
+                            is_error,
                             &msg_ts,
-                            json!({
-                                "name": "bash",
-                                "call_id": call_id,
-                                "args": {"command": cmd}
-                            }),
-                        );
-                        self.emit(
-                            end,
-                            "tool_result",
-                            out,
-                            &msg_ts,
-                            json!({
-                                "name": "bash",
-                                "call_id": call_id,
-                                "error": is_error
-                            }),
-                        );
+                        ) && shared.get("native_id") == expected_native_id
+                        {
+                            self.events.push(super::Event {
+                                end,
+                                message: shared,
+                                media: Vec::new(),
+                            });
+                        } else {
+                            let out = message["output"].as_str().unwrap_or("");
+                            self.emit(
+                                end,
+                                "tool_result",
+                                out,
+                                &msg_ts,
+                                json!({
+                                    "name": "bash",
+                                    "call_id": call_id,
+                                    "error": is_error
+                                }),
+                            );
+                        }
                     }
                     "compactionSummary" => {
                         let summary = message["summary"].as_str().unwrap_or("已压缩");
@@ -395,13 +500,18 @@ impl Parser<'_> {
             }
         }
 
+        let need_id = expected_native_id.is_some();
         for event in &mut self.events[first..] {
-            let msg = Arc::make_mut(&mut event.message);
-            if msg.get("native_id").is_none() && !record["id"].is_null() {
-                msg["native_id"] = record["id"].clone();
-            }
-            if msg.get("native_type").is_none() {
-                msg["native_type"] = record["type"].clone();
+            let missing_id = need_id && event.message.get("native_id").is_none();
+            let missing_type = event.message.get("native_type").is_none();
+            if missing_id || missing_type {
+                let msg = Arc::make_mut(&mut event.message);
+                if missing_id {
+                    msg["native_id"] = record["id"].clone();
+                }
+                if missing_type {
+                    msg["native_type"] = record["type"].clone();
+                }
             }
         }
         Ok(())
@@ -412,18 +522,18 @@ impl Parser<'_> {
         for idx in 0..self.events.len() {
             let role = self.events[idx].message["role"].as_str().unwrap_or("");
             if role == "user" {
-                if let Some(prev) = last_assistant_in_turn.take() {
+                if let Some(prev) = last_assistant_in_turn.take()
+                    && self.events[prev].message["phase"] == "progress"
+                {
                     let msg = Arc::make_mut(&mut self.events[prev].message);
-                    if msg["phase"] == "progress" {
-                        msg["phase"] = json!("final");
-                    }
+                    msg["phase"] = json!("final");
                 }
             } else if role == "assistant" {
-                if let Some(prev) = last_assistant_in_turn {
+                if let Some(prev) = last_assistant_in_turn
+                    && self.events[prev].message["phase"] == "final"
+                {
                     let msg = Arc::make_mut(&mut self.events[prev].message);
-                    if msg["phase"] == "final" {
-                        msg["phase"] = json!("progress");
-                    }
+                    msg["phase"] = json!("progress");
                 }
                 last_assistant_in_turn = Some(idx);
             }
@@ -433,7 +543,7 @@ impl Parser<'_> {
             let has_trailing_tool = self.events[last + 1..]
                 .iter()
                 .any(|e| matches!(e.message["role"].as_str(), Some("tool" | "tool_result")));
-            if !has_trailing_tool {
+            if !has_trailing_tool && self.events[last].message["phase"] != "final" {
                 let msg = Arc::make_mut(&mut self.events[last].message);
                 msg["phase"] = json!("final");
             }

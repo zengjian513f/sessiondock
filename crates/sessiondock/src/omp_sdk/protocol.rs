@@ -26,6 +26,12 @@ pub(super) fn apply_state(live: &mut Live, data: &Value) {
     }
     if let Some(streaming) = data["isStreaming"].as_bool() {
         live.native_running = streaming;
+        if !streaming {
+            live.streaming_rows.clear();
+        }
+    }
+    if live.streaming_blocks.is_empty() {
+        live.streaming_rows.clear();
     }
     if let Some(ctx) = data.get("contextUsage").filter(|v| v.is_object()) {
         live.context_usage = ctx.clone();
@@ -82,19 +88,21 @@ fn content_text(content: &Value) -> String {
     parts.join("\n")
 }
 
-fn upsert_item(live: &mut Live, mut item: Value) {
+fn upsert_item(live: &mut Live, mut item: Value) -> usize {
     live.message_time.stamp(&mut item);
     let id = item["id"].as_str().unwrap_or("");
     if !id.is_empty()
-        && let Some(pos) = live.items.iter().position(|row| row["id"] == id)
+        && let Some(pos) = live.items.iter().rposition(|row| row["id"] == id)
     {
         crate::sdk_message_time::preserve(&mut item, &live.items[pos]);
         if let Some(slot) = live.items.get_mut(pos) {
             *slot = item;
         }
-        return;
+        return pos;
     }
+    let pos = live.items.len();
     live.items.push(item);
+    pos
 }
 
 fn apply_message_usage(live: &mut Live, message: &Value) {
@@ -185,6 +193,7 @@ pub(super) fn observe_at(
             live.native_running = true;
             live.streaming_message.clear();
             live.streaming_blocks.clear();
+            live.streaming_rows.clear();
         }
         "message_start" => {
             let message = &frame["message"];
@@ -252,6 +261,7 @@ pub(super) fn observe_at(
                     is_delta = true;
                     live.streaming_message = msg_id;
                     live.streaming_blocks.clear();
+                    live.streaming_rows.clear();
                     if let Some(model) = format_model(message) {
                         live.model = Some(model);
                     }
@@ -265,6 +275,10 @@ pub(super) fn observe_at(
         }
         "message_update" => {
             is_delta = true;
+            let has_native_ts = frame.get("ts").is_some()
+                || frame.get("timestamp").is_some()
+                || frame.get("created_at").is_some()
+                || frame.get("_meta").is_some();
             let ev = &frame["assistantMessageEvent"];
             let ev_type = ev["type"].as_str().unwrap_or("");
             let idx = ev["contentIndex"].as_u64().unwrap_or(0);
@@ -274,25 +288,14 @@ pub(super) fn observe_at(
                 live.streaming_message.clone()
             };
             match ev_type {
-                "thinking_start" | "thinking_delta" | "thinking_end" => {
+                "thinking_start" | "thinking_delta" | "thinking_end" | "text_start"
+                | "text_delta" | "text_end" => {
                     observe_content_delta(
                         &mut live,
                         &msg_id,
                         idx,
                         ev,
-                        true,
-                        ev_type == "thinking_end",
-                        received_at.as_deref(),
-                    );
-                }
-                "text_start" | "text_delta" | "text_end" => {
-                    observe_content_delta(
-                        &mut live,
-                        &msg_id,
-                        idx,
-                        ev,
-                        false,
-                        ev_type == "text_end",
+                        has_native_ts,
                         received_at.as_deref(),
                     );
                 }
@@ -315,6 +318,7 @@ pub(super) fn observe_at(
             let message = &frame["message"];
             let role = message["role"].as_str().unwrap_or("");
             if role == "assistant" {
+                live.streaming_rows.clear();
                 let msg_id = if !live.streaming_message.is_empty() {
                     live.streaming_message.clone()
                 } else {
@@ -419,7 +423,7 @@ pub(super) fn observe_at(
             if !call_id.is_empty() {
                 let id = format!("tool:{call_id}");
                 let partial = content_text(&frame["partialResult"]["content"]);
-                if let Some(pos) = live.items.iter().position(|row| row["id"] == id)
+                if let Some(pos) = live.items.iter().rposition(|row| row["id"] == id)
                     && let Some(item) = live.items.get_mut(pos)
                 {
                     item["output"] = json!(partial);
@@ -454,6 +458,7 @@ pub(super) fn observe_at(
         "agent_end" => {
             milestone = true;
             live.native_running = false;
+            live.streaming_rows.clear();
             live.turns.pop_front();
             live.status = json!("idle");
             live.retry = Value::Null;
@@ -599,11 +604,70 @@ fn observe_content_delta(
     msg_id: &str,
     idx: u64,
     ev: &Value,
-    is_thinking: bool,
-    is_end: bool,
+    has_native_ts: bool,
     received_at: Option<&str>,
 ) {
+    let ev_type = ev["type"].as_str().unwrap_or("");
+    let is_thinking = ev_type.starts_with("thinking_");
+    let is_end = ev_type.ends_with("_end");
     let kind = if is_thinking { "thinking" } else { "text" };
+    let role = if is_thinking { "thinking" } else { "assistant" };
+    let item_id = format!("{msg_id}:{kind}:{idx}");
+    if !is_end
+        && let Some(delta) = ev["delta"].as_str()
+        && let Some(&(offset, ref tracked_id)) = live.streaming_rows.get(&idx)
+        && tracked_id == &item_id
+        && live.items.get(offset).is_some_and(|row| {
+            row["id"].as_str() == Some(item_id.as_str()) && row["role"].as_str() == Some(role)
+        })
+        && let Some(block) = live.streaming_blocks.get_mut(&idx)
+        && block["type"].as_str() == Some(kind)
+        && let Some(Value::String(acc)) = block.get_mut("text")
+    {
+        if !delta.is_empty() {
+            acc.push_str(delta);
+            live.items.append_mirrored(offset, delta);
+        }
+        let row_ref = &live.items[offset];
+        let need_streaming = row_ref["streaming"] != true;
+        let need_phase = !is_thinking && row_ref["phase"] != "progress";
+        let row_missing_received = row_ref["received_at"].is_null();
+        let (new_ts, fallback_received) = if has_native_ts || row_missing_received {
+            let mut stamp = json!({});
+            live.message_time.stamp(&mut stamp);
+            let ts = stamp.get("ts").filter(|v| !v.is_null()).cloned();
+            let rec = received_at
+                .map(Value::from)
+                .or_else(|| stamp.get("received_at").filter(|v| !v.is_null()).cloned());
+            (ts, rec)
+        } else {
+            (None, None)
+        };
+        let need_ts = new_ts
+            .as_ref()
+            .is_some_and(|ts| row_ref.get("ts") != Some(ts));
+        let need_received = row_missing_received && fallback_received.is_some();
+        if need_streaming || need_phase || need_ts || need_received {
+            let row = live.items.edit_metadata(offset);
+            if need_streaming {
+                row["streaming"] = Value::Bool(true);
+            }
+            if need_phase {
+                row["phase"] = json!("progress");
+            }
+            if need_ts && let Some(ts) = new_ts {
+                row["ts"] = ts;
+            }
+            if need_received && let Some(at) = fallback_received {
+                row["received_at"] = at;
+            }
+        }
+        return;
+    }
+
+    if is_end {
+        live.streaming_rows.remove(&idx);
+    }
     let prev = live
         .streaming_blocks
         .get(&idx)
@@ -621,8 +685,8 @@ fn observe_content_delta(
         .insert(idx, json!({"type": kind, "text": next_text}));
     if !next_text.is_empty() {
         let mut item = json!({
-            "id": format!("{msg_id}:{kind}:{idx}"),
-            "role": if is_thinking { "thinking" } else { "assistant" },
+            "id": item_id.clone(),
+            "role": role,
             "text": next_text,
             "content": next_text,
             "streaming": !is_end,
@@ -631,7 +695,12 @@ fn observe_content_delta(
         if !is_thinking {
             item["phase"] = json!(if is_end { "final" } else { "progress" });
         }
-        upsert_item(live, item);
+        let offset = upsert_item(live, item);
+        if !is_end {
+            live.streaming_rows.insert(idx, (offset, item_id));
+        }
+    } else {
+        live.streaming_rows.remove(&idx);
     }
 }
 
@@ -686,7 +755,7 @@ fn observe_tool_result(
     }
     let id = format!("tool:{call_id}");
     let out = content_text(content);
-    if let Some(pos) = live.items.iter().position(|row| row["id"] == id)
+    if let Some(pos) = live.items.iter().rposition(|row| row["id"] == id)
         && let Some(item) = live.items.get_mut(pos)
     {
         item["status"] = json!(if is_error { "error" } else { "done" });
