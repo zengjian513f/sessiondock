@@ -140,6 +140,7 @@ pub async fn prepare_app(
         config.state_dir.as_deref(),
         launcher.as_ref(),
         config.kiro_native_root.as_deref(),
+        &config.hostname,
     ));
     let codex_endpoint = codex_sdk::Endpoint::from_config(
         config.codex_app_server.as_deref(),

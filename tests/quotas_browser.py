@@ -46,6 +46,225 @@ for line in sys.stdin:
  else: raise AssertionError(q)
 '''
 
+AUTO_START_FAKE = r'''
+import json, os, sys, time
+from pathlib import Path
+
+root = Path(os.environ['QUOTA_FIXTURE'])
+source = Path(sys.argv[0]).stem
+args = sys.argv[1:]
+week = 7 * 86400
+fortnight = 14 * 86400
+month = 30 * 86400
+prompts = root / 'pings'
+auth = Path.home() / '.gemini/antigravity-cli/antigravity-oauth-token'
+restart = (root / 'restart').exists()
+gemini, sonnet = 'gemini-4-hydrogen-low', 'claude-sonnet-5-5-low'
+luna = 'gpt-6-luna'
+codex_model_key = 'codex-30d' if restart else 'codex-7d'
+
+def ping_path(model):
+    return root / (codex_model_key if model == luna else model)
+
+def ping(model):
+    assert args[-1] == 'ping. Reply only pong, without tools.'
+    assert Path.cwd().name.startswith('sessiondock-quota-ping-')
+    span = month if restart and model == luna else fortnight if restart and model == sonnet else week
+    ping_path(model).write_text(str(int(time.time()) + span))
+    with prompts.open('a') as log:
+        log.write(model + '\n')
+
+def pinged(model):
+    return (not restart or model != gemini) and prompts.exists() and ping_path(model).exists()
+
+def reset_time(model, floating):
+    return int(ping_path(model).read_text()) if pinged(model) else floating
+
+if args == ['--version']:
+    print('synthetic CLI 1')
+elif args == ['models']:
+    print(f'{gemini}\tGemini\n{sonnet}\tSonnet')
+elif source == 'agy' and args == ['-p', '/usage', '--output-format', 'json']:
+    def window(bucket, model, reset, duration='weekly'):
+        return {'id': bucket, 'remaining_fraction': .99 if pinged(model) else 1,
+                'window': duration, 'reset_time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(reset_time(model, reset)))}
+    floating = time.time() + week
+    fixed = int((root / 'fixed').read_text())
+    third_party = window('3p-fortnight', sonnet, time.time() + fortnight, '14d') if restart else window('3p-weekly', sonnet, fixed)
+    groups = [{'name': 'Gemini Models', 'buckets': [window('gemini-weekly', gemini, floating)]},
+              {'name': 'Claude and GPT models', 'buckets': [
+                  third_party]}]
+    print(json.dumps({'status': 'SUCCESS', 'num_turns': 0,
+                      'command': {'name': 'usage', 'data': {'groups': groups}}}))
+elif source == 'agy':
+    assert args[0] == '--model' and args[2:4] == ['--disable-slash-commands', '--settings'], args
+    assert args[1] in (gemini, sonnet)
+    assert json.loads(auth.read_text())['id_token_email'] == 'agy-fixture@example.invalid'
+    assert root not in auth.parents and 'GEMINI_API_KEY' not in os.environ
+    (auth.parent / 'history.jsonl').write_text('discard after ping')
+    (root / 'temporary-home').write_text(str(Path.home()))
+    ping(args[1])
+elif args == ['app-server', '--stdio']:
+    for line in sys.stdin:
+        request = json.loads(line)
+        if request['method'] == 'initialize':
+            print(json.dumps({'id': 1, 'result': {}}), flush=True)
+        if request['method'] == 'account/rateLimits/read':
+            span = month if restart else week
+            window = {'usedPercent': 2 if pinged(luna) else 0,
+                      'windowDurationMins': span // 60,
+                      'resetsAt': reset_time(luna, int(time.time()) + span)}
+            codex = {'primary': window} if restart else {
+                'secondary': window, 'primary': {'usedPercent': 0, 'windowDurationMins': 300}}
+            result = {'rateLimitsByLimitId': {'codex': codex, 'special': {'secondary': window}}}
+            print(json.dumps({'id': 2, 'result': result}), flush=True)
+else:
+    assert source == 'codex' and args[:4] == ['--ask-for-approval', 'never', 'exec', '--ephemeral'], args
+    assert args[args.index('--model') + 1] == luna
+    assert 'forced_login_method="chatgpt"' in args and 'OPENAI_API_KEY' not in os.environ
+    ping(luna)
+'''
+
+
+def auto_start_browser(browser, binary, root):
+    root.mkdir()
+    for name in ('state', 'host', 'ledger', 'home', 'claude', 'codex', 'grok', 'proc'):
+        (root / name).mkdir(mode=0o700)
+    auth = root / 'home/.gemini/antigravity-cli/antigravity-oauth-token'
+    auth.parent.mkdir(parents=True)
+    auth.write_text(json.dumps({'id_token_email': 'agy-fixture@example.invalid', 'token': 'synthetic oauth'}))
+    codex_auth = root / 'home/.codex/auth.json'
+    codex_auth.parent.mkdir()
+    codex_auth.write_text(json.dumps({'auth_mode': 'chatgpt', 'tokens': {'account_id': 'codex-fixture'}}))
+    quotas = root / 'state/quotas'
+    quotas.mkdir()
+    (quotas / 'auto-start.json').write_text(json.dumps({
+        'node': 'quota-owner', 'codex': 'codex-fixture', 'agy': 'agy-fixture@example.invalid',
+    }))
+    usage = root / 'state/agent-usage'
+    usage.mkdir()
+    settings = usage / 'settings.json'
+    profiles = []
+    for source in ('codex', 'agy'):
+        executable = root / f'{source}.py'
+        executable.write_text(f'#!{sys.executable}\n{AUTO_START_FAKE}')
+        executable.chmod(0o700)
+        profiles.append({'id': source + '-fixture', 'source': source, 'executable': str(executable),
+                         'env': {'QUOTA_FIXTURE': str(root), 'HOME': str(root / 'home')}})
+    config = root / 'launcher.json'
+    config.write_text(json.dumps({'schema': 2, 'host_binary': str(binary.parent / 'ptyhost'),
+                                  'host_dir': str(root / 'host'), 'profiles': profiles}))
+    config.chmod(0o600)
+    subprocess.run([str(binary), '--initialize-lifecycle', str(root / 'ledger')],
+                   env={'PATH': '/usr/bin:/bin'}, check=True, capture_output=True)
+
+    def iso(epoch):
+        return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
+
+    def seed(restart=False):
+        week = 7 * 86400
+        codex_window = 30 * 86400 if restart else week
+        codex_id = 'codex:primary' if restart else 'codex:secondary'
+        captured = time.time() - 70
+        fixed = int(time.time() + week)
+        (root / 'fixed').write_text(str(fixed))
+        sonnet = ('3p-fortnight', '14d', captured + 14 * 86400) if restart else ('3p-weekly', 'weekly', fixed)
+        for source, rows in (
+            ('codex', [(codex_id, codex_window // 60, captured + codex_window),
+                       ('special:secondary', codex_window // 60, captured + codex_window)]),
+            ('agy', [('gemini-weekly', 'weekly', captured + week), sonnet]),
+        ):
+            (quotas / f'{source}.json').write_text(json.dumps({
+                'source': source, 'captured_at': iso(captured), 'buckets': [
+                    {'id': key, 'window': window, 'remaining_percent': 100, 'resets_at': iso(end)}
+                    for key, window, end in rows],
+            }))
+        return iso(captured)
+
+    port = free_port()
+    env = {**node_env(root, port, '127.0.0.0/8'), 'SESSIONDOCK_PROC_ROOT': str(root / 'proc'),
+           'SESSIONDOCK_USAGE_PRICE_SYNC': 'off', 'SESSIONDOCK_USAGE_PYTHON': sys.executable}
+
+    def server(name='quota-owner'):
+        return isolated_server(Corpus(root), binary, state_dir=root / 'state', host_dir=root / 'host',
+                               lifecycle_dir=root / 'ledger', launcher_config=config,
+                               extra_env={**env, 'SESSIONDOCK_HOSTNAME': name})
+
+    page = browser.new_page(service_workers='block')
+    collector_idle = "async () => !(await (await fetch('/api/usage')).json()).running"
+
+    def wait_for(predicate, arg=None):
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            if page.evaluate(predicate, arg):
+                return
+            page.wait_for_timeout(300)
+        raise AssertionError(f'quota observation timed out: {arg!r}')
+
+    try:
+        settings.write_text('{"enabled":false,"interval_seconds":1}')
+        seed()
+        with server() as (base, _):
+            page.goto(base + '/quotas.html')
+            page.get_by_role('button', name='刷新', exact=True).click()
+            expect(page.locator('#quota-refresh')).to_be_enabled()
+            assert not (root / 'pings').exists()
+        settings.write_text('{"enabled":true,"interval_seconds":1}')
+        for restart in (False, True):
+            if restart:
+                (root / 'restart').touch()
+            seed(restart)
+            with server() as (base, _):
+                page.goto(base + '/api/quotas')
+                expected = ['3p-fortnight', 'codex:primary'] if restart else ['gemini-weekly', 'codex:secondary']
+                wait_for(
+                    """async ids => {
+                        const {agents} = await (await fetch('/api/quotas')).json();
+                        const consumed = agents.flatMap(agent => agent.buckets)
+                          .filter(row => row.remaining_percent < 100).map(row => row.id);
+                        return ids.every(id => consumed.includes(id));
+                    }""", expected)
+                wait_for(collector_idle)
+                pings = (root / 'pings').read_text().splitlines()
+                allowed = ['gpt-6-luna', 'gemini-4-hydrogen-low']
+                if restart:
+                    allowed.extend(['gpt-6-luna', 'claude-sonnet-5-5-low'])
+                assert sorted(pings) == sorted(allowed), pings
+                assert not Path((root / 'temporary-home').read_text()).exists()
+                assert not (auth.parent / 'history.jsonl').exists()
+                page.goto(base + '/quotas.html')
+                if restart:
+                    expect(page.get_by_role('table', name='Codex')).to_contain_text('30天')
+                    expect(page.get_by_role('table', name='Codex')).to_contain_text('2%')
+                page.get_by_role('tab', name='Agy', exact=True).click()
+                table = page.get_by_role('table', name='Agy')
+                expect(table).to_contain_text('1%')
+                group = 'Claude and GPT models' if restart else 'Gemini Models'
+                deadline = table.get_by_role('row').filter(has_text=group).locator('[data-deadline]')
+                expected_reset = iso(int((root / ('claude-sonnet-5-5-low' if restart else 'gemini-4-hydrogen-low')).read_text()))
+                expect(deadline).to_have_attribute('data-deadline', expected_reset)
+                page.get_by_role('button', name='刷新', exact=True).click()
+                expect(page.locator('#quota-refresh')).to_be_enabled()
+                expect(deadline).to_have_attribute('data-deadline', expected_reset)
+        # A copied configuration must stay inactive on a second node with the same login.
+        for source in ('codex', 'agy'):
+            (quotas / f'auto-start-{source}.json').unlink()
+        (root / 'pings').unlink()
+        captured = seed(restart=True)
+        with server('quota-replica') as (base, _):
+            page.goto(base + '/api/quotas')
+            wait_for(
+                """async captured => {
+                    const {agents} = await (await fetch('/api/quotas')).json();
+                    return agents.filter(agent => ['agy', 'codex'].includes(agent.source))
+                      .every(agent => Date.parse(agent.captured_at) > Date.parse(captured));
+                }""", captured)
+            wait_for(collector_idle)
+            assert not (root / 'pings').exists()
+    finally:
+        page.close()
+
+
 def main():
     ap=argparse.ArgumentParser();ap.add_argument('--binary',default=str(BINARY));ap.add_argument('--output',default='/tmp/sessiondock-quotas-browser');args=ap.parse_args()
     binary=Path(args.binary).resolve();out=Path(args.output);out.mkdir(parents=True,exist_ok=True)
@@ -249,7 +468,9 @@ def main():
             expect(page.locator('#quota-refresh')).to_be_enabled()
             page.get_by_role('link',name='← 会话列表').click();expect(page.locator('#header-more-btn')).to_be_visible()
             assert not errors,errors
-            context.close();browser.close()
-    print('PASS quotas: Hub/local navigation, native structured queries, Claude wrapper, snapshots, failures, responsive themes')
+            context.close()
+            auto_start_browser(browser, binary, root / 'auto-start')
+            browser.close()
+    print('PASS quotas: Hub/local navigation, native queries, snapshots, failures, responsive themes, quota auto-start')
 
 if __name__=='__main__':main()

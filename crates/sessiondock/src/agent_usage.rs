@@ -1,4 +1,4 @@
-//! Native usage accounting runs off the request path and never starts an agent.
+//! Native usage accounting and the periodic quota refresh run off the request path.
 use crate::{config::Config, quotas::Quotas};
 use serde_json::{Value, json};
 use std::{
@@ -72,7 +72,7 @@ impl AgentUsage {
                     continue;
                 }
                 if std::time::Instant::now() >= due {
-                    task.start(true);
+                    task.start_with_schedule(true, true);
                     due = std::time::Instant::now() + Duration::from_secs(seconds);
                 }
             }
@@ -109,6 +109,10 @@ impl AgentUsage {
     }
 
     pub fn start(self: &Arc<Self>, collect: bool) {
+        self.start_with_schedule(collect, false);
+    }
+
+    fn start_with_schedule(self: &Arc<Self>, collect: bool, periodic: bool) {
         if self.directory.is_none()
             || self.shutdown.is_cancelled()
             || self.running.swap(true, Ordering::AcqRel)
@@ -117,7 +121,7 @@ impl AgentUsage {
         }
         let task = self.clone();
         tokio::spawn(async move {
-            let result = task.run(collect).await;
+            let result = task.run(collect, periodic).await;
             *task.error.lock().await = result
                 .err()
                 .map(|_| "采集失败，保留旧值；请检查 Python 3 与统计目录".into());
@@ -125,7 +129,7 @@ impl AgentUsage {
         });
     }
 
-    async fn run(&self, collect: bool) -> std::io::Result<()> {
+    async fn run(&self, collect: bool, periodic: bool) -> std::io::Result<()> {
         let _guard = self.edit.lock().await;
         let Some(dir) = &self.directory else {
             return Ok(());
@@ -166,7 +170,16 @@ impl AgentUsage {
         .await
         .map_err(std::io::Error::other)??;
         if collect {
-            tokio::select! { _=self.shutdown.cancelled()=>return Ok(()), _=self.quotas.collect_cached(None)=>{} }
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return Ok(()),
+                _ = async {
+                    if periodic {
+                        self.quotas.collect_periodic().await;
+                    } else {
+                        self.quotas.collect_cached(None).await;
+                    }
+                } => {}
+            }
         }
         let python = std::env::var_os("SESSIONDOCK_USAGE_PYTHON")
             .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());

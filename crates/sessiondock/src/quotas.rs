@@ -1,4 +1,4 @@
-//! Account quota snapshots. No conversation is opened and no inference is requested.
+//! Account quota snapshots and optional periodic activation of idle quota windows.
 use crate::lifecycle::{
     launcher::{CliProfile, Config},
     model::Source,
@@ -15,11 +15,13 @@ use tokio::{
     sync::Mutex,
 };
 
+mod auto_start;
 mod droid;
 
 pub struct Quotas {
     directory: Option<PathBuf>,
     profiles: Vec<CliProfile>,
+    node: String,
     /// Kiro account HOME derived from the configured scope root, as for SDK sessions.
     kiro_home: Option<PathBuf>,
     refresh: [Mutex<Option<Instant>>; 4],
@@ -81,10 +83,16 @@ pub fn save(path: &Path, value: &Value) -> std::io::Result<()> {
     result
 }
 impl Quotas {
-    pub fn new(state: Option<&Path>, config: Option<&Config>, kiro_root: Option<&Path>) -> Self {
+    pub fn new(
+        state: Option<&Path>,
+        config: Option<&Config>,
+        kiro_root: Option<&Path>,
+        node: &str,
+    ) -> Self {
         Self {
             directory: state.map(|p| p.join("quotas")),
             profiles: config.map(|c| c.profiles.clone()).unwrap_or_default(),
+            node: node.to_owned(),
             kiro_home: kiro_root
                 .and_then(crate::sessions::kiro::account_home)
                 .map(Path::to_path_buf),
@@ -149,15 +157,30 @@ impl Quotas {
         Some(value)
     }
     pub async fn collect(&self) -> Value {
-        self.collect_selected(None, false).await
+        self.collect_selected(None, false, &Value::Null).await
     }
     pub async fn collect_source(&self, source: &str) -> Value {
-        self.collect_selected(Some(source), false).await
+        self.collect_selected(Some(source), false, &Value::Null)
+            .await
     }
     pub async fn collect_cached(&self, source: Option<&str>) -> Value {
-        self.collect_selected(source, true).await
+        self.collect_selected(source, true, &Value::Null).await
     }
-    async fn collect_selected(&self, selected: Option<&str>, cached: bool) -> Value {
+    pub async fn collect_periodic(&self) {
+        let settings = match &self.directory {
+            Some(dir) => read_snapshot(&dir.join("auto-start.json"), "").await,
+            None => None,
+        };
+        let settings = settings.filter(|value| value["node"] == self.node);
+        self.collect_selected(None, true, &settings.unwrap_or(Value::Null))
+            .await;
+    }
+    async fn collect_selected(
+        &self,
+        selected: Option<&str>,
+        cached: bool,
+        auto_start: &Value,
+    ) -> Value {
         let requested_at = Instant::now();
         let Some(dir) = &self.directory else {
             return self.read().await;
@@ -210,7 +233,7 @@ impl Quotas {
             let mut value = match result {
                 Ok(Ok(value)) => value,
                 _ => {
-                    let mut previous = previous;
+                    let mut previous = previous.clone();
                     previous["error_code"] = json!(if missing_cli {
                         "cli_missing"
                     } else if result.is_err() {
@@ -233,6 +256,24 @@ impl Quotas {
                 value["error"] = json!("快照保存失败，本次结果仅在当前页面有效");
             }
             *completed = Some(Instant::now());
+            drop(completed);
+            if let Some(account) = auto_start[source]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                && value["error"].is_null()
+                && auto_start::run(profile, dir, account, &previous, &value).await
+            {
+                // Re-read the account after sending. A failed verification
+                // leaves the original successful snapshot available.
+                let mut completed = self.refresh[slot].lock().await;
+                if let Ok(Ok(fresh)) =
+                    tokio::time::timeout(Duration::from_secs(25), query(profile, None)).await
+                    && save(&path, &fresh).is_ok()
+                {
+                    value = fresh;
+                    *completed = Some(Instant::now());
+                }
+            }
             value["configured"] = json!(true);
             Some(value)
         };
@@ -266,14 +307,10 @@ fn source_name(source: Source) -> &'static str {
         _ => "",
     }
 }
-async fn query(profile: &CliProfile, kiro_home: Option<&Path>) -> Result<Value, ()> {
-    if profile.source == Source::Droid {
-        return droid::query(profile).await;
-    }
+fn background_cli(profile: &CliProfile) -> Command {
     let mut command = Command::new(&profile.executable);
     crate::lifecycle::launcher::background_command(command.as_std_mut());
     command
-        .args(&profile.args)
         .envs(&profile.env)
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
@@ -288,6 +325,14 @@ async fn query(profile: &CliProfile, kiro_home: Option<&Path>) -> Result<Value, 
     {
         command.env_remove(key);
     }
+    command
+}
+async fn query(profile: &CliProfile, kiro_home: Option<&Path>) -> Result<Value, ()> {
+    if profile.source == Source::Droid {
+        return droid::query(profile).await;
+    }
+    let mut command = background_cli(profile);
+    command.args(&profile.args);
     if profile.source == Source::Kiro {
         return kiro_query(command, profile, kiro_home).await;
     }

@@ -234,6 +234,30 @@ SDK 查询保留服务端查询开始时间，持久化时丢弃被较新采集�
 账号快照广播使用新版通道，避免尚未重载的旧页面继续注入未经核实的通知数值。
 见[通知顺序回归](../tests/codex_quota_order_browser.py)。
 
+### 额度窗口自动启动
+
+DELTA：节点的周期用量任务可以为等待首条消息的 Codex、Agy 额度窗口发送一次无痕
+`ping`。每个账号只指定一台节点。在该节点的私有
+`<SESSIONDOCK_STATE_DIR>/quotas/auto-start.json` 写入账号映射
+`{"node":"<节点名>","codex":"<account_id>","agy":"<id_token_email>"}`，下一轮周期采集生效。
+节点名取本节点 `/api/health` 的 `hostname`。写入前按账号去重，未配置的来源关闭。
+账号取当前启动器作用域中 Codex `auth.json` 的 `tokens.account_id` 或 Agy
+`antigravity-oauth-token` 的 `id_token_email`。
+发送前核对节点名和启动器当前的本地登录，任一不符即跳过。
+页面打开、手动刷新和 SDK 额度查询继续只读。
+
+两次成功采样至少间隔一分钟，额度均为 100%，剩余时间和原生窗口长度相差不超过两分钟，
+且重置时间随采集时刻同步后移，才视为等待首条消息。配套窗口已耗尽时跳过该组。
+检测使用 Codex 返回的分钟数和 Agy 返回的明确时长，适用于至少一天的窗口。只给出
+日历月标签而无明确时长时跳过。同一额度组的多个待启动窗口合并为一次请求。Codex 使用文件保存的
+ChatGPT 登录、GPT-6 Luna 低档及原生 `exec --ephemeral`。
+Agy 的 Gemini 组使用 Gemini 4 Hydrogen (Low)，第三方组使用 Claude Sonnet 5.5 (Low)。
+Agy 先在只携带现有登录凭据的临时目录核对原生模型目录，请求结束后清理目录。
+
+同一额度组、同一时长的窗口最多在一个周期内尝试一次，重启后依然生效。节点日志记录发起结果，随后重读
+官方额度。重置时间缺失、未核对到所需模型、登录异常时跳过。用量历史仍由供应商的
+账号接口提供。见 [额度浏览器回归](../tests/quotas_browser.py)。
+
 ## Claude 接入
 
 显式安装（路径由部署环境提供，不在仓库保存个人配置）：
