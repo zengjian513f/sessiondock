@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from playwright.sync_api import sync_playwright, expect
 from codex_sdk_browser import build, server, THREAD
 from codex_sdk_fixtures import FakeAppServer
-from history_fixtures import BINARY, codex_row
+from history_fixtures import BINARY, codex_message, codex_row, encoded
 from hub_fixtures import Hub, free_port
 from node_auth_fixtures import TOKEN, node_env
 from sdk_ui_fixtures import start_sdk
@@ -20,6 +20,56 @@ QUESTIONS = [
      'options': ['采用上述规则', '用户输入也始终完整显示', '只让最终回答完整显示，过程说明仍折叠']},
     {'title': '补充说明 / Additional details'},
 ]
+
+VERIFIED_TURN = 'verified-answer-turn'
+VERIFIED_QUESTION = '本轮要验证哪组配置？'
+VERIFIED_CHOICE = '只验证基础配置'
+VERIFIED_REPLY = '我会按你选的配置继续。'
+
+
+def append_verified_answer(rollout):
+    def response(role, text, phase=None):
+        row = codex_message(role, text)
+        row['payload']['internal_chat_message_metadata_passthrough'] = {'turn_id': VERIFIED_TURN}
+        if phase:
+            row['payload']['phase'] = phase
+        return row
+
+    rows = [
+        codex_row('event_msg', {'type': 'task_started', 'turn_id': VERIFIED_TURN}),
+        response('user', '验证之前先确认配置。'),
+        codex_row('response_item', {'type': 'custom_tool_call', 'name': 'exec',
+            'call_id': 'outer-call', 'input': 'text(await tools.message_user__request_user_input(...))'}),
+        codex_row('retained_context', {'type': 'verified_answer', 'turn_id': VERIFIED_TURN,
+            'call_id': 'exec-inner-call', 'acceptance_order': 8, 'questions': [
+                {'question': VERIFIED_QUESTION, 'answer': VERIFIED_CHOICE},
+                {'question': '补充说明', 'answer': '保留上一次的结果。'},
+            ]}),
+        codex_row('response_item', {'type': 'custom_tool_call_output', 'call_id': 'outer-call',
+            'output': json.dumps({'answers': {'config': {'answers': [VERIFIED_CHOICE]}}}, ensure_ascii=False)}),
+        response('assistant', VERIFIED_REPLY, 'commentary'),
+        response('assistant', '配置验证已完成。', 'final_answer'),
+        codex_row('event_msg', {'type': 'task_complete', 'turn_id': VERIFIED_TURN}),
+    ]
+    with rollout.open('ab') as stream:
+        stream.writelines(map(encoded, rows))
+
+
+def check_verified_answer(page, pane, screenshot):
+    turn = pane.locator(f'.turn-process[data-turn-id="{VERIFIED_TURN}"]')
+    turn.locator('.turn-toolbar .fold-toggle').click()
+    answer = turn.locator('.msg[data-role="answer"]')
+    expect(answer).to_have_count(1)
+    expect(answer).to_contain_text(VERIFIED_QUESTION)
+    expect(answer).to_contain_text(VERIFIED_CHOICE)
+    expect(answer).to_contain_text('保留上一次的结果。')
+    expect(answer.locator('input, button[data-question-option]')).to_have_count(0)
+    reply = turn.locator('.msg[data-role="assistant"]').get_by_text(VERIFIED_REPLY, exact=True)
+    expect(reply).to_be_visible()
+    assert answer.evaluate('(node, reply) => !!(node.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING)',
+                           reply.element_handle())
+    answer.scroll_into_view_if_needed()
+    page.screenshot(path=str(screenshot))
 
 
 def main():
@@ -36,6 +86,7 @@ def main():
             with tempfile.TemporaryDirectory(prefix='sd-sdk-question-') as tmp:
                 root = Path(tmp)
                 corpus = build(root)
+                append_verified_answer(corpus.paths['sdk'])
                 port = free_port()
                 extra = node_env(root, port, '127.0.0.0/8') if target == 'hub' else {}
                 with FakeAppServer(root/'app.sock', corpus.paths['sdk'], THREAD) as fake, \
@@ -54,7 +105,19 @@ def main():
                     page.on('pageerror', lambda error: errors.append(str(error)))
                     page.goto(base, wait_until='networkidle')
                     uid_tail = corpus.uid('sdk').split(':', 1)[1]
-                    page.locator(f'#side .item[data-uid$="{uid_tail}"]').click()
+                    session = page.locator(f'#side .item[data-uid$="{uid_tail}"]')
+                    query = page.locator('#q')
+                    query.fill(VERIFIED_CHOICE)
+                    query.press('Enter')
+                    expect(session.locator('.snip mark')).to_have_text(VERIFIED_CHOICE)
+                    page.locator('#side-search-exit').click()
+                    session.click()
+                    check_verified_answer(page, page.locator('.sdk-history'),
+                                          args.screenshots/f'{label}-verified-sdk.png')
+                    page.locator('#a-chat').click()
+                    check_verified_answer(page, page.locator('#msgs'),
+                                          args.screenshots/f'{label}-verified-chat.png')
+                    page.locator('#a-sdk').click()
                     start_sdk(page)
                     expect(page.locator('#sdk-input')).to_be_visible()
                     page.locator('#sdk-input').click()
@@ -150,7 +213,7 @@ def main():
                     assert len(fake.methods('turn/steer')) == 1
                     assert not errors, errors
                     context.close()
-                    print(f'PASS {label}: live tool order, disclosure, history, reload, selection/free text, retry, steer/start, draft', flush=True)
+                    print(f'PASS {label}: verified answer history, live tool order, disclosure, reload, selection/free text, retry, steer/start, draft', flush=True)
         browser.close()
 
 

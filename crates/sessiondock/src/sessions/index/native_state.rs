@@ -120,6 +120,7 @@ impl Record {
                     | "agent_reasoning"
             ),
             "compacted" => true,
+            "retained_context" => self.payload.kind == "verified_answer",
             _ => false,
         }
     }

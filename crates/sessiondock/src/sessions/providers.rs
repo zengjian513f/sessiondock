@@ -681,6 +681,23 @@ impl Parser<'_> {
                       json!({"counted": false, "event_kind": "compact", "event_id": format!("compact:{id}")}));
             return Ok(());
         }
+        if kind == "retained_context" && payload["type"] == "verified_answer" {
+            let answers = payload["questions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let question = entry["question"].as_str()?;
+                    let answer = entry["answer"].as_str()?;
+                    (!answer.trim().is_empty()).then(|| format!("{question}\n\n• {answer}"))
+                })
+                .collect::<Vec<_>>();
+            if !answers.is_empty() {
+                self.turn = string(&payload["turn_id"]);
+                self.emit(end, "answer", answers.join("\n\n"), &ts, json!({}));
+            }
+            return Ok(());
+        }
         if kind != "event_msg" && kind != "response_item" {
             // e.g. token_usage_record / inter_agent_communication_metadata:
             // the reference adapter falls through without a message.

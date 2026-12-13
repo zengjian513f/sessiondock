@@ -47,7 +47,7 @@ use crate::{
 
 /// Bump when the cache format, searchable projection (including provider and
 /// parent history parsers), or deterministic open errors change.
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 /// Memory-only cap when no directory is configured.
 pub const MEMORY_ONLY_BYTES: u64 = 64 * 1024 * 1024;
 /// Default byte budget of the resident folded copies

@@ -598,6 +598,7 @@ pub fn skipped_warnings(source: &str, records: &Records) -> Vec<String> {
             },
             "codex" => match kind {
                 "session_meta" | "turn_context" | "compacted" => {}
+                "retained_context" if value["payload"]["type"] == "verified_answer" => {}
                 "event_msg" => match value["payload"]["type"].as_str().unwrap_or("") {
                     "task_started" | "task_complete" | "turn_aborted" | "user_message"
                     | "agent_message" | "agent_reasoning" | "token_count" => {}
