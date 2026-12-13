@@ -12,11 +12,9 @@ const CodexSdkGoal = {
     const compact = view.pane.querySelector('[data-sdk-action="compact"]');
     compact.classList.add('sdk-fixed-action');
     pickers.insertBefore(compact, more);
-    const button = el('button', 'new-model-option sdk-action');
-    button.id = 'sdk-goal'; button.type = 'button'; button.title = 'Goal 目标';
-    button.setAttribute('aria-label', 'Goal 目标'); button.setAttribute('aria-expanded', 'false');
+    const button = SdkUI.actionButton({id: 'sdk-goal', label: 'Goal 目标', icon: 'goal'});
+    button.setAttribute('aria-expanded', 'false');
     button.setAttribute('aria-controls', 'sdk-goal-menu');
-    button.innerHTML = uiIcon('goal');
     pickers.insertBefore(button, more);
     const panel = el('div', 'new-model-menu sdk-toolbar-menu sdk-goal-menu');
     panel.id = 'sdk-goal-menu'; panel.setAttribute('popover', 'auto');
@@ -159,8 +157,8 @@ const CodexSdkGoal = {
       else await this.load(view);
       return true;
     }
-    if (await this.mutate(view, argument) && this.current(view, state) && input === view.input && input.value === text) {
-      input.value = ''; view.fitInput(); CodexSdkCompose.input(view);
+    if (await this.mutate(view, argument) && this.current(view, state) && input === view.input) {
+      view.clearCommandInput(text);
     }
     return true;
   },

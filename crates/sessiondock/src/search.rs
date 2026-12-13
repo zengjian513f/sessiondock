@@ -99,17 +99,30 @@ impl SearchError {
     }
 }
 
+pub(super) fn session_error_code(status: u16) -> &'static str {
+    if status == 501 {
+        "unsupported_history"
+    } else {
+        "session_error"
+    }
+}
+
 impl From<SessionError> for SearchError {
     fn from(error: SessionError) -> Self {
         Self::new(
             error.status,
-            if error.status == 501 {
-                "unsupported_history"
-            } else {
-                "session_error"
-            },
+            session_error_code(error.status),
             error.message,
         )
+    }
+}
+
+impl From<SearchError> for SessionError {
+    fn from(error: SearchError) -> Self {
+        Self {
+            status: error.status,
+            message: error.message,
+        }
     }
 }
 
@@ -235,14 +248,9 @@ fn invalid_regex(error: impl std::fmt::Display) -> SearchError {
 /// Digits and `_` still join, and a non-letter edge still blocks on any word
 /// neighbour, matching `fold::word_edge_blocks`.
 fn whole_word(source: &str) -> String {
-    const CJK: &str =
-        r"\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}";
-    let non_cjk_letter = format!(r"(?:[\p{{L}}&&[^{CJK}]])", CJK = CJK);
-    let split = format!(
-        r"(?<=[{CJK}])(?={non})|(?<={non})(?=[{CJK}])",
-        CJK = CJK,
-        non = non_cjk_letter,
-    );
+    let cjk = fold::CJK_SCRIPTS;
+    let non_cjk_letter = format!(r"(?:[\p{{L}}&&[^{cjk}]])");
+    let split = format!(r"(?<=[{cjk}])(?={non_cjk_letter})|(?<={non_cjk_letter})(?=[{cjk}])");
     // The leading check looks at the character before the match; the trailing
     // check looks at the character after it. The script-split alternatives
     // are the same text at those two positions.
@@ -424,14 +432,20 @@ fn collapse(raw: &str) -> String {
         .join(" ")
 }
 
+fn tail_char_offset(s: &str, chars: usize) -> usize {
+    if chars == 0 {
+        return s.len();
+    }
+    s.char_indices()
+        .rev()
+        .nth(chars - 1)
+        .map_or(0, |(offset, _)| offset)
+}
+
 /// The snippet: 40 characters before the first hit, 150 after, terminal
 /// colours removed and whitespace collapsed.
 fn snippet(haystack: &str, start: usize, end: usize) -> String {
-    let lo = haystack[..start]
-        .char_indices()
-        .rev()
-        .nth(SNIPPET_BEFORE - 1)
-        .map_or(0, |(offset, _)| offset);
+    let lo = tail_char_offset(&haystack[..start], SNIPPET_BEFORE);
     let hi = haystack[end..]
         .char_indices()
         .nth(SNIPPET_AFTER)
@@ -488,19 +502,10 @@ impl<'q> Scanner<'q> {
     }
 
     fn remember_tail(&mut self, chunk: &str) {
-        let keep = chunk
-            .char_indices()
-            .rev()
-            .nth(SNIPPET_BEFORE - 1)
-            .map_or(0, |(offset, _)| offset);
+        let keep = tail_char_offset(chunk, SNIPPET_BEFORE);
         if keep == 0 {
             self.tail.push_str(chunk);
-            let trim = self
-                .tail
-                .char_indices()
-                .rev()
-                .nth(SNIPPET_BEFORE - 1)
-                .map_or(0, |(offset, _)| offset);
+            let trim = tail_char_offset(&self.tail, SNIPPET_BEFORE);
             self.tail.drain(..trim);
         } else {
             self.tail.clear();
@@ -517,12 +522,7 @@ impl<'q> Scanner<'q> {
                 // Fewer than 40 characters in this chunk: the rest of the
                 // context ends the previous chunk.
                 let have = chunk[..start].chars().count();
-                let lo = self
-                    .tail
-                    .char_indices()
-                    .rev()
-                    .nth(SNIPPET_BEFORE - have - 1)
-                    .map_or(0, |(offset, _)| offset);
+                let lo = tail_char_offset(&self.tail, SNIPPET_BEFORE - have);
                 raw.push_str(&self.tail[lo..]);
                 raw.push_str(&chunk[..start]);
             }
@@ -854,7 +854,7 @@ pub fn execute(
                             return Err(SearchError::cancelled());
                         }
                         errors.push(json!({"uid": uid, "sid":row["sid"],"source": row["source"], "name": row["title"],
-                            "status": error.status, "code": if error.status == 501 { "unsupported_history" } else { "session_error" },
+                            "status": error.status, "code": session_error_code(error.status),
                             "error": error.message}));
                     }
                 }

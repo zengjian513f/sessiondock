@@ -527,21 +527,7 @@ pub(super) fn sanitize_output_with_media(
                     parts.push(envelope);
                     continue;
                 }
-                // Text blocks need no copy because they never enter the
-                // cleaned chunk array. Other serializable parts follow
-                // `_stringify` rather than rejecting the tool result.
-                let text_block = matches!(
-                    part["type"].as_str(),
-                    Some("text" | "input_text" | "output_text" | "summary_text")
-                );
-                if text_block {
-                    continue;
-                }
-                if let Some(image) = super::image_content::native_image(part, context) {
-                    media.push(image);
-                } else {
-                    output_text(part)?;
-                }
+                collect_non_chunk_part(part, context, &mut media)?;
             }
             return Ok((Value::Array(parts), media));
         }
@@ -557,6 +543,27 @@ pub(super) fn sanitize_output_with_media(
         Ok((cleaned, media))
     }
     sanitize(value, context)
+}
+
+/// Text blocks need no copy because they never enter the cleaned chunk array;
+/// other non-image parts validate through `output_text`.
+fn collect_non_chunk_part(
+    part: &Value,
+    context: Option<&super::MediaContext<'_>>,
+    media: &mut Vec<crate::media::NativeImage>,
+) -> Result<(), String> {
+    if matches!(
+        part["type"].as_str(),
+        Some("text" | "input_text" | "output_text" | "summary_text")
+    ) {
+        return Ok(());
+    }
+    if let Some(image) = super::image_content::native_image(part, context) {
+        media.push(image);
+    } else {
+        output_text(part)?;
+    }
+    Ok(())
 }
 
 fn codex_envelope_fields(exit_code: Option<i64>, duration: Option<f64>, error: bool) -> Value {
@@ -645,18 +652,7 @@ pub(super) fn codex_output_with_media(
                 error |= mcp_error;
                 continue;
             }
-            let text_block = matches!(
-                part["type"].as_str(),
-                Some("text" | "input_text" | "output_text" | "summary_text")
-            );
-            if text_block {
-                continue;
-            }
-            if let Some(image) = super::image_content::native_image(part, context) {
-                media.push(image);
-            } else {
-                output_text(part)?;
-            }
+            collect_non_chunk_part(part, context, &mut media)?;
         }
         return Ok((
             text,

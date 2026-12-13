@@ -329,7 +329,6 @@ pub struct Started {
 }
 pub struct LaunchFailure {
     pub authority: StartAuthority,
-    pub error: Error,
 }
 
 /// Read the configured launcher file with ordinary path semantics.
@@ -1036,8 +1035,8 @@ impl Launcher {
             }
             Ok(())
         })();
-        if let Err(error) = checked {
-            return Err(LaunchFailure { authority, error });
+        if checked.is_err() {
+            return Err(LaunchFailure { authority });
         }
         let remote = record.spec().source() == Source::Codex
             && self
@@ -1070,36 +1069,28 @@ impl Launcher {
                     || crate::codex_sdk::managed::is_managed(endpoint)
             })
         {
-            return Err(LaunchFailure {
-                authority,
-                error: Error::SpawnFailed(std::io::ErrorKind::ConnectionRefused),
-            });
+            return Err(LaunchFailure { authority });
         }
-        let argv = match self.argv(record, remote) {
-            Ok(argv) => argv,
-            Err(error) => return Err(LaunchFailure { authority, error }),
+        let Ok(argv) = self.argv(record, remote) else {
+            return Err(LaunchFailure { authority });
         };
-        if let Err(error) = self.prepare_droid_settings(record, &argv) {
-            return Err(LaunchFailure { authority, error });
+        if self.prepare_droid_settings(record, &argv).is_err() {
+            return Err(LaunchFailure { authority });
         }
         if record.spec().source() == Source::Opencode
             && *record.spec().launch() == Launch::NewAssigned
-            && let Err(error) = self.opencode_create(record)
+            && self.opencode_create(record).is_err()
         {
-            return Err(LaunchFailure { authority, error });
+            return Err(LaunchFailure { authority });
         }
-        let host_binary = match current_executable(&self.host_binary) {
-            Ok(host_binary) => host_binary,
-            Err(error) => return Err(LaunchFailure { authority, error }),
+        let Ok(host_binary) = current_executable(&self.host_binary) else {
+            return Err(LaunchFailure { authority });
         };
         let no_record = record.spec().source() != Source::Shell
             && host_accepts_no_record(&host_binary, self.host_dir());
         match spawn_detached(self.command(&host_binary, record, &argv, no_record)) {
             Ok(child) => Ok(Started { authority, child }),
-            Err(error) => Err(LaunchFailure {
-                authority,
-                error: Error::SpawnFailed(error.kind()),
-            }),
+            Err(_) => Err(LaunchFailure { authority }),
         }
     }
 

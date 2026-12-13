@@ -8,11 +8,8 @@
 
 use std::{
     env,
-    io::IoSlice,
     path::{Path, PathBuf},
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
     time::Duration,
 };
 
@@ -24,16 +21,16 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
-};
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::{
     Message as TungMsg, client::IntoClientRequest, protocol::CloseFrame as TungCloseFrame,
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::error::ApiError;
+use crate::{
+    error::ApiError,
+    voice::{MaybeTlsStream, parse_ws_endpoint},
+};
 
 pub const IME_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -308,102 +305,6 @@ impl ImeService {
             }
         }
     }
-}
-
-enum MaybeTlsStream {
-    Plain(TcpStream),
-    Tls(Box<tokio_native_tls::TlsStream<TcpStream>>),
-}
-
-impl AsyncRead for MaybeTlsStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
-        }
-    }
-}
-
-impl AsyncWrite for MaybeTlsStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
-        }
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[IoSlice<'_>],
-    ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
-        }
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        match self {
-            Self::Plain(s) => AsyncWrite::is_write_vectored(s),
-            Self::Tls(s) => AsyncWrite::is_write_vectored(&**s),
-        }
-    }
-}
-
-fn parse_ws_endpoint(url: &str) -> Result<(bool, String, u16), String> {
-    let (tls, rest) = if let Some(r) = url.strip_prefix("wss://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("ws://") {
-        (false, r)
-    } else {
-        return Err("无效的输入法 WebSocket 地址".to_string());
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let default_port = if tls { 443 } else { 80 };
-    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-        let (h, rem) = bracketed
-            .split_once(']')
-            .ok_or_else(|| "无效的 IPv6 输入法地址".to_string())?;
-        let p = rem
-            .strip_prefix(':')
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(default_port);
-        (h.to_string(), p)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        let port = p
-            .parse::<u16>()
-            .map_err(|_| "无效的输入法端口".to_string())?;
-        (h.to_string(), port)
-    } else {
-        (authority.to_string(), default_port)
-    };
-    if host.is_empty() {
-        return Err("无效的输入法主机名".to_string());
-    }
-    Ok((tls, host, port))
 }
 
 async fn connect_upstream_ws(

@@ -172,7 +172,6 @@ impl ObservationEvidence {
 pub struct LifecycleStore {
     disk: disk::Disk,
     document: Document,
-    fingerprint: String,
     owner: String,
 }
 impl LifecycleStore {
@@ -189,11 +188,10 @@ impl LifecycleStore {
         };
         let bytes = json::encode(&document)?;
         let mut disk = disk::Disk::open(directory, true)?;
-        let fingerprint = disk.persist(&bytes, None)?;
+        disk.persist(&bytes)?;
         Ok(Self {
             disk,
             document,
-            fingerprint,
             owner,
         })
     }
@@ -208,7 +206,6 @@ impl LifecycleStore {
         let mut store = Self {
             disk,
             document,
-            fingerprint: disk::hash(&bytes),
             owner: random()?,
         };
         if store.document.legacy
@@ -295,7 +292,9 @@ impl LifecycleStore {
                 crate::sessions::opencode::new_session_id()
                     .map_err(|_| Error::RandomUnavailable)?,
             ),
-            Launch::NewAssigned => Some(uuid_v4()?),
+            Launch::NewAssigned => {
+                Some(crate::sdk_common::uuid_v4().map_err(|_| Error::RandomUnavailable)?)
+            }
             _ => None,
         };
         let record = Record {
@@ -726,21 +725,15 @@ impl LifecycleStore {
         }
         let bytes = self.disk.read()?.ok_or(Error::MissingLedger)?;
         self.document = json::decode(&bytes)?;
-        self.fingerprint = disk::hash(&bytes);
         Ok(())
     }
     fn commit(&mut self, mut next: Document) -> Result<(), Error> {
         next.legacy = false;
         // Validation/capacity failures happen before disk writes and authorize no work.
         let bytes = json::encode(&next)?;
-        match self.disk.persist(&bytes, Some(&self.fingerprint)) {
-            Ok(fingerprint) => {
-                self.document = next;
-                self.fingerprint = fingerprint;
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+        self.disk.persist(&bytes)?;
+        self.document = next;
+        Ok(())
     }
 }
 fn now_unix() -> u64 {
@@ -758,20 +751,4 @@ fn random() -> Result<String, Error> {
 /// Explicit request IDs still retain the durable replay behavior.
 pub fn fresh_request_id() -> Result<String, Error> {
     random()
-}
-/// Lowercase RFC 4122 version-4 text UUID from the OS random source.
-fn uuid_v4() -> Result<String, Error> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).map_err(|_| Error::RandomUnavailable)?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    ))
 }

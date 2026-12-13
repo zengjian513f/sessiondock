@@ -434,28 +434,7 @@ impl Config {
         let kiro = match env::var_os("SESSIONDOCK_KIRO_ROOT") {
             Some(value) if value.is_empty() => None,
             Some(_) => root("SESSIONDOCK_KIRO_ROOT", true)?,
-            None => env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|home| {
-                    let configured = [&claude, &codex, &grok, &opencode, &agy];
-                    let any_set = configured.iter().any(|r| r.is_some());
-                    !any_set
-                        || configured
-                            .iter()
-                            .filter_map(|r| r.as_deref())
-                            .any(|p| p.starts_with(home))
-                })
-                .and_then(|home| {
-                    let configured = home.join(".kiro/sessions");
-                    match configured.canonicalize() {
-                        Ok(path) if path.is_dir() => Some(path),
-                        Ok(_) => None,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            std::path::absolute(configured).ok()
-                        }
-                        Err(_) => None,
-                    }
-                }),
+            None => default_home_root(&[&claude, &codex, &grok, &opencode, &agy], ".kiro/sessions"),
         };
         // CodeBuddy keeps `<cwd slug>/<sid>.jsonl` under ~/.codebuddy/projects.
         // Empty disables it; otherwise the default follows the Kiro rule: only
@@ -463,80 +442,26 @@ impl Config {
         let codebuddy = match env::var_os("SESSIONDOCK_CODEBUDDY_ROOT") {
             Some(value) if value.is_empty() => None,
             Some(_) => root("SESSIONDOCK_CODEBUDDY_ROOT", true)?,
-            None => env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|home| {
-                    let configured = [&claude, &codex, &grok, &opencode, &agy];
-                    let any_set = configured.iter().any(|r| r.is_some());
-                    !any_set
-                        || configured
-                            .iter()
-                            .filter_map(|r| r.as_deref())
-                            .any(|p| p.starts_with(home))
-                })
-                .and_then(|home| {
-                    let configured = home.join(".codebuddy/projects");
-                    match configured.canonicalize() {
-                        Ok(path) if path.is_dir() => Some(path),
-                        Ok(_) => None,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            std::path::absolute(configured).ok()
-                        }
-                        Err(_) => None,
-                    }
-                }),
+            None => default_home_root(
+                &[&claude, &codex, &grok, &opencode, &agy],
+                ".codebuddy/projects",
+            ),
         };
         let droid = match env::var_os("SESSIONDOCK_DROID_ROOT") {
             Some(value) if value.is_empty() => None,
             Some(_) => root("SESSIONDOCK_DROID_ROOT", true)?,
-            None => env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|home| {
-                    let configured = [&claude, &codex, &grok, &opencode, &agy];
-                    let any_set = configured.iter().any(|r| r.is_some());
-                    !any_set
-                        || configured
-                            .iter()
-                            .filter_map(|r| r.as_deref())
-                            .any(|p| p.starts_with(home))
-                })
-                .and_then(|home| {
-                    let configured = home.join(".factory/sessions");
-                    match configured.canonicalize() {
-                        Ok(path) if path.is_dir() => Some(path),
-                        Ok(_) => None,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            std::path::absolute(configured).ok()
-                        }
-                        Err(_) => None,
-                    }
-                }),
+            None => default_home_root(
+                &[&claude, &codex, &grok, &opencode, &agy],
+                ".factory/sessions",
+            ),
         };
         let omp = match env::var_os("SESSIONDOCK_OMP_ROOT") {
             Some(value) if value.is_empty() => None,
             Some(_) => root("SESSIONDOCK_OMP_ROOT", true)?,
-            None => env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|home| {
-                    let configured = [&claude, &codex, &grok, &opencode, &agy];
-                    let any_set = configured.iter().any(|r| r.is_some());
-                    !any_set
-                        || configured
-                            .iter()
-                            .filter_map(|r| r.as_deref())
-                            .any(|p| p.starts_with(home))
-                })
-                .and_then(|home| {
-                    let configured = home.join(".omp/agent/sessions");
-                    match configured.canonicalize() {
-                        Ok(path) if path.is_dir() => Some(path),
-                        Ok(_) => None,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            std::path::absolute(configured).ok()
-                        }
-                        Err(_) => None,
-                    }
-                }),
+            None => default_home_root(
+                &[&claude, &codex, &grok, &opencode, &agy],
+                ".omp/agent/sessions",
+            ),
         };
         config.roots = SessionRoots {
             claude,
@@ -869,4 +794,28 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn default_home_root(configured: &[&Option<PathBuf>], subpath: &str) -> Option<PathBuf> {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| {
+            let any_set = configured.iter().any(|r| r.is_some());
+            !any_set
+                || configured
+                    .iter()
+                    .filter_map(|r| r.as_deref())
+                    .any(|p| p.starts_with(home))
+        })
+        .and_then(|home| {
+            let configured = home.join(subpath);
+            match configured.canonicalize() {
+                Ok(path) if path.is_dir() => Some(path),
+                Ok(_) => None,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    std::path::absolute(configured).ok()
+                }
+                Err(_) => None,
+            }
+        })
 }

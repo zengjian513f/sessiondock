@@ -58,29 +58,7 @@ async fn read_snapshot(path: &Path, source: &str) -> Option<Value> {
     Some(value)
 }
 pub fn save(path: &Path, value: &Value) -> std::io::Result<()> {
-    use std::io::Write;
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let temp = path.with_extension(format!(
-        "{}.tmp",
-        getrandom::u64().map_err(std::io::Error::other)?
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| {
-        let mut file = options.open(&temp)?;
-        file.write_all(&serde_json::to_vec(value)?)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temp);
-    }
-    result
+    crate::sdk_common::save_atomic_unique(path, value)
 }
 impl Quotas {
     pub fn new(
@@ -121,10 +99,7 @@ impl Quotas {
                 self.directory.is_some()
                     && ((source == "claude" && claude_configured)
                         || (source != "claude"
-                            && self
-                                .profiles
-                                .iter()
-                                .any(|p| source_name(p.source) == source)))
+                            && self.profiles.iter().any(|p| p.source.as_str() == source)))
             );
             agents.push(value);
         }
@@ -189,10 +164,7 @@ impl Quotas {
             if selected.is_some_and(|selected| selected != source) {
                 return None;
             }
-            let profile = self
-                .profiles
-                .iter()
-                .find(|p| source_name(p.source) == source)?;
+            let profile = self.profiles.iter().find(|p| p.source.as_str() == source)?;
             let slot = COLLECTED.iter().position(|name| *name == source)?;
             let mut completed = self.refresh[slot].lock().await;
             let path = dir.join(format!("{source}.json"));
@@ -295,16 +267,6 @@ impl Quotas {
             }
         }
         data
-    }
-}
-fn source_name(source: Source) -> &'static str {
-    match source {
-        Source::Codex => "codex",
-        Source::Claude => "claude",
-        Source::Agy => "agy",
-        Source::Kiro => "kiro",
-        Source::Droid => "droid",
-        _ => "",
     }
 }
 fn background_cli(profile: &CliProfile) -> Command {

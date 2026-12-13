@@ -8,8 +8,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sha1::{Digest, Sha1};
-
 use super::{Error, LEDGER_FILENAME};
 
 const TEMP_PREFIX: &str = ".lifecycle-tmp-";
@@ -148,12 +146,7 @@ impl Disk {
         Ok(Some(bytes))
     }
 
-    pub(super) fn persist(
-        &mut self,
-        bytes: &[u8],
-        expected: Option<&str>,
-    ) -> Result<String, Error> {
-        let _ = expected;
+    pub(super) fn persist(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let mut temporary = self.create_temp()?;
         let file = temporary.file.as_mut().expect("owned temp handle");
         file.write_all(bytes)
@@ -176,10 +169,7 @@ impl Disk {
             .sync_all()
             .map_err(|_| Error::Uncertain)?;
         self.last_version = crate::file_version::FileVersion::read(&ledger_path);
-        // Verify the actual installed bytes before acknowledging memory. Any
-        // post-rename failure is uncertain, never a safe-before-write error.
-        let fingerprint = hash(bytes);
-        Ok(fingerprint)
+        Ok(())
     }
 
     fn create_temp(&self) -> Result<Temporary, Error> {
@@ -212,10 +202,6 @@ impl Disk {
             io::ErrorKind::AlreadyExists,
         ))
     }
-}
-
-pub(super) fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha1::digest(bytes))
 }
 
 struct Temporary {

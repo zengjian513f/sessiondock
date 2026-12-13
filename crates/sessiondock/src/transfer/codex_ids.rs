@@ -29,32 +29,37 @@ fn scalar(v: &mut Value, kind: Identity, map: &mut Mapper<'_>) -> Result<(), Tra
     }
     Ok(())
 }
+pub(super) const THREAD_SCALAR_KEYS: &[&str] = &[
+    "thread_id",
+    "sender_thread_id",
+    "receiver_thread_id",
+    "new_thread_id",
+    "agent_thread_id",
+    "senderThreadId",
+    "receiverThreadId",
+    "agentThreadId",
+];
+pub(super) const THREAD_LIST_KEYS: &[&str] = &["receiver_thread_ids", "receiverThreadIds"];
+pub(super) const THREAD_AGENT_KEYS: &[&str] = &[
+    "receiver_agents",
+    "agent_statuses",
+    "receiverAgents",
+    "agentStatuses",
+];
+pub(super) const THREAD_MAP_KEYS: &[&str] = &["statuses", "agents_states", "agentsStates"];
+
 fn threads(v: &mut Value, map: &mut Mapper<'_>) -> Result<(), TransferError> {
-    for key in [
-        "thread_id",
-        "sender_thread_id",
-        "receiver_thread_id",
-        "new_thread_id",
-        "agent_thread_id",
-        "senderThreadId",
-        "receiverThreadId",
-        "agentThreadId",
-    ] {
+    for &key in THREAD_SCALAR_KEYS {
         field(v, key, Identity::Thread, map)?;
     }
-    for key in ["receiver_thread_ids", "receiverThreadIds"] {
+    for &key in THREAD_LIST_KEYS {
         if let Some(ids) = v.get_mut(key).and_then(Value::as_array_mut) {
             for id in ids {
                 scalar(id, Identity::Thread, map)?;
             }
         }
     }
-    for key in [
-        "receiver_agents",
-        "agent_statuses",
-        "receiverAgents",
-        "agentStatuses",
-    ] {
+    for &key in THREAD_AGENT_KEYS {
         if let Some(agents) = v.get_mut(key).and_then(Value::as_array_mut) {
             for agent in agents {
                 field(agent, "thread_id", Identity::Thread, map)?;
@@ -62,7 +67,7 @@ fn threads(v: &mut Value, map: &mut Mapper<'_>) -> Result<(), TransferError> {
             }
         }
     }
-    for key in ["statuses", "agents_states", "agentsStates"] {
+    for &key in THREAD_MAP_KEYS {
         if let Some(states) = v.get_mut(key).and_then(Value::as_object_mut) {
             let mut next = serde_json::Map::new();
             for (id, value) in std::mem::take(states) {

@@ -5,34 +5,9 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::{Parser, normalized, string};
-use crate::sessions::index::summary::omp::stem_sid;
-use crate::sessions::text::{flatten_text, title_from_text};
-
-fn model_label(record: &Value) -> Option<String> {
-    match record["type"].as_str()? {
-        "model_change" => record["model"]
-            .as_str()
-            .filter(|m| !m.is_empty())
-            .map(str::to_owned),
-        "session_init" => record["resolvedModel"]
-            .as_str()
-            .filter(|m| !m.is_empty())
-            .map(str::to_owned),
-        "message" if record["message"]["role"] == "assistant" => {
-            let model = record["message"]["model"]
-                .as_str()
-                .filter(|m| !m.is_empty())?;
-            let provider = record["message"]["provider"]
-                .as_str()
-                .filter(|p| !p.is_empty());
-            Some(match provider {
-                Some(p) if !model.contains('/') => format!("{p}/{model}"),
-                _ => model.to_owned(),
-            })
-        }
-        _ => None,
-    }
-}
+use crate::sessions::index::summary::omp::{
+    explicit_title, first_user_title, model_label, stem_sid,
+};
 
 pub(crate) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) -> Value {
     let session = records
@@ -47,36 +22,9 @@ pub(crate) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) ->
         .map(str::to_owned)
         .unwrap_or_else(|| stem_sid(path));
 
-    let title = records
-        .iter()
-        .rev()
-        .find(|(v, _)| v["type"] == "title_change")
-        .and_then(|(v, _)| v["title"].as_str())
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            records
-                .iter()
-                .find(|(v, _)| v["type"] == "title")
-                .and_then(|(v, _)| v["title"].as_str())
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(str::to_owned)
-        })
-        .or_else(|| {
-            records.iter().find_map(|(v, _)| {
-                if v["type"] == "message"
-                    && v["message"]["role"] == "user"
-                    && let Ok(text) = flatten_text(&v["message"]["content"])
-                {
-                    let t = title_from_text(&text);
-                    (!t.is_empty()).then_some(t)
-                } else {
-                    None
-                }
-            })
-        })
+    let values = records.iter().map(|(v, _)| v);
+    let title = explicit_title(values.clone())
+        .or_else(|| first_user_title(values))
         .unwrap_or_else(|| "新建 OMP 会话".to_owned());
 
     let model = records
@@ -248,10 +196,11 @@ impl Parser<'_> {
                             if message["steering"] == true {
                                 extra["steering"] = json!(true);
                             }
-                            if let Some(ms) = message["timestamp"]
-                                .as_u64()
-                                .or_else(|| message["timestamp"].as_i64().and_then(|v| u64::try_from(v).ok()))
-                            {
+                            if let Some(ms) = message["timestamp"].as_u64().or_else(|| {
+                                message["timestamp"]
+                                    .as_i64()
+                                    .and_then(|v| u64::try_from(v).ok())
+                            }) {
                                 extra["native_ts"] = json!(format!("ts:{ms}"));
                             }
                             self.emit(end, "user", text, &msg_ts, extra);
@@ -294,8 +243,10 @@ impl Parser<'_> {
                                     }
                                     Some("toolCall") => {
                                         let call_id = block["id"].as_str().unwrap_or("").to_owned();
-                                        let name = block["name"].as_str().unwrap_or("tool").to_owned();
-                                        let args = block.get("arguments").cloned().unwrap_or(Value::Null);
+                                        let name =
+                                            block["name"].as_str().unwrap_or("tool").to_owned();
+                                        let args =
+                                            block.get("arguments").cloned().unwrap_or(Value::Null);
                                         if !call_id.is_empty() {
                                             self.calls.insert(call_id.clone(), name.clone());
                                         }
@@ -320,13 +271,7 @@ impl Parser<'_> {
                             && !text.is_empty()
                         {
                             emitted_text = true;
-                            self.emit(
-                                end,
-                                "assistant",
-                                text,
-                                &msg_ts,
-                                json!({"phase": phase}),
-                            );
+                            self.emit(end, "assistant", text, &msg_ts, json!({"phase": phase}));
                         }
                         if stop == "aborted" && !emitted_text {
                             self.emit(

@@ -13,16 +13,7 @@
 <link rel="stylesheet" href="session-info.css?v=__SESSIONDOCK_ASSET_VERSION__">
 <script src="capabilities.js?v=__SESSIONDOCK_ASSET_VERSION__"></script>
 <script defer src="page-watchdog.js?v=__SESSIONDOCK_ASSET_VERSION__" data-surface="session-info"></script>
-<script>
-(() => {
-  const root = new URL('./', location.href).pathname;
-  const prefix = SessionDockCapabilities.config.hub ? `sessiondock.hub.${root}.` : 'sessiondock.';
-  let theme = 'system';
-  try { theme = JSON.parse(SessionDockCapabilities.stored('theme', prefix)) || 'system'; } catch {}
-  document.documentElement.dataset.theme = theme === 'system'
-    ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : theme;
-})();
-</script>
+<script>SessionDockCapabilities.applyStoredTheme();</script>
 <script defer src="session-research.js?v=__SESSIONDOCK_ASSET_VERSION__"></script>
 <script defer src="session-info.js?v=__SESSIONDOCK_ASSET_VERSION__"></script>
 <script src="session-card.js?v=__SESSIONDOCK_ASSET_VERSION__"></script>

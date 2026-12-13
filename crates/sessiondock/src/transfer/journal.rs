@@ -101,20 +101,7 @@ impl TransferService {
             locked_uids.retain(|uid| !op.reclaimed_by.contains_key(uid));
         }
 
-        let mut public = Self::public(op);
-        public["incoming"] = op.incoming_digest.is_some().into();
-        let local_link = if op.incoming_digest.is_some() || op.moving {
-            None
-        } else {
-            Some(crate::session_links::Record {
-                id: op.id.clone(),
-                created_ms: op.created_ms,
-                mode: "clone".into(),
-                phase: op.phase.clone(),
-                mappings: Self::link_map(op),
-                ..Default::default()
-            })
-        };
+        let (public, local_link) = Self::public_and_local_link(op);
         let active_uids = if op.phase == "complete" && op.incoming_digest.is_some() {
             match &op.staged {
                 Some(staged) => op

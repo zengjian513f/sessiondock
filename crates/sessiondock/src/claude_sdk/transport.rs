@@ -63,76 +63,50 @@ impl Bridge {
     }
 
     pub(super) async fn check_conflict(&self, session: &Arc<Session>) -> Result<(), String> {
+        let own_pids = || {
+            lock(&self.state)
+                .sessions
+                .values()
+                .filter_map(|session| lock(&session.live).pid)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
         #[cfg(target_os = "linux")]
         {
-            use crate::runtime::procscan::{ProcTree, SessionRoots, scan};
-            let root = self.proc_root.clone();
-            let native_root = self.root.clone();
-            let sid = session.sid.to_ascii_lowercase();
             let cwd = session.cwd.to_string_lossy().into_owned();
-            let path = session.path.to_string_lossy().into_owned();
-            let own_pids: std::collections::BTreeSet<_> = lock(&self.state)
-                .sessions
-                .values()
-                .filter_map(|session| lock(&session.live).pid)
-                .collect();
-            let conflict = tokio::task::spawn_blocking(move || {
-                let scan = scan(
-                    Arc::new(ProcTree::open(root)),
-                    None,
-                    &SessionRoots::new([native_root.as_path()]),
-                );
-                let own = |pid| crate::sdk_common::process_owned(&scan.tree, pid, &own_pids);
-                let holders = scan
-                    .sids
-                    .get(&sid)
-                    .into_iter()
-                    .flatten()
-                    .chain(scan.paths.get(&path).into_iter().flatten());
-                holders
-                    .filter_map(|pid| u32::try_from(pid.unsigned_abs()).ok())
-                    .any(|pid| !own(pid))
-                    || scan
-                        .bare_claude
+            crate::sdk_common::host::check_external_cli_conflict(
+                "claude",
+                "claude_sdk_session_busy: an independent Claude process owns this SID/path or has unresolved identity in this cwd; stream-json cannot share that runtime (shared_tui:false). Stop it explicitly before SDK resume; no takeover was attempted.",
+                self.proc_root.clone(),
+                self.root.clone(),
+                vec![session.sid.clone()],
+                vec![session.path.to_string_lossy().into_owned()],
+                own_pids(),
+                move |scan, own| {
+                    scan.bare_claude
                         .iter()
                         .any(|(pid, process)| process.cwd == cwd && !own(*pid))
-            })
-            .await
-            .map_err(|_| "claude_sdk: native writer observation failed")?;
-            if conflict {
-                return Err("claude_sdk_session_busy: an independent Claude process owns this SID/path or has unresolved identity in this cwd; stream-json cannot share that runtime (shared_tui:false). Stop it explicitly before SDK resume; no takeover was attempted.".into());
-            }
+                },
+            )
+            .await?;
         }
-        if cfg!(not(target_os = "linux")) || self.proc_root.join("sdk-writers.json").is_file() {
-            let root = self.proc_root.clone();
-            let sid = session.sid.clone();
-            let path = session.path.clone();
-            let cwd = session.cwd.clone();
-            let own_pids: std::collections::BTreeSet<_> = lock(&self.state)
-                .sessions
-                .values()
-                .filter_map(|session| lock(&session.live).pid)
-                .collect();
-            let conflict = tokio::task::spawn_blocking(move || {
-                let snapshot =
-                    crate::sdk_common::writers::snapshot(&root, std::slice::from_ref(&path))?;
-                Ok::<_, String>(snapshot.processes.iter().any(|process| {
-                    !snapshot.owns(process.pid, &own_pids)
-                        && (process.holds(&path)
-                            || (process.is_cli("claude") && process.session_matches(&sid, &path))
-                            || (process.is_cli("claude")
-                                && process
-                                    .option(&["--session-id", "--resume-id", "--resume", "-r"])
-                                    .is_none()
-                                && process.same_cwd(&cwd)))
-                }))
-            })
-            .await
-            .map_err(|e| format!("claude_sdk: writer observation failed: {e}"))??;
-            if conflict {
-                return Err("claude_sdk_session_busy: an independent Claude process owns this SID/path or has unresolved identity in this cwd; stop it explicitly before SDK resume (shared_tui:false). No takeover was attempted.".into());
-            }
-        }
-        Ok(())
+        let sid = session.sid.clone();
+        let path = session.path.clone();
+        let cwd = session.cwd.clone();
+        crate::sdk_common::host::check_portable_writer_conflict(
+            "claude",
+            "claude_sdk_session_busy: an independent Claude process owns this SID/path or has unresolved identity in this cwd; stop it explicitly before SDK resume (shared_tui:false). No takeover was attempted.",
+            self.proc_root.clone(),
+            path.clone(),
+            own_pids(),
+            move |process| {
+                process.is_cli("claude")
+                    && (process.session_matches(&sid, &path)
+                        || (process
+                            .option(&["--session-id", "--resume-id", "--resume", "-r"])
+                            .is_none()
+                            && process.same_cwd(&cwd)))
+            },
+        )
+        .await
     }
 }

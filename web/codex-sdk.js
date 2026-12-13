@@ -36,8 +36,6 @@ const CodexSdkView = {
       <span class="sdk-gauge" data-gauge="5h" hidden></span>
       <span class="sdk-gauge" data-gauge="7d" hidden></span>
       <span class="sdk-credits" hidden></span>`;
-    pane.querySelector('.sdk-options').insertAdjacentHTML('beforebegin', '<button class="btn" id="sdk-usage-toggle" type="button" aria-expanded="false" aria-controls="sdk-usage-menu" hidden>用量</button>');
-    pane.querySelector('.sdk-pickers').insertAdjacentHTML('beforeend', '<div class="new-model-menu sdk-toolbar-menu sdk-usage-menu" id="sdk-usage-menu" popover="auto" aria-label="用量"></div>');
     pane.querySelector('#sdk-more-menu').innerHTML = `<span class="sdk-reset" hidden>
       <label class="new-effort" title="可兑换的限额重置卡"><span class="visually-hidden">重置卡</span><select id="sdk-reset-card"></select></label>
       <button class="btn" id="sdk-reset-use" type="button" title="兑换所选重置卡">兑换</button></span>`;
@@ -93,11 +91,10 @@ const CodexSdkView = {
     const row = this.pane.querySelector('.sdk-status-row'), gauges = this.pane.querySelector('.sdk-gauges');
     this.toolbarWidth = width ?? row.clientWidth;
     const more = this.pane.querySelector('#sdk-more-menu');
-    const usage = this.pane.querySelector('#sdk-usage-toggle');
+    const options = this.pane.querySelector('.sdk-options');
     const credits = this.pane.querySelector('.sdk-credits');
-    if (gauges && (gauges.parentElement !== row || gauges.nextElementSibling !== credits)) row.insertBefore(gauges, usage);
-    if (credits && (credits.parentElement !== row || credits.nextElementSibling !== usage)) row.insertBefore(credits, usage);
-    if (!usage.hidden) usage.hidden = true;
+    if (gauges && (gauges.parentElement !== row || gauges.nextElementSibling !== credits)) row.insertBefore(gauges, options);
+    if (credits && (credits.parentElement !== row || credits.nextElementSibling !== options)) row.insertBefore(credits, options);
     const permissions = this.pane.querySelector('#sdk-permissions'), reset = this.pane.querySelector('.sdk-reset');
     if (permissions && permissions.parentElement !== more) more.append(permissions);
     if (reset && (reset.parentElement !== more || reset.previousElementSibling !== permissions)) more.append(reset);
@@ -137,8 +134,7 @@ const CodexSdkView = {
       // An independent writer can exit outside this page. Resume again after
       // it releases the lock; never replay a turn or rebuild the draft/history.
       if (error.code === 'codex_sdk_thread_busy') {
-        this.openRetryTimer = setTimeout(() => this.start(generation), this.openRetryDelay);
-        this.openRetryDelay = Math.min(this.openRetryDelay * 2, 30000);
+        SdkUI.scheduleRetry(this, 'openRetryTimer', 'openRetryDelay', () => this.start(generation));
       } else if (reconnecting && (!error.status || error.status >= 500)) {
         this.scheduleReconnect();
       }
@@ -249,8 +245,7 @@ const CodexSdkView = {
       // A newer quota summary can supersede the response without carrying
       // individual reset cards. Retry with the same backoff as a failed read.
       if (this.current(generation)) {
-        this.limitsRetryTimer = setTimeout(() => this.loadLimits(generation), this.limitsRetryDelay);
-        this.limitsRetryDelay = Math.min(this.limitsRetryDelay * 2, 30000);
+        SdkUI.scheduleRetry(this, 'limitsRetryTimer', 'limitsRetryDelay', () => this.loadLimits(generation));
       }
     } finally {
       if (this.limitsRead === read) this.limitsRead = null;
@@ -464,35 +459,24 @@ const CodexSdkView = {
     }
   },
 
+  paintControls(pickers = false) {
+    if (pickers) this.paintPickers();
+    CodexSdkActions.paint(this);
+    CodexSdkControls.paint(this);
+    this.paintStatus();
+  },
+
   paintPickers() {
     if (!this.pane) return;
-    const modelSelect = this.pane.querySelector('#sdk-model');
     const currentModel = this.summary?.settings?.model || this.recordedModel || '';
     const modelName = sdkSettingValue(this, 'model', currentModel);
-    modelSelect.replaceChildren();
-    for (const model of this.models) modelSelect.append(new Option(model.model, model.model));
-    if (modelName && ![...modelSelect.options].some(option => option.value === modelName))
-      modelSelect.append(new Option(modelName, modelName));
-    ConversationUI.selectValue(modelSelect, modelName, '选择模型');
-    modelSelect.title = modelName || '模型';
-    modelSelect.closest('.sdk-model').hidden = false;
-    const select = this.pane.querySelector('#sdk-effort');
     const model = this.models.find(row => row.model === modelName);
-    let chosen = sdkSettingValue(this, 'effort', this.summary?.settings?.effort || '');
-    const switching = modelName !== currentModel;
-    select.replaceChildren();
-    for (const effort of model?.supportedReasoningEfforts || []) {
-      const option = new Option(UsageUI.effort(effort.reasoningEffort), effort.reasoningEffort);
-      option.title = effort.description || '';
-      select.append(option);
-    }
-    if (chosen && ![...select.options].some(option => option.value === chosen)) {
-      if (switching && !this.settingChoices.has('effort')) chosen = '';
-      else select.append(new Option(UsageUI.effort(chosen), chosen));
-    }
-    ConversationUI.selectValue(select, chosen, '选择强度');
-    select.title = `推理强度：${select.selectedOptions[0]?.textContent || '未返回'}`;
-    select.closest('label').hidden = false;
+    SdkUI.paintModelEffortPickers(this, {
+      models: this.models.map(row => row.model), modelId: modelName,
+      efforts: model?.supportedReasoningEfforts || [],
+      chosenEffort: sdkSettingValue(this, 'effort', this.summary?.settings?.effort || ''),
+      switchingModel: modelName !== currentModel,
+    });
     CodexSdkControls.paintTier(this);
     sdkSyncSettings(this);
     this.paintGauges();
@@ -663,10 +647,7 @@ const CodexSdkView = {
     SdkUI.groupTools(this);
     SdkUI.syncAssistantBubbles(this);
     for (const [id, node] of this.nodes) ConversationUI.restoreToolState(node, toolStates.get(id));
-    this.paintPickers();
-    CodexSdkActions.paint(this);
-    CodexSdkControls.paint(this);
-    this.paintStatus();
+    this.paintControls(true);
     this.paintQueue();
     if (this.preparedItems) {
       paintSyntax(this.live); renderFormulae(this.live);
@@ -740,42 +721,28 @@ const CodexSdkView = {
         if (this.summary) { this.summary.queue = raw.queue; this.summary.accepted = raw.accepted; }
         this.paintQueue();
         CodexSdkQuestions.paint(this);
-        CodexSdkActions.paint(this);
-        CodexSdkControls.paint(this);
-        this.paintStatus();
+        this.paintControls();
         if (stick) this.scrollBottom();
         return;
       case 'thread/resumed':
         this.summary = raw.summary || this.summary;
-        this.paintPickers();
-        CodexSdkActions.paint(this);
-        CodexSdkControls.paint(this);
-        this.paintStatus();
+        this.paintControls(true);
         return;
       case 'thread/status/changed':
         if (this.summary) this.summary.status = raw.status;
-        CodexSdkActions.paint(this);
-        CodexSdkControls.paint(this);
-        this.paintStatus();
+        this.paintControls();
         return;
       case 'thread/goal/updated':
         CodexSdkGoal.updated(this, raw.goal);
-        CodexSdkActions.paint(this);
-        CodexSdkControls.paint(this);
-        this.paintStatus();
+        this.paintControls();
         return;
       case 'thread/goal/cleared':
         CodexSdkGoal.updated(this, null);
-        CodexSdkActions.paint(this);
-        CodexSdkControls.paint(this);
-        this.paintStatus();
+        this.paintControls();
         return;
       case 'thread/settings/updated':
         if (this.summary) this.summary.settings = raw.threadSettings;
-        this.paintPickers();
-        CodexSdkActions.paint(this);
-        CodexSdkControls.paint(this);
-        this.paintStatus();
+        this.paintControls(true);
         return;
       case 'thread/name/updated':
         if (this.summary?.resume?.thread) this.summary.resume.thread.name = raw.threadName;
@@ -889,9 +856,7 @@ const CodexSdkView = {
     CodexSdkQuestions.paint(this);
     SdkUI.groupTools(this);
     SdkUI.syncAssistantBubbles(this);
-    CodexSdkActions.paint(this);
-    CodexSdkControls.paint(this);
-    this.paintStatus();
+    this.paintControls();
     if (stick) this.scrollBottom();
   },
 
@@ -1217,7 +1182,7 @@ const CodexSdkView = {
       case 'stop': await this.interrupt(); break;
       case 'new': document.querySelector('#new-session')?.click(); break;
     }
-    if (this.input?.value === text) { this.input.value = ''; this.fitInput(); CodexSdkCompose.input(this); }
+    this.clearCommandInput(text);
     return true;
   },
 

@@ -906,10 +906,8 @@ impl Catalog {
     }
 }
 
-/// Canonical UID is persisted independently of the projection's physical path.
-pub(crate) fn identity_for_projection(path: &Path) -> Option<(String, Vec<String>)> {
-    let info: Value =
-        serde_json::from_slice(&std::fs::read(path.join("summary.json")).ok()?).ok()?;
+pub(crate) fn identity_from_summary_bytes(bytes: &[u8]) -> Option<(String, Vec<String>)> {
+    let info: Value = serde_json::from_slice(bytes).ok()?;
     if info["format"] != FORMAT {
         return None;
     }
@@ -922,4 +920,9 @@ pub(crate) fn identity_for_projection(path: &Path) -> Option<(String, Vec<String
         .map(str::to_owned)
         .collect();
     Some((uid, aliases))
+}
+
+/// Canonical UID is persisted independently of the projection's physical path.
+pub(crate) fn identity_for_projection(path: &Path) -> Option<(String, Vec<String>)> {
+    identity_from_summary_bytes(&std::fs::read(path.join("summary.json")).ok()?)
 }

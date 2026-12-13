@@ -2,8 +2,8 @@
 //! Receipts are private files in the existing trash directory, not another index.
 use super::{
     Deleted, Plan, TrashError, TrashService,
-    manifest::{FileRole, RunStateNote, Stamp},
-    plan::PlannedFile,
+    manifest::{FileRole, RunStateNote},
+    plan::OptionalFile,
 };
 use crate::transfer::group::Group;
 use serde_json::{Value, json};
@@ -50,28 +50,12 @@ impl TrashService {
                     ));
                 }
                 for (origin, role) in extra {
-                    match fs::symlink_metadata(&origin) {
-                        Ok(_) => {
-                            let stamp = if role == FileRole::Directory {
-                                Stamp::capture_directory(&origin)?
-                            } else {
-                                Stamp::capture(&origin)?
-                            };
-                            plan.files.push(PlannedFile {
-                                origin,
-                                role,
-                                stamp,
-                            });
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(_) => {
-                            return Err(TrashError::new(
-                                503,
-                                "stat_failed",
-                                "会话附属文件暂时无法检查",
-                            ));
-                        }
-                    }
+                    Plan::push_if_exists(
+                        &mut plan.files,
+                        origin,
+                        role,
+                        OptionalFile::SessionExtra,
+                    )?;
                 }
             }
             sessions.push(json!({"uid":member.uid,"source":member.source,"sid":member.sid,

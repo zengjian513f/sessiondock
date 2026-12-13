@@ -1057,23 +1057,7 @@ fn build_merged_sessions(answers: &[Answer]) -> MergedSessions {
         project_rewind_parents_working(&mut working);
         if !counts.is_empty() {
             for item in &mut working {
-                let new_count = {
-                    let row = item.as_value();
-                    let mut remote = counts
-                        .get(&(&row["node_id"], &row["source"], &row["sid"]))
-                        .copied()
-                        .unwrap_or(0);
-                    if row["rewind_sid"].is_null() {
-                        for old in row["rewind_ancestors"].as_array().into_iter().flatten() {
-                            remote += counts
-                                .get(&(&row["node_id"], &row["source"], old))
-                                .copied()
-                                .unwrap_or(0);
-                        }
-                    }
-                    (remote > 0).then(|| row["child_count"].as_u64().unwrap_or(0) + remote)
-                };
-                if let Some(total) = new_count {
+                if let Some(total) = remote_child_count(item.as_value(), &counts) {
                     item.make_mut()["child_count"] = json!(total);
                 }
             }
@@ -1103,20 +1087,8 @@ fn build_merged_sessions(answers: &[Answer]) -> MergedSessions {
     crate::metadata::project_rewind_parents(&mut rows);
     if !counts.is_empty() {
         for row in &mut rows {
-            let mut remote = counts
-                .get(&(&row["node_id"], &row["source"], &row["sid"]))
-                .copied()
-                .unwrap_or(0);
-            if row["rewind_sid"].is_null() {
-                for old in row["rewind_ancestors"].as_array().into_iter().flatten() {
-                    remote += counts
-                        .get(&(&row["node_id"], &row["source"], old))
-                        .copied()
-                        .unwrap_or(0);
-                }
-            }
-            if remote > 0 {
-                row["child_count"] = json!(row["child_count"].as_u64().unwrap_or(0) + remote);
+            if let Some(total) = remote_child_count(row, &counts) {
+                row["child_count"] = json!(total);
             }
         }
     }
@@ -1126,6 +1098,25 @@ fn build_merged_sessions(answers: &[Answer]) -> MergedSessions {
         .map(|row| Arc::new(HubSessionRow::from_value(row)))
         .collect();
     finish_merged_sessions(answers, hub_rows)
+}
+
+fn remote_child_count<'a>(
+    row: &'a Value,
+    counts: &HashMap<(&'a Value, &'a Value, &'a Value), u64>,
+) -> Option<u64> {
+    let mut remote = counts
+        .get(&(&row["node_id"], &row["source"], &row["sid"]))
+        .copied()
+        .unwrap_or(0);
+    if row["rewind_sid"].is_null() {
+        for old in row["rewind_ancestors"].as_array().into_iter().flatten() {
+            remote += counts
+                .get(&(&row["node_id"], &row["source"], old))
+                .copied()
+                .unwrap_or(0);
+        }
+    }
+    (remote > 0).then(|| row["child_count"].as_u64().unwrap_or(0) + remote)
 }
 
 fn sessions_prepared_list(

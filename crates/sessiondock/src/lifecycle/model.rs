@@ -91,24 +91,7 @@ impl BindingSpec {
         &self.uid
     }
     fn validate(&self) -> Result<(), Error> {
-        let prefix = match self.source {
-            Source::Claude => "claude:",
-            Source::Codex => "codex:",
-            Source::Grok => "grok:",
-            Source::Opencode => "opencode:",
-            Source::Agy => "agy:",
-            Source::Kiro => "kiro:",
-            Source::Codebuddy => "codebuddy:",
-            Source::Droid => "droid:",
-            Source::Omp => "omp:",
-            Source::Shell => return Err(Error::InvalidSpec),
-        };
-        if self.sid.is_empty()
-            || !self
-                .uid
-                .strip_prefix(prefix)
-                .is_some_and(|suffix| !suffix.is_empty())
-        {
+        if !native_sid(&self.sid) || !native_uid(self.source, &self.uid) {
             return Err(Error::InvalidSpec);
         }
         Ok(())
@@ -224,11 +207,7 @@ impl Launch {
             }
             Self::NewAssigned => matches!(
                 source,
-                Source::Claude
-                    | Source::Grok
-                    | Source::Opencode
-                    | Source::Codebuddy
-                    | Source::Omp
+                Source::Claude | Source::Grok | Source::Opencode | Source::Codebuddy | Source::Omp
             ),
             Self::Resume {
                 sid,
@@ -250,20 +229,11 @@ pub fn native_sid(text: &str) -> bool {
 }
 /// Full local UID `source:` + nonempty identifier suffix.
 pub fn native_uid(source: Source, text: &str) -> bool {
-    let prefix = match source {
-        Source::Claude => "claude:",
-        Source::Codex => "codex:",
-        Source::Grok => "grok:",
-        Source::Opencode => "opencode:",
-        Source::Agy => "agy:",
-        Source::Kiro => "kiro:",
-        Source::Codebuddy => "codebuddy:",
-        Source::Droid => "droid:",
-        Source::Omp => "omp:",
-        Source::Shell => return false,
-    };
-    text.strip_prefix(prefix)
-        .is_some_and(|suffix| !suffix.is_empty())
+    source != Source::Shell
+        && text
+            .strip_prefix(source.as_str())
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|suffix| !suffix.is_empty())
 }
 
 /// Only an adapter identity, an explicit working directory and a typed launch

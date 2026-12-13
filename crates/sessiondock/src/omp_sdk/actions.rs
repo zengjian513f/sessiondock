@@ -31,7 +31,9 @@ impl Bridge {
         session: &Arc<Session>,
     ) -> Result<Value, String> {
         self.ensure(session).await?;
-        let stats = session.control(json!({"type": "get_session_stats"})).await?;
+        let stats = session
+            .control(json!({"type": "get_session_stats"}))
+            .await?;
         let mut live = lock(&session.live);
         protocol::apply_stats(&mut live, &stats);
         session.publish(&mut live);

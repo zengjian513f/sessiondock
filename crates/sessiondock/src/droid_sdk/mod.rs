@@ -9,11 +9,11 @@ mod transport;
 mod writers;
 use crate::sdk_common::hosted::{
     ControlReply, HostedLive, StderrRing, check_settings_action, discard_idle_session,
-    impl_hosted_live, publish_live, send_control,
+    find_cached_models, impl_hosted_live, probe_unattached_models, publish_live, send_control,
 };
 use crate::sdk_common::{
     canonical_create_cwd, check_create_request, hosted_error_kind, pending_session_value,
-    probe_models_cwd, resolve_project_transcript,
+    resolve_project_transcript,
 };
 
 use std::{
@@ -84,8 +84,6 @@ struct Live {
     controls: BTreeMap<String, ControlReply>,
     #[serde(default)]
     control_requests: BTreeMap<String, Value>,
-    #[serde(default)]
-    initialization_requests: Vec<Value>,
     accepted: BTreeMap<String, Value>,
     actions: BTreeMap<String, Value>,
     turns: VecDeque<String>,
@@ -104,7 +102,6 @@ struct Live {
     models: Value,
     settings: Value,
     usage: Value,
-    message_usage: BTreeMap<String, Value>,
     model_usage: Value,
     context_usage: Value,
     rate_limits: Value,
@@ -129,8 +126,6 @@ struct Live {
     error_kind: StaticErrorKind,
     // Diagnostic tail is private and redacted, never returned in snapshots.
     stderr: StderrRing,
-    streaming_message: String,
-    streaming_blocks: BTreeMap<u64, Value>,
     #[serde(skip)]
     streaming_rows: BTreeMap<String, usize>,
     #[serde(skip, default = "live_events")]
@@ -238,7 +233,6 @@ impl Session {
                 requests: BTreeMap::new(),
                 controls: BTreeMap::new(),
                 control_requests: BTreeMap::new(),
-                initialization_requests: Vec::new(),
                 accepted: BTreeMap::new(),
                 actions: BTreeMap::new(),
                 turns: VecDeque::new(),
@@ -254,7 +248,6 @@ impl Session {
                 models: Value::Null,
                 settings: json!({}),
                 usage: json!({}),
-                message_usage: BTreeMap::new(),
                 model_usage: Value::Null,
                 context_usage: Value::Null,
                 rate_limits: Value::Null,
@@ -271,8 +264,6 @@ impl Session {
                 replaying: false,
                 error_kind: None,
                 stderr: StderrRing::default(),
-                streaming_message: String::new(),
-                streaming_blocks: BTreeMap::new(),
                 streaming_rows: BTreeMap::new(),
                 events,
             }),
@@ -710,35 +701,33 @@ impl Bridge {
             return Ok(receipt);
         }
         if method == "models" && target["uid"].as_str().is_none() {
-            if input["refresh"] != true {
-                let cached = lock(&self.state).sessions.values().find_map(|s| {
-                    let models = lock(&s.live).models.clone();
-                    models
-                        .as_array()
-                        .is_some_and(|rows| !rows.is_empty())
-                        .then_some(models)
-                });
-                if let Some(models) = cached {
-                    return Ok(json!({"models":models,"capabilities":capabilities()}));
-                }
-            }
-            self.native_home()?;
-            let cwd = probe_models_cwd(&target, &self.profile)?;
-            let sid = uuid()?;
-            let session = Arc::new(Session::new(
-                String::new(),
-                sid.clone(),
-                cwd.clone(),
-                self.root
-                    .join(project_key(&cwd))
-                    .join(format!("{sid}.jsonl")),
-                &Value::Null,
-            ));
-            let result = self.ensure(&session).await.map(
-                |_| json!({"models":lock(&session.live).models,"capabilities":capabilities()}),
-            );
-            session.stop.cancel();
-            return result;
+            return probe_unattached_models(
+                "droid",
+                input["refresh"] == true,
+                &target,
+                &self.profile,
+                capabilities(),
+                || {
+                    find_cached_models(lock(&self.state).sessions.values(), |s| {
+                        lock(&s.live).models.clone()
+                    })
+                },
+                || self.native_home().map(|_| ()),
+                |sid, cwd| {
+                    let path = self
+                        .root
+                        .join(project_key(&cwd))
+                        .join(format!("{sid}.jsonl"));
+                    Arc::new(Session::new(String::new(), sid, cwd, path, &Value::Null))
+                },
+                |session| async move {
+                    self.ensure(&session)
+                        .await
+                        .map(|_| lock(&session.live).models.clone())
+                },
+                |session| session.stop.cancel(),
+            )
+            .await;
         }
         match method {
             "background_tasks" => return self.background_tasks(&target),
@@ -845,7 +834,6 @@ impl Bridge {
                     }
                     id.to_owned()
                 };
-                self.ensure(&session).await?;
                 lock(&session.live)
                     .actions
                     .insert(request_id.clone(), json!({"input":input}));

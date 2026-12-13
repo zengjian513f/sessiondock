@@ -379,6 +379,16 @@ impl TerminalService {
         ownership::validate_page(page)?;
         let gate = self.gate(target.name())?;
         let _gate = gate.lock().await;
+        let fresh = self.reprobe_bound_target(target).await?;
+        Ok(self
+            .registry
+            .claim_bound(Arc::new(fresh), page, claimant, force)?)
+    }
+
+    async fn reprobe_bound_target(
+        &self,
+        target: &BoundTarget,
+    ) -> Result<BoundTarget, TerminalError> {
         let observation = self.client.probe(target.name()).await.map_err(host_error)?;
         let fresh = BoundTarget::from_observation(
             &observation,
@@ -393,9 +403,7 @@ impl TerminalService {
         {
             return Err(host_error(ptyhost_client::Error::IdentityChanged));
         }
-        Ok(self
-            .registry
-            .claim_bound(Arc::new(fresh), page, claimant, force)?)
+        Ok(fresh)
     }
 
     /// Only a trusted lifecycle receipt supplies this target. A launch lease
@@ -486,39 +494,34 @@ impl TerminalService {
         &self,
         target: UnleasedTarget<'_>,
     ) -> Result<CaptureReply, TerminalError> {
-        match self
-            .request_unleased(
-                target,
-                ControlOp::Capture {
-                    kind: CaptureKind::Screen,
-                    styled: true,
-                    join: false,
-                    lines: 0,
-                },
-            )
-            .await?
-        {
-            ControlReply::Capture(capture) => Ok(capture),
-            _ => Err(TerminalError::new(
-                503,
-                "terminal_unavailable",
-                "终端 host 未返回屏幕捕获",
-            )),
-        }
+        self.capture_unleased(target, CaptureKind::Screen, true, false, 0)
+            .await
     }
 
     pub async fn capture_history_unleased(
         &self,
         target: UnleasedTarget<'_>,
     ) -> Result<CaptureReply, TerminalError> {
+        self.capture_unleased(target, CaptureKind::Scrollback, false, true, 2000)
+            .await
+    }
+
+    async fn capture_unleased(
+        &self,
+        target: UnleasedTarget<'_>,
+        kind: CaptureKind,
+        styled: bool,
+        join: bool,
+        lines: usize,
+    ) -> Result<CaptureReply, TerminalError> {
         match self
             .request_unleased(
                 target,
                 ControlOp::Capture {
-                    kind: CaptureKind::Scrollback,
-                    styled: false,
-                    join: true,
-                    lines: 2000,
+                    kind,
+                    styled,
+                    join,
+                    lines,
                 },
             )
             .await?
@@ -541,25 +544,13 @@ impl TerminalService {
         ownership::validate_name(name)?;
         let gate = self.gate(name)?;
         let _gate = gate.lock().await;
-        let observation = self.client.probe(name).await.map_err(host_error)?;
         let result = match target {
             UnleasedTarget::Native(target) => {
-                let fresh = BoundTarget::from_observation(
-                    &observation,
-                    target.source(),
-                    target.sid(),
-                    target.uid(),
-                )
-                .map_err(host_error)?;
-                if fresh.name() != target.name()
-                    || fresh.instance_id() != target.instance_id()
-                    || fresh.origin_launch_id() != target.origin_launch_id()
-                {
-                    return Err(host_error(ptyhost_client::Error::IdentityChanged));
-                }
+                let fresh = self.reprobe_bound_target(target).await?;
                 self.client.request_bound(&fresh, operation).await
             }
             UnleasedTarget::Launch(target) => {
+                let observation = self.client.probe(name).await.map_err(host_error)?;
                 self.registry.check_launch(target)?;
                 let fresh = LaunchTarget::from_observation(
                     &observation,

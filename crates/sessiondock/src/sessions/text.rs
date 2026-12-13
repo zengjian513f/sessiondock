@@ -36,9 +36,12 @@ pub(in crate::sessions) fn string(value: &Value) -> String {
     }
 }
 
-pub(in crate::sessions) fn first_nonempty(values: &[Value], fallback: &str) -> String {
+pub(in crate::sessions) fn first_nonempty<'a>(
+    values: impl IntoIterator<Item = &'a Value>,
+    fallback: &str,
+) -> String {
     values
-        .iter()
+        .into_iter()
         .filter_map(Value::as_str)
         .find(|s| !s.is_empty())
         .unwrap_or(fallback)

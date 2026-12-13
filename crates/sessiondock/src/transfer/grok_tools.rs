@@ -1,5 +1,11 @@
 //! Grok agent requests across the chat/update streams of one native session.
-use super::TransferError;
+use super::{
+    super::files::{
+        AGENT_RESULT_ENVELOPES, AGENT_RESULT_ID_KEYS, AGENT_RESULT_TEXT_KEYS, agent_tool,
+        collect_tools,
+    },
+    TransferError,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -51,7 +57,7 @@ pub(in crate::transfer) fn required_references(rows: &[Value]) -> BTreeSet<Strin
 fn collect(rows: &[Value], required: bool) -> BTreeSet<String> {
     let mut names = BTreeMap::new();
     for row in rows {
-        super::super::files::collect_tools(row, "grok", &mut names);
+        collect_tools(row, "grok", &mut names);
     }
     let mut result = BTreeSet::new();
     fn args(value: &Value, result: &mut BTreeSet<String>) {
@@ -79,11 +85,7 @@ fn collect(rows: &[Value], required: bool) -> BTreeSet<String> {
         required: bool,
     ) {
         for call in row["tool_calls"].as_array().into_iter().flatten() {
-            if !required
-                && call["name"]
-                    .as_str()
-                    .is_some_and(super::super::files::agent_tool)
-            {
+            if !required && call["name"].as_str().is_some_and(agent_tool) {
                 if let Some(raw) = call["arguments"].as_str() {
                     if let Ok(value) = serde_json::from_str::<Value>(raw) {
                         args(&value, result);
@@ -97,7 +99,7 @@ fn collect(rows: &[Value], required: bool) -> BTreeSet<String> {
             .as_str()
             .or_else(|| row["tool_call_id"].as_str())
             .and_then(|id| names.get(&format!("grok:{id}")))
-            .is_some_and(|name| super::super::files::agent_tool(name))
+            .is_some_and(|name| agent_tool(name))
         {
             if !required {
                 args(&row["rawInput"], result);
@@ -128,14 +130,7 @@ fn result_ids(value: &Value, result: &mut BTreeSet<String>, required: bool) {
             result_ids(&parsed, result, required);
             return;
         }
-        for (prefix, suffix) in [
-            ("subagent_id: ", "\n"),
-            ("agentId: ", " "),
-            ("=== Task ", " ==="),
-            ("<subagent_meta>id=", ","),
-            ("resume_from=\"", "\""),
-            ("task_ids=[\"", "\"]"),
-        ] {
+        for &(prefix, suffix) in AGENT_RESULT_ENVELOPES {
             if required && matches!(prefix, "=== Task " | "resume_from=\"" | "task_ids=[\"") {
                 continue;
             }
@@ -152,7 +147,7 @@ fn result_ids(value: &Value, result: &mut BTreeSet<String>, required: bool) {
             result_ids(&item["text"], result, required);
         }
     } else if value.is_object() {
-        for key in ["subagent_id", "child_session_id", "task_id", "agentId"] {
+        for &key in AGENT_RESULT_ID_KEYS {
             if required && key == "task_id" {
                 continue;
             }
@@ -160,7 +155,7 @@ fn result_ids(value: &Value, result: &mut BTreeSet<String>, required: bool) {
                 result.insert(id.into());
             }
         }
-        for key in ["text", "output", "Result"] {
+        for &key in AGENT_RESULT_TEXT_KEYS {
             result_ids(&value[key], result, required);
         }
     }

@@ -7,10 +7,7 @@ use axum::{
     Extension, Json,
     extract::{ConnectInfo, Query, State},
     http::StatusCode,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, Sse},
-    },
+    response::{Response, sse::Event},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -114,6 +111,10 @@ pub(super) async fn resolve_thread(
     let sdk = service(state)?;
     let thread = thread_id(state, uid, agent).await?;
     Ok((sdk, thread))
+}
+
+pub(super) fn ok_raw(raw: Value) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({"ok": true, "raw": raw})))
 }
 
 #[derive(Deserialize)]
@@ -311,18 +312,12 @@ pub async fn events(
         }
         drop(guard);
     };
-    let mut response = Sse::new(stream).into_response();
-    response
-        .headers_mut()
-        .insert("x-accel-buffering", "no".parse().unwrap());
-    response
-        .headers_mut()
-        .insert("cache-control", "no-cache".parse().unwrap());
-    Ok(if resumable {
-        state.sdk_streams.start(scope, response)
-    } else {
-        response
-    })
+    Ok(super::sdk_resume::sse_response(
+        &state.sdk_streams,
+        scope,
+        resumable,
+        stream,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -386,7 +381,7 @@ pub async fn turn(
         )
         .map_err(rpc)?
     {
-        return Ok(Json(json!({"ok":true,"raw":result})));
+        return ok_raw(result);
     }
     let attachments = if body.attachments.is_empty() {
         Vec::new()
@@ -431,7 +426,7 @@ pub async fn turn(
     .await
     .map_err(|_| rpc(RpcError::Disconnected))?
     .map_err(rpc)?;
-    Ok(Json(json!({"ok": true, "raw": result})))
+    ok_raw(result)
 }
 
 #[derive(Deserialize)]
@@ -467,7 +462,7 @@ pub async fn queue_action(
         .await
         .map_err(|_| rpc(RpcError::Disconnected))?
         .map_err(rpc)?;
-    Ok(Json(json!({"ok":true,"raw":raw})))
+    ok_raw(raw)
 }
 
 pub async fn stop(
@@ -484,8 +479,7 @@ pub async fn interrupt(
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
     let (sdk, thread) = resolve_thread(&state, &body.uid, &body.agent).await?;
-    let result = sdk.interrupt(&thread).await.map_err(rpc)?;
-    Ok(Json(json!({"ok": true, "raw": result})))
+    ok_raw(sdk.interrupt(&thread).await.map_err(rpc)?)
 }
 
 #[derive(Deserialize)]
@@ -617,6 +611,5 @@ pub async fn models(
         None
     };
     let refresh = matches!(query.get("refresh").map(String::as_str), Some("1" | "true"));
-    let value = sdk.models(thread.as_deref(), refresh).await.map_err(rpc)?;
-    Ok(Json(json!({"ok": true, "raw": value})))
+    ok_raw(sdk.models(thread.as_deref(), refresh).await.map_err(rpc)?)
 }

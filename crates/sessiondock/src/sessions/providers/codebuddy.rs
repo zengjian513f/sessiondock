@@ -264,7 +264,7 @@ impl Parser<'_> {
                 }
             }
             "function_call" => {
-                let name = first_nonempty(&[record["name"].clone()], "tool");
+                let name = first_nonempty([&record["name"]], "tool");
                 self.tool(
                     end,
                     &name,

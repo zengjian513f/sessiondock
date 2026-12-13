@@ -7,7 +7,6 @@
 //! `compaction` rows are OpenCode bookkeeping.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -120,18 +119,7 @@ impl Parser<'_> {
                 // turn's last progress, marked interrupted (like Codex's
                 // `turn_aborted`); it is not an error to show.
                 if data["finish"] == "error" && data["error"]["type"] == "aborted" {
-                    for event in self.events.iter_mut().rev() {
-                        if event.message["role"] == "assistant"
-                            && event.message["turn_id"] == self.turn
-                        {
-                            if event.message["phase"] != "final" {
-                                let msg = Arc::make_mut(&mut event.message);
-                                msg["interrupted"] = json!(true);
-                                msg["interrupt_reason"] = json!("本轮在最终答复前被中断");
-                            }
-                            break;
-                        }
-                    }
+                    self.interrupt_last_assistant("本轮在最终答复前被中断");
                 }
                 // A provider failure ends the turn with no content.
                 if data["finish"] == "error"

@@ -172,6 +172,9 @@ fn word_class() -> &'static [(char, char)] {
     CLASS.get_or_init(|| class_ranges(r"[\p{L}\p{N}_]"))
 }
 
+pub(super) const CJK_SCRIPTS: &str =
+    r"\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}";
+
 /// Han, kana, hangul and bopomofo letters. These form words among themselves
 /// and break from every other letter, so `tag` matches `的tag`.
 fn cjk_script(c: char) -> bool {
@@ -179,11 +182,7 @@ fn cjk_script(c: char) -> bool {
         return false;
     }
     static CLASS: OnceLock<Vec<(char, char)>> = OnceLock::new();
-    let class = CLASS.get_or_init(|| {
-        class_ranges(
-            r"[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}]",
-        )
-    });
+    let class = CLASS.get_or_init(|| class_ranges(&format!("[{CJK_SCRIPTS}]")));
     in_ranges(class, c)
 }
 

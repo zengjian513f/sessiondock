@@ -9,11 +9,12 @@ mod transport;
 mod usage;
 use crate::sdk_common::hosted::{
     ControlReply, HostedLive, StderrRing, check_settings_action, discard_idle_session,
-    impl_hosted_live, publish_live, respond_stream_request, send_control, stop_session,
+    find_cached_models, impl_hosted_live, loaded_session_uids, probe_unattached_models,
+    publish_live, respond_stream_request, send_control, stop_session, subscribe_session,
 };
 use crate::sdk_common::{
     canonical_create_cwd, check_create_request, hosted_error_kind, native_projects_home,
-    pending_session_value, probe_models_cwd, resolve_project_transcript,
+    pending_session_value, resolve_project_transcript,
 };
 
 use std::{
@@ -376,15 +377,11 @@ impl Bridge {
     }
 
     pub fn loaded_uids(&self) -> Vec<String> {
-        lock(&self.state)
-            .sessions
-            .values()
-            .filter(|session| {
-                let live = lock(&session.live);
-                live.ready && live.outbound.is_some()
-            })
-            .map(|session| session.uid.clone())
-            .collect()
+        loaded_session_uids(
+            lock(&self.state).sessions.values(),
+            |s| &s.live,
+            |s| s.uid.clone(),
+        )
     }
 
     /// Snapshot and receiver are acquired under the same lock as every update.
@@ -393,17 +390,12 @@ impl Bridge {
         &self,
         key: &str,
     ) -> Result<(Value, broadcast::Receiver<crate::sdk_frames::Frame>), String> {
-        let session = lock(&self.state)
-            .sessions
-            .get(key)
-            .cloned()
-            .ok_or("claude_sdk: session not open")?;
-        // Snapshot and subscription share the live-state lock.
-        let live = lock(&session.live);
-        if !live.ready || live.outbound.is_none() {
-            return Err("claude_sdk: native runtime is not ready; reopen this session".into());
-        }
-        Ok((session.snapshot(&live), live.events.subscribe()))
+        subscribe_session(
+            "claude",
+            lock(&self.state).sessions.get(key).cloned(),
+            |s| &s.live,
+            |s, live| s.snapshot(live),
+        )
     }
 
     pub(crate) fn empty_creation_path(&self, uid: &str, sid: &str, cwd: &Path) -> Option<PathBuf> {
@@ -513,35 +505,33 @@ impl Bridge {
             return self.create(&target, &input);
         }
         if method == "models" && target["uid"].as_str().is_none() {
-            if input["refresh"] != true {
-                let cached = lock(&self.state).sessions.values().find_map(|s| {
-                    let models = lock(&s.live).models.clone();
-                    models
-                        .as_array()
-                        .is_some_and(|rows| !rows.is_empty())
-                        .then_some(models)
-                });
-                if let Some(models) = cached {
-                    return Ok(json!({"models":models,"capabilities":capabilities()}));
-                }
-            }
-            self.native_home()?;
-            let cwd = probe_models_cwd(&target, &self.profile)?;
-            let sid = uuid()?;
-            let session = Arc::new(Session::new(
-                String::new(),
-                sid.clone(),
-                cwd.clone(),
-                self.root
-                    .join(project_key(&cwd))
-                    .join(format!("{sid}.jsonl")),
-                &Value::Null,
-            ));
-            let result = self.ensure(&session).await.map(
-                |_| json!({"models":lock(&session.live).models,"capabilities":capabilities()}),
-            );
-            session.stop.cancel();
-            return result;
+            return probe_unattached_models(
+                "claude",
+                input["refresh"] == true,
+                &target,
+                &self.profile,
+                capabilities(),
+                || {
+                    find_cached_models(lock(&self.state).sessions.values(), |s| {
+                        lock(&s.live).models.clone()
+                    })
+                },
+                || self.native_home().map(|_| ()),
+                |sid, cwd| {
+                    let path = self
+                        .root
+                        .join(project_key(&cwd))
+                        .join(format!("{sid}.jsonl"));
+                    Arc::new(Session::new(String::new(), sid, cwd, path, &Value::Null))
+                },
+                |session| async move {
+                    self.ensure(&session)
+                        .await
+                        .map(|_| lock(&session.live).models.clone())
+                },
+                |session| session.stop.cancel(),
+            )
+            .await;
         }
         let session = self.select(&target)?;
         let _runtime = session.runtime.read().await;

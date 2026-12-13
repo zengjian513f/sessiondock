@@ -223,16 +223,11 @@ impl NativeSdks {
     // Reuse the launcher's live probe, including wrappers returning 126/127,
     // so repairing a CLI restores SDK availability without a node restart.
     fn cli_missing(&self, source: &str) -> bool {
-        let source = match source {
-            "claude" => crate::lifecycle::model::Source::Claude,
-            "codebuddy" => crate::lifecycle::model::Source::Codebuddy,
-            "droid" => crate::lifecycle::model::Source::Droid,
-            "omp" => crate::lifecycle::model::Source::Omp,
-            "grok" => crate::lifecycle::model::Source::Grok,
-            "agy" => crate::lifecycle::model::Source::Agy,
-            "opencode" => crate::lifecycle::model::Source::Opencode,
-            "kiro" => crate::lifecycle::model::Source::Kiro,
-            _ => return false,
+        use crate::lifecycle::model::Source;
+        let Some(source) =
+            Source::parse(source).filter(|s| !matches!(s, Source::Codex | Source::Shell))
+        else {
+            return false;
         };
         self.lifecycle
             .as_ref()
@@ -1073,24 +1068,7 @@ impl NativeSdks {
     }
 
     fn kiro_sdk_catalog(cat: &crate::lifecycle::models::Catalog) -> Value {
-        let mut list: Vec<Value> = cat
-            .models
-            .iter()
-            .map(|m| {
-                let mut row = json!({
-                    "id": m.id,
-                    "name": m.name,
-                    "displayName": m.name,
-                    "efforts": m.efforts,
-                    "supportedReasoningEfforts": m.efforts,
-                });
-                if let Some(ref de) = m.default_effort {
-                    row["default_effort"] = json!(de);
-                    row["defaultReasoningEffort"] = json!(de);
-                }
-                row
-            })
-            .collect();
+        let mut list: Vec<Value> = cat.models.iter().map(crate::kiro_sdk::model_row).collect();
         if let Some(dm) = cat
             .default_model
             .as_deref()
@@ -1401,7 +1379,10 @@ impl NativeSdks {
         target: &Value,
         id: &str,
     ) -> Result<Value, String> {
-        if !matches!(target["source"].as_str(), Some("kiro" | "droid" | "agy" | "omp")) {
+        if !matches!(
+            target["source"].as_str(),
+            Some("kiro" | "droid" | "agy" | "omp")
+        ) {
             return Err("此来源不支持将排队输入转为引导".into());
         }
         let _submission = self.submission(target, id).lock_owned().await;

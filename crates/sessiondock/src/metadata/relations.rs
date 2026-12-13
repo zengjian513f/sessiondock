@@ -35,11 +35,15 @@ fn confirmed() -> String {
     "confirmed".into()
 }
 
-pub fn top_level(row: &Value) -> bool {
+pub(super) fn top_level_with_parent(row: &Value, has_nest_parent: bool) -> bool {
     row["pending"] != true
         && row["source"] != "shell"
         && !row["agent_id"].as_str().is_some_and(|s| !s.is_empty())
-        && !row["nest_parent"].is_object()
+        && !has_nest_parent
+}
+
+pub fn top_level(row: &Value) -> bool {
+    top_level_with_parent(row, row["nest_parent"].is_object())
 }
 
 pub fn descriptor(row: &Value, owner: &Value) -> Predecessor {
@@ -72,6 +76,27 @@ pub fn resolve(owner: &Value, relation: &Predecessor) -> String {
     crate::hub::namespace::qualify(node, &relation.session_uid, true).unwrap_or_default()
 }
 
+pub(super) fn reverse_edge(owner: &Value, source: &Value, edge: &Predecessor) -> Predecessor {
+    let mut back = descriptor(owner, source);
+    back.kind.clone_from(&edge.kind);
+    back.status.clone_from(&edge.status);
+    back.artifact.clone_from(&edge.artifact);
+    back.evidence.clone_from(&edge.evidence);
+    back
+}
+
+pub(super) fn set_row_relations(row: &mut Value, successors: &[Predecessor]) {
+    row["successors"] = if successors.is_empty() {
+        Value::Array(Vec::new())
+    } else {
+        json!(successors)
+    };
+    if !row["predecessors"].is_array() {
+        row["predecessors"] = Value::Array(Vec::new());
+    }
+    row["relations_top_level"] = Value::Bool(top_level(row));
+}
+
 fn reverse_predecessors<'a, R: Borrow<Value>>(
     rows: &'a [R],
     known: &HashMap<&'a str, &'a Value>,
@@ -88,12 +113,10 @@ fn reverse_predecessors<'a, R: Borrow<Value>>(
             };
             let uid = resolve(owner, &edge);
             if let Some(&source) = known.get(uid.as_str()).filter(|row| top_level(row)) {
-                let mut back = descriptor(owner, source);
-                back.kind = edge.kind;
-                back.status = edge.status;
-                back.artifact = edge.artifact;
-                back.evidence = edge.evidence;
-                reverse.entry(uid).or_default().push(back);
+                reverse
+                    .entry(uid)
+                    .or_default()
+                    .push(reverse_edge(owner, source, &edge));
             }
         }
     }
@@ -118,17 +141,12 @@ pub fn decorate(rows: &mut [Value]) {
         HashMap::new()
     };
     for row in rows {
-        row["successors"] = if reverse.is_empty() {
-            Value::Array(Vec::new())
+        let successors = if reverse.is_empty() {
+            None
         } else {
-            reverse
-                .remove(row["uid"].as_str().unwrap_or(""))
-                .map_or_else(|| Value::Array(Vec::new()), |items| json!(items))
+            reverse.remove(row["uid"].as_str().unwrap_or(""))
         };
-        if !row["predecessors"].is_array() {
-            row["predecessors"] = Value::Array(Vec::new());
-        }
-        row["relations_top_level"] = Value::Bool(top_level(row));
+        set_row_relations(row, successors.as_deref().unwrap_or(&[]));
     }
 }
 
@@ -277,13 +295,7 @@ where
     if needs_record(target) {
         session["record_required"] = json!(true);
     }
-    session["successors"] = reverse
-        .remove(uid)
-        .map_or_else(|| Value::Array(Vec::new()), |items| json!(items));
-    if !session["predecessors"].is_array() {
-        session["predecessors"] = Value::Array(Vec::new());
-    }
-    session["relations_top_level"] = Value::Bool(top_level(&session));
+    set_row_relations(&mut session, reverse.remove(uid).as_deref().unwrap_or(&[]));
     Some(json!({
         "session": session,
         "predecessors": predecessors,

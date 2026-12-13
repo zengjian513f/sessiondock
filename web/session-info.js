@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const $ = selector => document.querySelector(selector);
-  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
+  const {esc} = SessionDockCard;
   const embedded = new URLSearchParams(location.search).get('embedded') === '1' && window.parent !== window;
   document.body.classList.toggle('si-embedded', embedded);
   if (embedded) document.addEventListener('click', event => {
@@ -14,9 +14,6 @@
   let uid = selected && selected.query === params.toString() ? selected.uid : '';
   const kinds = {continues:'接续', branches:'任务分支', references:'引用'};
   const sourceLabels = {claude:'Claude', codex:'Codex', grok:'Grok', opencode:'OpenCode', agy:'Agy', kiro:'Kiro', codebuddy:'CodeBuddy', droid:'Droid', omp:'OMP'};
-  const badgeClasses = {claude:'b-claude', codex:'b-codex', grok:'b-grok', opencode:'b-opencode', agy:'b-agy', kiro:'b-kiro', codebuddy:'b-codebuddy', droid:'b-droid', omp:'b-omp'};
-  const kiroIcon = `<svg class="source-icon" data-source="kiro" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.5c-4.7 0-8.5 3.6-8.5 8.2v8.1c0 .9 1 1.4 1.7.8l2.1-1.7c.5-.4 1.2-.4 1.7 0l1.9 1.5c.6.5 1.6.5 2.2 0l1.9-1.5c.5-.4 1.2-.4 1.7 0l2.1 1.7c.7.6 1.7.1 1.7-.8v-8.1c0-4.6-3.8-8.2-8.5-8.2zm-3.1 7.2a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8zm6.2 0a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8z"/></svg>`;
-  const sourceIcon = source => source === 'kiro' ? kiroIcon : SessionDockCard.icon(source);
   let data, candidates = [], direction = 'predecessor', sequence = 0, saving = false;
   const address = row => ({sid:`${row.source}:${row.sid}`, ...(row.node_id ? {node:row.node_id} : {}), ...(row.record_required && row.path ? {record:row.path} : {})});
   const infoUrl = row => `session-info.html?${new URLSearchParams({...address(row), ...(embedded ? {embedded:'1'} : {})})}`;
@@ -32,9 +29,8 @@
     const label = item.title || item.sid || '会话标识不可用';
     const title = item.available ? `<a class="si-relation-title t" title="${esc(label)}" href="${esc(infoUrl(item))}">${esc(label)}</a>` : `<span class="si-relation-title t">${esc(label)}</span>`;
     const meta = `${item.node_name || item.node_id || '本机'} · ${kinds[item.kind] || item.kind} · ${direct ? '直接' : `间接 ${item.distance} 层`}`;
-    const badgeClass = badgeClasses[item.source] || `b-${item.source || 'unknown'}`;
-    return `<article class="si-relation sd-session-card ${esc(badgeClass)}" data-uid="${esc(item.uid)}" data-side="${side}">
-      <span class="ico">${sourceIcon(item.source)}</span><div class="body">
+    return `<article class="si-relation sd-session-card" data-uid="${esc(item.uid)}" data-side="${side}">
+      <span class="ico">${SessionDockCard.icon(item.source)}</span><div class="body">
       ${title}
       <div class="m" title="${esc(meta)}">${esc(meta)}${(item.path_status || item.status) === 'candidate' ? ' · <span class="si-candidate">待核实</span>' : ''}${item.available ? '' : ' · 会话不可用'}</div>
       <details class="si-more"><summary aria-label="关系详情与操作" title="关系详情与操作"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg></summary>

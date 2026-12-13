@@ -18,6 +18,13 @@ fn text<'a>(value: &'a Value, field: &str) -> &'a str {
     value[field].as_str().unwrap_or("")
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum OptionalFile {
+    DroidSettings,
+    SubagentMeta,
+    SessionExtra,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedFile {
     pub origin: PathBuf,
@@ -54,6 +61,43 @@ impl Plan {
             ));
         }
         Ok(())
+    }
+
+    fn push_file(
+        files: &mut Vec<PlannedFile>,
+        origin: PathBuf,
+        role: FileRole,
+    ) -> Result<(), TrashError> {
+        let stamp = Stamp::capture_role(&origin, role)?;
+        files.push(PlannedFile {
+            origin,
+            role,
+            stamp,
+        });
+        Ok(())
+    }
+
+    pub(super) fn push_if_exists(
+        files: &mut Vec<PlannedFile>,
+        origin: PathBuf,
+        role: FileRole,
+        kind: OptionalFile,
+    ) -> Result<(), TrashError> {
+        match fs::symlink_metadata(&origin) {
+            Ok(_) => Self::push_file(files, origin, role),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(match kind {
+                OptionalFile::DroidSettings => {
+                    TrashError::new(503, "stat_failed", "Droid 会话设置暂时不可检查")
+                }
+                OptionalFile::SubagentMeta => {
+                    TrashError::new(503, "stat_failed", "子代理元数据暂时不可检查")
+                }
+                OptionalFile::SessionExtra => {
+                    TrashError::new(503, "stat_failed", "会话附属文件暂时无法检查")
+                }
+            }),
+        }
     }
 
     pub fn bytes(&self) -> u64 {
@@ -126,41 +170,22 @@ impl Plan {
             .clone()
         };
         let mut files = Vec::new();
-        let mut push = |path: PathBuf, role: FileRole| -> Result<(), TrashError> {
-            let stamp = if role == FileRole::Directory {
-                Stamp::capture_directory(&path)?
-            } else {
-                Stamp::capture(&path)?
-            };
-            files.push(PlannedFile {
-                origin: path,
-                role,
-                stamp,
-            });
-            Ok(())
-        };
         match source.as_str() {
             "droid" => {
-                push(origin.clone(), FileRole::Data)?;
-                let settings = origin.with_extension("settings.json");
-                match fs::symlink_metadata(&settings) {
-                    Ok(_) => push(settings, FileRole::AgentMeta)?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(_) => {
-                        return Err(TrashError::new(
-                            503,
-                            "stat_failed",
-                            "Droid 会话设置暂时不可检查",
-                        ));
-                    }
-                }
+                Self::push_file(&mut files, origin.clone(), FileRole::Data)?;
+                Self::push_if_exists(
+                    &mut files,
+                    origin.with_extension("settings.json"),
+                    FileRole::AgentMeta,
+                    OptionalFile::DroidSettings,
+                )?;
             }
             "codebuddy" => {
                 // CodeBuddy trash moves the main transcript only.
-                push(origin.clone(), FileRole::Data)?;
+                Self::push_file(&mut files, origin.clone(), FileRole::Data)?;
             }
             "claude" | "codex" | "omp" => {
-                push(origin.clone(), FileRole::Data)?;
+                Self::push_file(&mut files, origin.clone(), FileRole::Data)?;
                 for item in row["agent_items"].as_array().into_iter().flatten() {
                     let path = PathBuf::from(text(item, "path"));
                     if path.as_os_str().is_empty() {
@@ -170,22 +195,16 @@ impl Plan {
                             "子代理索引项没有记录原生路径",
                         ));
                     }
-                    push(path.clone(), FileRole::Agent)?;
+                    Self::push_file(&mut files, path.clone(), FileRole::Agent)?;
                     if source == "claude" {
                         // Same rule as the inventory: an `agent-<id>.meta.json`
                         // sidecar next to the transcript belongs to it.
-                        let sidecar = path.with_extension("meta.json");
-                        match fs::symlink_metadata(&sidecar) {
-                            Ok(_) => push(sidecar, FileRole::AgentMeta)?,
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                            Err(_) => {
-                                return Err(TrashError::new(
-                                    503,
-                                    "stat_failed",
-                                    "子代理元数据暂时不可检查",
-                                ));
-                            }
-                        }
+                        Self::push_if_exists(
+                            &mut files,
+                            path.with_extension("meta.json"),
+                            FileRole::AgentMeta,
+                            OptionalFile::SubagentMeta,
+                        )?;
                     }
                 }
             }
@@ -193,7 +212,7 @@ impl Plan {
                 // The whole session directory moves
                 // (events/updates/prompt_context/... included), not only the
                 // two files the index reads.
-                push(origin.clone(), FileRole::Directory)?;
+                Self::push_file(&mut files, origin.clone(), FileRole::Directory)?;
             }
             _ => return Err(TrashError::new(409, "unknown_source", "未知的会话来源")),
         }

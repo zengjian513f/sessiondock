@@ -245,19 +245,26 @@ pub(super) async fn response(
 /// Encode a lifecycle answer off the reactor; the response permit travels
 /// with the bytes.
 pub(super) async fn serialize(
-    value: Value,
+    value: impl std::borrow::Borrow<Value> + Send + 'static,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(axum::body::Bytes, tokio::sync::OwnedSemaphorePermit), ApiError> {
-    let (bytes, permit) = tokio::task::spawn_blocking(move || (serde_json::to_vec(&value), permit))
-        .await
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "lifecycle_response",
-                "创建状态序列化失败",
-            )
-        })?;
-    let bytes = bytes.map_err(|_| invalid())?;
+    let (bytes, permit) =
+        tokio::task::spawn_blocking(move || (serde_json::to_vec(value.borrow()), permit))
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "lifecycle_response",
+                    "创建状态序列化失败",
+                )
+            })?;
+    let bytes = bytes.map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_lifecycle_request",
+            "创建请求格式错误",
+        )
+    })?;
     Ok((axum::body::Bytes::from(bytes), permit))
 }
 /// The lifecycle response shape over already encoded bytes: the permit is
@@ -470,12 +477,15 @@ async fn resolve_resume(
     state: &AppState,
     uid: String,
     allow_empty_claude: bool,
-) -> Result<(
-    crate::sessions::NativeScope,
-    Option<String>,
-    Option<String>,
-    Option<crate::runtime::procscan::SessionRow>,
-), ApiError> {
+) -> Result<
+    (
+        crate::sessions::NativeScope,
+        Option<String>,
+        Option<String>,
+        Option<crate::runtime::procscan::SessionRow>,
+    ),
+    ApiError,
+> {
     if let Some(service) = &state.transfer
         && service
             .locked(&uid)
@@ -509,14 +519,14 @@ async fn resolve_resume(
                 }
             }
             let scope = scope.map_err(|reason| crate::sessions::SessionError {
-                    status: if reason == crate::runtime::AssociationReason::NativeMissing {
-                        404
-                    } else {
-                        409
-                    },
-                    message: "原生会话身份缺失、冲突或不支持续接；不会按显示 SID、文件名或目录猜测"
-                        .into(),
-                })?;
+                status: if reason == crate::runtime::AssociationReason::NativeMissing {
+                    404
+                } else {
+                    409
+                },
+                message: "原生会话身份缺失、冲突或不支持续接；不会按显示 SID、文件名或目录猜测"
+                    .into(),
+            })?;
             let row = snapshot.list["sessions"]
                 .as_array()
                 .into_iter()
@@ -654,18 +664,7 @@ async fn external_processes_with_receipt(
     })
 }
 fn source_of(scope: &crate::sessions::NativeScope) -> Option<Source> {
-    match scope.source.as_str() {
-        "claude" => Some(Source::Claude),
-        "codex" => Some(Source::Codex),
-        "grok" => Some(Source::Grok),
-        "opencode" => Some(Source::Opencode),
-        "agy" => Some(Source::Agy),
-        "kiro" => Some(Source::Kiro),
-        "codebuddy" => Some(Source::Codebuddy),
-        "droid" => Some(Source::Droid),
-        "omp" => Some(Source::Omp),
-        _ => None,
-    }
+    Source::parse(&scope.source).filter(|&source| source != Source::Shell)
 }
 fn build_spec(
     entry: &Entry,
@@ -904,7 +903,9 @@ async fn create_owned(
         spec
     };
     let parent = body.parent.resolve(&state, hub.is_some()).await?;
-    let spec = spec.with_continuation(continuation).with_launch_parent(parent);
+    let spec = spec
+        .with_continuation(continuation)
+        .with_launch_parent(parent);
     let spec = codex_provider_socket(&state, service, &entry, spec).await?;
     let record = service.create(request_id, spec).await.map_err(failure)?;
     response(project(&record), permit).await
@@ -1009,7 +1010,11 @@ async fn takeover_owned(
     crate::terminal::terminal_size(body.cols.unwrap_or(120), body.rows.unwrap_or(32))?;
     let _claude_mode = if body.uid.starts_with("claude:") {
         Some(
-            state.native_sdks.mode_lock("claude", &body.uid).lock_owned().await,
+            state
+                .native_sdks
+                .mode_lock("claude", &body.uid)
+                .lock_owned()
+                .await,
         )
     } else {
         None
@@ -1467,19 +1472,31 @@ pub async fn stop(
     };
     if !known {
         if uid.starts_with("claude:") && body.mode.as_deref() == Some("cli") {
-            let _mode = state.native_sdks.mode_lock("claude", &uid).lock_owned().await;
+            let _mode = state
+                .native_sdks
+                .mode_lock("claude", &uid)
+                .lock_owned()
+                .await;
             let records = shared_records(&state, service, true).await?;
             let mut matches = records.iter().filter(|record| {
                 record.declared_uid() == Some(uid.as_str())
                     && record.spec().launch().initializes_claude()
                     && !matches!(record.state(), LaunchState::Exited | LaunchState::Failed)
             });
-            if let Some(record) = matches.next() && matches.next().is_none() {
-                let stopped = service.cancel(record.record_id().into(), record.instance_id().into())
-                    .await.map_err(failure)?;
+            if let Some(record) = matches.next()
+                && matches.next().is_none()
+            {
+                let stopped = service
+                    .cancel(record.record_id().into(), record.instance_id().into())
+                    .await
+                    .map_err(failure)?;
                 let exited = stopped.state() == LaunchState::Exited;
-                return response(json!({"ok":true,"stopped":exited,
-                    "stage":if exited { "stopped" } else { "uncertain" }}), permit).await;
+                return response(
+                    json!({"ok":true,"stopped":exited,
+                    "stage":if exited { "stopped" } else { "uncertain" }}),
+                    permit,
+                )
+                .await;
             }
         }
         return Err(ApiError::new(

@@ -37,22 +37,10 @@ fn unsupported(message: impl Into<String>) -> SessionError {
     SessionError::new(501, message)
 }
 
-/// The fixed-prefix parent a Codex transcript declares: `(thread_id, cut)`.
-/// The physical parent is `history_base.thread_id`
-/// (falling back to `forked_from_id`), the cut is `end_byte_offset`. A null
-/// `history_base` inherits nothing — old-style forks and subagent rollouts
-/// are self-contained files whose `forked_from_id` is only the logical
-/// parent, and a rewind past the parent's own fork point legitimately names
-/// a `thread_id` other than `forked_from_id`. `index/graph.rs` carries the
-/// same function over summaries; the two must agree.
-pub(super) fn history_link<'a>(
-    source: &str,
-    meta: &'a Value,
-) -> Result<Option<(&'a str, usize)>, SessionError> {
-    if source != "codex" {
-        return Ok(None);
-    }
-    let base = &meta["history_base"];
+pub(in crate::sessions) fn codex_history_base<'a>(
+    base: &'a Value,
+    forked_from_id: &'a str,
+) -> Result<Option<(&'a str, u64)>, SessionError> {
     if base.is_null() {
         return Ok(None);
     }
@@ -61,7 +49,7 @@ pub(super) fn history_link<'a>(
     }
     let declared = text(base, "thread_id");
     let parent = if declared.is_empty() {
-        text(meta, "forked_from_id")
+        forked_from_id
     } else {
         declared
     };
@@ -70,9 +58,31 @@ pub(super) fn history_link<'a>(
     }
     let cut = base["end_byte_offset"]
         .as_u64()
-        .and_then(|cut| usize::try_from(cut).ok())
         .ok_or_else(|| unsupported("history_base 前缀偏移必须是非负整数"))?;
     Ok(Some((parent, cut)))
+}
+
+/// The fixed-prefix parent a Codex transcript declares: `(thread_id, cut)`.
+/// The physical parent is `history_base.thread_id`
+/// (falling back to `forked_from_id`), the cut is `end_byte_offset`. A null
+/// `history_base` inherits nothing — old-style forks and subagent rollouts
+/// are self-contained files whose `forked_from_id` is only the logical
+/// parent, and a rewind past the parent's own fork point legitimately names
+/// a `thread_id` other than `forked_from_id`. `index/graph.rs` shares
+/// [`codex_history_base`] over summaries.
+pub(super) fn history_link<'a>(
+    source: &str,
+    meta: &'a Value,
+) -> Result<Option<(&'a str, usize)>, SessionError> {
+    if source != "codex" {
+        return Ok(None);
+    }
+    match codex_history_base(&meta["history_base"], text(meta, "forked_from_id"))? {
+        Some((parent, cut)) => usize::try_from(cut)
+            .map(|cut| Some((parent, cut)))
+            .map_err(|_| unsupported("history_base 前缀偏移必须是非负整数")),
+        None => Ok(None),
+    }
 }
 
 pub(super) fn inherited_identity(native: String, digests: Vec<Value>) -> String {

@@ -184,11 +184,13 @@ fn read(e: &CandidateRef) -> Links {
 // the existing provider adapters remain the authority for interpreting fields.
 fn relationship_row(line: &[u8], source: &str) -> serde_json::Result<Value> {
     type Object<'a> = BTreeMap<String, &'a RawValue>;
-    fn pick(raw: &Object<'_>, keys: &[&str]) -> serde_json::Result<Value> {
+    fn pick(raw: &Object<'_>, groups: &[&[&str]]) -> serde_json::Result<Value> {
         let mut result = serde_json::Map::new();
-        for key in keys {
-            if let Some(value) = raw.get(*key) {
-                result.insert((*key).into(), serde_json::from_str(value.get())?);
+        for &keys in groups {
+            for &key in keys {
+                if let Some(value) = raw.get(key) {
+                    result.insert(key.into(), serde_json::from_str(value.get())?);
+                }
             }
         }
         Ok(Value::Object(result))
@@ -201,60 +203,45 @@ fn relationship_row(line: &[u8], source: &str) -> serde_json::Result<Value> {
         return serde_json::from_slice(line);
     };
     if source == "codex" {
-        let mut row = pick(&raw, &["type"])?;
+        let mut row = pick(&raw, &[&["type"]])?;
         let Some(payload) = raw.get("payload") else {
             return Ok(row);
         };
         let Ok(p) = serde_json::from_str::<Object<'_>>(payload.get()) else {
             return Ok(row);
         };
-        let keys: &[&str] = match row["type"].as_str() {
+        let groups: &[&[&str]] = match row["type"].as_str() {
             Some("event_msg") => &[
-                "type",
-                "thread_id",
-                "sender_thread_id",
-                "receiver_thread_id",
-                "new_thread_id",
-                "agent_thread_id",
-                "senderThreadId",
-                "receiverThreadId",
-                "agentThreadId",
-                "receiver_thread_ids",
-                "receiverThreadIds",
-                "receiver_agents",
-                "agent_statuses",
-                "receiverAgents",
-                "agentStatuses",
-                "statuses",
-                "agents_states",
-                "agentsStates",
-                "threadId",
-                "goal",
-                "item",
+                &["type"],
+                super::codex_ids::THREAD_SCALAR_KEYS,
+                super::codex_ids::THREAD_LIST_KEYS,
+                super::codex_ids::THREAD_AGENT_KEYS,
+                super::codex_ids::THREAD_MAP_KEYS,
+                &["threadId", "goal", "item"],
             ],
             Some("response_item") => match text(&p, "type").as_deref() {
-                Some("function_call") => &["type", "call_id", "name", "namespace", "arguments"],
-                Some("custom_tool_call") => &["type", "call_id", "name", "input"],
+                Some("function_call") => &[&["type", "call_id", "name", "namespace", "arguments"]],
+                Some("custom_tool_call") => &[&["type", "call_id", "name", "input"]],
                 Some("function_call_output" | "custom_tool_call_output") => {
-                    &["type", "call_id", "output"]
+                    &[&["type", "call_id", "output"]]
                 }
                 _ => &[],
             },
             _ => &[],
         };
-        row["payload"] = pick(&p, keys)?;
+        row["payload"] = pick(&p, groups)?;
         return Ok(row);
     }
     let mut row = pick(
         &raw,
-        &[
+        &[&[
             "type",
             "parentSessionId",
             "forkedFromSessionId",
             "continuedInSessionId",
             "parentUuid",
             "uuid",
-        ],
+        ]],
     )?;
     if let Some(message) = raw.get("message")
         && let Ok(message) = serde_json::from_str::<Object<'_>>(message.get())
@@ -273,10 +260,10 @@ fn relationship_row(line: &[u8], source: &str) -> serde_json::Result<Value> {
                         Some("SendMessage" | "Agent" | "Task")
                     ) =>
                 {
-                    kept.push(pick(&block, &["type", "id", "name", "input"])?)
+                    kept.push(pick(&block, &[&["type", "id", "name", "input"]])?)
                 }
                 Some("tool_result") => {
-                    kept.push(pick(&block, &["type", "tool_use_id", "content"])?)
+                    kept.push(pick(&block, &[&["type", "tool_use_id", "content"]])?)
                 }
                 _ => {}
             }

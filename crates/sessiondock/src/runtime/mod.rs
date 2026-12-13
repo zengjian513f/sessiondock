@@ -765,7 +765,7 @@ pub type Generation = u64;
 #[derive(Debug)]
 pub enum SharedError<E> {
     Prepare(E),
-    Runtime(RuntimeError),
+    Runtime,
 }
 
 struct CachedSnapshot {
@@ -867,7 +867,7 @@ impl ManagedRuntime {
         let snapshot = Arc::new(
             self.observe_with(&catalog, &receipts)
                 .await
-                .map_err(SharedError::Runtime)?,
+                .map_err(|_| SharedError::Runtime)?,
         );
         drop(guard);
         *lock(&self.cached) = Some(CachedSnapshot {

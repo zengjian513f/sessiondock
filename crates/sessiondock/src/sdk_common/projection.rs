@@ -10,6 +10,12 @@ pub(crate) fn stream_frame_id(frame: &Value) -> Option<String> {
         .map(|id| format!("{}:{id}", frame["type"].as_str().unwrap_or("frame")))
 }
 
+pub(crate) fn rpc_frame_id(frame: &Value) -> Option<String> {
+    frame["id"]
+        .as_str()
+        .map(|id| format!("{}:{id}", frame["type"].as_str().unwrap_or("frame")))
+}
+
 pub(crate) fn normalize_stream_models(
     models: &mut Value,
     fallback_name_to_id: bool,
@@ -417,4 +423,155 @@ fn streaming_block_row(message: &str, index: u64, block: &Value) -> Value {
     let mut row = block_row(message, index, block, None);
     row["sdk_streaming"] = json!(true);
     row
+}
+
+pub(crate) fn mark_user_echo(items: &mut crate::sdk_frames::Rows, frame: &Value) {
+    if let Some(id) = frame["uuid"].as_str()
+        && let Some(row) = items
+            .find_mut(|row| row["role"] == "user" && (row["id"] == id || row["native_id"] == id))
+    {
+        row["native_echo"] = json!(true);
+    }
+}
+
+pub(crate) fn observe_user_tool_result(
+    items: &mut crate::sdk_frames::Rows,
+    message_time: &mut crate::sdk_message_time::MessageTime,
+    index: usize,
+    block: &Value,
+    decorate_existing: impl FnOnce(&Value, &str, &mut Value),
+) {
+    let call = block["tool_use_id"].as_str().unwrap_or("");
+    let output = text(&block["content"]);
+    let mut result = json!({
+        "role": "tool_result",
+        "text": output,
+        "content": output,
+        "call_id": call,
+        "error": block["is_error"].as_bool().unwrap_or(false),
+        "native_block": block,
+    });
+    if let Some(tool) = items.find_mut(|row| row["role"] == "tool" && row["call_id"] == call) {
+        decorate_existing(tool, &output, &mut result);
+        tool["result"] = result;
+    } else {
+        upsert_row(
+            items,
+            message_time,
+            json!({
+                "id": format!("tool-result:{call}:{index}"),
+                "role": "tool",
+                "call_id": call,
+                "name": "tool result",
+                "text": "",
+                "content": "",
+                "result": result,
+            }),
+        );
+    }
+}
+
+pub(crate) struct SystemFrameState<'a> {
+    pub sdk: &'static str,
+    pub expected_cwd: &'a std::path::Path,
+    pub runtime_stop: Option<&'a tokio_util::sync::CancellationToken>,
+    pub items: &'a mut crate::sdk_frames::Rows,
+    pub message_time: &'a mut crate::sdk_message_time::MessageTime,
+    pub model: &'a mut Option<String>,
+    pub settings: &'a mut Value,
+    pub retry: &'a mut Value,
+    pub status: &'a mut Value,
+    pub compact: &'a mut Value,
+    pub context_usage: &'a mut Value,
+    pub usage: &'a mut Value,
+    pub state_observed: &'a mut bool,
+    pub native_running: &'a mut bool,
+    pub error: &'a mut Option<String>,
+    pub error_kind: &'a mut Option<&'static str>,
+    pub fallback_id: u64,
+}
+
+pub(crate) struct SystemFrameOutcome {
+    pub milestone: bool,
+    pub init_ok: bool,
+    pub is_background_task: bool,
+}
+
+pub(crate) fn observe_system_frame(
+    state: SystemFrameState<'_>,
+    frame: &Value,
+    init: bool,
+    background_subtypes: &[&str],
+) -> SystemFrameOutcome {
+    let mut out = SystemFrameOutcome {
+        milestone: false,
+        init_ok: false,
+        is_background_task: false,
+    };
+    if init {
+        if let Some(cwd) = frame["cwd"].as_str()
+            && std::path::Path::new(cwd) != state.expected_cwd
+        {
+            out.milestone = true;
+            *state.error = Some(format!(
+                "{}_sdk: native working directory differs from selected session",
+                state.sdk
+            ));
+            *state.error_kind = Some("transport");
+            if let Some(stop) = state.runtime_stop {
+                stop.cancel();
+            }
+        } else {
+            out.init_ok = true;
+        }
+        if let Some(model) = frame["model"].as_str() {
+            *state.model = Some(model.into());
+        }
+        if let Some(mode) = frame.get("permissionMode") {
+            state.settings["permission_mode"] = mode.clone();
+        }
+    } else if frame["subtype"] == "api_retry" {
+        *state.retry = frame.clone();
+    } else if frame["subtype"] == "status" {
+        *state.status = frame["status"].clone();
+        if let Some(mode) = frame.get("permissionMode") {
+            state.settings["permission_mode"] = mode.clone();
+        }
+        if frame["status"] == "compacting" {
+            *state.compact = json!({"state":"compacting"});
+        }
+        if let Some(result) = frame.get("compact_result") {
+            out.milestone = true;
+            *state.compact = json!({"state":result,"error":frame["compact_error"]});
+            if result == "failed" {
+                *state.error = frame["compact_error"].as_str().map(str::to_owned);
+                *state.error_kind = Some("turn");
+            }
+        }
+    } else if frame["subtype"] == "compact_boundary" {
+        out.milestone = true;
+        *state.compact = json!({"state":"success","native":frame});
+        *state.context_usage = Value::Null;
+        state.usage.as_object_mut().unwrap().remove("context");
+    } else if frame["subtype"]
+        .as_str()
+        .is_some_and(|sub| background_subtypes.contains(&sub))
+    {
+        out.is_background_task = true;
+    } else if frame["subtype"] == "session_state_changed" {
+        *state.state_observed = true;
+        *state.native_running = frame["state"] == "running" || frame["state"] == "requires_action";
+    } else if let Some(content) = frame.get("content").or_else(|| frame.get("message")) {
+        let id = frame["uuid"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("system:{}", state.fallback_id));
+        let content = text(content);
+        upsert_row(
+            state.items,
+            state.message_time,
+            json!({"id":id,"role":"system","text":content,"content":content,"native":frame}),
+        );
+    }
+    out
 }

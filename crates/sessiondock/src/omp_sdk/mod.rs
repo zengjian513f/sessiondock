@@ -9,7 +9,8 @@ mod transport;
 
 use crate::sdk_common::hosted::{
     ControlReply, HostedLive, StderrRing, check_settings_action, discard_idle_session,
-    impl_hosted_live, publish_live, send_control, stop_session,
+    impl_hosted_live, loaded_session_uids, publish_live, send_control, stop_session,
+    subscribe_session,
 };
 use crate::sdk_common::{
     canonical_create_cwd, check_create_request, hosted_error_kind, pending_session_value,
@@ -97,7 +98,6 @@ struct Live {
     pid: Option<u32>,
     model: Option<String>,
     effort: Option<String>,
-    models: Value,
     settings: Value,
     usage: Value,
     context_usage: Value,
@@ -121,8 +121,6 @@ struct Live {
     streaming_message: String,
     #[serde(default)]
     streaming_blocks: BTreeMap<u64, Value>,
-    #[serde(skip)]
-    streaming_rows: BTreeMap<u64, (usize, String, &'static str)>,
     #[serde(skip, default = "live_events")]
     events: crate::sdk_frames::Frames,
 }
@@ -245,7 +243,6 @@ impl Session {
                 pid: None,
                 model: input["model"].as_str().map(str::to_owned),
                 effort: input["effort"].as_str().map(str::to_owned),
-                models: Value::Null,
                 settings: json!({}),
                 usage: json!({}),
                 context_usage: Value::Null,
@@ -262,7 +259,6 @@ impl Session {
                 stderr: StderrRing::default(),
                 streaming_message: String::new(),
                 streaming_blocks: BTreeMap::new(),
-                streaming_rows: BTreeMap::new(),
                 events,
             }),
         }
@@ -365,31 +361,23 @@ impl Bridge {
     }
 
     pub fn loaded_uids(&self) -> Vec<String> {
-        lock(&self.state)
-            .sessions
-            .values()
-            .filter(|session| {
-                let live = lock(&session.live);
-                live.ready && live.outbound.is_some()
-            })
-            .map(|session| session.current_uid())
-            .collect()
+        loaded_session_uids(
+            lock(&self.state).sessions.values(),
+            |s| &s.live,
+            Session::current_uid,
+        )
     }
 
     pub fn subscribe(
         &self,
         key: &str,
     ) -> Result<(Value, broadcast::Receiver<crate::sdk_frames::Frame>), String> {
-        let session = lock(&self.state)
-            .sessions
-            .get(key)
-            .cloned()
-            .ok_or("omp_sdk: session not open")?;
-        let live = lock(&session.live);
-        if !live.ready || live.outbound.is_none() {
-            return Err("omp_sdk: native runtime is not ready; reopen this session".into());
-        }
-        Ok((session.snapshot(&live), live.events.subscribe()))
+        subscribe_session(
+            "omp",
+            lock(&self.state).sessions.get(key).cloned(),
+            |s| &s.live,
+            |s, live| s.snapshot(live),
+        )
     }
 
     /// Resolve an existing OMP transcript on disk matching `uid` or `sid`.
@@ -495,12 +483,11 @@ impl Bridge {
                 .filter(|p| !p.is_empty())
                 .map(|p| {
                     let pb = PathBuf::from(p);
-                    if let Some(parent) = pb.parent() {
-                        if let (Ok(canon_parent), Some(name)) =
+                    if let Some(parent) = pb.parent()
+                        && let (Ok(canon_parent), Some(name)) =
                             (parent.canonicalize(), pb.file_name())
-                        {
-                            return canon_parent.join(name);
-                        }
+                    {
+                        return canon_parent.join(name);
                     }
                     pb
                 })
@@ -529,13 +516,7 @@ impl Bridge {
                 .map(|m| Value::String(m.clone()))
                 .unwrap_or_else(|| input["model"].clone())
         };
-        receipt["session"] = pending_session_value(
-            &final_uid,
-            "omp",
-            &sid,
-            &cwd,
-            &reported_model,
-        );
+        receipt["session"] = pending_session_value(&final_uid, "omp", &sid, &cwd, &reported_model);
         let mut state = lock(&self.state);
         state.sessions.insert(final_uid, session);
         state
@@ -582,14 +563,7 @@ impl Bridge {
                 let uid = session.current_uid();
                 let mut state = lock(&self.state);
                 let BridgeState { sessions, creates } = &mut *state;
-                discard_idle_session(
-                    "omp",
-                    &uid,
-                    &session.live,
-                    &session.stop,
-                    sessions,
-                    creates,
-                )
+                discard_idle_session("omp", &uid, &session.live, &session.stop, sessions, creates)
             }
             "models" => self.list_models().await,
             "usage" => self.refresh_usage(&session).await,
@@ -612,5 +586,4 @@ impl_hosted_live!(Live, |s| {
     s.rpc_ready = false;
     s.streaming_message.clear();
     s.streaming_blocks.clear();
-    s.streaming_rows.clear();
 });

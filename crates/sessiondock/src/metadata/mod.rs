@@ -11,7 +11,6 @@ pub use relations::Predecessor;
 use std::{
     path::Path,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub use model::{
@@ -171,90 +170,6 @@ impl MetadataStore {
             .map_err(|e| MetadataError::new(503, "record_index", e.to_string()))
     }
 
-    pub(crate) fn record_rewind(
-        &self,
-        uid: &str,
-        sid: &str,
-        target_uid: &str,
-        target_sid: &str,
-        request: &str,
-    ) -> Result<(), MetadataError> {
-        self.update(|snapshot| snapshot.with_rewind(uid, sid, target_uid, target_sid, request))?;
-        Ok(())
-    }
-
-    pub fn transfer_rows(
-        &self,
-        rows: &std::collections::BTreeMap<String, serde_json::Value>,
-        remove: bool,
-    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_transfer_rows(rows, remove))
-    }
-
-    pub fn merge_group_catalog(
-        &self,
-        update: &GroupCatalogUpdate,
-    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_group_catalog_update(update))
-    }
-
-    pub fn set_group(
-        &self,
-        uid: &str,
-        group: Option<Option<String>>,
-    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_group(uid, group.clone()))
-    }
-
-    pub fn set_starred(
-        &self,
-        uid: &str,
-        starred: bool,
-    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| {
-                MetadataError::new(
-                    503,
-                    "metadata_clock_invalid",
-                    "系统时钟无效，不能记录收藏时间",
-                )
-            })?
-            .as_secs_f64();
-        self.update(|snapshot| snapshot.with_starred(uid, starred, now))
-    }
-
-    /// Records a published upload path for a session; idempotent per path.
-    pub fn record_attachment(
-        &self,
-        uid: &str,
-        attachment: Attachment,
-    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_attachment(uid, attachment.clone()))
-    }
-
-    pub fn set_fork_visibility(
-        &self,
-        uids: &[String],
-        visible: bool,
-    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_fork_visibility(uids, visible))
-    }
-
-    pub fn discard_invalid_initial_nest_parents(
-        &self,
-        invalid: &[(String, NestParent)],
-    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.without_invalid_initial_nest_parents(invalid))
-    }
-
-    pub fn initialize_nest_decision(
-        &self,
-        uid: &str,
-    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_initial_nest_decision(uid))
-    }
-
     pub fn initialize_nest_parents(
         &self,
         found: &[(String, NestParent)],
@@ -265,42 +180,6 @@ impl MetadataStore {
             return Ok(current);
         }
         self.update(|snapshot| snapshot.with_initial_nest_parents(found, identities))
-    }
-
-    pub fn initialize_continuation(
-        &self,
-        uid: &str,
-        edge: Predecessor,
-    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_initial_continuation(uid, edge.clone()))
-    }
-
-    pub fn set_predecessor(
-        &self,
-        uid: &str,
-        edge: Predecessor,
-        remove: bool,
-    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_predecessor(uid, edge.clone(), remove))
-    }
-
-    pub fn set_nest_display(
-        &self,
-        uid: &str,
-        parent: Option<NestParent>,
-    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_nest_display(uid, parent.clone()))
-    }
-
-    /// Persist a pin that follows a rewind the CLI made on its own screen. The
-    /// caller must have verified the target against the frozen native
-    /// inventory; this writes no native file.
-    pub fn set_timeline_pin(
-        &self,
-        uid: &str,
-        pin: TimelinePin,
-    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
-        self.update(|snapshot| snapshot.with_timeline_pin(uid, pin.clone()))
     }
 }
 

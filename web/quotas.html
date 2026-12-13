@@ -13,16 +13,7 @@
 <link rel="stylesheet" href="session-info.css?v=__SESSIONDOCK_ASSET_VERSION__">
 <script src="capabilities.js?v=__SESSIONDOCK_ASSET_VERSION__"></script>
 <script defer src="page-watchdog.js?v=__SESSIONDOCK_ASSET_VERSION__" data-surface="quotas"></script>
-<script>
-(() => {
-  const root = new URL('./', location.href).pathname;
-  const prefix = SessionDockCapabilities.config.hub ? `sessiondock.hub.${root}.` : 'sessiondock.';
-  let theme = 'system';
-  try { theme = JSON.parse(SessionDockCapabilities.stored('theme', prefix)) || 'system'; } catch {}
-  document.documentElement.dataset.theme = theme === 'system'
-    ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : theme;
-})();
-</script>
+<script>SessionDockCapabilities.applyStoredTheme();</script>
 <link rel="stylesheet" href="quotas.css?v=__SESSIONDOCK_ASSET_VERSION__">
 <script defer src="usage-ui.js?v=__SESSIONDOCK_ASSET_VERSION__"></script>
 <script defer src="cycle-usage.js?v=__SESSIONDOCK_ASSET_VERSION__"></script>

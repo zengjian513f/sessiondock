@@ -233,18 +233,10 @@ pub async fn tick(state: &AppState) -> Result<Option<usize>, ServiceError> {
             else {
                 continue;
             };
-            let source = match record.spec().source() {
-                super::model::Source::Claude => "claude",
-                super::model::Source::Codex => "codex",
-                super::model::Source::Grok => "grok",
-                super::model::Source::Opencode => "opencode",
-                super::model::Source::Agy => "agy",
-                super::model::Source::Kiro => "kiro",
-                super::model::Source::Codebuddy => "codebuddy",
-                super::model::Source::Droid => "droid",
-                super::model::Source::Omp => "omp",
-                super::model::Source::Shell => continue,
-            };
+            if record.spec().source() == super::model::Source::Shell {
+                continue;
+            }
+            let source = record.spec().source().as_str();
             // Python's `before` set: a native record that already existed
             // when the intent was persisted is never this launch's own. A
             // CLI may briefly hold such a record open (Codex reads old

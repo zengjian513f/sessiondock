@@ -167,6 +167,32 @@ impl CatalogCache {
         Some((fresh, catalog))
     }
 
+    fn seed_from_disk(&self, profile: &CliProfile, fp: &str) -> Option<(bool, Catalog)> {
+        let needs_disk =
+            self.entries.lock().ok().is_some_and(|entries| {
+                entries.get(&profile.id).is_none_or(|e| e.fingerprint != fp)
+            });
+        if !needs_disk {
+            return None;
+        }
+        let (fresh, cat) = self.load_disk_entry(profile, fp)?;
+        let mut entries = self.entries.lock().ok()?;
+        if entries.get(&profile.id).is_none_or(|e| e.fingerprint != fp) {
+            entries.insert(
+                profile.id.clone(),
+                Cached {
+                    at: Instant::now(),
+                    stale: !fresh,
+                    fingerprint: fp.to_owned(),
+                    catalog: cat.clone(),
+                    refreshing: !fresh,
+                },
+            );
+            return Some((fresh, cat));
+        }
+        None
+    }
+
     /// The profile's catalog: cached when present (refreshed in the
     /// background once stale), or forced fresh when `force_refresh` is true.
     pub fn get(&self, profile: &CliProfile, force_refresh: bool) -> Catalog {
@@ -184,38 +210,15 @@ impl CatalogCache {
             return self.refresh(profile);
         }
         let fp = crate::model_cache::profile_fingerprint(profile);
-        let disk_seed = {
-            let needs_disk = self.entries.lock().ok().is_some_and(|entries| {
-                entries.get(&profile.id).is_none_or(|e| e.fingerprint != fp)
-            });
-            if needs_disk {
-                self.load_disk_entry(profile, &fp)
-            } else {
-                None
-            }
-        };
-        let Ok(mut entries) = self.entries.lock() else {
-            return catalog(profile);
-        };
-        if entries.get(&profile.id).is_none_or(|e| e.fingerprint != fp)
-            && let Some((fresh, cat)) = disk_seed
-        {
-            entries.insert(
-                profile.id.clone(),
-                Cached {
-                    at: Instant::now(),
-                    stale: !fresh,
-                    fingerprint: fp.clone(),
-                    catalog: cat.clone(),
-                    refreshing: !fresh,
-                },
-            );
-            drop(entries);
+        if let Some((fresh, cat)) = self.seed_from_disk(profile, &fp) {
             if !fresh {
                 self.spawn_refresh(profile.clone());
             }
             return cat;
         }
+        let Ok(mut entries) = self.entries.lock() else {
+            return catalog(profile);
+        };
         loop {
             if let Some(entry) = entries.get_mut(&profile.id)
                 && entry.fingerprint == fp
@@ -256,16 +259,12 @@ impl CatalogCache {
     pub fn warm<'a>(&self, profiles: impl IntoIterator<Item = &'a CliProfile>) {
         for profile in profiles.into_iter().filter(|profile| slow(profile.source)) {
             let fp = crate::model_cache::profile_fingerprint(profile);
-            let disk_seed = {
-                let needs_disk = self.entries.lock().ok().is_some_and(|entries| {
-                    entries.get(&profile.id).is_none_or(|e| e.fingerprint != fp)
-                });
-                if needs_disk {
-                    self.load_disk_entry(profile, &fp)
-                } else {
-                    None
+            if let Some((fresh, _)) = self.seed_from_disk(profile, &fp) {
+                if !fresh {
+                    self.spawn_refresh(profile.clone());
                 }
-            };
+                continue;
+            }
             if let Ok(mut entries) = self.entries.lock() {
                 match entries.get_mut(&profile.id) {
                     Some(entry)
@@ -277,32 +276,16 @@ impl CatalogCache {
                     }
                     Some(entry) if entry.fingerprint == fp => entry.refreshing = true,
                     _ => {
-                        if let Some((fresh, cat)) = disk_seed {
-                            entries.insert(
-                                profile.id.clone(),
-                                Cached {
-                                    at: Instant::now(),
-                                    stale: !fresh,
-                                    fingerprint: fp,
-                                    catalog: cat,
-                                    refreshing: !fresh,
-                                },
-                            );
-                            if fresh {
-                                continue;
-                            }
-                        } else {
-                            entries.insert(
-                                profile.id.clone(),
-                                Cached {
-                                    at: Instant::now(),
-                                    stale: false,
-                                    fingerprint: fp,
-                                    catalog: Catalog::default(),
-                                    refreshing: true,
-                                },
-                            );
-                        }
+                        entries.insert(
+                            profile.id.clone(),
+                            Cached {
+                                at: Instant::now(),
+                                stale: false,
+                                fingerprint: fp,
+                                catalog: Catalog::default(),
+                                refreshing: true,
+                            },
+                        );
                     }
                 }
             }
@@ -385,39 +368,13 @@ impl CatalogCache {
         let (bundled, version) = if let Some(pair) = cached_pair {
             pair
         } else {
-            let bundled = run_bounded(
-                profile,
-                &home,
-                &["debug", "models", "--bundled"],
-                Duration::from_secs(3),
-            )
-            .and_then(|output| serde_json::from_str::<serde_json::Value>(&output).ok())
-            .filter(|value| value.get("models").is_some_and(serde_json::Value::is_array));
-            let version = bundled
-                .as_ref()
-                .and_then(|_| run_bounded(profile, &home, &["--version"], Duration::from_secs(3)))
-                .and_then(|value| value.split_whitespace().nth(1).map(str::to_owned));
+            let pair = probe_codex_bundled(profile, &home);
             if let Ok(mut map) = self.codex_bundled.lock() {
-                map.insert(profile.id.clone(), (fp, bundled.clone(), version.clone()));
+                map.insert(profile.id.clone(), (fp, pair.0.clone(), pair.1.clone()));
             }
-            (bundled, version)
+            pair
         };
-        let selected = if let Some(bundled) = bundled {
-            if version.is_some()
-                && cache
-                    .as_ref()
-                    .and_then(|value| value.get("client_version"))
-                    .and_then(serde_json::Value::as_str)
-                    == version.as_deref()
-            {
-                cache
-            } else {
-                Some(bundled)
-            }
-        } else {
-            cache
-        };
-        codex_catalog(&home, selected)
+        select_codex_catalog(&home, cache, bundled, version.as_deref())
     }
 }
 
@@ -522,25 +479,32 @@ fn text(value: &serde_json::Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A cache written by another installed CLI version is not its model catalog.
-/// Newer CLIs can expose their bundled catalog without network access or writes
-/// to the CLI home. Older CLIs retain the read-only cache fallback.
-fn codex_profile(profile: &CliProfile) -> Catalog {
-    let home = cli_home(profile, "CODEX_HOME", ".codex");
-    let cache = read_json(&home.join("models_cache.json"));
+fn probe_codex_bundled(
+    profile: &CliProfile,
+    home: &Path,
+) -> (Option<serde_json::Value>, Option<String>) {
     let bundled = run_bounded(
         profile,
-        &home,
+        home,
         &["debug", "models", "--bundled"],
         Duration::from_secs(3),
     )
     .and_then(|output| serde_json::from_str::<serde_json::Value>(&output).ok())
     .filter(|value| value.get("models").is_some_and(serde_json::Value::is_array));
-    let catalog = if let Some(bundled) = bundled {
-        let version = run_bounded(profile, &home, &["--version"], Duration::from_secs(3));
-        let version = version
-            .as_deref()
-            .and_then(|value| value.split_whitespace().nth(1));
+    let version = bundled
+        .as_ref()
+        .and_then(|_| run_bounded(profile, home, &["--version"], Duration::from_secs(3)))
+        .and_then(|value| value.split_whitespace().nth(1).map(str::to_owned));
+    (bundled, version)
+}
+
+fn select_codex_catalog(
+    home: &Path,
+    cache: Option<serde_json::Value>,
+    bundled: Option<serde_json::Value>,
+    version: Option<&str>,
+) -> Catalog {
+    let selected = if let Some(bundled) = bundled {
         if version.is_some()
             && cache
                 .as_ref()
@@ -555,7 +519,17 @@ fn codex_profile(profile: &CliProfile) -> Catalog {
     } else {
         cache
     };
-    codex_catalog(&home, catalog)
+    codex_catalog(home, selected)
+}
+
+/// A cache written by another installed CLI version is not its model catalog.
+/// Newer CLIs can expose their bundled catalog without network access or writes
+/// to the CLI home. Older CLIs retain the read-only cache fallback.
+fn codex_profile(profile: &CliProfile) -> Catalog {
+    let home = cli_home(profile, "CODEX_HOME", ".codex");
+    let cache = read_json(&home.join("models_cache.json"));
+    let (bundled, version) = probe_codex_bundled(profile, &home);
+    select_codex_catalog(&home, cache, bundled, version.as_deref())
 }
 
 /// `$CODEX_HOME/models_cache.json`: listed models only, with their
@@ -892,8 +866,13 @@ fn droid(profile: &CliProfile) -> Catalog {
 /// Parse `omp models --json` and optional `config.yml` `modelRoles.default`.
 pub(crate) fn omp(profile: &CliProfile) -> Catalog {
     let cwd = cli_home(profile, "HOME", "");
-    let output = run_bounded(profile, &cwd, &["models", "--json"], Duration::from_secs(20))
-        .unwrap_or_default();
+    let output = run_bounded(
+        profile,
+        &cwd,
+        &["models", "--json"],
+        Duration::from_secs(20),
+    )
+    .unwrap_or_default();
     let mut catalog = parse_omp_models_json(&output);
     if catalog.default_model.is_none() {
         let agent_dir = cli_home(profile, "PI_CODING_AGENT_DIR", ".omp/agent");

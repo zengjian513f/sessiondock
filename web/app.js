@@ -936,6 +936,32 @@ async function postJson(path, body, {signal, headers, fallback, checkError = fal
   return data;
 }
 
+function fillAppFloat(target, {title = '', headNodes = [], body = '', bodyClass = '', extra = [], actions = []}) {
+  const nodes = [];
+  if (title || headNodes.length) {
+    const head = el('div', 'app-float-head');
+    if (title) head.append(el('strong', '', title));
+    head.append(...headNodes.filter(Boolean));
+    nodes.push(head);
+  }
+  if (body || bodyClass) nodes.push(el('span', bodyClass, body));
+  nodes.push(...extra.filter(Boolean));
+  if (actions.length) {
+    const foot = el('div', 'app-float-actions');
+    foot.append(...actions.filter(Boolean));
+    nodes.push(foot);
+  }
+  target.replaceChildren(...nodes);
+  return target;
+}
+function buildAppFloat({cls = 'app-float warn', id = '', role = 'alert', live = '', ...rest}) {
+  const node = el('div', cls);
+  if (id) node.id = id;
+  if (role) node.setAttribute('role', role);
+  if (live) node.setAttribute('aria-live', live);
+  return fillAppFloat(node, rest);
+}
+
 let staleBuildShown = false;
 function markStaleBuild(serverBuild = '') {
   if (staleBuildShown) {
@@ -947,10 +973,6 @@ function markStaleBuild(serverBuild = '') {
   staleBuildShown = true;
   SessionDockNetwork.pause('stale');
   document.body.classList.add('stale-build');
-  const notice = el('div', 'app-float warn version-stale');
-  notice.setAttribute('role', 'alert');
-  notice.innerHTML = '<div class="app-float-head"><strong>SessionDock 已更新</strong></div>'
-    + '<span>自动同步已暂停，仍可编辑并自动保存草稿；发送前请重新加载。</span>';
   browserAuditEvent('build.stale', {server_build: serverBuild});
   const reload = el('button', 'btn primary', '重新加载');
   reload.dataset.act = 'reload';
@@ -961,10 +983,11 @@ function markStaleBuild(serverBuild = '') {
   reload.onclick = () => location.reload();
   const later = el('button', 'btn', '稍后');
   later.type = 'button';
+  const notice = buildAppFloat({
+    cls: 'app-float warn version-stale', title: 'SessionDock 已更新',
+    body: '自动同步已暂停，仍可编辑并自动保存草稿；发送前请重新加载。', actions: [later, reload],
+  });
   later.onclick = () => { notice.hidden = true; };
-  const actions = el('div', 'app-float-actions');
-  actions.append(later, reload);
-  notice.appendChild(actions);
   floatStack().appendChild(notice);
   for (const sel of ['#csend', '#bug-report-go', '#cadd', '#bug-report-add']) {
     const button = $(sel);
@@ -1038,25 +1061,18 @@ function renderShellEnvNotice(items) {
   let notice = $('#shell-env-notice');
   if (!items.length) { notice?.remove(); return; }
   if (!notice) {
-    notice = el('div', 'app-float warn shell-env-stale');
-    notice.id = 'shell-env-notice';
-    notice.setAttribute('role', 'status');
+    notice = buildAppFloat({cls: 'app-float warn shell-env-stale', id: 'shell-env-notice', role: 'status'});
     floatStack().appendChild(notice);
   }
   const pending = items.filter(item => !item.restarting);
-  const head = el('div', 'app-float-head');
-  head.appendChild(el('strong', '', '登录环境（zshrc）已变化'));
-  if (pending.length > 1) {
-    head.appendChild(shellEnvButton(`全部重启 (${pending.length})`, '', event => restartShellEnv(pending, event.currentTarget)));
-  }
+  const restartAll = pending.length > 1
+    ? shellEnvButton(`全部重启 (${pending.length})`, '', event => restartShellEnv(pending, event.currentTarget)) : null;
   const close = shellEnvButton('×', '关闭', () => {
     for (const item of pending) shellEnvIgnored.set(item.key, (item.data.changed || []).join(','));
     renderShellEnvNotice(shellEnvShown.filter(item => item.restarting));
   });
   close.className = 'modal-close';
   close.title = '忽略这些变化';
-  head.appendChild(close);
-  const note = el('span', '', '新开的会话仍用旧环境，重启后端后生效；正在运行的会话不受影响。');
   const table = el('table', 'shell-env-table');
   const header = table.createTHead().insertRow();
   for (const title of ['机器', '变化', '', '']) header.appendChild(el('th', '', title));
@@ -1075,7 +1091,10 @@ function renderShellEnvNotice(items) {
       renderShellEnvNotice(shellEnvShown.filter(other => other.key !== item.key));
     }));
   }
-  notice.replaceChildren(head, note, table);
+  fillAppFloat(notice, {
+    title: '登录环境（zshrc）已变化', headNodes: [restartAll, close],
+    body: '新开的会话仍用旧环境，重启后端后生效；正在运行的会话不受影响。', extra: [table],
+  });
 }
 
 async function restartShellEnv(items, button) {
@@ -1661,7 +1680,12 @@ function cachePut(uid, e) {
   applyMigrationMeta(e.meta.uid, e.meta.agent_id || null, e, e.meta);
 }
 
-/** 带下载进度的取消息。start/head 给定时服务端只回新增部分。 */
+function cacheMessages(key, data, bytes, partial = data.partial || null) {
+  cachePut(key, {meta: data.meta, msgs: data.messages, presentation: data.presentation, version: data.version,
+    end: data.end, anchor: data.anchor, activity: data.activity, bytes,
+    prompt: data.prompt || null, cli: data.cli ?? null,
+    total: data.message_total, partial});
+}
 async function fetchMessages(uid, opts = {}) {
   const stall = new AbortController();
   const deadline = browserRequestDeadline(() => stall.abort(
@@ -1997,10 +2021,7 @@ async function applyDiffPacket(uid, data, bytes = 0, agent = null) {
   });
   if (data.reset) {                         // 回滚 / 重写过, 缓存作废
     markInterruptedTurn(data.messages, data.activity);
-    cachePut(key, { meta: data.meta, msgs: data.messages, presentation: data.presentation, version: data.version,
-                    end: data.end, anchor: data.anchor, activity: data.activity, bytes,
-                    prompt: data.prompt || null, cli: data.cli ?? null,
-                    total: data.message_total, partial: data.partial || null });
+    cacheMessages(key, data, bytes);
     S.cursors.set(key, { end: data.end, head: data.version.head, anchor: data.anchor });
     if (S.sel === uid && S.agent === agent) {
       // SSE stays live during explicit window reloads and native resets.
@@ -3393,19 +3414,24 @@ async function loadSessions(force, preserveList = false) {
   if (run !== sessionLoadRun) return false;
   $('#stat').classList.remove('err');
   const seedCursors = S.cursors.size === 0;
-  const wasListed = !hiddenForkParent(S.sessions.find(s => s.uid === S.sel));
-  S.sig = d.sig;
-  S.sessions = d.sessions;
-  S.catalogReady = true;
-  pruneLazyRows();
-  applyNodeState(d, 'sessions');
-  refreshSessionMeta();
-  renderChips();
+  const wasListed = commitSessionCatalog(d, () => applyNodeState(d, 'sessions'));
   renderSide();
   showSessionCount();
   seedCursors ? seedSidebarCursors(d.sessions) : syncSidebarUpdates(d.sessions);
   void followSelectedTimeline(wasListed);
   return true;
+}
+
+function commitSessionCatalog(d, syncNodes) {
+  const wasListed = !hiddenForkParent(S.sessions.find(s => s.uid === S.sel));
+  S.sig = d.sig;
+  S.sessions = d.sessions;
+  S.catalogReady = true;
+  pruneLazyRows();
+  syncNodes?.();
+  refreshSessionMeta();
+  renderChips();
+  return wasListed;
 }
 
 /** 列表自动跟进磁盘变化。签名没变时服务端只回一个 unchanged, 成本为个位数毫秒。 */
@@ -3453,14 +3479,7 @@ async function readSessionPoll(observation) {
     if (d.unchanged) return !!sig;
     if (!Array.isArray(d.sessions) || (!sig && !d.sig)) return false;
     d.sessions = PROJECT_VIEW.rows(d.sessions);
-    const wasListed = !hiddenForkParent(S.sessions.find(s => s.uid === S.sel));
-    S.sig = d.sig;
-    S.sessions = d.sessions;
-    S.catalogReady = true;
-    pruneLazyRows();
-    renderNodes();
-    refreshSessionMeta();
-    renderChips();
+    const wasListed = commitSessionCatalog(d, renderNodes);
     syncSidebarUpdates(d.sessions);
     await followSelectedTimeline(wasListed);
     if (S.results) {
@@ -3510,12 +3529,10 @@ function renderNetworkNotice() {
   let notice = $('#network-status');
   if (!issue || SessionDockNetwork.paused) { notice?.remove(); return; }
   if (!notice) {
-    notice = el('div', 'app-float warn'); notice.id = 'network-status';
-    notice.setAttribute('role', 'status'); notice.setAttribute('aria-live', 'polite');
-    const text = el('span', 'network-status-text');
-    const actions = el('div', 'app-float-actions'), reload = el('button', 'btn', '刷新页面');
+    const reload = el('button', 'btn', '刷新页面');
     reload.type = 'button'; reload.onclick = () => location.reload();
-    actions.append(reload); notice.append(text, actions); floatStack().append(notice);
+    notice = buildAppFloat({id: 'network-status', role: 'status', live: 'polite', bodyClass: 'network-status-text', actions: [reload]});
+    floatStack().append(notice);
   }
   notice.querySelector('.network-status-text').textContent = issue;
 }
@@ -3745,14 +3762,12 @@ addEventListener('sessiondock-network-paused', event => {
   sessionPollController?.abort();
   clearTimeout(sessionLoadRetry);
   if (event.detail !== 'login' || $('.login-expired')) return;
-  const notice = el('div', 'app-float warn login-expired');
-  notice.setAttribute('role', 'alert');
-  notice.innerHTML = '<div class="app-float-head"><strong>登录已失效</strong></div>'
-    + '<span>自动同步已暂停。请在新窗口登录，再重新加载本页；未保存的输入仍保留在当前页面。</span>';
   const login = el('button', 'btn primary', '打开登录页');
   login.type = 'button'; login.onclick = () => window.open(APP_BASE, '_blank', 'noopener');
-  const actions = el('div', 'app-float-actions'); actions.append(login); notice.append(actions);
-  floatStack().append(notice);
+  floatStack().append(buildAppFloat({
+    cls: 'app-float warn login-expired', title: '登录已失效',
+    body: '自动同步已暂停。请在新窗口登录，再重新加载本页；未保存的输入仍保留在当前页面。', actions: [login],
+  }));
 });
 
 addEventListener('sessiondock-network-resumed', async () => {
@@ -4364,17 +4379,22 @@ function paintTreeStopAvailability(button, row) {
   setControlUnavailable(button, button.hidden ? '' : treeStopUnavailable(row));
 }
 
-/** 停止前读完整目录与运行状态：范围是此会话及所有挂载的下级会话，不受筛选和按需折叠影响。 */
-async function sessionTreeStopTargets(uid) {
+async function fetchCatalogWithLive(force = false) {
+  const query = force ? '?force=1' + (HUB_MODE ? '&online_only=1' : '') : (HUB_MODE ? '?online_only=1' : '');
   const [{response, data}, live] = await Promise.all([
-    SessionDockNetwork.readList(appUrl('api/sessions' + (HUB_MODE ? '?online_only=1' : '')),
-      {signal: AbortSignal.timeout(15000)}),
+    SessionDockNetwork.readList(appUrl('api/sessions' + query), {signal: AbortSignal.timeout(15000)}),
     refreshLive(true, true),
   ]);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   if (!Array.isArray(data.sessions)) throw new Error('会话列表格式错误');
   applyNodeState(data, 'sessions');
   if (!live || live.known === false) throw new Error('运行状态未知');
+  return {data, live};
+}
+
+/** 停止前读完整目录与运行状态：范围是此会话及所有挂载的下级会话，不受筛选和按需折叠影响。 */
+async function sessionTreeStopTargets(uid) {
+  const {data} = await fetchCatalogWithLive();
   const rows = data.sessions.filter(row => !row.agent_id);
   const byUid = new Map(rows.map(row => [row.uid, row]));
   const listed = rows.filter(row => !row.pending_delete && !hiddenForkParent(row)
@@ -4474,15 +4494,7 @@ function sessionCleanupDays() {
   return Number.isInteger(days) && days > 0 ? days : 2;
 }
 async function staleActiveSessions(days) {
-  const [{response, data}, live] = await Promise.all([
-    SessionDockNetwork.readList(appUrl('api/sessions?force=1' + (HUB_MODE ? '&online_only=1' : '')),
-      {signal: AbortSignal.timeout(15000)}),
-    refreshLive(true, true),
-  ]);
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  if (!Array.isArray(data.sessions)) throw new Error('会话列表格式错误');
-  applyNodeState(data, 'sessions');
-  if (!live || live.known === false) throw new Error('运行状态未知');
+  const {data, live} = await fetchCatalogWithLive(true);
   const now = Date.now(), running = new Set(live.uids);
   const active = data.sessions.filter(row => !row.agent_id && !row.stale && running.has(row.uid)
     && !['sessions', 'live'].some(kind => Nodes.errors.get(kind)?.some(error => error.node_id === row.node_id))
@@ -5720,15 +5732,7 @@ function patchSidebarRow(node, row, highlightKey) {
     paintAgentStatus(node);
     return;
   }
-  const pickable = S.picking && sessionPickable(s);
-  const selected = S.sel === s.uid && !S.agent;
-  const className = 'item sd-session-card tree' + (selected ? ' sel' : '')
-    + (row.closed ? ' nest-closed' : '')
-    + (s.pending ? (pendingRowRunning(s) ? ' pending live live-tmux' : ' pending') : '')
-    + (!s.pending && S.live.has(s.uid) ? ' live' : '')
-    + (!s.pending && S.liveTmux.has(s.uid) ? ' live-tmux' : '')
-    + (pickable && pickedSessions.has(s.uid) ? ' picked' : '')
-    + (S.nestAttachUids.includes(s.uid) ? ' nest-source' : '');
+  const className = sidebarItemClass(row);
   if (node.className !== className) node.className = className;
   const cwd = node.querySelector('.cwd');
   if (cwd && (cwd.title !== (s.cwd || '') || cwd.dataset.nodeName !== (s.node_name || ''))) {
@@ -5753,15 +5757,26 @@ function patchSidebarRow(node, row, highlightKey) {
     caret.ariaLabel = `${row.closed ? '展开' : '收起'}「${s.title}」下的 ${nestFoldCount(row)}`;
   }
   if (s.pending) node.dataset.tmuxName = s.tmuxName;
-  node.onclick = event => {
-    if (sidebarTextSelectionActive()) { event.preventDefault(); return; }
-    if (S.nestAttach) { void pickNestParent(s); return; }
-    if (S.picking) { if (sessionPickable(s)) toggleSessionPick(s.uid); return; }
-    openSidebarSession(s);
-  };
+  node.onclick = event => handleSidebarRowClick(event, s);
   paintItemStatus(node);
 }
 
+function sidebarItemClass(row, picked = pickedSessions) {
+  const s = row.s, pickable = S.picking && sessionPickable(s), selected = S.sel === s.uid && !S.agent;
+  return 'item sd-session-card tree' + (selected ? ' sel' : '') + (row.closed ? ' nest-closed' : '')
+    + (s.pending ? (pendingRowRunning(s) ? ' pending live live-tmux' : ' pending') : '')
+    + (!s.pending && S.live.has(s.uid) ? ' live' : '')
+    + (!s.pending && S.liveTmux.has(s.uid) ? ' live-tmux' : '')
+    + (pickable && picked.has(s.uid) ? ' picked' : '')
+    + (S.nestAttachUids.includes(s.uid) ? ' nest-source' : '');
+}
+
+function handleSidebarRowClick(event, s) {
+  if (sidebarTextSelectionActive()) { event.preventDefault(); return; }
+  if (S.nestAttach) { void pickNestParent(s); return; }
+  if (S.picking) { if (sessionPickable(s)) toggleSessionPick(s.uid); return; }
+  openSidebarSession(s);
+}
 function sidebarRowIdentity(r, picked, sessionSignatures) {
   if (!sessionSignatures.has(r.s.uid)) {
     const {agent_items, cursor, ...fields} = r.s;
@@ -5783,15 +5798,7 @@ function createSidebarRow(r, picked = pickedSessions) {
   const s = r.s;
   const snippet = sidebarRowSnippet(s);
   const meta = itemMeta(s);
-  const pickable = S.picking && sessionPickable(s);
-  // 正在看的子代理有自己那一行，主会话行不再一起亮
-  const selected = S.sel === s.uid && !S.agent;
-  const it = htmlEl('div', 'item sd-session-card tree' + (selected ? ' sel' : '') + (r.closed ? ' nest-closed' : '')
-                          + (s.pending ? (pendingRowRunning(s) ? ' pending live live-tmux' : ' pending') : '')
-                          + (!s.pending && S.live.has(s.uid) ? ' live' : '')
-                          + (!s.pending && S.liveTmux.has(s.uid) ? ' live-tmux' : '')
-                          + (pickable && picked.has(s.uid) ? ' picked' : '')
-                          + (S.nestAttachUids.includes(s.uid) ? ' nest-source' : ''),
+  const it = htmlEl('div', sidebarItemClass(r, picked),
     `${nestLeadMarkup(r)}
      <span class="ico">${icon(s.source)}<span class="item-status"></span></span>
      <div class="body">
@@ -5809,12 +5816,7 @@ function createSidebarRow(r, picked = pickedSessions) {
   it.dataset.depth = r.depth;
   if (s.pending) it.dataset.tmuxName = s.tmuxName;
   syncRowPickBox(it, s);
-  it.onclick = event => {
-    if (sidebarTextSelectionActive()) { event.preventDefault(); return; }
-    if (S.nestAttach) { void pickNestParent(s); return; }
-    if (S.picking) { if (sessionPickable(s)) toggleSessionPick(s.uid); return; }
-    openSidebarSession(s);
-  };
+  it.onclick = event => handleSidebarRowClick(event, s);
   const star = it.querySelector('.item-star');
   if (star) star.onclick = event => {
     event.stopPropagation();
@@ -7284,10 +7286,7 @@ async function openSelectedSession(uid, selectedAgent, {historyMode, follow, sid
   }).then(result => {
     if (ac.signal.aborted || S.sel !== uid || S.agent !== selectedAgent || inflight !== ac) return null;
     const {data, bytes} = result;
-    cachePut(key, {meta: data.meta, msgs: data.messages, presentation: data.presentation, version: data.version,
-      end: data.end, anchor: data.anchor, activity: data.activity, bytes,
-      prompt: data.prompt || null, cli: data.cli ?? null,
-      total: data.message_total, partial: data.partial || null});
+    cacheMessages(key, data, bytes);
     S.lastSync = Date.now();
     return result;
   }, error => {
@@ -8040,10 +8039,7 @@ async function loadFullHistory(uid, agent, button) {
       agent, signal: ac.signal,
       onProgress: (a, b, detail) => progress(a, b, '下载完整历史', detail),
     });
-    cachePut(key, {meta: data.meta, msgs: data.messages, presentation: data.presentation, version: data.version,
-                   end: data.end, anchor: data.anchor, activity: data.activity, bytes,
-                   prompt: data.prompt || null, cli: data.cli ?? null,
-                   total: data.message_total, partial: null});
+    cacheMessages(key, data, bytes, null);
     S.cursors.set(key, {end: data.end, head: data.version.head, anchor: data.anchor});
     if (S.sel === uid && S.agent === agent) {
       await renderSession(data.meta, data.messages, data.activity, {showProgress: true});
@@ -8207,12 +8203,17 @@ function sessionActionsMarkup(actions, metadata = '') {
   </div>`;
 }
 
+function setMenuExpanded(button, menu, open, restoreFocus = false) {
+  if (menu) menu.hidden = !open;
+  button?.setAttribute('aria-expanded', String(!!open));
+  if (!open && restoreFocus) button?.focus();
+}
+
 function closeSessionActions(restoreFocus = false) {
   const menu = $('#session-actions-menu');
   if (!menu || menu.hidden) return;
-  menu.hidden = true;
   const button = $('#a-more');
-  button?.setAttribute('aria-expanded', 'false');
+  setMenuExpanded(button, menu, false);
   // Apply any folding deferred while the user was interacting with the menu.
   layoutSessionHead(menu.closest('.dhead'));
   if (restoreFocus) button?.focus();
@@ -8232,11 +8233,8 @@ function bindSessionActions(heading) {
   [...menu.querySelector('.dmeta')?.children || []].forEach((item, i) => { item.dataset.order = i; });
   const items = () => [...menu.querySelectorAll('button:not(:disabled):not([hidden])')];
   const open = () => {
-    menu.hidden = false;
-    button.setAttribute('aria-expanded', 'true');
-    const views = heading.querySelector('#session-view-menu');
-    if (views) views.hidden = true;
-    heading.querySelector('#a-view-switch')?.setAttribute('aria-expanded', 'false');
+    setMenuExpanded(button, menu, true);
+    setMenuExpanded(heading.querySelector('#a-view-switch'), heading.querySelector('#session-view-menu'), false);
     closeForkChainMenu();
     placeDropdown(menu, button);
   };
@@ -8484,16 +8482,14 @@ function closeToolbarMenus(restoreFocus = false) {
   for (const trigger of document.querySelectorAll('#header-menu [data-toolbar-menu]')) {
     const menu = document.getElementById(trigger.getAttribute('aria-controls'));
     if (restoreFocus && !menu.hidden) trigger.focus();
-    menu.hidden = true;
-    trigger.setAttribute('aria-expanded', 'false');
+    setMenuExpanded(trigger, menu, false);
   }
 }
 function openToolbarMenu(trigger) {
   closeDirectoryFilter();
   closeToolbarMenus();
   const menu = document.getElementById(trigger.getAttribute('aria-controls'));
-  menu.hidden = false;
-  trigger.setAttribute('aria-expanded', 'true');
+  setMenuExpanded(trigger, menu, true);
   positionToolbarMenu(trigger);
 }
 function positionToolbarMenu(trigger) {
@@ -8595,8 +8591,7 @@ function bindDirectoryFilter() {
     list.replaceChildren();
     empty.hidden = paths.length > 0;
     if (!empty.hidden) empty.textContent = '暂无会话目录';
-    menu.hidden = false;
-    button.setAttribute('aria-expanded', 'true');
+    setMenuExpanded(button, menu, true);
     // Focus only needs the controls. Laying out the checkboxes as part of the
     // focus call would make opening synchronously lay out the entire list.
     if (focusTarget) measureBrowserWork('directory.focus', () => focusTarget.focus({preventScroll: true}));
@@ -8621,11 +8616,7 @@ function bindDirectoryFilter() {
 
 function closeDirectoryFilter(restoreFocus = false) {
   const menu = $('#directory-filter-menu');
-  if (menu.hidden) return;
-  const button = $('#directory-filter');
-  menu.hidden = true;
-  button.setAttribute('aria-expanded', 'false');
-  if (restoreFocus) button.focus();
+  if (!menu.hidden) setMenuExpanded($('#directory-filter'), menu, false, restoreFocus);
 }
 
 // 顶栏按空间逐级收，任何一级都不因折叠留白：
@@ -8644,9 +8635,8 @@ function closeHeaderMenu(restoreFocus = false) {
   closeToolbarMenus();
   const menu = $('#header-menu');
   if (!menu || menu.hidden) return;
-  menu.hidden = true;
   const button = $('#header-more-btn');
-  button?.setAttribute('aria-expanded', 'false');
+  setMenuExpanded(button, menu, false);
   layoutHeader();
   if (restoreFocus) button?.focus();
 }
@@ -8742,8 +8732,7 @@ function layoutHeader() {
   const items = () => [...menu.querySelectorAll('button:not(:disabled):not(.hidden)')];
   const open = () => {
     closeDirectoryFilter();
-    menu.hidden = false;
-    button.setAttribute('aria-expanded', 'true');
+    setMenuExpanded(button, menu, true);
   };
   button.onclick = () => menu.hidden ? open() : closeHeaderMenu();
   bindMenuKeyboard(button, menu, items, open);
@@ -9006,9 +8995,7 @@ function forkChainButtonMarkup(m) {
 
 function closeForkChainMenu() {
   const menu = $('#fork-chain-menu');
-  if (!menu || menu.hidden) return;
-  menu.hidden = true;
-  $('#a-fork-chain')?.setAttribute('aria-expanded', 'false');
+  if (menu && !menu.hidden) setMenuExpanded($('#a-fork-chain'), menu, false);
 }
 
 function renderForkChainMenu() {
@@ -9049,11 +9036,8 @@ function bindForkChainMenu(heading, m) {
   menu._meta = m;
   const open = () => {
     closeSessionActions();
-    const views = heading.querySelector('#session-view-menu');
-    if (views) views.hidden = true;
-    heading.querySelector('#a-view-switch')?.setAttribute('aria-expanded', 'false');
-    menu.hidden = false;
-    button.setAttribute('aria-expanded', 'true');
+    setMenuExpanded(heading.querySelector('#a-view-switch'), heading.querySelector('#session-view-menu'), false);
+    setMenuExpanded(button, menu, true);
     renderForkChainMenu();
   };
   button.onclick = e => {
@@ -9980,11 +9964,10 @@ function trailingGroupOpenState(trailing) {
   };
 }
 
-function restoreGroupOpen(nodes, {userOpened = false, keepOpen = false} = {}) {
+function restoreGroupOpen(nodes, {userOpened = false} = {}) {
+  if (!userOpened) return;
   for (const node of nodes) {
-    if (!node.matches?.('.grp')) continue;
-    if (userOpened) node._userOpened = true;
-    if (userOpened) node._open?.();
+    if (node.matches?.('.grp')) { node._userOpened = true; node._open?.(); }
   }
 }
 
@@ -10016,7 +9999,7 @@ function appendMessages(box, msgs, before = null, { openTail = false } = {}) {
       const anchor = before || trailing[trailing.length - 1].nextElementSibling;
       trailing.forEach(node => node.remove());
       const nodes = buildPlan(box, planned, anchor);
-      restoreGroupOpen(nodes, {userOpened, keepOpen: keepOpen || userOpened});
+      restoreGroupOpen(nodes, {userOpened});
       built.push(...nodes);
     }
     rest = rest.slice(lead);
@@ -10038,7 +10021,7 @@ function sealToolTail(box) {
   const anchor = trailing[trailing.length - 1].nextElementSibling;
   trailing.forEach(node => node.remove());
   const nodes = buildPlan(box, planMessages(items), anchor);
-  restoreGroupOpen(nodes, {userOpened, keepOpen: userOpened});
+  restoreGroupOpen(nodes, {userOpened});
   return nodes;
 }
 
@@ -13952,20 +13935,27 @@ function patchNestFold(uid) {
     element._structure = structure;
     element._highlightKey = highlightKey;
   };
-  if (side._windowed) {
-    // Windowed lists change the logical rows; reconciliation keeps unchanged elements.
-    group._rows = group._rows.slice(0, index).concat(rows, group._rows.slice(end));
-    group._rowOffsets = null;
-    sideGeometryRevision++;
-    sideGeometryCache = null;
+  const updateAncestors = patchDom => {
     let depth = current.depth;
     for (let i = index - 1; depth > 0 && i >= 0; i--) {
       const ancestor = group._rows[i];
       if (ancestor.depth >= depth || ancestor.agent) continue;
       depth = ancestor.depth;
       ancestor.kids += delta;
+      if (patchDom) {
+        const element = group.querySelector(`.item[data-uid="${CSS.escape(ancestor.s.uid)}"]`);
+        if (element) { patchSidebarRow(element, ancestor, highlightKey); stamp(element, ancestor); }
+      }
     }
     patchNestFoldGroup(group);
+  };
+  if (side._windowed) {
+    // Windowed lists change the logical rows; reconciliation keeps unchanged elements.
+    group._rows = group._rows.slice(0, index).concat(rows, group._rows.slice(end));
+    group._rowOffsets = null;
+    sideGeometryRevision++;
+    sideGeometryCache = null;
+    updateAncestors(false);
     layoutSidebarWindow({force: true, top});
     side.scrollTop = top;
     return true;
@@ -13991,16 +13981,7 @@ function patchNestFold(uid) {
   group._rows = group._rows.slice(0, index).concat(rows, group._rows.slice(end));
   // Ancestor carets and the group count describe currently visible descendants,
   // including the folds nested inside the branch just opened or closed.
-  let depth = current.depth;
-  for (let i = index - 1; depth > 0 && i >= 0; i--) {
-    const ancestor = group._rows[i];
-    if (ancestor.depth >= depth || ancestor.agent) continue;
-    depth = ancestor.depth;
-    ancestor.kids += delta;
-    const element = group.querySelector(`.item[data-uid="${CSS.escape(ancestor.s.uid)}"]`);
-    if (element) { patchSidebarRow(element, ancestor, highlightKey); stamp(element, ancestor); }
-  }
-  patchNestFoldGroup(group);
+  updateAncestors(true);
   if (paths.length) fitTimelineDirectories(paths, timelineFitContext);
   side.scrollTop = top;
   return true;

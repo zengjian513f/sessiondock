@@ -631,6 +631,52 @@ async fn read_body(request: Request) -> Result<Map<String, Value>, Reply> {
     }
 }
 
+fn query_str<'a>(query: &'a proxy::Query, key: &str) -> Option<&'a str> {
+    query.get(key).and_then(|v| v.first()).map(String::as_str)
+}
+
+fn voice_forward_node(
+    state: &HubState,
+    explicit: Option<&str>,
+    query: &proxy::Query,
+    scoped_uid: Option<&str>,
+) -> Option<String> {
+    if state
+        .voice
+        .as_ref()
+        .is_some_and(|v| v.has_explicit_url_override())
+    {
+        return None;
+    }
+    select_voice_node(
+        &state.registry,
+        explicit,
+        scoped_uid,
+        query_str(query, "node"),
+    )
+}
+
+fn strip_voice_query(query: &proxy::Query) -> proxy::Query {
+    let mut forward_query = query.clone();
+    forward_query.shift_remove("uid");
+    forward_query.shift_remove("node");
+    forward_query
+}
+
+fn voice_unconfigured() -> Result<Response, Reply> {
+    status(
+        StatusCode::NOT_IMPLEMENTED,
+        json!({"error": "未配置语音输入 API Key，且当前无可用语音识别节点", "code": "voice_input_unconfigured"}),
+    )
+}
+
+fn ime_unconfigured() -> Result<Response, Reply> {
+    status(
+        StatusCode::NOT_IMPLEMENTED,
+        json!({"error": "未配置拼音加加输入法服务", "code": "web_ime_unconfigured"}),
+    )
+}
+
 fn select_voice_node(
     registry: &Registry,
     explicit: Option<&str>,
@@ -969,27 +1015,16 @@ async fn handle(
             .into_response());
     }
     if method == Method::GET && path == "/api/voice/models" {
-        let refresh = query
-            .get("refresh")
-            .and_then(|v| v.first())
-            .map(|s| s.trim())
+        let refresh = query_str(&query, "refresh")
+            .map(str::trim)
             .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
-        let local_override = state
-            .voice
-            .as_ref()
-            .is_some_and(|v| v.has_explicit_url_override());
-        let scoped_uid = query.get("uid").and_then(|v| v.first()).map(String::as_str);
-        let node_param = query
-            .get("node")
-            .and_then(|v| v.first())
-            .map(String::as_str);
-        if !local_override
-            && let Some(nid) =
-                select_voice_node(registry, explicit.as_deref(), scoped_uid, node_param)
-        {
-            let mut forward_query = query.clone();
-            forward_query.shift_remove("uid");
-            forward_query.shift_remove("node");
+        if let Some(nid) = voice_forward_node(
+            &state,
+            explicit.as_deref(),
+            &query,
+            query_str(&query, "uid"),
+        ) {
+            let forward_query = strip_voice_query(&query);
             return forward_selected_node(
                 &state,
                 &nid,
@@ -1006,26 +1041,12 @@ async fn handle(
                 Err(error) => Ok(error.into_response()),
             };
         }
-        return status(
-            StatusCode::NOT_IMPLEMENTED,
-            json!({"error": "未配置语音输入 API Key，且当前无可用语音识别节点", "code": "voice_input_unconfigured"}),
-        );
+        return voice_unconfigured();
     }
     if method == Method::POST && path == "/api/voice/transcribe" {
         let mut body = read_body(request).await?;
-        let local_override = state
-            .voice
-            .as_ref()
-            .is_some_and(|v| v.has_explicit_url_override());
         let scoped_uid = body.get("uid").and_then(Value::as_str);
-        let node_param = query
-            .get("node")
-            .and_then(|v| v.first())
-            .map(String::as_str);
-        if !local_override
-            && let Some(nid) =
-                select_voice_node(registry, explicit.as_deref(), scoped_uid, node_param)
-        {
+        if let Some(nid) = voice_forward_node(&state, explicit.as_deref(), &query, scoped_uid) {
             body.remove("uid");
             return forward_selected_node(
                 &state,
@@ -1050,28 +1071,16 @@ async fn handle(
                 Err(error) => Ok(error.into_response()),
             };
         }
-        return status(
-            StatusCode::NOT_IMPLEMENTED,
-            json!({"error": "未配置语音输入 API Key，且当前无可用语音识别节点", "code": "voice_input_unconfigured"}),
-        );
+        return voice_unconfigured();
     }
     if method == Method::GET && path == "/api/voice/realtime" {
-        let local_override = state
-            .voice
-            .as_ref()
-            .is_some_and(|v| v.has_explicit_url_override());
-        let scoped_uid = query.get("uid").and_then(|v| v.first()).map(String::as_str);
-        let node_param = query
-            .get("node")
-            .and_then(|v| v.first())
-            .map(String::as_str);
-        if !local_override
-            && let Some(nid) =
-                select_voice_node(registry, explicit.as_deref(), scoped_uid, node_param)
-        {
-            let mut forward_query = query.clone();
-            forward_query.shift_remove("uid");
-            forward_query.shift_remove("node");
+        if let Some(nid) = voice_forward_node(
+            &state,
+            explicit.as_deref(),
+            &query,
+            query_str(&query, "uid"),
+        ) {
+            let forward_query = strip_voice_query(&query);
             return forward_selected_node(
                 &state,
                 &nid,
@@ -1093,10 +1102,7 @@ async fn handle(
             )
             .await;
         }
-        return status(
-            StatusCode::NOT_IMPLEMENTED,
-            json!({"error": "未配置语音输入 API Key，且当前无可用语音识别节点", "code": "voice_input_unconfigured"}),
-        );
+        return voice_unconfigured();
     }
     if method == Method::GET && path == "/api/ime/ws" {
         if let Some(ime) = state.ime.clone() {
@@ -1121,10 +1127,7 @@ async fn handle(
             )
             .await;
         }
-        return status(
-            StatusCode::NOT_IMPLEMENTED,
-            json!({"error": "未配置拼音加加输入法服务", "code": "web_ime_unconfigured"}),
-        );
+        return ime_unconfigured();
     }
     if let Some(upstream_path) = crate::ime::map_upstream_path(&path) {
         if let Some(ime) = &state.ime {
@@ -1167,10 +1170,7 @@ async fn handle(
             )
             .await;
         }
-        return status(
-            StatusCode::NOT_IMPLEMENTED,
-            json!({"error": "未配置拼音加加输入法服务", "code": "web_ime_unconfigured"}),
-        );
+        return ime_unconfigured();
     }
     if method == Method::GET && path == "/api/session/file" {
         let accept = headers

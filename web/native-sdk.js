@@ -612,7 +612,7 @@ const NativeSdkView = {
     try {
       const response = await this.request('api/native-sdk/models', {uid:this.uid});
       if (!this.current(generation)) return;
-      this.models = nativeSdkModelCatalog(response.raw || response, '').models;
+      this.models = SdkUI.nativeSdkModelCatalog(response.raw || response, '').models;
       this.paintPickers();
       this.layoutToolbar();
       if (this.raw?.pending_launch) this.paintStatus();
@@ -620,7 +620,7 @@ const NativeSdkView = {
   },
 
   modelChoices() {
-    return this.uid.startsWith('agy:') ? agyModelCatalog({models:this.models.map(row => ({
+    return this.uid.startsWith('agy:') ? SdkUI.agyModelCatalog({models:this.models.map(row => ({
       ...row, name:row.displayName || row.name || row.id,
     }))}).models : this.models;
   },
@@ -629,49 +629,38 @@ const NativeSdkView = {
     if (!this.pane) return;
     const agy = this.uid.startsWith('agy:');
     const models = this.modelChoices();
-    const model = this.pane.querySelector('#sdk-model');
-    model.replaceChildren();
-    for (const row of models) {
-      const id = typeof row === 'string' ? row : row.id || row.model || row.modelId;
-      if (id && ![...model.options].some(option=>option.value===id)) model.add(new Option((agy ? row.name : row.displayName || row.name) || id, id));
-    }
-    const modelName=sdkSettingValue(this,'model',this.nativeModel || '');
+    const modelName = sdkSettingValue(this, 'model', this.nativeModel || '');
     // Agy's native settings notices name the model rather than its catalog ID.
-    const namedModel=this.uid.startsWith('agy:') ? this.models.find(row=>(row.displayName || row.name)===modelName) : null;
-    const modelId=namedModel?.id || modelName;
+    const namedModel = agy ? this.models.find(row => (row.displayName || row.name) === modelName) : null;
+    const modelId = namedModel?.id || modelName;
     const selected = models.find(row => row.id === modelId || agy && row.variants && Object.values(row.variants).includes(modelId));
     const variants = agy ? selected?.variants : null;
-    ConversationUI.selectValue(model,selected?.id || modelId,'选择模型');
-    if (this.raw?.model_observed && modelName === this.nativeModel && model.selectedOptions[0]) {
-      model.selectedOptions[0].textContent += '（上次使用）';
-    }
-    model.title = model.selectedOptions[0]?.textContent || '模型';
-    model.closest('.sdk-model').hidden = !this.models.length && !modelName;
-    this.syncModelPicker();
     const kiroEffortUnavailable = this.uid.startsWith('kiro:') &&
       (this.raw?.capabilities?.effort !== true || selected?.hasEffort === false);
-    const efforts = kiroEffortUnavailable ? [] : selected?.supportedReasoningEfforts || selected?.efforts || [];
-    const effort = this.pane.querySelector('#sdk-effort');
-    const effortLabel = id => agy ? agyEffortLabel(id, UsageUI.effort(id)) : UsageUI.effort(id);
-    effort.replaceChildren();
-    for (const row of efforts) { const id = typeof row === 'string' ? row : row.reasoningEffort || row.id; if (id != null && ![...effort.options].some(option=>option.value===id)) effort.add(new Option(id ? effortLabel(id) : 'CLI 默认', id)); }
-    // A native config may remove this control while accepting a settings
-    // request. Observe that normalization so its receipt can release the draft.
     if (kiroEffortUnavailable && this.raw?.capabilities?.effort === false) {
       const pending = this.settingChoices.get('effort');
       if (pending) pending.observed = true;
     }
-    let chosen=sdkSettingValue(this,'effort',kiroEffortUnavailable ? '' : this.nativeEffort || '');
-    if (kiroEffortUnavailable) chosen='';
-    if (variants) chosen = Object.entries(variants).find(([,id])=>id===modelId)?.[0] || '';
-    if(chosen && ![...effort.options].some(option=>option.value===chosen)){
-      if(modelName!==this.nativeModel && !this.settingChoices.has('effort'))chosen='';
-      else effort.add(new Option(effortLabel(chosen),chosen));
-    }
-    if (variants && Object.hasOwn(variants, '')) effort.value = chosen;
-    else ConversationUI.selectValue(effort,chosen,'选择强度');
-    effort.title = `推理强度：${effort.selectedOptions[0]?.textContent || '未返回'}`;
-    effort.closest('label').hidden = !efforts.length && !chosen;
+    let chosenEffort = sdkSettingValue(this, 'effort', kiroEffortUnavailable ? '' : this.nativeEffort || '');
+    if (kiroEffortUnavailable) chosenEffort = '';
+    if (variants) chosenEffort = Object.entries(variants).find(([, id]) => id === modelId)?.[0] || '';
+    SdkUI.paintModelEffortPickers(this, {
+      models: agy ? models.map(row => ({id: row.id, label: row.name || row.id})) : models,
+      modelId: selected?.id || modelId,
+      afterModel: select => {
+        if (this.raw?.model_observed && modelName === this.nativeModel && select.selectedOptions[0])
+          select.selectedOptions[0].textContent += '（上次使用）';
+      },
+      modelTitle: select => select.selectedOptions[0]?.textContent || '模型',
+      hideEmptyModel: !this.models.length && !modelName,
+      syncPicker: true,
+      efforts: kiroEffortUnavailable ? [] : selected?.supportedReasoningEfforts || selected?.efforts || [],
+      chosenEffort,
+      switchingModel: modelName !== this.nativeModel,
+      effortLabel: id => agy ? SdkUI.agyEffortLabel(id, UsageUI.effort(id)) : UsageUI.effort(id),
+      allowEmptyEffort: Boolean(variants && Object.hasOwn(variants, '')),
+      hideEmptyEffort: true,
+    });
     NativeSdkControls.paintUsage(this);
   },
 

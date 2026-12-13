@@ -804,7 +804,7 @@ fn build_multipart_transcription_body(
     body
 }
 
-enum MaybeTlsStream {
+pub(crate) enum MaybeTlsStream {
     Plain(TcpStream),
     Tls(Box<tokio_native_tls::TlsStream<TcpStream>>),
 }
@@ -867,7 +867,7 @@ impl AsyncWrite for MaybeTlsStream {
     }
 }
 
-fn parse_ws_endpoint(url: &str) -> Result<(bool, String, u16), String> {
+pub(crate) fn parse_ws_endpoint(url: &str) -> Result<(bool, String, u16), String> {
     let (tls, rest) = if let Some(r) = url.strip_prefix("wss://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("ws://") {
@@ -878,7 +878,7 @@ fn parse_ws_endpoint(url: &str) -> Result<(bool, String, u16), String> {
     let authority = rest.split('/').next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     let default_port = if tls { 443 } else { 80 };
-    if let Some(bracketed) = host_port.strip_prefix('[') {
+    let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
         let (h, rem) = bracketed
             .split_once(']')
             .ok_or_else(|| "无效的 IPv6 地址".to_string())?;
@@ -888,13 +888,17 @@ fn parse_ws_endpoint(url: &str) -> Result<(bool, String, u16), String> {
             .map(|p| p.parse::<u16>().map_err(|_| "无效端口".to_string()))
             .transpose()?
             .unwrap_or(default_port);
-        Ok((tls, h.to_string(), port))
+        (h.to_string(), port)
     } else if let Some((h, p)) = host_port.rsplit_once(':') {
         let port = p.parse::<u16>().map_err(|_| "无效端口".to_string())?;
-        Ok((tls, h.to_string(), port))
+        (h.to_string(), port)
     } else {
-        Ok((tls, host_port.to_string(), default_port))
+        (host_port.to_string(), default_port)
+    };
+    if host.is_empty() {
+        return Err("无效的主机名".to_string());
     }
+    Ok((tls, host, port))
 }
 
 struct ParsedHttpProxy {
@@ -1693,15 +1697,21 @@ impl VoiceService {
         Ok(parsed)
     }
 
-    async fn fetch_openai_models(
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_bearer_models(
         &self,
-        cfg: &OpenAiConfig,
+        provider: VoiceProvider,
+        models_url: &str,
+        api_key: &str,
+        limit: usize,
         shutdown: &CancellationToken,
+        accept: impl Fn(&Value, &str, &str) -> Option<ModelTransport>,
+        unlisted: impl Fn(&Value, &str, &str, ModelTransport) -> (String, String, String),
     ) -> Result<Vec<CatalogModel>, String> {
         let req = self
-            .client_for(&cfg.models_url)
-            .get(&*cfg.models_url)
-            .header(header::AUTHORIZATION, format!("Bearer {}", cfg.api_key));
+            .client_for(models_url)
+            .get(models_url)
+            .header(header::AUTHORIZATION, format!("Bearer {api_key}"));
         let root = self.fetch_json_value(req, shutdown).await?;
         let items = root
             .get("data")
@@ -1724,63 +1734,37 @@ impl VoiceService {
                 continue;
             }
             let lower = raw_id.to_ascii_lowercase();
-            if lower.contains("tts")
-                || lower.contains("diarize")
-                || lower.contains("translate")
-                || lower.contains("4o")
-                || lower == "whisper-1"
-                || lower.contains("embed")
-                || lower.contains("moderation")
-                || lower.contains("image")
-                || lower.contains("search")
-                || (lower.contains("realtime") && !lower.contains("transcribe"))
-            {
-                continue;
-            }
-            let transport = if lower.contains("live") && lower.contains("transcribe") {
-                ModelTransport::RealtimeWs
-            } else if lower.contains("transcribe") {
-                ModelTransport::OpenAiMultipartStt
-            } else if lower.starts_with("gpt-audio")
-                || (lower.contains("audio") && !lower.contains("preview"))
-            {
-                ModelTransport::OpenAiChatAudio
-            } else {
+            let Some(transport) = accept(item, raw_id, &lower) else {
                 continue;
             };
-
-            let canonical_id = format!("openai:{raw_id}");
+            let canonical_id = format!("{}:{raw_id}", provider.as_str());
             if !seen.insert(canonical_id.clone()) {
                 continue;
             }
             let created = item.get("created").and_then(Value::as_i64).unwrap_or(0);
-            if let Some((idx, spec)) = lookup_canonical_index(&canonical_id) {
-                found.push(Candidate {
-                    curated_rank: idx,
-                    created,
-                    model: spec.to_catalog_model(),
-                });
-            } else {
-                let label = humanize_model_slug(raw_id);
-                let hint = match transport {
-                    ModelTransport::RealtimeWs => "边说边出字 · OpenAI 原生实时转写",
-                    ModelTransport::OpenAiMultipartStt => "语音识别 · 上下文热词流式转写",
-                    _ => "原生多模态音频理解 · 语境纠错",
+            let (curated_rank, model) =
+                if let Some((idx, spec)) = lookup_canonical_index(&canonical_id) {
+                    (idx, spec.to_catalog_model())
+                } else {
+                    let (short, label, hint) = unlisted(item, raw_id, &lower, transport);
+                    (
+                        usize::MAX,
+                        CatalogModel {
+                            id: Arc::from(canonical_id),
+                            provider,
+                            upstream_model: Arc::from(raw_id),
+                            transport,
+                            short: Arc::from(short),
+                            label: Arc::from(label),
+                            hint: Arc::from(hint),
+                        },
+                    )
                 };
-                found.push(Candidate {
-                    curated_rank: usize::MAX,
-                    created,
-                    model: CatalogModel {
-                        id: Arc::from(canonical_id),
-                        provider: VoiceProvider::OpenAi,
-                        upstream_model: Arc::from(raw_id),
-                        transport,
-                        short: Arc::from(label.as_str()),
-                        label: Arc::from(label),
-                        hint: Arc::from(hint),
-                    },
-                });
-            }
+            found.push(Candidate {
+                curated_rank,
+                created,
+                model,
+            });
         }
 
         found.sort_by(|a, b| {
@@ -1792,12 +1776,66 @@ impl VoiceService {
                 .then_with(|| a.model.id.cmp(&b.model.id))
         });
 
-        let out: Vec<CatalogModel> = found.into_iter().take(12).map(|c| c.model).collect();
-        if out.is_empty() {
-            Ok(builtin_provider_models(VoiceProvider::OpenAi))
+        let out: Vec<CatalogModel> = found.into_iter().take(limit).map(|c| c.model).collect();
+        Ok(if out.is_empty() {
+            builtin_provider_models(provider)
         } else {
-            Ok(out)
-        }
+            out
+        })
+    }
+
+    async fn fetch_openai_models(
+        &self,
+        cfg: &OpenAiConfig,
+        shutdown: &CancellationToken,
+    ) -> Result<Vec<CatalogModel>, String> {
+        self.fetch_bearer_models(
+            VoiceProvider::OpenAi,
+            &cfg.models_url,
+            &cfg.api_key,
+            12,
+            shutdown,
+            |_, _, lower| {
+                if [
+                    "tts",
+                    "diarize",
+                    "translate",
+                    "4o",
+                    "embed",
+                    "moderation",
+                    "image",
+                    "search",
+                ]
+                .iter()
+                .any(|bad| lower.contains(bad))
+                    || lower == "whisper-1"
+                    || (lower.contains("realtime") && !lower.contains("transcribe"))
+                {
+                    return None;
+                }
+                if lower.contains("live") && lower.contains("transcribe") {
+                    Some(ModelTransport::RealtimeWs)
+                } else if lower.contains("transcribe") {
+                    Some(ModelTransport::OpenAiMultipartStt)
+                } else if lower.starts_with("gpt-audio")
+                    || (lower.contains("audio") && !lower.contains("preview"))
+                {
+                    Some(ModelTransport::OpenAiChatAudio)
+                } else {
+                    None
+                }
+            },
+            |_, raw_id, _, transport| {
+                let label = humanize_model_slug(raw_id);
+                let hint = match transport {
+                    ModelTransport::RealtimeWs => "边说边出字 · OpenAI 原生实时转写",
+                    ModelTransport::OpenAiMultipartStt => "语音识别 · 上下文热词流式转写",
+                    _ => "原生多模态音频理解 · 语境纠错",
+                };
+                (label.clone(), label, hint.to_string())
+            },
+        )
+        .await
     }
 
     async fn fetch_google_models(
@@ -1876,9 +1914,7 @@ impl VoiceService {
                         && lower.contains("transcribe")
                     {
                         (ModelTransport::RealtimeWs, format!("models/{short_id}"))
-                    } else if methods.contains(&"generateContent")
-                        && !lower.contains("-live")
-                    {
+                    } else if methods.contains(&"generateContent") && !lower.contains("-live") {
                         (ModelTransport::GoogleGenerateContent, short_id.to_string())
                     } else {
                         continue;
@@ -1977,69 +2013,32 @@ impl VoiceService {
         cfg: &OpenRouterConfig,
         shutdown: &CancellationToken,
     ) -> Result<Vec<CatalogModel>, String> {
-        let req = self
-            .client_for(&cfg.models_url)
-            .get(&*cfg.models_url)
-            .header(header::AUTHORIZATION, format!("Bearer {}", cfg.api_key));
-        let root = self.fetch_json_value(req, shutdown).await?;
-        let items = root
-            .get("data")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "缺少 data 数组".to_string())?;
-
-        struct Candidate {
-            curated_rank: usize,
-            created: i64,
-            model: CatalogModel,
-        }
-        let mut seen = std::collections::HashSet::<String>::new();
-        let mut found = Vec::<Candidate>::new();
-
-        for item in items {
-            let Some(raw_id) = item.get("id").and_then(Value::as_str).map(str::trim) else {
-                continue;
-            };
-            if raw_id.contains(':')
-                || !raw_id.contains('/')
-                || !is_safe_model_id(raw_id)
-                || has_date_or_snapshot_suffix(raw_id)
-            {
-                continue;
-            }
-            let lower = raw_id.to_ascii_lowercase();
-            if lower.starts_with("openrouter/")
-                || lower.contains("router")
-                || lower.contains("/auto")
-                || lower.contains("4o")
-            {
-                continue;
-            }
-            let arch = item.get("architecture");
-            let has_audio_in = arch
-                .and_then(|a| a.get("input_modalities"))
-                .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("audio")));
-            let has_text_out = arch
-                .and_then(|a| a.get("output_modalities"))
-                .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("text")));
-            if !has_audio_in || !has_text_out {
-                continue;
-            }
-
-            let canonical_id = format!("openrouter:{raw_id}");
-            if !seen.insert(canonical_id.clone()) {
-                continue;
-            }
-            let created = item.get("created").and_then(Value::as_i64).unwrap_or(0);
-
-            if let Some((idx, spec)) = lookup_canonical_index(&canonical_id) {
-                found.push(Candidate {
-                    curated_rank: idx,
-                    created,
-                    model: spec.to_catalog_model(),
-                });
-            } else {
+        self.fetch_bearer_models(
+            VoiceProvider::OpenRouter,
+            &cfg.models_url,
+            &cfg.api_key,
+            18,
+            shutdown,
+            |item, raw_id, lower| {
+                if raw_id.contains(':')
+                    || !raw_id.contains('/')
+                    || lower.starts_with("openrouter/")
+                    || lower.contains("router")
+                    || lower.contains("/auto")
+                    || lower.contains("4o")
+                {
+                    return None;
+                }
+                let arch = item.get("architecture");
+                let has_mod = |key, want| {
+                    arch.and_then(|a| a.get(key))
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(want)))
+                };
+                (has_mod("input_modalities", "audio") && has_mod("output_modalities", "text"))
+                    .then_some(ModelTransport::OpenRouterChatAudio)
+            },
+            |item, raw_id, lower, _| {
                 let raw_name = item
                     .get("name")
                     .and_then(Value::as_str)
@@ -2054,36 +2053,14 @@ impl VoiceService {
                     raw_name.clone()
                 };
                 let vendor = raw_id.split('/').next().unwrap_or("OpenRouter");
-                let hint = format!("OpenRouter · {vendor} 音频理解转写");
-                found.push(Candidate {
-                    curated_rank: usize::MAX,
-                    created,
-                    model: CatalogModel {
-                        id: Arc::from(canonical_id),
-                        provider: VoiceProvider::OpenRouter,
-                        upstream_model: Arc::from(raw_id),
-                        transport: ModelTransport::OpenRouterChatAudio,
-                        short: Arc::from(raw_name),
-                        label: Arc::from(label),
-                        hint: Arc::from(hint),
-                    },
-                });
-            }
-        }
-
-        found.sort_by(|a, b| {
-            a.curated_rank
-                .cmp(&b.curated_rank)
-                .then_with(|| b.created.cmp(&a.created))
-                .then_with(|| a.model.id.cmp(&b.model.id))
-        });
-
-        let out: Vec<CatalogModel> = found.into_iter().take(18).map(|c| c.model).collect();
-        if out.is_empty() {
-            Ok(builtin_provider_models(VoiceProvider::OpenRouter))
-        } else {
-            Ok(out)
-        }
+                (
+                    raw_name,
+                    label,
+                    format!("OpenRouter · {vendor} 音频理解转写"),
+                )
+            },
+        )
+        .await
     }
 
     pub async fn transcribe(
@@ -2348,81 +2325,13 @@ impl VoiceService {
         if is_openrouter {
             req = req.header("X-Title", "SessionDock Voice Input");
         }
-        let mut upstream = self.send_upstream(req.json(&payload), &shutdown).await?;
-        let canonical = spec.canonical_id.to_string();
-
-        let stream = async_stream::stream! {
-            let mut line_buf = Vec::<u8>::new();
-            let mut stripper = TagStripper::new();
-            let mut stream_failed = false;
-
-            loop {
-                let next_chunk = tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    chunk = upstream.chunk() => chunk,
-                };
-                let chunk = match next_chunk {
-                    Ok(Some(bytes)) => bytes,
-                    Ok(None) => break,
-                    Err(_) => {
-                        stream_failed = true;
-                        yield Ok::<Bytes, std::io::Error>(sse_frame(&json!({
-                            "error": "语音流读取中断",
-                            "code": "voice_stream_interrupted"
-                        })));
-                        break;
-                    }
-                };
-                line_buf.extend_from_slice(&chunk);
-                while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
-                    let mut raw_line: Vec<u8> = line_buf.drain(..=nl).collect();
-                    while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
-                        raw_line.pop();
-                    }
-                    let Ok(line) = std::str::from_utf8(&raw_line) else { continue };
-                    let Some(data) = line.trim().strip_prefix("data:") else { continue };
-                    let data = data.trim();
-                    if data.is_empty() || data == "[DONE]" { continue; }
-                    let Ok(event) = serde_json::from_str::<Value>(data) else { continue };
-                    if let Some(err_msg) = event
-                        .get("error")
-                        .and_then(|e| e.get("message").or(Some(e)))
-                        .and_then(Value::as_str)
-                    {
-                        stream_failed = true;
-                        yield Ok(sse_frame(&json!({
-                            "error": format!("语音识别中断：{err_msg}"),
-                            "code": "voice_stream_error"
-                        })));
-                        break;
-                    }
-                    let delta = event
-                        .get("choices")
-                        .and_then(Value::as_array)
-                        .and_then(|c| c.first())
-                        .and_then(|c| c.get("delta"))
-                        .and_then(|d| d.get("content"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if let Some(piece) = stripper.push(delta) {
-                        yield Ok(sse_frame(&json!({"delta": piece})));
-                    }
-                }
-                if stream_failed { break; }
-            }
-
-            if !stream_failed {
-                if let Some(tail) = stripper.finish() {
-                    yield Ok(sse_frame(&json!({"delta": tail})));
-                }
-                yield Ok(sse_frame(&json!({
-                    "done": true,
-                    "text": stripper.final_text,
-                    "model": canonical,
-                })));
-            }
-        };
-        Ok(sse_response(stream))
+        let upstream = self.send_upstream(req.json(&payload), &shutdown).await?;
+        Ok(sse_transcription_response(
+            upstream,
+            spec.canonical_id.to_string(),
+            shutdown,
+            SseParser::ChatChoices(TagStripper::new()),
+        ))
     }
 
     async fn transcribe_google(
@@ -2502,89 +2411,13 @@ impl VoiceService {
             .header("x-goog-api-key", &*cfg.api_key)
             .header(header::CONTENT_TYPE, "application/json")
             .json(&payload);
-        let mut upstream = self.send_upstream(req, &shutdown).await?;
-        let canonical = spec.canonical_id.to_string();
-
-        let stream = async_stream::stream! {
-            let mut line_buf = Vec::<u8>::new();
-            let mut stripper = TagStripper::new();
-            let mut stream_failed = false;
-
-            loop {
-                let next_chunk = tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    chunk = upstream.chunk() => chunk,
-                };
-                let chunk = match next_chunk {
-                    Ok(Some(bytes)) => bytes,
-                    Ok(None) => break,
-                    Err(_) => {
-                        stream_failed = true;
-                        yield Ok::<Bytes, std::io::Error>(sse_frame(&json!({
-                            "error": "语音流读取中断",
-                            "code": "voice_stream_interrupted"
-                        })));
-                        break;
-                    }
-                };
-                line_buf.extend_from_slice(&chunk);
-                while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
-                    let mut raw_line: Vec<u8> = line_buf.drain(..=nl).collect();
-                    while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
-                        raw_line.pop();
-                    }
-                    let Ok(line) = std::str::from_utf8(&raw_line) else { continue };
-                    let Some(data) = line.trim().strip_prefix("data:") else { continue };
-                    let data = data.trim();
-                    if data.is_empty() || data == "[DONE]" { continue; }
-                    let Ok(event) = serde_json::from_str::<Value>(data) else { continue };
-                    if let Some(err_msg) = event
-                        .get("error")
-                        .and_then(|e| e.get("message").or(Some(e)))
-                        .and_then(Value::as_str)
-                    {
-                        stream_failed = true;
-                        yield Ok(sse_frame(&json!({
-                            "error": format!("语音识别中断：{err_msg}"),
-                            "code": "voice_stream_error"
-                        })));
-                        break;
-                    }
-                    if let Some(parts) = event
-                        .get("candidates")
-                        .and_then(Value::as_array)
-                        .and_then(|c| c.first())
-                        .and_then(|c| c.get("content"))
-                        .and_then(|c| c.get("parts"))
-                        .and_then(Value::as_array)
-                    {
-                        for part in parts {
-                            if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                                continue;
-                            }
-                            if let Some(text) = part.get("text").and_then(Value::as_str)
-                                && let Some(piece) = stripper.push(text)
-                            {
-                                yield Ok(sse_frame(&json!({"delta": piece})));
-                            }
-                        }
-                    }
-                }
-                if stream_failed { break; }
-            }
-
-            if !stream_failed {
-                if let Some(tail) = stripper.finish() {
-                    yield Ok(sse_frame(&json!({"delta": tail})));
-                }
-                yield Ok(sse_frame(&json!({
-                    "done": true,
-                    "text": stripper.final_text,
-                    "model": canonical,
-                })));
-            }
-        };
-        Ok(sse_response(stream))
+        let upstream = self.send_upstream(req, &shutdown).await?;
+        Ok(sse_transcription_response(
+            upstream,
+            spec.canonical_id.to_string(),
+            shutdown,
+            SseParser::GoogleParts(TagStripper::new()),
+        ))
     }
 
     async fn transcribe_openai_http(
@@ -2614,92 +2447,13 @@ impl VoiceService {
                 format!("multipart/form-data; boundary={boundary}"),
             )
             .body(body);
-        let mut upstream = self.send_upstream(req, &shutdown).await?;
-        let canonical = spec.canonical_id.to_string();
-
-        let stream = async_stream::stream! {
-            let mut line_buf = Vec::<u8>::new();
-            let mut final_text = String::new();
-            let mut stream_failed = false;
-
-            loop {
-                let next_chunk = tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    chunk = upstream.chunk() => chunk,
-                };
-                let chunk = match next_chunk {
-                    Ok(Some(bytes)) => bytes,
-                    Ok(None) => break,
-                    Err(_) => {
-                        stream_failed = true;
-                        yield Ok::<Bytes, std::io::Error>(sse_frame(&json!({
-                            "error": "语音流读取中断",
-                            "code": "voice_stream_interrupted"
-                        })));
-                        break;
-                    }
-                };
-                line_buf.extend_from_slice(&chunk);
-                while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
-                    let mut raw_line: Vec<u8> = line_buf.drain(..=nl).collect();
-                    while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
-                        raw_line.pop();
-                    }
-                    let Ok(line) = std::str::from_utf8(&raw_line) else { continue };
-                    let Some(data) = line.trim().strip_prefix("data:") else { continue };
-                    let data = data.trim();
-                    if data.is_empty() || data == "[DONE]" { continue; }
-                    let Ok(event) = serde_json::from_str::<Value>(data) else { continue };
-                    if let Some(err_msg) = event
-                        .get("error")
-                        .and_then(|e| e.get("message").or(Some(e)))
-                        .and_then(Value::as_str)
-                    {
-                        stream_failed = true;
-                        yield Ok(sse_frame(&json!({
-                            "error": format!("语音识别中断：{err_msg}"),
-                            "code": "voice_stream_error"
-                        })));
-                        break;
-                    }
-                    match event.get("type").and_then(Value::as_str) {
-                        Some("transcript.text.delta") => {
-                            if let Some(delta) = event.get("delta").and_then(Value::as_str)
-                                && !delta.is_empty()
-                            {
-                                final_text.push_str(delta);
-                                yield Ok(sse_frame(&json!({"delta": delta})));
-                            }
-                        }
-                        Some("transcript.text.done") => {
-                            if let Some(done_txt) = event.get("text").and_then(Value::as_str) {
-                                final_text = done_txt.to_string();
-                            }
-                        }
-                        _ => {
-                            if let Some(txt) = event.get("text").and_then(Value::as_str)
-                                && final_text.is_empty()
-                            {
-                                final_text = txt.to_string();
-                            }
-                        }
-                    }
-                }
-                if stream_failed { break; }
-            }
-
-            if !stream_failed {
-                if looks_like_refusal(&final_text) {
-                    final_text.clear();
-                }
-                yield Ok(sse_frame(&json!({
-                    "done": true,
-                    "text": final_text,
-                    "model": canonical,
-                })));
-            }
-        };
-        Ok(sse_response(stream))
+        let upstream = self.send_upstream(req, &shutdown).await?;
+        Ok(sse_transcription_response(
+            upstream,
+            spec.canonical_id.to_string(),
+            shutdown,
+            SseParser::OpenAiTranscript(String::new()),
+        ))
     }
 
     pub async fn handle_realtime_ws(
@@ -2975,22 +2729,15 @@ impl VoiceService {
             .await;
 
         let mut total_samples_24k = 0usize;
-        if !preroll.is_empty() {
-            for chunk in preroll.chunks(4_800) {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(encode_pcm16le(chunk));
-                if upstream
-                    .send(TungMessage::Text(
-                        json!({"type": "input_audio_buffer.append", "audio": b64})
-                            .to_string()
-                            .into(),
-                    ))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                total_samples_24k += chunk.len();
+        for chunk in preroll.chunks(4_800) {
+            if upstream
+                .send(realtime_audio_frame(VoiceProvider::OpenAi, chunk))
+                .await
+                .is_err()
+            {
+                return;
             }
+            total_samples_24k += chunk.len();
         }
 
         let mut post_commit_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
@@ -3007,13 +2754,8 @@ impl VoiceService {
             }
             if total_samples_24k < 2_880 {
                 let pad = vec![0i16; 2_880 - total_samples_24k];
-                let b64 = base64::engine::general_purpose::STANDARD.encode(encode_pcm16le(&pad));
                 let _ = upstream
-                    .send(TungMessage::Text(
-                        json!({"type": "input_audio_buffer.append", "audio": b64})
-                            .to_string()
-                            .into(),
-                    ))
+                    .send(realtime_audio_frame(VoiceProvider::OpenAi, &pad))
                     .await;
             }
             let _ = upstream
@@ -3046,15 +2788,18 @@ impl VoiceService {
                 bmsg = browser.recv() => {
                     match bmsg {
                         Some(Ok(AxumWsMessage::Binary(bytes))) if !committed => {
-                            let resampled = resample_pcm16(&decode_pcm16le(&bytes), in_rate, 24_000);
-                            if !resampled.is_empty() {
-                                total_samples_24k += resampled.len();
-                                let b64 = base64::engine::general_purpose::STANDARD.encode(encode_pcm16le(&resampled));
-                                if upstream.send(TungMessage::Text(
-                                    json!({"type": "input_audio_buffer.append", "audio": b64}).to_string().into()
-                                )).await.is_err() {
-                                    break;
-                                }
+                            if forward_realtime_pcm(
+                                &mut upstream,
+                                VoiceProvider::OpenAi,
+                                &bytes,
+                                in_rate,
+                                24_000,
+                                &mut total_samples_24k,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
                             }
                         }
                         Some(Ok(AxumWsMessage::Text(txt))) => {
@@ -3064,14 +2809,15 @@ impl VoiceService {
                                         if let Some(b64_in) = val.get("audio").and_then(Value::as_str)
                                             && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64_in)
                                         {
-                                            let resampled = resample_pcm16(&decode_pcm16le(&raw), in_rate, 24_000);
-                                            if !resampled.is_empty() {
-                                                total_samples_24k += resampled.len();
-                                                let b64 = base64::engine::general_purpose::STANDARD.encode(encode_pcm16le(&resampled));
-                                                let _ = upstream.send(TungMessage::Text(
-                                                    json!({"type": "input_audio_buffer.append", "audio": b64}).to_string().into()
-                                                )).await;
-                                            }
+                                            let _ = forward_realtime_pcm(
+                                                &mut upstream,
+                                                VoiceProvider::OpenAi,
+                                                &raw,
+                                                in_rate,
+                                                24_000,
+                                                &mut total_samples_24k,
+                                            )
+                                            .await;
                                         }
                                     }
                                     Some("commit") if !committed => {
@@ -3084,10 +2830,9 @@ impl VoiceService {
                                         }
                                         if total_samples_24k < 2_880 {
                                             let pad = vec![0i16; 2_880 - total_samples_24k];
-                                            let b64 = base64::engine::general_purpose::STANDARD.encode(encode_pcm16le(&pad));
-                                            let _ = upstream.send(TungMessage::Text(
-                                                json!({"type": "input_audio_buffer.append", "audio": b64}).to_string().into()
-                                            )).await;
+                                            let _ = upstream
+                                                .send(realtime_audio_frame(VoiceProvider::OpenAi, &pad))
+                                                .await;
                                         }
                                         let _ = upstream.send(TungMessage::Text(
                                             json!({"type": "input_audio_buffer.commit"}).to_string().into()
@@ -3261,29 +3006,15 @@ impl VoiceService {
             .await;
 
         let mut total_samples_16k = 0usize;
-        if !preroll.is_empty() {
-            for chunk in preroll.chunks(3_200) {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(encode_pcm16le(chunk));
-                if upstream
-                    .send(TungMessage::Text(
-                        json!({
-                            "realtimeInput": {
-                                "audio": {
-                                    "mimeType": "audio/pcm;rate=16000",
-                                    "data": b64,
-                                }
-                            }
-                        })
-                        .to_string()
-                        .into(),
-                    ))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                total_samples_16k += chunk.len();
+        for chunk in preroll.chunks(3_200) {
+            if upstream
+                .send(realtime_audio_frame(VoiceProvider::Google, chunk))
+                .await
+                .is_err()
+            {
+                return;
             }
+            total_samples_16k += chunk.len();
         }
 
         let mut post_commit_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
@@ -3334,22 +3065,18 @@ impl VoiceService {
                 bmsg = browser.recv() => {
                     match bmsg {
                         Some(Ok(AxumWsMessage::Binary(bytes))) if !committed => {
-                            let resampled = resample_pcm16(&decode_pcm16le(&bytes), in_rate, 16_000);
-                            if !resampled.is_empty() {
-                                total_samples_16k += resampled.len();
-                                let b64 = base64::engine::general_purpose::STANDARD.encode(encode_pcm16le(&resampled));
-                                if upstream.send(TungMessage::Text(
-                                    json!({
-                                        "realtimeInput": {
-                                            "audio": {
-                                                "mimeType": "audio/pcm;rate=16000",
-                                                "data": b64,
-                                            }
-                                        }
-                                    }).to_string().into()
-                                )).await.is_err() {
-                                    break;
-                                }
+                            if forward_realtime_pcm(
+                                &mut upstream,
+                                VoiceProvider::Google,
+                                &bytes,
+                                in_rate,
+                                16_000,
+                                &mut total_samples_16k,
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
                             }
                         }
                         Some(Ok(AxumWsMessage::Text(txt))) => {
@@ -3359,21 +3086,15 @@ impl VoiceService {
                                         if let Some(b64_in) = val.get("audio").and_then(Value::as_str)
                                             && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64_in)
                                         {
-                                            let resampled = resample_pcm16(&decode_pcm16le(&raw), in_rate, 16_000);
-                                            if !resampled.is_empty() {
-                                                total_samples_16k += resampled.len();
-                                                let b64 = base64::engine::general_purpose::STANDARD.encode(encode_pcm16le(&resampled));
-                                                let _ = upstream.send(TungMessage::Text(
-                                                    json!({
-                                                        "realtimeInput": {
-                                                            "audio": {
-                                                                "mimeType": "audio/pcm;rate=16000",
-                                                                "data": b64,
-                                                            }
-                                                        }
-                                                    }).to_string().into()
-                                                )).await;
-                                            }
+                                            let _ = forward_realtime_pcm(
+                                                &mut upstream,
+                                                VoiceProvider::Google,
+                                                &raw,
+                                                in_rate,
+                                                16_000,
+                                                &mut total_samples_16k,
+                                            )
+                                            .await;
                                         }
                                     }
                                     Some("commit") if !committed => {
@@ -3475,4 +3196,184 @@ impl VoiceService {
         }
         let _ = upstream.close(None).await;
     }
+}
+
+enum SseParser {
+    ChatChoices(TagStripper),
+    GoogleParts(TagStripper),
+    OpenAiTranscript(String),
+}
+
+fn sse_transcription_response(
+    mut upstream: reqwest::Response,
+    canonical: String,
+    shutdown: CancellationToken,
+    mut parser: SseParser,
+) -> Response {
+    let stream = async_stream::stream! {
+        let mut line_buf = Vec::<u8>::new();
+        let mut stream_failed = false;
+
+        loop {
+            let next_chunk = tokio::select! {
+                _ = shutdown.cancelled() => break,
+                chunk = upstream.chunk() => chunk,
+            };
+            let chunk = match next_chunk {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(_) => {
+                    stream_failed = true;
+                    yield Ok::<Bytes, std::io::Error>(sse_frame(&json!({
+                        "error": "语音流读取中断",
+                        "code": "voice_stream_interrupted"
+                    })));
+                    break;
+                }
+            };
+            line_buf.extend_from_slice(&chunk);
+            while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+                let mut raw_line: Vec<u8> = line_buf.drain(..=nl).collect();
+                while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
+                    raw_line.pop();
+                }
+                let Ok(line) = std::str::from_utf8(&raw_line) else { continue };
+                let Some(data) = line.trim().strip_prefix("data:") else { continue };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" { continue; }
+                let Ok(event) = serde_json::from_str::<Value>(data) else { continue };
+                if let Some(err_msg) = event
+                    .get("error")
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .and_then(Value::as_str)
+                {
+                    stream_failed = true;
+                    yield Ok(sse_frame(&json!({
+                        "error": format!("语音识别中断：{err_msg}"),
+                        "code": "voice_stream_error"
+                    })));
+                    break;
+                }
+                match &mut parser {
+                    SseParser::ChatChoices(stripper) => {
+                        let delta = event
+                            .get("choices")
+                            .and_then(Value::as_array)
+                            .and_then(|c| c.first())
+                            .and_then(|c| c.get("delta"))
+                            .and_then(|d| d.get("content"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if let Some(piece) = stripper.push(delta) {
+                            yield Ok(sse_frame(&json!({"delta": piece})));
+                        }
+                    }
+                    SseParser::GoogleParts(stripper) => {
+                        if let Some(parts) = event
+                            .get("candidates")
+                            .and_then(Value::as_array)
+                            .and_then(|c| c.first())
+                            .and_then(|c| c.get("content"))
+                            .and_then(|c| c.get("parts"))
+                            .and_then(Value::as_array)
+                        {
+                            for part in parts {
+                                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                                    continue;
+                                }
+                                if let Some(text) = part.get("text").and_then(Value::as_str)
+                                    && let Some(piece) = stripper.push(text)
+                                {
+                                    yield Ok(sse_frame(&json!({"delta": piece})));
+                                }
+                            }
+                        }
+                    }
+                    SseParser::OpenAiTranscript(final_text) => {
+                        match event.get("type").and_then(Value::as_str) {
+                            Some("transcript.text.delta") => {
+                                if let Some(delta) = event.get("delta").and_then(Value::as_str)
+                                    && !delta.is_empty()
+                                {
+                                    final_text.push_str(delta);
+                                    yield Ok(sse_frame(&json!({"delta": delta})));
+                                }
+                            }
+                            Some("transcript.text.done") => {
+                                if let Some(done_txt) = event.get("text").and_then(Value::as_str) {
+                                    *final_text = done_txt.to_string();
+                                }
+                            }
+                            _ => {
+                                if let Some(txt) = event.get("text").and_then(Value::as_str)
+                                    && final_text.is_empty()
+                                {
+                                    *final_text = txt.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if stream_failed { break; }
+        }
+
+        if !stream_failed {
+            let text = match parser {
+                SseParser::ChatChoices(mut stripper) | SseParser::GoogleParts(mut stripper) => {
+                    if let Some(tail) = stripper.finish() {
+                        yield Ok(sse_frame(&json!({"delta": tail})));
+                    }
+                    stripper.final_text
+                }
+                SseParser::OpenAiTranscript(mut final_text) => {
+                    if looks_like_refusal(&final_text) {
+                        final_text.clear();
+                    }
+                    final_text
+                }
+            };
+            yield Ok(sse_frame(&json!({
+                "done": true,
+                "text": text,
+                "model": canonical,
+            })));
+        }
+    };
+    sse_response(stream)
+}
+
+fn realtime_audio_frame(provider: VoiceProvider, samples: &[i16]) -> TungMessage {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(encode_pcm16le(samples));
+    let payload = match provider {
+        VoiceProvider::Google => json!({
+            "realtimeInput": {
+                "audio": {
+                    "mimeType": "audio/pcm;rate=16000",
+                    "data": b64,
+                }
+            }
+        }),
+        _ => json!({"type": "input_audio_buffer.append", "audio": b64}),
+    };
+    TungMessage::Text(payload.to_string().into())
+}
+
+async fn forward_realtime_pcm(
+    upstream: &mut tokio_tungstenite::WebSocketStream<MaybeTlsStream>,
+    provider: VoiceProvider,
+    raw_pcm: &[u8],
+    in_rate: u32,
+    target_rate: u32,
+    total_samples: &mut usize,
+) -> Result<(), ()> {
+    let resampled = resample_pcm16(&decode_pcm16le(raw_pcm), in_rate, target_rate);
+    if !resampled.is_empty() {
+        *total_samples += resampled.len();
+        upstream
+            .send(realtime_audio_frame(provider, &resampled))
+            .await
+            .map_err(|_| ())?;
+    }
+    Ok(())
 }

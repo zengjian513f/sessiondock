@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const $ = selector => document.querySelector(selector);
-  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
+  const {esc} = SessionDockCard;
   const base = globalThis.SessionDockCapabilities?.integration('labdesk');
   let current, controller, generation = 0, rendered = false;
   const labels = {

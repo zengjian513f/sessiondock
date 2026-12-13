@@ -95,32 +95,20 @@ const CodexSdkCompose = {
       </div><input id="sdk-file" type="file" multiple hidden>`;
     composer.querySelector('.composer-row').prepend(picker);
     state.add = picker.querySelector('#sdk-add');
-    const menu = picker.querySelector('#sdk-attach-menu'), file = picker.querySelector('#sdk-file');
-    const close = () => {
-      menu.classList.add('hidden'); state.add.classList.remove('on');
-      state.add.setAttribute('aria-expanded', 'false');
-    };
-    state.add.onclick = () => {
-      const open = menu.classList.toggle('hidden') === false;
-      state.add.classList.toggle('on', open);
-      state.add.setAttribute('aria-expanded', String(open));
-    };
-    for (const button of menu.querySelectorAll('button')) button.onclick = () => {
-      close();
-      if (button.dataset.attach === 'quote') {
+    state.unbind = new AbortController();
+    bindTermAttachPicker({
+      button: state.add, menu: picker.querySelector('#sdk-attach-menu'), fileInput: picker.querySelector('#sdk-file'),
+      outsideRoot: document, pickerSelector: '#sdk-composer .attach-picker',
+      pasteTarget: state.input, dropZone: composer, addFiles: files => this.add(view, state, files),
+      signal: state.unbind.signal,
+      onAction: type => {
+        if (type !== 'quote') return false;
         state.draft.quotes.push({id: crypto.randomUUID(), text: ''});
         this.save(view, state);
         state.cards.querySelector('.draft-quote:last-of-type textarea')?.focus();
-      } else chooseAttachmentFiles(button.dataset.attach, file, files => this.add(view, state, files));
-    };
-    file.onchange = () => { this.add(view, state, [...file.files]); file.value = ''; };
-    state.unbind = new AbortController();
-    document.addEventListener('click', event => {
-      if (!picker.contains(event.target)) close();
-    }, {signal: state.unbind.signal});
-    state.input.addEventListener('paste', event => pasteAttachmentFiles(event,
-      files => this.add(view, state, files)), {signal: state.unbind.signal});
-    bindFileDrop(composer, files => this.add(view, state, files));
+        return true;
+      },
+    });
   },
 
   observeSave(view, state, saving, full = false) {
@@ -235,9 +223,9 @@ const CodexSdkCompose = {
     const uid = state.uid, draft = state.draft;
     if (!draft) return state.input.value.trim() ? {uid, text: state.input.value, attachments: [], quotes: [], state} : null;
     if (draft.loading || draft.loadFailed) throw new Error(draft.storageError || '草稿尚未读取完成');
-    const draftText = state.input.value, files = [...draft.attachments];
+    const text = state.input.value, files = [...draft.attachments];
     const quotes = draft.quotes.map(item => ({id: item.id, text: item.text})).filter(item => item.text.trim());
-    if (!draftText.trim() && !files.length && !quotes.length) return null;
+    if (!text.trim() && !files.length && !quotes.length) return null;
     state.sending = true;
     try {
       const attachments = [];
@@ -249,8 +237,7 @@ const CodexSdkCompose = {
         attachments.push({upload_id: uploaded.upload_id, number: attachment.number});
       }
       if (!await persistComposerDraft(uid)) throw new Error(draft.storageError || '草稿尚未保存');
-      return {uid, text: draftText, attachments, quotes, draft_revision: draft.revision,
-        draftText, files, draft, state};
+      return {uid, text, attachments, quotes, draft_revision: draft.revision, files, draft, state};
     } catch (error) { state.sending = false; throw error; }
   },
 
@@ -282,7 +269,7 @@ const CodexSdkCompose = {
   async sent(view, payload) {
     if (!payload) return;
     const state = this.states.get(view);
-    if (payload.draft) await consumeComposerSubmission(payload.uid, payload.draftText, payload.files, payload.quotes);
+    if (payload.draft) await consumeComposerSubmission(payload.uid, payload.text, payload.files, payload.quotes);
     else if (state?.uid === payload.uid && state.input.value === payload.text) state.input.value = '';
     if (state === payload.state) state.sending = false;
     if (state?.uid === payload.uid) { this.paint(view, state); view.fitInput(); }

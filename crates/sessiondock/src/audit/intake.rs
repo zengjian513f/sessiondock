@@ -22,20 +22,6 @@ pub const ID_MAX: usize = 128;
 pub const SEVERITY_MAX: usize = 24;
 pub const DATA_DEPTH_MAX: usize = 12;
 
-const SECRET_KEYS: [&str; 11] = [
-    "authorization",
-    "proxy-authorization",
-    "cookie",
-    "set-cookie",
-    "api-key",
-    "apikey",
-    "password",
-    "passwd",
-    "secret",
-    "access-token",
-    "refresh-token",
-];
-
 /// Structural rejections. A bad body is
 /// `400`, too many events is `413`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,49 +192,7 @@ fn record(item: &Value, batch: &Envelope<'_>) -> Option<Value> {
 
 /// Redact secret keys and stop recursion after depth 12.
 pub fn sanitize(value: &Value, depth: usize) -> Value {
-    if depth > DATA_DEPTH_MAX {
-        return Value::String("<depth-limit>".into());
-    }
-    match value {
-        Value::Array(items) => {
-            Value::Array(items.iter().map(|item| sanitize(item, depth + 1)).collect())
-        }
-        Value::Object(map) => {
-            let mut clean = Map::new();
-            for (key, item) in map {
-                let item = if secret_key(key) {
-                    Value::String("<redacted>".into())
-                } else {
-                    sanitize(item, depth + 1)
-                };
-                clean.insert(key.clone(), item);
-            }
-            Value::Object(clean)
-        }
-        other => other.clone(),
-    }
-}
-
-fn secret_key(key: &str) -> bool {
-    let folded: std::borrow::Cow<'_, str> = if key
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        std::borrow::Cow::Borrowed(key)
-    } else {
-        std::borrow::Cow::Owned(
-            key.chars()
-                .map(|c| {
-                    if c == '_' {
-                        '-'
-                    } else {
-                        c.to_ascii_lowercase()
-                    }
-                })
-                .collect(),
-        )
-    };
-    SECRET_KEYS.contains(&folded.as_ref())
+    crate::bug_report::sanitize(value, depth, DATA_DEPTH_MAX)
 }
 
 pub fn utc_date(now: SystemTime) -> String {

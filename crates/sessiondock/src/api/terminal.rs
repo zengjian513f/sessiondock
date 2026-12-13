@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::{
     error::ApiError,
     hub::proxy::display_ip,
+    json_compat::truthy,
     state::AppState,
     terminal::{
         Claimant, ExpectedTarget, InputPayload, TerminalError, TerminalService, UnleasedTarget,
@@ -61,30 +62,11 @@ pub struct ClaimRequest {
     launch_id: Option<String>,
     #[serde(default)]
     force: Value,
-    // Legacy post() adds these diagnostics. They confer no authority and are
-    // not logged, stored, or forwarded to the host.
-    #[serde(default)]
-    _build: Value,
-    #[serde(default)]
-    _trace_id: Value,
-    #[serde(default)]
-    _page_id: Value,
 }
 
 fn python_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let raw = <Box<serde_json::value::RawValue>>::deserialize(deserializer)?;
     python_id_value(raw.get(), false).map_err(serde::de::Error::custom)
-}
-
-fn python_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null | Value::Bool(false) => false,
-        Value::Number(number) => number.as_f64() != Some(0.0),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(fields) => !fields.is_empty(),
-        Value::Bool(true) => true,
-    }
 }
 
 /// The claimant's ownership label. Only the
@@ -196,14 +178,14 @@ async fn claim_inner(
         _ = state.shutdown.cancelled() => return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "shutdown", "服务正在关闭")),
         result = async {
             match (&body.uid,&body.instance_id,&body.record_id,&body.launch_id) {
-                (None,None,None,None) => service.claim(&body.name,&body.page,claimant,python_truthy(&body.force)).await.map_err(ApiError::from),
+                (None,None,None,None) => service.claim(&body.name,&body.page,claimant,truthy(&body.force)).await.map_err(ApiError::from),
                 (None,Some(instance),Some(record),Some(launch)) => {
                     let target=launch_target(&state,&body.name,record,launch,instance).await?;
-                    service.claim_launch(target,&body.page,claimant,python_truthy(&body.force)).await.map_err(ApiError::from)
+                    service.claim_launch(target,&body.page,claimant,truthy(&body.force)).await.map_err(ApiError::from)
                 }
                 (Some(uid),Some(instance),None,None) => {
                     let target = resolve_bound_target(&state, &body.name, uid, instance).await?;
-                    service.claim_bound(&target,&body.page,claimant,python_truthy(&body.force)).await.map_err(ApiError::from)
+                    service.claim_bound(&target,&body.page,claimant,truthy(&body.force)).await.map_err(ApiError::from)
                 }
                 _ => Err(binding_unavailable()),
             }
@@ -467,10 +449,6 @@ pub struct SendRequest {
     #[serde(default)]
     #[serde(deserialize_with = "python_string")]
     _build: String,
-    #[serde(default)]
-    _trace_id: Value,
-    #[serde(default)]
-    _page_id: Value,
 }
 
 fn invalid_input(message: &'static str) -> ApiError {
@@ -508,28 +486,13 @@ pub async fn grid_history(
             "历史行范围无效",
         ));
     }
-    let _kiro_mode = if let Some(uid) = query.uid.as_deref().filter(|uid| uid.starts_with("kiro:"))
-    {
-        Some(state.native_sdks.kiro_mode_lock(uid).lock_owned().await)
-    } else {
-        None
-    };
-    let expected = match (
+    let _kiro_mode = kiro_mode_guard(&state, query.uid.as_deref()).await;
+    let expected = expected_target(
         &query.uid,
         &query.instance_id,
         &query.record_id,
         &query.launch_id,
-    ) {
-        (None, None, None, None) => ExpectedTarget::Raw,
-        (Some(uid), Some(instance), None, None) => ExpectedTarget::Native { uid, instance },
-        (None, Some(instance), Some(record), Some(launch)) => {
-            if record.len() != 32 || launch.len() != 32 || instance.len() != 32 {
-                return Err(binding_unavailable());
-            }
-            ExpectedTarget::Launch { launch, instance }
-        }
-        _ => return Err(binding_unavailable()),
-    };
+    )?;
     let reply = service
         .grid_rows(
             &query.name,
@@ -631,25 +594,15 @@ pub async fn send(
         _ => return Err(invalid_input("必须且只能提供 data、paste 或 keys 之一")),
     };
     let _kiro_mode = kiro_mode_guard(&state, body.uid.as_deref()).await;
-    let expected = match (
+    let expected = expected_target(
         &body.uid,
         &body.instance_id,
         &body.record_id,
         &body.launch_id,
-    ) {
-        (None, None, None, None) => ExpectedTarget::Raw,
-        (Some(uid), Some(instance), None, None) => {
-            check_kiro_sdk_busy(&state, uid)?;
-            ExpectedTarget::Native { uid, instance }
-        }
-        (None, Some(instance), Some(record), Some(launch)) => {
-            if record.len() != 32 || launch.len() != 32 || instance.len() != 32 {
-                return Err(binding_unavailable());
-            }
-            ExpectedTarget::Launch { launch, instance }
-        }
-        _ => return Err(binding_unavailable()),
-    };
+    )?;
+    if let ExpectedTarget::Native { uid, .. } = expected {
+        check_kiro_sdk_busy(&state, uid)?;
+    }
     let receipt = tokio::select! {
         biased;
         _ = state.shutdown.cancelled() => return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "shutdown", "服务正在关闭")),
@@ -702,12 +655,6 @@ pub struct ScrollRequest {
     lines: Value,
     #[serde(default)]
     cancel: Value,
-    #[serde(default)]
-    _build: Value,
-    #[serde(default)]
-    _trace_id: Value,
-    #[serde(default)]
-    _page_id: Value,
 }
 
 fn default_scroll_lines() -> Value {
@@ -746,6 +693,24 @@ pub async fn scroll(
 async fn kiro_mode_guard(state: &AppState, uid: Option<&str>) -> Option<impl Drop + use<>> {
     let uid = uid.filter(|uid| uid.starts_with("kiro:"))?;
     Some(state.native_sdks.kiro_mode_lock(uid).lock_owned().await)
+}
+
+fn expected_target<'a>(
+    uid: &'a Option<String>,
+    instance_id: &'a Option<String>,
+    record_id: &'a Option<String>,
+    launch_id: &'a Option<String>,
+) -> Result<ExpectedTarget<'a>, ApiError> {
+    match (uid, instance_id, record_id, launch_id) {
+        (None, None, None, None) => Ok(ExpectedTarget::Raw),
+        (Some(uid), Some(instance), None, None) => Ok(ExpectedTarget::Native { uid, instance }),
+        (None, Some(instance), Some(record), Some(launch))
+            if record.len() == 32 && launch.len() == 32 && instance.len() == 32 =>
+        {
+            Ok(ExpectedTarget::Launch { launch, instance })
+        }
+        _ => Err(binding_unavailable()),
+    }
 }
 
 fn check_kiro_sdk_busy(state: &AppState, uid: &str) -> Result<(), ApiError> {
@@ -877,7 +842,7 @@ pub async fn list(
         return Ok(super::lifecycle::response_bytes(bytes, permit));
     }
     let response = std::sync::Arc::new(build_list_value(&state, force, &sdk_sessions).await?);
-    let (bytes, permit) = serialize_arc(response.clone(), permit).await?;
+    let (bytes, permit) = super::lifecycle::serialize(response.clone(), permit).await?;
     state
         .polls
         .store_term_list(generation, sdk_sessions, response, bytes.clone());
@@ -892,36 +857,12 @@ pub(super) async fn list_value(state: &AppState, force: bool) -> Result<Value, A
         return Ok(std::sync::Arc::unwrap_or_clone(value));
     }
     let response = std::sync::Arc::new(build_list_value(state, force, &sdk_sessions).await?);
-    if let Ok((bytes, _)) = serialize_arc(response.clone(), permit).await {
+    if let Ok((bytes, _)) = super::lifecycle::serialize(response.clone(), permit).await {
         state
             .polls
             .store_term_list(generation, sdk_sessions, response.clone(), bytes);
     }
     Ok(std::sync::Arc::unwrap_or_clone(response))
-}
-
-async fn serialize_arc(
-    value: std::sync::Arc<Value>,
-    permit: tokio::sync::OwnedSemaphorePermit,
-) -> Result<(axum::body::Bytes, tokio::sync::OwnedSemaphorePermit), ApiError> {
-    let (bytes, permit) =
-        tokio::task::spawn_blocking(move || (serde_json::to_vec(value.as_ref()), permit))
-            .await
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "lifecycle_response",
-                    "创建状态序列化失败",
-                )
-            })?;
-    let bytes = bytes.map_err(|_| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_lifecycle_request",
-            "创建请求格式错误",
-        )
-    })?;
-    Ok((axum::body::Bytes::from(bytes), permit))
 }
 
 pub(super) fn collect_sdk_sessions(state: &AppState) -> Result<Vec<Value>, ApiError> {
@@ -1204,8 +1145,7 @@ async fn build_list_value(
             }
         }
         for source in crate::lifecycle::model::Source::ALL {
-            let key = serde_json::to_value(source).expect("source enum");
-            let key = key.as_str().expect("source string");
+            let key = source.as_str();
             // A configured CLI that this machine does not have installed
             // cannot be started, created or resumed.
             let installed = !service.cli_missing(source);

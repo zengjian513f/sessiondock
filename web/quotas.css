@@ -48,7 +48,6 @@
 .quota-time { font-variant-numeric: tabular-nums; }
 .quota-time > div { margin-top: 4px; }
 .quota-error { color: var(--tool); font-size: 12px; overflow-wrap: anywhere; }
-@media (max-width: 720px) { .quota-agent { padding: 0; } }
 
 #quota-dialog { width: min(960px, calc(100vw - 28px)); height: min(720px, calc(100dvh - 28px)); }
 .quota-panel { display: flex; flex-direction: column; height: 100%; max-height: inherit; min-height: 0; }

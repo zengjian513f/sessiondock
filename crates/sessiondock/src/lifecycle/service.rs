@@ -151,18 +151,9 @@ impl VerifiedNativeBinding {
         if scope.agent_id.is_some() {
             return Err(Error::BindingUnsupported);
         }
-        let source = match scope.source.as_str() {
-            "claude" => Source::Claude,
-            "codex" => Source::Codex,
-            "grok" => Source::Grok,
-            "opencode" => Source::Opencode,
-            "agy" => Source::Agy,
-            "kiro" => Source::Kiro,
-            "codebuddy" => Source::Codebuddy,
-            "droid" => Source::Droid,
-            "omp" => Source::Omp,
-            _ => return Err(Error::InvalidBinding),
-        };
+        let source = Source::parse(&scope.source)
+            .filter(|&source| source != Source::Shell)
+            .ok_or(Error::InvalidBinding)?;
         if source != receipt.spec().source()
             || receipt.cancel_requested()
             || receipt.state() != State::Running
@@ -457,13 +448,11 @@ impl LifecycleService {
         let first = candidates.next()?;
         candidates.next().is_none().then_some(first)
     }
-    /// Absolute directory completion. It uses the same
-    /// admission path as other requests and does not touch ledger or host state.
-    pub async fn complete_directories(
-        &self,
-        text: String,
-        limit: usize,
-    ) -> Result<Vec<String>, Error> {
+    async fn run_admitted<T, F>(&self, work: F) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, Error> + Send + 'static,
+    {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
@@ -471,26 +460,34 @@ impl LifecycleService {
             _ = self.stop.cancelled() => return Err(Error::Closed),
             permit = self.admission.clone().acquire_owned() => permit.map_err(|_| Error::Closed)?,
         };
-        let launcher = self.launcher.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            launcher
-                .complete_directories(&text, limit)
-                .map_err(Error::Launcher)
+            work()
         })
         .await
         .map_err(|_| Error::WorkerFailed)?
     }
 
+    /// Absolute directory completion. It uses the same
+    /// admission path as other requests and does not touch ledger or host state.
+    pub async fn complete_directories(
+        &self,
+        text: String,
+        limit: usize,
+    ) -> Result<Vec<String>, Error> {
+        let launcher = self.launcher.clone();
+        self.run_admitted(move || {
+            launcher
+                .complete_directories(&text, limit)
+                .map_err(Error::Launcher)
+        })
+        .await
+    }
+
     /// Batch exact checks for recent cwd suggestions, without scanning siblings.
     pub async fn existing_directories(&self, paths: Vec<String>) -> Result<Vec<String>, Error> {
-        let permit = tokio::select! {
-            _ = self.stop.cancelled() => return Err(Error::Closed),
-            permit = self.admission.clone().acquire_owned() => permit.map_err(|_| Error::Closed)?,
-        };
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            paths
+        self.run_admitted(move || {
+            Ok(paths
                 .into_iter()
                 .filter(|text| {
                     let path = text.trim();
@@ -502,28 +499,15 @@ impl LifecycleService {
                     super::model::expand_user(std::path::Path::new(path))
                         .is_some_and(|path| path.is_absolute() && path.is_dir())
                 })
-                .collect()
+                .collect())
         })
         .await
-        .map_err(|_| Error::WorkerFailed)
     }
     /// Agent CLI versions for the machine settings, probed under the same
     /// admission as the model catalog.
     pub async fn clients(&self) -> Result<Vec<super::clients::Client>, Error> {
-        if self.stop.is_cancelled() {
-            return Err(Error::Closed);
-        }
-        let permit = tokio::select! {
-            _ = self.stop.cancelled() => return Err(Error::Closed),
-            permit = self.admission.clone().acquire_owned() => permit.map_err(|_| Error::Closed)?,
-        };
         let launcher = self.launcher.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            launcher.clients()
-        })
-        .await
-        .map_err(|_| Error::WorkerFailed)
+        self.run_admitted(move || Ok(launcher.clients())).await
     }
     /// Start the profile's CLI update on its own thread and return at once.
     /// It holds no admission: a download of minutes must not delay session
@@ -541,20 +525,9 @@ impl LifecycleService {
         source: Source,
         refresh: bool,
     ) -> Result<super::models::Catalog, Error> {
-        if self.stop.is_cancelled() {
-            return Err(Error::Closed);
-        }
-        let permit = tokio::select! {
-            _ = self.stop.cancelled() => return Err(Error::Closed),
-            permit = self.admission.clone().acquire_owned() => permit.map_err(|_| Error::Closed)?,
-        };
         let launcher = self.launcher.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            launcher.models(source, refresh)
-        })
-        .await
-        .map_err(|_| Error::WorkerFailed)
+        self.run_admitted(move || Ok(launcher.models(source, refresh)))
+            .await
     }
     pub async fn create(&self, request_id: String, spec: LaunchSpec) -> Result<Record, Error> {
         match self

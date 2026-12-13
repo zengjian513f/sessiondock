@@ -2,7 +2,10 @@
 use axum::{
     body::{Body, Bytes},
     http::{HeaderValue, header},
-    response::Response,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, Sse},
+    },
 };
 use futures_util::StreamExt;
 use std::{
@@ -125,6 +128,29 @@ impl Registry {
             registry.0.lock().unwrap().remove(&id);
         });
         response(Vec::new(), rx)
+    }
+}
+
+pub fn sse_response<S>(
+    registry: &Arc<Registry>,
+    scope: Scope,
+    resumable: bool,
+    stream: S,
+) -> Response
+where
+    S: futures_util::Stream<Item = Result<Event, Infallible>> + Send + 'static,
+{
+    let mut response = Sse::new(stream).into_response();
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if resumable {
+        registry.start(scope, response)
+    } else {
+        response
     }
 }
 

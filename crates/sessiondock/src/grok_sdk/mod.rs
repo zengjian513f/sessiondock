@@ -168,12 +168,7 @@ impl Bridge {
             .ok_or("grok_sdk_host: state directory unavailable")?
             .join("sdk-adapters/grok");
         transport::private_dir(&root).map_err(|e| format!("grok_sdk_checkpoint: {e}"))?;
-        let key: String = identity
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        Ok(root.join(format!("{key}.json")))
+        Ok(crate::sdk_common::checkpoint_file(&root, identity, ""))
     }
     async fn reattach(&self, target: &Value) -> Result<Value, String> {
         if self.state_dir.is_none() {

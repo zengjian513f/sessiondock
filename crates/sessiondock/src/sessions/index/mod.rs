@@ -1554,32 +1554,9 @@ impl Walk<'_> {
                 if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir()) {
                     continue;
                 }
-                let Ok(summary) = file_metadata(&path.join("summary.json")) else {
-                    continue;
-                };
-                if !summary.is_file() {
-                    continue;
+                if let Some(found) = discover_grok_dir(self.root, path) {
+                    self.found.push(found);
                 }
-                // Only a genuinely absent, inaccessible, or non-file chat is an empty history.
-                let chat = file_metadata(&path.join("chat_history.jsonl"))
-                    .ok()
-                    .filter(|meta| meta.is_file())
-                    .map(|meta| Stamp::of(&meta));
-                let events_stamp = file_metadata(&path.join("events.jsonl"))
-                    .ok()
-                    .filter(|meta| meta.is_file())
-                    .map(|meta| Stamp::of(&meta));
-                self.found.push(Discovered {
-                    source: "grok",
-                    root: self.root.to_path_buf(),
-                    data: path.join("chat_history.jsonl"),
-                    summary_path: Some(path.join("summary.json")),
-                    path,
-                    stamp: chat,
-                    summary_stamp: Some(Stamp::of(&summary)),
-                    events_stamp,
-                    agent_id: None,
-                });
             }
         }
         Ok(())
@@ -1631,6 +1608,34 @@ impl Walk<'_> {
         ));
         true
     }
+}
+
+fn discover_grok_dir(root: &Path, path: PathBuf) -> Option<Discovered> {
+    let summary_file = path.join("summary.json");
+    let summary = file_metadata(&summary_file)
+        .ok()
+        .filter(|meta| meta.is_file())?;
+    // Only a genuinely absent, inaccessible, or non-file chat is an empty history.
+    let chat_file = path.join("chat_history.jsonl");
+    let chat = file_metadata(&chat_file)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| Stamp::of(&meta));
+    let events_stamp = file_metadata(&path.join("events.jsonl"))
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| Stamp::of(&meta));
+    Some(Discovered {
+        source: "grok",
+        root: root.to_path_buf(),
+        data: chat_file,
+        summary_path: Some(summary_file),
+        path,
+        stamp: chat,
+        summary_stamp: Some(Stamp::of(&summary)),
+        events_stamp,
+        agent_id: None,
+    })
 }
 
 /// The bytes of every regular
@@ -1724,34 +1729,19 @@ impl StampedSource for std::fs::File {
     }
 }
 
-enum OpenError {
-    Vanished,
-    Unreadable,
-}
-
-fn open_source(root: &Path, path: &Path) -> Result<std::fs::File, OpenError> {
-    match open_indexed(root, path) {
-        Ok(file) => Ok(file),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(OpenError::Vanished),
-        Err(_) => Err(OpenError::Unreadable),
-    }
-}
-
-/// Head/tail bytes of a data file, re-read while its stamp moves under us.
+/// Head/tail bytes of a data file, re-read while its stamp moves under us:
+/// `stat`, read head/tail sized by that stamp, `stat` again; a moved stamp
+/// re-opens up to [`READ_ATTEMPTS`] times and the last attempt is published
+/// with the stamp its bytes belong to.
 fn read_data(root: &Path, path: &Path) -> FileRead {
-    read_data_from(&mut || open_source(root, path).map(|file| Box::new(file) as Box<_>))
-}
-
-/// The bounded read with its retry policy: `stat`, read head/tail sized by
-/// that stamp, `stat` again; a moved stamp re-opens up to [`READ_ATTEMPTS`]
-/// times and the last attempt is published with the stamp its bytes belong to.
-fn read_data_from(open: &mut dyn FnMut() -> Result<Box<dyn StampedSource>, OpenError>) -> FileRead {
     let mut last = None;
     for _ in 0..READ_ATTEMPTS {
-        let mut file = match open() {
+        let mut file = match open_indexed(root, path) {
             Ok(file) => file,
-            Err(OpenError::Vanished) => return FileRead::Vanished,
-            Err(OpenError::Unreadable) => return FileRead::Unreadable,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return FileRead::Vanished;
+            }
+            Err(_) => return FileRead::Unreadable,
         };
         let Some(before) = file.stamp() else {
             return FileRead::Unreadable;
@@ -1844,19 +1834,7 @@ fn read_sidecar(root: &Path, path: &Path, label: &str) -> SidecarRead {
 }
 
 fn kiro_identity_from_bytes(bytes: &[u8]) -> Option<KiroIdentity> {
-    let info: Value = serde_json::from_slice(bytes).ok()?;
-    if info["format"] != crate::sessions::kiro::FORMAT {
-        return None;
-    }
-    let uid = info["uid"].as_str()?.to_owned();
-    let aliases = info["aliases"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
-    Some(Arc::new((uid, aliases)))
+    crate::sessions::kiro::identity_from_summary_bytes(bytes).map(Arc::new)
 }
 
 /// Summarize one discovered candidate; `None` when its files vanished.

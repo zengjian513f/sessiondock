@@ -73,7 +73,6 @@ async function initQuotas(container) {
   }
   const timeFmt = new Intl.DateTimeFormat(undefined,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
   const fullTimeFmt = new Intl.DateTimeFormat();
-  const percentFmt = new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
   const enIntFmt = new Intl.NumberFormat('en-US');
   function formatLocalTime(value) {
     const d=new Date(value);
@@ -155,18 +154,7 @@ async function initQuotas(container) {
           row.append(el('td','',window));
           const remaining=el('td','quota-remaining');
           const valid=typeof bucket?.remaining_percent==='number' && Number.isFinite(bucket.remaining_percent);
-          if (valid) {
-            const used=Math.max(0,100-bucket.remaining_percent);
-            const value=Math.min(100,used);
-            const gauge=el('span','sdk-gauge');gauge.classList.toggle('low',Math.round(value)>=80);
-            const bar=el('i','sdk-bar');bar.setAttribute('role','progressbar');
-            bar.setAttribute('aria-label',`${node.name} ${window} 已使用额度`);
-            bar.setAttribute('aria-valuemin','0');bar.setAttribute('aria-valuemax','100');
-            bar.setAttribute('aria-valuenow',String(value));
-            const fill=el('u');fill.style.width=`${value}%`;bar.append(fill);
-            gauge.append(bar,el('b','',`${percentFmt.format(used)}%`));
-            remaining.append(gauge);
-          } else remaining.append(el('b','',bucket?.remaining_text ?? 'N/A'));
+          remaining.append(valid ? UsageUI.gauge('',100-bucket.remaining_percent,'',{ariaLabel:`${node.name} ${window} 已使用额度`,showLabel:false,roundLow:true,exactPercent:true}) : el('b','',bucket?.remaining_text ?? 'N/A'));
           if (source==='kiro') {
             const amount=UsageUI.quotaAmount(bucket,source);
             if (amount) {

@@ -1823,13 +1823,10 @@ globalThis.VoiceInput = (() => {
   }
 
   return Object.freeze({
-    PROVIDERS,
     MODELS,
     DEFAULT_MODEL,
-    getModels: () => [...activeModels],
     forInput: el => (el ? inputInstances.get(el) || null : null),
     validModelId,
-    encodeWav16k,
     attach,
   });
 })();

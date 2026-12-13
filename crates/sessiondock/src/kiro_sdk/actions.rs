@@ -726,21 +726,10 @@ impl Bridge {
                 .models
                 .iter()
                 .map(|m| {
-                    if let Some(live_row) = live_by_id.get(&m.id) {
-                        return live_row.clone();
-                    }
-                    let mut row = json!({
-                        "id": m.id,
-                        "name": m.name,
-                        "displayName": m.name,
-                        "efforts": m.efforts,
-                        "supportedReasoningEfforts": m.efforts,
-                    });
-                    if let Some(ref de) = m.default_effort {
-                        row["default_effort"] = json!(de);
-                        row["defaultReasoningEffort"] = json!(de);
-                    }
-                    row
+                    live_by_id
+                        .get(&m.id)
+                        .cloned()
+                        .unwrap_or_else(|| super::model_row(m))
                 })
                 .collect();
             let default_model = cat

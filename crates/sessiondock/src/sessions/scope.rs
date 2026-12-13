@@ -21,20 +21,7 @@ pub(crate) struct CatalogEntry {
 pub(super) fn grok_native_identity(
     summary: Option<&Value>,
 ) -> (Result<String, SessionError>, Vec<String>) {
-    let id = summary
-        .map(|summary| &summary["info"]["id"])
-        .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty());
-    match id {
-        Some(id) => (Ok(id.to_owned()), vec![id.to_owned()]),
-        None => (
-            Err(SessionError::new(
-                501,
-                "原生记录缺少明确会话 ID，不能用文件名或显示名称推断",
-            )),
-            Vec::new(),
-        ),
-    }
+    summary_native_identity(summary.map(|summary| &summary["info"]["id"]))
 }
 
 /// OpenCode records carry no session id; the mirrored session row does.

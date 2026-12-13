@@ -33,6 +33,21 @@ pub(crate) struct CachedModels {
     pub(crate) default_model: Option<String>,
 }
 
+pub(crate) fn model_row(model: &crate::lifecycle::models::Model) -> Value {
+    let mut row = json!({
+        "id": model.id,
+        "name": model.name,
+        "displayName": model.name,
+        "efforts": model.efforts,
+        "supportedReasoningEfforts": model.efforts,
+    });
+    if let Some(ref de) = model.default_effort {
+        row["default_effort"] = json!(de);
+        row["defaultReasoningEffort"] = json!(de);
+    }
+    row
+}
+
 pub struct Bridge {
     pub(super) catalog: Arc<Catalog>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,

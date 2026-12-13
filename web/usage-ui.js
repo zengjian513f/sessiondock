@@ -1,7 +1,9 @@
 'use strict';
 
 // Shared labels and quota identity for SDK and conversation status bars.
-const UsageUI = {
+const UsageUI = (() => {
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+  return {
   sessions: new Map(),
   accounts: new Map(),
   accountKey(uid) { return `${HUB_MODE ? nodeOf(uid) : ''}:${String(uid).split(':')[0]}`; },
@@ -136,8 +138,7 @@ const UsageUI = {
       if(!Array.isArray(bucket.credit_sources) || bucket.remaining_text==null)continue;
       const raw=bucket.remaining_text,number=Number(raw);
       if(raw!=='不限量' && (String(raw).trim()==='' || !Number.isFinite(number)))continue;
-      const node=document.createElement('span');node.className='sdk-credits';node.dataset.balance=bucket.id;
-      node.textContent=`🪙 ${raw==='不限量' ? '无限' : this.numberFormat0.format(number)}`;
+      const node=el('span','sdk-credits',`🪙 ${raw==='不限量' ? '无限' : this.numberFormat0.format(number)}`);node.dataset.balance=bucket.id;
       node.setAttribute('aria-label',`金币余额 ${raw==='不限量' ? '无限' : this.numberFormat2.format(number)} Credits`);
       node.title=this.creditTitle(bucket,quota);node.setAttribute('aria-description',node.title);
       holder.append(node);
@@ -275,14 +276,17 @@ const UsageUI = {
       note.title=error;section.append(note);
     }
   },
-  gauge(label,used,title,showOverflow=false) {
-    const node=el('span','sdk-gauge');this.title(node,title);
-    const value=Math.max(0,Math.min(100,used)),bar=el('i','sdk-bar'),fill=el('u','');
+  gauge(label,used,title='',options=false) {
+    const opts=typeof options==='object' && options ? options : {showOverflow:Boolean(options)};
+    const node=el('span','sdk-gauge');if(title)this.title(node,title);
+    const value=Math.max(0,Math.min(100,used)),bar=el('i','sdk-bar'),fill=el('u');
     fill.style.width=`${value}%`;bar.append(fill);
-    for(const [key,text] of Object.entries({role:'progressbar','aria-label':`${label} 已用`,'aria-valuemin':'0','aria-valuemax':'100','aria-valuenow':String(value)}))bar.setAttribute(key,text);
-    const display=value>0 && value<0.1 ? '<0.1%' : value<100 && value>99.9 ? '>99.9%' : `${this.percent(showOverflow && used>100 ? used : value)}%`;
-    if(showOverflow && used>100)bar.setAttribute('aria-valuetext',display);
-    node.append(el('span','',this.shortLabel(label)),bar,el('b','',display));node.classList.toggle('low',value>=80);
+    for(const [key,text] of Object.entries({role:'progressbar','aria-label':opts.ariaLabel || `${label} 已用`,'aria-valuemin':'0','aria-valuemax':'100','aria-valuenow':String(value)}))bar.setAttribute(key,text);
+    const display=opts.exactPercent ? `${this.percent(Math.max(0,used))}%`
+      : value>0 && value<0.1 ? '<0.1%' : value<100 && value>99.9 ? '>99.9%' : `${this.percent(opts.showOverflow && used>100 ? used : value)}%`;
+    if(opts.valuetext || (opts.showOverflow && used>100))bar.setAttribute('aria-valuetext',opts.valuetext || display);
+    if(opts.showLabel!==false)node.append(el('span','',this.shortLabel(label)));
+    node.append(bar,el('b','',display));node.classList.toggle('low',(opts.roundLow ? Math.round(value) : value)>=80);
     return node;
   },
   appendQuotas(holder,quota,source,selection=null) {
@@ -306,13 +310,10 @@ const UsageUI = {
         const label=this.window(bucket.window || (source==='agy'?'额度':name)),used=100-bucket.remaining_percent;
         const usedText=`${this.percent(used)}%${amount ? `（${amount}）` : ''}`;
         const title=()=>`${name} · ${label} 已用 ${usedText}，剩余 ${this.percent(bucket.remaining_percent)}%${this.reset(bucket.resets_at)}${quota.captured_at ? `；更新于 ${this.time(quota.captured_at)}`:''}`;
-        const gauge=this.gauge(label,used,title);
-        const bar=gauge.querySelector('[role=progressbar]');
-        bar.setAttribute('aria-label',`${name} ${label} 已用`);
-        if(amount)bar.setAttribute('aria-valuetext',usedText);
-        target.append(gauge);
+        target.append(this.gauge(label,used,title,{ariaLabel:`${name} ${label} 已用`,valuetext:amount ? usedText : ''}));
       }
       if(target!==holder && !target.childElementCount)target.parentElement.remove();
     }
   },
-};
+  };
+})();

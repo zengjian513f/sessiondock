@@ -167,7 +167,10 @@ pub(super) fn parse_with_media(
     )
 }
 
-pub(super) use claude::{PinOutcome, PinTargetError};
+pub(super) use claude::{
+    PinTargetError, apply_pin as claude_pin, compact as claude_compact,
+    interrupt_record as claude_interrupt, resolve_pin_target as claude_pin_target,
+};
 
 pub(crate) fn claude_active_records(records: Vec<Value>) -> Vec<Value> {
     let records: Vec<_> = records
@@ -186,19 +189,6 @@ pub(crate) fn claude_active_records(records: Vec<Value>) -> Vec<Value> {
             active.then_some(row)
         })
         .collect()
-}
-
-/// Pure application of a persisted Claude display pin; see `claude::apply_pin`.
-pub(super) fn claude_pin(records: &[(Value, u64)], tip: &str, stale_end: u64) -> PinOutcome {
-    claude::apply_pin(records, tip, stale_end)
-}
-
-/// Resolve and validate a pin target against the natural active lineage.
-pub(super) fn claude_pin_target(
-    records: &[(Value, u64)],
-    target: &str,
-) -> Result<String, PinTargetError> {
-    claude::resolve_pin_target(records, target)
 }
 
 /// Production parse with explicit timeline options; the session layer owns
@@ -344,14 +334,6 @@ pub(super) fn parse_options_with_media<'a>(
     (meta, parser.events, None)
 }
 
-/// Parser predicates the list summary's turn state shares (`index/summary`).
-pub(super) fn claude_interrupt(record: &Value) -> bool {
-    claude::interrupt_record(record)
-}
-pub(super) fn claude_compact(record: &Value) -> bool {
-    claude::compact(record)
-}
-
 /// Native API-error/synthetic replies carry no actual model identity.
 pub(crate) fn valid_native_model(model: &Value) -> bool {
     model
@@ -483,13 +465,13 @@ fn metadata(
                     let agent = payload["thread_source"] == "subagent"
                         || payload["source"].get("subagent").is_some();
                     sid = first_nonempty(
-                        &[
+                        [
                             if agent {
-                                payload["id"].clone()
+                                &payload["id"]
                             } else {
-                                payload["session_id"].clone()
+                                &payload["session_id"]
                             },
-                            payload["id"].clone(),
+                            &payload["id"],
                         ],
                         &sid,
                     );
@@ -555,10 +537,10 @@ fn metadata(
         meta["_is_subagent"] = json!(agent);
         meta["_parent_thread_id"] = json!(if agent {
             first_nonempty(
-                &[
-                    native["parent_thread_id"].clone(),
-                    spawn["parent_thread_id"].clone(),
-                    native["forked_from_id"].clone(),
+                [
+                    &native["parent_thread_id"],
+                    &spawn["parent_thread_id"],
+                    &native["forked_from_id"],
                 ],
                 "",
             )
@@ -566,16 +548,16 @@ fn metadata(
             String::new()
         });
         meta["_agent_title"] = json!(first_nonempty(
-            &[
-                native["agent_path"].clone(),
-                spawn["agent_path"].clone(),
-                native["agent_nickname"].clone(),
-                spawn["agent_nickname"].clone(),
+            [
+                &native["agent_path"],
+                &spawn["agent_path"],
+                &native["agent_nickname"],
+                &spawn["agent_nickname"],
             ],
             meta["sid"].as_str().unwrap_or("")
         ));
         meta["_agent_type"] = json!(first_nonempty(
-            &[native["agent_role"].clone(), spawn["agent_role"].clone()],
+            [&native["agent_role"], &spawn["agent_role"]],
             "subagent"
         ));
     }
@@ -636,6 +618,19 @@ impl Parser<'_> {
         Ok(())
     }
 
+    pub(super) fn interrupt_last_assistant(&mut self, reason: &str) {
+        for event in self.events.iter_mut().rev() {
+            if event.message["role"] == "assistant" && event.message["turn_id"] == self.turn {
+                if event.message["phase"] != "final" {
+                    let msg = Arc::make_mut(&mut event.message);
+                    msg["interrupted"] = json!(true);
+                    msg["interrupt_reason"] = json!(reason);
+                }
+                break;
+            }
+        }
+    }
+
     fn status(&mut self, end: u64, state: &str, ts: &Value, extra: Value) {
         let mut fields = if extra.is_object() { extra } else { json!({}) };
         fields["state"] = json!(state);
@@ -675,7 +670,7 @@ impl Parser<'_> {
             let id = if truthy(&record["ordinal"]) {
                 string(&record["ordinal"])
             } else {
-                first_nonempty(std::slice::from_ref(&ts), &end.to_string())
+                first_nonempty([&ts], &end.to_string())
             };
             self.emit(end, "event", "已压缩", &ts,
                       json!({"counted": false, "event_kind": "compact", "event_id": format!("compact:{id}")}));
@@ -705,9 +700,9 @@ impl Parser<'_> {
             return Ok(());
         }
         let native_turn = first_nonempty(
-            &[
-                payload["turn_id"].clone(),
-                payload["internal_chat_message_metadata_passthrough"]["turn_id"].clone(),
+            [
+                &payload["turn_id"],
+                &payload["internal_chat_message_metadata_passthrough"]["turn_id"],
             ],
             "",
         );
@@ -735,21 +730,10 @@ impl Parser<'_> {
                            "error": payload["error"]["message"]}),
                 ),
                 "turn_aborted" => {
-                    for event in self.events.iter_mut().rev() {
-                        if event.message["role"] == "assistant"
-                            && event.message["turn_id"] == self.turn
-                        {
-                            if event.message["phase"] != "final" {
-                                let msg = Arc::make_mut(&mut event.message);
-                                msg["interrupted"] = json!(true);
-                                msg["interrupt_reason"] = json!(first_nonempty(
-                                    &[payload["reason"].clone()],
-                                    "本轮在最终答复前被中断"
-                                ));
-                            }
-                            break;
-                        }
-                    }
+                    self.interrupt_last_assistant(&first_nonempty(
+                        [&payload["reason"]],
+                        "本轮在最终答复前被中断",
+                    ));
                     self.status(
                         end,
                         "aborted",
@@ -875,7 +859,7 @@ impl Parser<'_> {
             }
             "function_call" | "custom_tool_call" | "local_shell_call" => {
                 let name = first_nonempty(
-                    &[payload["name"].clone()],
+                    [&payload["name"]],
                     payload["type"].as_str().unwrap_or("tool"),
                 );
                 let input = ["arguments", "input", "action"]
@@ -989,10 +973,8 @@ impl Parser<'_> {
                 }
                 if let Some(calls) = record["tool_calls"].as_array() {
                     for call in calls {
-                        let name = first_nonempty(
-                            &[call["name"].clone(), call["function"]["name"].clone()],
-                            "tool",
-                        );
+                        let name =
+                            first_nonempty([&call["name"], &call["function"]["name"]], "tool");
                         let input = if call["arguments"].is_null() {
                             &call["function"]["arguments"]
                         } else {
@@ -1070,7 +1052,7 @@ impl Parser<'_> {
                 }
                 "tool_use" => self.tool(
                     end,
-                    &first_nonempty(&[part["name"].clone()], "tool"),
+                    &first_nonempty([&part["name"]], "tool"),
                     &string(&part["id"]),
                     &part["input"],
                     ts,

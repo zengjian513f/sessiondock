@@ -34,7 +34,7 @@
   box-sizing: border-box;
 }
 
-.wime-kb [hidden], .wime-float [hidden], .wime-pill [hidden] {
+:is(.wime-kb, .wime-float, .wime-pill, .wime-key-pop, .wime-kb-drawer, .wime-sym-panel)[hidden], :is(.wime-kb, .wime-float, .wime-pill) [hidden] {
   display: none !important;
 }
 
@@ -75,10 +75,6 @@
   user-select: none;
   -webkit-user-select: none;
   pointer-events: auto;
-}
-
-.wime-float[hidden] {
-  display: none !important;
 }
 
 .wime-float-head {
@@ -239,10 +235,6 @@
   opacity: 0.94;
 }
 
-.wime-pill[hidden] {
-  display: none !important;
-}
-
 .wime-pill-grip {
   display: inline-flex;
   align-items: center;
@@ -347,10 +339,6 @@
   -webkit-touch-callout: none;
   touch-action: none;
   box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.14);
-}
-
-.wime-kb[hidden] {
-  display: none !important;
 }
 
 .wime-kb-bar {
@@ -613,10 +601,6 @@
   transform: translate(-50%, -100%);
 }
 
-.wime-key-pop[hidden] {
-  display: none !important;
-}
-
 .wime-key-pop-main {
   font-size: 24px;
   font-weight: 600;
@@ -644,10 +628,6 @@
   touch-action: pan-y;
 }
 
-.wime-kb-drawer[hidden] {
-  display: none !important;
-}
-
 .wime-drawer-cand {
   appearance: none;
   min-height: 40px;
@@ -673,10 +653,6 @@
   gap: 6px;
   height: 194px;
   box-sizing: border-box;
-}
-
-.wime-sym-panel[hidden] {
-  display: none !important;
 }
 
 .wime-sym-tabs {

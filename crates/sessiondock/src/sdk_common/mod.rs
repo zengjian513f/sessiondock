@@ -122,6 +122,38 @@ pub(crate) fn save_atomic_sync_dir(path: &Path, value: &impl serde::Serialize) -
     Ok(())
 }
 
+pub(crate) fn save_atomic_unique(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    use std::io::Write;
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(parent)?;
+    let suffix = getrandom::u64().map_err(io::Error::other)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "atomic.json".into());
+    let temp = parent.join(format!(".{name}.{suffix:016x}.tmp"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let result = (|| {
+        let mut file = options.open(&temp)?;
+        file.write_all(&serde_json::to_vec(value).map_err(io::Error::other)?)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 pub(crate) fn native_projects_home(
     profile: &CliProfile,
     root: &Path,

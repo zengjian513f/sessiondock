@@ -4,16 +4,13 @@ use std::path::Path;
 use serde_json::Value;
 
 use super::{
-    AgentMeta, CLAUDE_HEAD_LINES, Input, Records, RowSummary, clip, flatten_text, iso_seconds,
-    native_identity, skipped_warnings, title_from_text,
+    AgentMeta, CLAUDE_HEAD_LINES, Input, Records, RowSummary, clip, flatten_text, native_identity,
+    record_time_bounds, skipped_warnings, title_from_text,
 };
 
 /// Extract the UUID suffix from `<timestamp>_<uuid>.jsonl` when present.
 pub(crate) fn stem_sid(path: &Path) -> String {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     if let Some((_, suffix)) = stem.rsplit_once('_')
         && !suffix.is_empty()
     {
@@ -22,7 +19,7 @@ pub(crate) fn stem_sid(path: &Path) -> String {
     stem.to_owned()
 }
 
-fn model_label(record: &Value) -> Option<String> {
+pub(in crate::sessions) fn model_label(record: &Value) -> Option<String> {
     match record["type"].as_str()? {
         "model_change" => record["model"]
             .as_str()
@@ -48,9 +45,34 @@ fn model_label(record: &Value) -> Option<String> {
     }
 }
 
-fn first_user_title(records: &Records) -> Option<String> {
-    for record in records.all() {
-        let v = &*record.value;
+fn record_title(record: &Value) -> Option<String> {
+    record["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+}
+
+pub(in crate::sessions) fn explicit_title<'a>(
+    records: impl DoubleEndedIterator<Item = &'a Value> + Clone,
+) -> Option<String> {
+    records
+        .clone()
+        .rev()
+        .find(|v| v["type"] == "title_change")
+        .and_then(record_title)
+        .or_else(|| {
+            records
+                .into_iter()
+                .find(|v| v["type"] == "title")
+                .and_then(record_title)
+        })
+}
+
+pub(in crate::sessions) fn first_user_title<'a>(
+    records: impl Iterator<Item = &'a Value>,
+) -> Option<String> {
+    for v in records {
         if v["type"] == "message"
             && v["message"]["role"] == "user"
             && let Ok(text) = flatten_text(&v["message"]["content"])
@@ -114,31 +136,16 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
         .unwrap_or("(未知)")
         .to_owned();
 
-    let title_change = records
-        .all()
-        .rev()
-        .find(|r| r.value["type"] == "title_change")
-        .and_then(|r| r.value["title"].as_str())
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned);
-    let header_title = records
-        .all()
-        .find(|r| r.value["type"] == "title")
-        .and_then(|r| r.value["title"].as_str())
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned);
-    let init_task = records
-        .all()
-        .find(|r| r.value["type"] == "session_init")
-        .and_then(|r| r.value["task"].as_str())
+    let values = records.all().map(|r| &*r.value);
+    let init_task = values
+        .clone()
+        .find(|v| v["type"] == "session_init")
+        .and_then(|v| v["task"].as_str())
         .map(title_from_text)
         .filter(|t| !t.is_empty());
 
-    let title = title_change
-        .or(header_title)
-        .or_else(|| first_user_title(&records))
+    let title = explicit_title(values.clone())
+        .or_else(|| first_user_title(values))
         .or(init_task)
         .unwrap_or_else(|| {
             if let Some(agent_id) = input.agent_id {
@@ -154,27 +161,7 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
         .find_map(|r| model_label(&r.value))
         .map_or(Value::Null, Value::String);
 
-    let fallback = iso_seconds(data.stamp.mtime_ns);
-    let first_ts = records.all().find_map(|record| {
-        crate::sessions::text::normalized(&record.value["timestamp"])
-            .as_str()
-            .map(str::to_owned)
-    });
-    let updated = if first_ts.is_some() {
-        records
-            .all()
-            .rev()
-            .find_map(|record| {
-                crate::sessions::text::normalized(&record.value["timestamp"])
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .or_else(|| first_ts.clone())
-            .unwrap_or_default()
-    } else {
-        fallback.clone()
-    };
-    let created = first_ts.unwrap_or(fallback);
+    let (created, updated) = record_time_bounds(&records, data.stamp.mtime_ns);
 
     let (native_id, declared_ids) = native_identity(
         records

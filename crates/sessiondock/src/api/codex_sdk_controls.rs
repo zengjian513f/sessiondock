@@ -1,9 +1,9 @@
 //! HTTP transport for explicit SDK settings and native shell commands.
 use axum::{Json, extract::State};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::codex_sdk::{resolve_thread, rpc};
+use super::codex_sdk::{ok_raw, resolve_thread, rpc};
 use crate::{error::ApiError, state::AppState};
 
 #[derive(Deserialize)]
@@ -24,8 +24,8 @@ pub async fn settings(
     Json(body): Json<Settings>,
 ) -> Result<Json<Value>, ApiError> {
     let (sdk, thread) = resolve_thread(&state, &body.uid, &body.agent).await?;
-    let raw = sdk
-        .controls_settings(
+    ok_raw(
+        sdk.controls_settings(
             &thread,
             body.mode.as_deref(),
             body.approval_policy,
@@ -34,8 +34,8 @@ pub async fn settings(
             (body.model, body.effort),
         )
         .await
-        .map_err(rpc)?;
-    Ok(Json(json!({"ok":true,"raw":raw})))
+        .map_err(rpc)?,
+    )
 }
 
 #[derive(Deserialize)]
@@ -51,9 +51,9 @@ pub async fn shell(
     Json(body): Json<Shell>,
 ) -> Result<Json<Value>, ApiError> {
     let (sdk, thread) = resolve_thread(&state, &body.uid, &body.agent).await?;
-    let raw = sdk
-        .controls_shell(&thread, &body.command)
-        .await
-        .map_err(rpc)?;
-    Ok(Json(json!({"ok":true,"raw":raw})))
+    ok_raw(
+        sdk.controls_shell(&thread, &body.command)
+            .await
+            .map_err(rpc)?,
+    )
 }

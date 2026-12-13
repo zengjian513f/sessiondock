@@ -86,13 +86,9 @@ impl Bridge {
         }
         #[cfg(target_os = "linux")]
         {
-            use crate::runtime::procscan::{ProcTree, SessionRoots, scan};
-            let root = self.proc_root.clone();
-            let native_root = self.root.clone();
-            let sid = session.sid.to_ascii_lowercase();
-            let ancestors = self.ancestor_sids(session)?;
+            let mut sids = self.ancestor_sids(session)?;
+            sids.insert(session.sid.clone());
             let cwd = crate::runtime::procscan::resolve_path(&session.cwd.to_string_lossy());
-            let path = session.path.to_string_lossy().into_owned();
             // Only this selected runtime owns this SID. Another SDK session's
             // descendants may be delegated child writers, never shared transports.
             let own_pids: std::collections::BTreeSet<_> =
@@ -109,36 +105,21 @@ impl Bridge {
                     live.outbound.as_ref().and(live.pid)
                 })
                 .collect();
-            let conflict = tokio::task::spawn_blocking(move || {
-                let scan = scan(
-                    Arc::new(ProcTree::open(root)),
-                    None,
-                    &SessionRoots::new([native_root.as_path()]),
-                );
-                let own = |pid| crate::sdk_common::process_owned(&scan.tree, pid, &own_pids);
-                let holders = scan
-                    .sids
-                    .get(&sid)
-                    .into_iter()
-                    .flatten()
-                    .chain(scan.paths.get(&path).into_iter().flatten())
-                    .chain(
-                        ancestors
-                            .iter()
-                            .flat_map(|sid| scan.sids.get(sid).into_iter().flatten()),
-                    );
-                holders
-                    .filter_map(|pid| u32::try_from(pid.unsigned_abs()).ok())
-                    .any(|pid| !own(pid))
-                    || scan.bare_droid.iter().any(|(pid, process)| {
+            crate::sdk_common::host::check_external_cli_conflict(
+                "droid",
+                "droid_sdk_session_busy: an independent Droid process owns this SID/path or has unresolved identity in this cwd; this subprocess cannot share that runtime (shared_tui:false). Stop it explicitly before SDK resume; no takeover was attempted.",
+                self.proc_root.clone(),
+                self.root.clone(),
+                sids.into_iter().collect(),
+                vec![session.path.to_string_lossy().into_owned()],
+                own_pids,
+                move |scan, own| {
+                    scan.bare_droid.iter().any(|(pid, process)| {
                         process.cwd == cwd && !own(*pid) && !other_roots.contains(pid)
                     })
-            })
-            .await
-            .map_err(|_| "droid_sdk: native writer observation failed")?;
-            if conflict {
-                return Err("droid_sdk_session_busy: an independent Droid process owns this SID/path or has unresolved identity in this cwd; this subprocess cannot share that runtime (shared_tui:false). Stop it explicitly before SDK resume; no takeover was attempted.".into());
-            }
+                },
+            )
+            .await?;
         }
         #[cfg(any(target_os = "macos", windows))]
         self.portable_conflict(session).await?;

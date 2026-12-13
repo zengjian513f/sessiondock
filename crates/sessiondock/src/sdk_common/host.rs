@@ -286,3 +286,75 @@ impl Lines {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_external_cli_conflict(
+    sdk: &'static str,
+    busy_error: &'static str,
+    proc_root: PathBuf,
+    native_root: PathBuf,
+    sids: Vec<String>,
+    paths: Vec<String>,
+    own_pids: std::collections::BTreeSet<u32>,
+    extra: impl FnOnce(&crate::runtime::procscan::Scan, &dyn Fn(u32) -> bool) -> bool + Send + 'static,
+) -> Result<(), String> {
+    use crate::runtime::procscan::{ProcTree, SessionRoots, scan};
+    let conflict = tokio::task::spawn_blocking(move || {
+        let scan = scan(
+            std::sync::Arc::new(ProcTree::open(proc_root)),
+            None,
+            &SessionRoots::new([native_root.as_path()]),
+        );
+        let own = |pid| super::process_owned(&scan.tree, pid, &own_pids);
+        let holders = sids
+            .iter()
+            .flat_map(|sid| {
+                scan.sids
+                    .get(&sid.to_ascii_lowercase())
+                    .into_iter()
+                    .flatten()
+            })
+            .chain(
+                paths
+                    .iter()
+                    .flat_map(|p| scan.paths.get(p).into_iter().flatten()),
+            );
+        holders
+            .filter_map(|pid| u32::try_from(pid.unsigned_abs()).ok())
+            .any(|pid| !own(pid))
+            || extra(&scan, &own)
+    })
+    .await
+    .map_err(|_| format!("{sdk}_sdk: native writer observation failed"))?;
+    if conflict {
+        return Err(busy_error.into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_portable_writer_conflict(
+    sdk: &'static str,
+    busy_error: &'static str,
+    proc_root: PathBuf,
+    path: PathBuf,
+    own_pids: std::collections::BTreeSet<u32>,
+    matches_process: impl Fn(&super::writers::Process) -> bool + Send + 'static,
+) -> Result<(), String> {
+    if cfg!(target_os = "linux") && !proc_root.join("sdk-writers.json").is_file() {
+        return Ok(());
+    }
+    let conflict = tokio::task::spawn_blocking(move || {
+        let snapshot = super::writers::snapshot(&proc_root, std::slice::from_ref(&path))?;
+        Ok::<_, String>(snapshot.processes.iter().any(|process| {
+            !snapshot.owns(process.pid, &own_pids)
+                && (process.holds(&path) || matches_process(process))
+        }))
+    })
+    .await
+    .map_err(|e| format!("{sdk}_sdk: writer observation failed: {e}"))??;
+    if conflict {
+        return Err(busy_error.into());
+    }
+    Ok(())
+}

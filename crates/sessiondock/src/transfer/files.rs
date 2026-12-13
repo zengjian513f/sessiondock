@@ -327,6 +327,18 @@ fn agent_args(value: &mut Value, source: &str, ids: &BTreeMap<String, String>) {
         }
     }
 }
+pub(in crate::transfer) const AGENT_RESULT_ENVELOPES: &[(&str, &str)] = &[
+    ("subagent_id: ", "\n"),
+    ("agentId: ", " "),
+    ("=== Task ", " ==="),
+    ("<subagent_meta>id=", ","),
+    ("resume_from=\"", "\""),
+    ("task_ids=[\"", "\"]"),
+];
+pub(in crate::transfer) const AGENT_RESULT_ID_KEYS: &[&str] =
+    &["subagent_id", "child_session_id", "task_id", "agentId"];
+pub(in crate::transfer) const AGENT_RESULT_TEXT_KEYS: &[&str] = &["text", "output", "Result"];
+
 fn agent_text(value: &mut Value, source: &str, ids: &BTreeMap<String, String>) {
     if let Some(text) = value.as_str() {
         if source == "grok"
@@ -345,14 +357,7 @@ fn agent_text(value: &mut Value, source: &str, ids: &BTreeMap<String, String>) {
             if let Some(old) = id.strip_prefix(&format!("{source}:")) {
                 // Native result envelopes only. Literal IDs in prompts and agent
                 // answer bodies stay untouched.
-                for (prefix, suffix) in [
-                    ("subagent_id: ", "\n"),
-                    ("agentId: ", " "),
-                    ("=== Task ", " ==="),
-                    ("<subagent_meta>id=", ","),
-                    ("resume_from=\"", "\""),
-                    ("task_ids=[\"", "\"]"),
-                ] {
+                for &(prefix, suffix) in AGENT_RESULT_ENVELOPES {
                     result = result.replace(
                         &format!("{prefix}{old}{suffix}"),
                         &format!("{prefix}{new}{suffix}"),
@@ -370,12 +375,12 @@ fn agent_text(value: &mut Value, source: &str, ids: &BTreeMap<String, String>) {
             }
         }
     } else if let Some(object) = value.as_object_mut() {
-        for name in ["subagent_id", "child_session_id", "task_id", "agentId"] {
+        for &name in AGENT_RESULT_ID_KEYS {
             if let Some(value) = object.get_mut(name) {
                 rewrite_scalar(value, source, ids);
             }
         }
-        for name in ["text", "output", "Result"] {
+        for &name in AGENT_RESULT_TEXT_KEYS {
             if let Some(value) = object.get_mut(name) {
                 agent_text(value, source, ids);
             }

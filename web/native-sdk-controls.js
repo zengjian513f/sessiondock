@@ -136,13 +136,15 @@ const NativeSdkControls = {
     ];
     if (source === 'grok') actionDefs.unshift(['steer','引导当前任务','引导当前任务：向正在运行的回合插队发送补充指令']);
     if (source === 'agy' && !view.agent) actionDefs.unshift(['swarm-board','Swarm 看板','查看 Swarm 成员和帖子']);
-    for (const [method,label,tooltip] of actionDefs) {
-      const button = el('button','new-model-option sdk-action'); button.type = 'button';button.dataset.sdkAction = method;button.title=tooltip;button.setAttribute('aria-label',label);
-      button.innerHTML=uiIcon(({compact:'compact',unrevert:'undo',revert_commit:'continue',steer:'continue',command:'list',permissions:'settings','swarm-board':'list'})[method]);button.append(el('span','sdk-action-label',label));
-      if (method === 'swarm-board') {
-        button.setAttribute('aria-haspopup', 'dialog');
-        button.onclick = () => AgySwarmBoard.open(view);
-      } else button.onclick = () => { view.closeToolbarMenus(); void this.action(view,method); };
+    const icons = {compact:'compact',unrevert:'undo',revert_commit:'continue',steer:'continue',command:'list',permissions:'settings','swarm-board':'list'};
+    for (const [method,label,title] of actionDefs) {
+      const button = SdkUI.actionButton({
+        action: method, label, title, icon: icons[method],
+        onClick: method === 'swarm-board'
+          ? () => AgySwarmBoard.open(view)
+          : () => { view.closeToolbarMenus(); void this.action(view,method); },
+      });
+      if (method === 'swarm-board') button.setAttribute('aria-haspopup', 'dialog');
       actions.append(button);
     }
     const settings = el('div','sdk-control-section'); settings.id = 'native-sdk-settings'; menu.append(settings);
@@ -201,8 +203,7 @@ const NativeSdkControls = {
     finally { if (view.current(generation)) {
       view.usageRead=null;view.loadingUsage=false;this.paintUsage(view);
       if(view.usageError){
-        view.usageRetryTimer=setTimeout(()=>{if(view.current(generation))void this.loadUsage(view,refresh);},view.usageRetryDelay);
-        view.usageRetryDelay=Math.min(view.usageRetryDelay*2,30000);
+        SdkUI.scheduleRetry(view,'usageRetryTimer','usageRetryDelay',()=>{if(view.current(generation))void this.loadUsage(view,refresh);});
       }else view.usageRetryDelay=1000;
     } }
   },
@@ -765,11 +766,11 @@ const NativeSdkControls = {
       else success=await this.action(view,'shell',{command:arg});
     }else if(['fork','compact','revert','rewind'].includes(command))success=await this.action(view,command,{...(command==='fork'&&arg?(view.uid.startsWith('kiro:')?{messageId:arg}:{before:arg}):{}),...(view.uid.startsWith('droid')||command==='revert'&&view.uid.startsWith('agy:')?{command_text:text}:{})});
     else view.setFeedback(`此网页尚未映射 /${command}，输入已保留。普通文字请去掉开头的 /。`,true);
-    if(success && view.input?.value===text){view.input.value='';view.fitInput();CodexSdkCompose.input(view);}
+    if(success)view.clearCommandInput(text);
     return true;
   },
   async rename(view,text,argument) {
-    const uid=view.uid,input=view.input;
+    const uid=view.uid;
     await SdkUI.renameSession(view,{
       argument,source:uid.split(':')[0],promptNote:'输入此会话的新名称。',
       unsupported:view.capabilities.rename!==true,
@@ -777,13 +778,11 @@ const NativeSdkControls = {
       send:(title,request_id)=>view.request('api/native-sdk/rename',{uid,title,request_id}),
       beforeRefresh:async()=>{
         if(uid.startsWith('droid:')){
-          if(input?.value===text){input.value='';view.fitInput();CodexSdkCompose.input(view);}
+          view.clearCommandInput(text);
           if(!await persistComposerDraft(uid))throw new Error('会话已重命名，但输入草稿尚未保存，请保留当前页面');
         }
       },
-      afterRefresh:isCurrent=>{
-        if(isCurrent() && input?.value===text){input.value='';view.fitInput();CodexSdkCompose.input(view);}
-      },
+      afterRefresh:isCurrent=>{ if(isCurrent())view.clearCommandInput(text); },
     });
     return true;
   },

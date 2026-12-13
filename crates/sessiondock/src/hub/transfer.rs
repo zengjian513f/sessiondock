@@ -67,6 +67,26 @@ struct Journal {
 }
 
 impl Journal {
+    fn planned(request: Request) -> Self {
+        Self {
+            execution_requested: true,
+            cancel_requested: false,
+            frozen_ready: false,
+            created_ms: crate::session_links::now_ms(),
+            activity_ms: 0,
+            move_seq: None,
+            request,
+            phase: "planned".into(),
+            result: None,
+            preview: None,
+            bytes_sent: 0,
+            bytes_total: 0,
+            error: None,
+            error_code: None,
+            transport: None,
+        }
+    }
+
     fn read(path: &Path) -> Result<Self, TransferError> {
         let mut journal: Self = serde_json::from_slice(&fs::read(path)?)?;
         if journal.activity_ms == 0 {
@@ -922,18 +942,7 @@ impl Transfers {
             .get(&request.operation_id)
             .cloned()
         {
-            if request.mode.is_none() {
-                request.mode = journal.request.mode.clone();
-            }
-            if request.new_ids.is_none() {
-                request.new_ids = journal.request.new_ids;
-            }
-            if journal.request != request {
-                return Err(TransferError::new(
-                    "move_conflict",
-                    "操作已绑定其他迁移选项",
-                ));
-            }
+            merge_previous_request(&mut request, &journal.request)?;
             if journal.execution_requested && journal.frozen_ready {
                 return Ok(Self::public(&journal));
             }
@@ -944,37 +953,10 @@ impl Transfers {
             .map_err(|e| TransferError::new("move_plan_stale", e.to_string()))?;
         let mut journal = if path.exists() {
             let previous = self.load(&request.operation_id).await?;
-            if request.mode.is_none() {
-                request.mode = previous.request.mode.clone();
-            }
-            if request.new_ids.is_none() {
-                request.new_ids = previous.request.new_ids;
-            }
-            if previous.request != request {
-                return Err(TransferError::new(
-                    "move_conflict",
-                    "操作已绑定其他迁移选项",
-                ));
-            }
+            merge_previous_request(&mut request, &previous.request)?;
             previous
         } else {
-            Journal {
-                execution_requested: true,
-                cancel_requested: false,
-                frozen_ready: false,
-                created_ms: crate::session_links::now_ms(),
-                activity_ms: 0,
-                move_seq: None,
-                request,
-                phase: "planned".into(),
-                result: None,
-                preview: None,
-                bytes_sent: 0,
-                bytes_total: 0,
-                error: None,
-                error_code: None,
-                transport: None,
-            }
+            Journal::planned(request)
         };
         journal.execution_requested = true;
         self.save(&journal).await?;
@@ -1051,18 +1033,7 @@ impl Transfers {
         // choice; a conflicting retry must not cancel the original operation.
         if self.path(&request.operation_id)?.exists() {
             let previous = self.load(&request.operation_id).await?;
-            if request.mode.is_none() {
-                request.mode = previous.request.mode.clone();
-            }
-            if request.new_ids.is_none() {
-                request.new_ids = previous.request.new_ids;
-            }
-            if previous.request != request {
-                return Err(TransferError::new(
-                    "move_conflict",
-                    "操作已绑定其他迁移选项",
-                ));
-            }
+            merge_previous_request(&mut request, &previous.request)?;
             if previous.cancel_requested {
                 let mut previous = previous;
                 return self.reconcile(registry, client, &mut previous).await;
@@ -1136,23 +1107,7 @@ impl Transfers {
             }
             previous
         } else {
-            Journal {
-                execution_requested: true,
-                cancel_requested: false,
-                frozen_ready: false,
-                created_ms: crate::session_links::now_ms(),
-                activity_ms: 0,
-                move_seq: None,
-                request: request.clone(),
-                phase: "planned".into(),
-                result: None,
-                preview: None,
-                bytes_sent: 0,
-                bytes_total: 0,
-                error: None,
-                error_code: None,
-                transport: None,
-            }
+            Journal::planned(request.clone())
         };
         if journal.phase == "complete" {
             return journal
@@ -1410,24 +1365,8 @@ impl Transfers {
                 }
                 return Err(error);
             }
-            journal.phase = "retiring".into();
-            self.save(&journal).await?;
-            if let Err(error) = call(
-                &client,
-                &source_address,
-                "/api/session/transfer/retire",
-                &operation,
-                true,
-            )
-            .await
-            {
-                journal.phase = "cleanup_pending".into();
-                self.save(&journal).await?;
-                return Err(TransferError::new(
-                    "move_cleanup_pending",
-                    format!("移动已提交，服务端正在重试源端清理：{}", error.message),
-                ));
-            }
+            self.retire_source(&client, &source_address, &operation, &mut journal, false)
+                .await?;
             retired = true;
             current = call(
                 &client,
@@ -1450,24 +1389,8 @@ impl Transfers {
         journal.result = Some(result.clone());
         self.save(&journal).await?;
         if moving && !retired {
-            journal.phase = "retiring".into();
-            self.save(&journal).await?;
-            if let Err(error) = call(
-                &client,
-                &source_address,
-                "/api/session/transfer/retire",
-                &operation,
-                true,
-            )
-            .await
-            {
-                journal.phase = "cleanup_pending".into();
-                self.save(&journal).await?;
-                return Err(TransferError::new(
-                    "move_cleanup_pending",
-                    format!("目标已可继续；源端清理待重试：{}", error.message),
-                ));
-            }
+            self.retire_source(&client, &source_address, &operation, &mut journal, true)
+                .await?;
         } else if !moving {
             call(
                 &client,
@@ -1482,6 +1405,41 @@ impl Transfers {
         self.freeze(&registry, &client, &mut journal, true).await?;
         self.save(&journal).await?;
         Ok(result)
+    }
+    async fn retire_source(
+        &self,
+        client: &Client,
+        source_address: &Target,
+        operation: &Value,
+        journal: &mut Journal,
+        activated: bool,
+    ) -> Result<(), TransferError> {
+        journal.phase = "retiring".into();
+        self.save(journal).await?;
+        if let Err(error) = call(
+            client,
+            source_address,
+            "/api/session/transfer/retire",
+            operation,
+            true,
+        )
+        .await
+        {
+            journal.phase = "cleanup_pending".into();
+            self.save(journal).await?;
+            return Err(if activated {
+                TransferError::new(
+                    "move_cleanup_pending",
+                    format!("目标已可继续；源端清理待重试：{}", error.message),
+                )
+            } else {
+                TransferError::new(
+                    "move_cleanup_pending",
+                    format!("移动已提交，服务端正在重试源端清理：{}", error.message),
+                )
+            });
+        }
+        Ok(())
     }
     async fn stream(
         &self,
@@ -1569,6 +1527,21 @@ impl Transfers {
         }
         Ok(())
     }
+}
+fn merge_previous_request(request: &mut Request, previous: &Request) -> Result<(), TransferError> {
+    if request.mode.is_none() {
+        request.mode = previous.mode.clone();
+    }
+    if request.new_ids.is_none() {
+        request.new_ids = previous.new_ids;
+    }
+    if previous != request {
+        return Err(TransferError::new(
+            "move_conflict",
+            "操作已绑定其他迁移选项",
+        ));
+    }
+    Ok(())
 }
 fn network(error: super::ClientError) -> TransferError {
     TransferError::new("move_node_unavailable", error.message(IDLE))

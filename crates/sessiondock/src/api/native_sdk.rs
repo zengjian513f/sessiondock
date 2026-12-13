@@ -6,10 +6,7 @@ use axum::{
     Extension, Json,
     extract::{ConnectInfo, Path, Query, State},
     http::StatusCode,
-    response::{
-        IntoResponse, Response,
-        sse::{Event, Sse},
-    },
+    response::{Response, sse::Event},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -800,16 +797,10 @@ pub async fn events(
             }
         }
     };
-    let mut response = Sse::new(stream).into_response();
-    response
-        .headers_mut()
-        .insert("x-accel-buffering", "no".parse().unwrap());
-    response
-        .headers_mut()
-        .insert("cache-control", "no-cache".parse().unwrap());
-    Ok(if resumable {
-        state.sdk_streams.start(scope, response)
-    } else {
-        response
-    })
+    Ok(super::sdk_resume::sse_response(
+        &state.sdk_streams,
+        scope,
+        resumable,
+        stream,
+    ))
 }

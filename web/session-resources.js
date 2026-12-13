@@ -34,7 +34,7 @@
     nfs_write_bytes_per_second: 'NFS 文件的同步逻辑写入量；不含完整远程请求、重传及协议开销。',
   };
   const reasons = {not_sampled:'未查看，未采样', queued:'排队采样', unsupported: '采集端不支持', unavailable: '暂无采样', offline: '机器离线', stale: '采样已过期', partial: '部分覆盖', warming_up: '等待下一次采样'};
-  const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[ch]));
+  const {esc} = SessionDockCard;
   function number(value, unit) {
     if (unit === 'count') return `${value.toLocaleString('zh-CN')}<small> 个</small>`;
     if (unit === 'ops') return `${value.toLocaleString('zh-CN', {maximumFractionDigits: 1})}<small> 次/s</small>`;

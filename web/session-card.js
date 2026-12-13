@@ -10,9 +10,9 @@
     const body = mark.body.replaceAll('i-agy-fill', `sd-card-agy-${++serial}`);
     return `<svg class="ico source-icon" data-source="${key}" viewBox="${mark.box}" aria-hidden="true">${body}</svg>`;
   }
+  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
   // Catalog titles retain the existing live-title hook without depending on its renderer.
   function sessionTitle(session) {
-    const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
     const title = session.title || session.session_uid || '未命名';
     const attrs = `class="research-reference session-title activity-title" data-session-title="${esc(session.session_uid)}" data-session-host="${esc(session.host)}" title="${esc(title)}"`;
     const url = session.sessiondock_url || '';
@@ -20,5 +20,5 @@
     const dot = '<span class="session-activity" role="img" title="无活跃会话" aria-label="无活跃会话"></span>';
     return safe ? `<a ${attrs} href="${esc(url)}" target="_blank" rel="noopener">${dot}${esc(title)}</a>` : `<span ${attrs}>${dot}${esc(title)}</span>`;
   }
-  globalThis.SessionDockCard = {icon, sessionTitle};
+  globalThis.SessionDockCard = {icon, sessionTitle, esc};
 })();

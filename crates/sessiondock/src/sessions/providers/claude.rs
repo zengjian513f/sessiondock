@@ -103,21 +103,25 @@ struct Graph {
     ordered: Vec<(Option<String>, u64)>,
 }
 
+fn node_parent(record: &Value, scan_tip: &Option<String>) -> Option<String> {
+    let parent = record["parentUuid"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    if parent.is_none() && compact(record) {
+        scan_tip.clone()
+    } else {
+        parent
+    }
+}
+
 fn graph(records: &[(Value, u64)], agent: &str) -> Graph {
     let mut parents = HashMap::<String, Option<String>>::new();
     let mut ordered = Vec::new();
     let mut scan_tip: Option<String> = None;
     for (record, end) in records {
         if let Some(id) = graph_id(record, agent) {
-            let parent = record["parentUuid"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned);
-            let parent = if parent.is_none() && compact(record) {
-                scan_tip.clone()
-            } else {
-                parent
-            };
+            let parent = node_parent(record, &scan_tip);
             parents.insert(id.to_owned(), parent.clone());
             ordered.push((parent, *end));
         }
@@ -147,7 +151,11 @@ fn chain_contains(parents: &HashMap<String, Option<String>>, from: &str, wanted:
 /// Any lineage signal recorded after the pinned
 /// boundary makes native records authoritative again; the
 /// supersession is reported explicitly instead of silently. Pure: no writes.
-pub(super) fn apply_pin(records: &[(Value, u64)], tip: &str, stale_end: u64) -> PinOutcome {
+pub(in crate::sessions) fn apply_pin(
+    records: &[(Value, u64)],
+    tip: &str,
+    stale_end: u64,
+) -> PinOutcome {
     let Graph { parents, ordered } = graph(records, "");
     if !parents.contains_key(tip) {
         return PinOutcome {
@@ -196,7 +204,7 @@ pub(super) fn apply_pin(records: &[(Value, u64)], tip: &str, stale_end: u64) -> 
 /// Resolve an operator-chosen node into the tip displayed after "rewinding to
 /// before it", exactly like Claude's native selector keeps everything before
 /// the chosen prompt. Validates against the natural (unpinned) active lineage.
-pub(super) fn resolve_pin_target(
+pub(in crate::sessions) fn resolve_pin_target(
     records: &[(Value, u64)],
     target: &str,
 ) -> Result<String, PinTargetError> {
@@ -215,7 +223,7 @@ pub(super) fn resolve_pin_target(
     parent.clone().ok_or(PinTargetError::NoParent)
 }
 
-pub(super) fn compact(record: &Value) -> bool {
+pub(in crate::sessions) fn compact(record: &Value) -> bool {
     record["type"] == "system"
         && (record["subtype"] == "compact_boundary" || record["compactMetadata"].is_object())
 }
@@ -258,15 +266,7 @@ pub(super) fn lineage(records: &[(Value, u64)], options: ParseOptions<'_>) -> Li
     let mut abandoned_after = options.abandoned_after;
     for (record, end) in records {
         if let Some(id) = graph_id(record, options.agent) {
-            let parent = record["parentUuid"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned);
-            let parent = if parent.is_none() && compact(record) {
-                scan_tip.clone()
-            } else {
-                parent
-            };
+            let parent = node_parent(record, &scan_tip);
             parents.insert(id.to_owned(), parent.clone());
             if options.agent.is_empty() && record["type"] == "user" {
                 users.insert(id.to_owned(), (parent, *end));
@@ -478,7 +478,7 @@ pub(super) fn lineage(records: &[(Value, u64)], options: ParseOptions<'_>) -> Li
 
 /// The native mark of an Esc, not a
 /// new input. Texts are the string content or the string / `text` blocks.
-pub(super) fn interrupt_record(record: &Value) -> bool {
+pub(in crate::sessions) fn interrupt_record(record: &Value) -> bool {
     if record["type"] != "user" {
         return false;
     }
@@ -631,7 +631,7 @@ pub(super) fn record(
                 && !is_interrupt
                 && visible_user
             {
-                parser.turn = first_nonempty(&[record["uuid"].clone()], &end.to_string());
+                parser.turn = first_nonempty([&record["uuid"]], &end.to_string());
             }
             if is_interrupt {
                 if !branch.continued {
@@ -667,7 +667,7 @@ pub(super) fn record(
                         && tag.is_none()
                         && let Some(command) = crate::sessions::text::claude_bash_input(text)
                     {
-                        let event_id = first_nonempty(&[record["uuid"].clone()], &end.to_string());
+                        let event_id = first_nonempty([&record["uuid"]], &end.to_string());
                         let call = format!("local-shell:{event_id}");
                         parser.emit(
                             end,
@@ -682,7 +682,7 @@ pub(super) fn record(
                         && let Some((text, stderr)) = bash_output(text)
                     {
                         let parent = first_nonempty(
-                            &[record["parentUuid"].clone(), record["uuid"].clone()],
+                            [&record["parentUuid"], &record["uuid"]],
                             &end.to_string(),
                         );
                         parser.emit(
@@ -809,7 +809,7 @@ pub(super) fn record(
                 {
                     let verb = command.split_whitespace().next().unwrap_or("");
                     if !["/rename", "/compact"].contains(&verb) {
-                        let id = first_nonempty(&[record["uuid"].clone()], &end.to_string());
+                        let id = first_nonempty([&record["uuid"]], &end.to_string());
                         parser.emit(end, "command", command, &ts,
                                     json!({"counted": false, "inferred": true, "event_id": format!("command:{id}")}));
                     }
@@ -818,7 +818,7 @@ pub(super) fn record(
                 if tag.is_none() {
                     parser.status(end, "idle", &ts, json!({}))
                 }
-                let id = first_nonempty(&[record["uuid"].clone(), ts.clone()], &end.to_string());
+                let id = first_nonempty([&record["uuid"], &ts], &end.to_string());
                 parser.emit(end, "event", "已压缩", &ts,
                             json!({"counted": false, "event_kind": "compact", "event_id": format!("compact:{id}")}));
             } else if truthy(&record["content"]) {
@@ -851,7 +851,7 @@ pub(super) fn record(
                     .as_str()
                     .is_some_and(|text| !text.trim().is_empty())
             {
-                parser.turn = first_nonempty(&[record["uuid"].clone()], &end.to_string());
+                parser.turn = first_nonempty([&record["uuid"]], &end.to_string());
                 parser.emit(end, "user", string(&attachment["prompt"]), &ts, json!({}));
             }
         }

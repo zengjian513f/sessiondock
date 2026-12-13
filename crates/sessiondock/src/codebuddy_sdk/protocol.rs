@@ -2,8 +2,8 @@
 use super::*;
 
 use crate::sdk_common::projection::{
-    self, StreamEventState, TurnResultState, can_use_tool_card, observe_rate_limit,
-    observe_turn_result, text,
+    self, StreamEventState, SystemFrameState, TurnResultState, can_use_tool_card, mark_user_echo,
+    observe_rate_limit, observe_system_frame, observe_turn_result, observe_user_tool_result, text,
 };
 
 fn upsert(live: &mut Live, row: Value) -> Option<usize> {
@@ -23,20 +23,6 @@ fn stream_state(live: &mut Live) -> StreamEventState<'_> {
         streaming_message: &mut live.streaming_message,
         streaming_blocks: &mut live.streaming_blocks,
         streaming_rows: &mut live.streaming_rows,
-    }
-}
-
-pub(super) fn observe(session: &Session, frame: Value) {
-    if matches!(
-        observe_at(
-            session,
-            frame,
-            None,
-            || Some(crate::sdk_message_time::now())
-        ),
-        Observation::Projected
-    ) {
-        session.publish(&mut lock(&session.live));
     }
 }
 
@@ -166,8 +152,6 @@ pub(super) fn observe_at(
                 let _ = waiter.send(result);
             }
             session.publish(&mut live);
-            drop(live);
-            restore_initial_requests(session);
             return Observation::Published;
         }
         "control_request" => {
@@ -209,32 +193,18 @@ pub(super) fn observe_at(
         }
         "user" => {
             let message = &frame["message"];
-            if let Some(id) = frame["uuid"].as_str()
-                && let Some(row) = live.items.find_mut(|row| {
-                    row["role"] == "user" && (row["id"] == id || row["native_id"] == id)
-                })
-            {
-                row["native_echo"] = json!(true);
-            }
+            mark_user_echo(&mut live.items, &frame);
             if let Some(blocks) = message["content"].as_array() {
                 for (index, block) in blocks.iter().enumerate() {
                     if block["type"] == "tool_result" {
-                        let call = block["tool_use_id"].as_str().unwrap_or("");
-                        let output = text(&block["content"]);
-                        let result = json!({"role":"tool_result","text":output,"content":output,"call_id":call,
-                            "error":block["is_error"].as_bool().unwrap_or(false),"native_block":block});
-                        if let Some(tool) = live
-                            .items
-                            .find_mut(|row| row["role"] == "tool" && row["call_id"] == call)
-                        {
-                            tool["result"] = result;
-                        } else {
-                            upsert(
-                                &mut live,
-                                json!({"id":format!("tool-result:{call}:{index}"),"role":"tool",
-                            "call_id":call,"name":"tool result","text":"","content":"","result":result}),
-                            );
-                        }
+                        let live = &mut *live;
+                        observe_user_tool_result(
+                            &mut live.items,
+                            &mut live.message_time,
+                            index,
+                            block,
+                            |_, _, _| {},
+                        );
                     } else if block["type"] == "text" {
                         let id = frame["uuid"].as_str().unwrap_or("native-user");
                         let content = text(&block["text"]);
@@ -304,74 +274,42 @@ pub(super) fn observe_at(
             );
         }
         "system" => {
-            if init {
-                if let Some(cwd) = frame["cwd"].as_str()
-                    && Path::new(cwd) != session.cwd
-                {
-                    live.error = Some(
-                        "codebuddy_sdk: native working directory differs from selected session"
-                            .into(),
-                    );
-                    live.error_kind = Some("transport");
-                    if let Some(stop) = &live.runtime_stop {
-                        stop.cancel();
-                    }
-                } else if frame["session_id"] == session.sid {
-                    live.parent_initialized = Some(true);
-                }
-                if let Some(model) = frame["model"].as_str() {
-                    live.model = Some(model.into());
-                }
-                if let Some(mode) = frame.get("permissionMode") {
-                    live.settings["permission_mode"] = mode.clone();
-                }
-            } else if frame["subtype"] == "api_retry" {
-                live.retry = frame.clone();
-            } else if frame["subtype"] == "status" {
-                live.status = frame["status"].clone();
-                if let Some(mode) = frame.get("permissionMode") {
-                    live.settings["permission_mode"] = mode.clone();
-                }
-                if frame["status"] == "compacting" {
-                    live.compact = json!({"state":"compacting"});
-                }
-                if let Some(result) = frame.get("compact_result") {
-                    live.compact = json!({"state":result,"error":frame["compact_error"]});
-                    if result == "failed" {
-                        live.error = frame["compact_error"].as_str().map(str::to_owned);
-                        live.error_kind = Some("turn");
-                    }
-                }
-            } else if frame["subtype"] == "compact_boundary" {
-                live.compact = json!({"state":"success","native":frame});
-                live.context_usage = Value::Null;
-                live.usage.as_object_mut().unwrap().remove("context");
-            } else if matches!(
-                frame["subtype"].as_str(),
-                Some("task_started" | "task_updated" | "task_notification")
-            ) {
-                if frame["session_id"] == session.sid {
-                    background::observe(
-                        &mut live.background_tasks,
-                        session.background_dir.as_deref(),
-                        &frame,
-                    );
-                }
-            } else if frame["subtype"] == "session_state_changed" {
-                // Stream-json can continue background work after a result. The
-                // native state is observed separately from accepted input count.
-                live.state_observed = true;
-                live.native_running =
-                    frame["state"] == "running" || frame["state"] == "requires_action";
-            } else if let Some(content) = frame.get("content").or_else(|| frame.get("message")) {
-                let id = frame["uuid"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("system:{}", live.seq));
-                let content = text(content);
-                upsert(
-                    &mut live,
-                    json!({"id":id,"role":"system","text":content,"content":content,"native":frame}),
+            let outcome = {
+                let live = &mut *live;
+                let fallback_id = live.seq;
+                observe_system_frame(
+                    SystemFrameState {
+                        sdk: "codebuddy",
+                        expected_cwd: &session.cwd,
+                        runtime_stop: live.runtime_stop.as_ref(),
+                        items: &mut live.items,
+                        message_time: &mut live.message_time,
+                        model: &mut live.model,
+                        settings: &mut live.settings,
+                        retry: &mut live.retry,
+                        status: &mut live.status,
+                        compact: &mut live.compact,
+                        context_usage: &mut live.context_usage,
+                        usage: &mut live.usage,
+                        state_observed: &mut live.state_observed,
+                        native_running: &mut live.native_running,
+                        error: &mut live.error,
+                        error_kind: &mut live.error_kind,
+                        fallback_id,
+                    },
+                    &frame,
+                    init,
+                    &["task_started", "task_updated", "task_notification"],
+                )
+            };
+            if outcome.init_ok && frame["session_id"] == session.sid {
+                live.parent_initialized = Some(true);
+            }
+            if outcome.is_background_task && frame["session_id"] == session.sid {
+                background::observe(
+                    &mut live.background_tasks,
+                    session.background_dir.as_deref(),
+                    &frame,
                 );
             }
         }
@@ -414,21 +352,4 @@ pub(super) fn permission_result(card: &Value, result: &Value) -> Result<Value, S
         );
     }
     Err("codebuddy_sdk: approval requires an explicit allow or deny behavior".into())
-}
-
-// The initialize response and its pending requests share a durable checkpoint;
-// interruption during projection leaves the remaining raw frames recoverable.
-pub(super) fn restore_initial_requests(session: &Session) {
-    loop {
-        let frame = lock(&session.live).initialization_requests.first().cloned();
-        let Some(frame) = frame else {
-            return;
-        };
-        observe(session, frame);
-        let mut live = lock(&session.live);
-        if !live.initialization_requests.is_empty() {
-            live.initialization_requests.remove(0);
-        }
-        session.publish(&mut live);
-    }
 }

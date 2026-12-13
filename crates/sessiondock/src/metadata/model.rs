@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-use super::{MetadataError, Predecessor};
+use super::{MetadataError, MetadataStore, Predecessor};
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -384,48 +384,6 @@ impl MetadataSnapshot {
         self.finish_change(next)
     }
 
-    /// Compare-and-insert/remove exact clone rows; concurrent unrelated metadata
-    /// remains in the latest document. Rollback never erases a changed row.
-    pub fn with_transfer_rows(
-        &self,
-        incoming: &BTreeMap<String, Value>,
-        remove: bool,
-    ) -> Result<Self, MetadataError> {
-        self.change(|rows| {
-            for (uid, value) in incoming {
-                validate_uid(uid)?;
-                let expected: Row = serde_json::from_value(value.clone()).map_err(|_| {
-                    MetadataError::new(409, "move_metadata_invalid", "复制元数据无效")
-                })?;
-                if expected == Row::default() {
-                    continue;
-                }
-                if remove {
-                    if let Some(current) = rows.get(uid) {
-                        if current.as_ref() != &expected {
-                            return Err(MetadataError::new(
-                                409,
-                                "move_recovery_required",
-                                "克隆元数据已变化，保留现场等待恢复",
-                            ));
-                        }
-                        rows.remove(uid);
-                    }
-                } else {
-                    if rows.contains_key(uid) {
-                        return Err(MetadataError::new(
-                            409,
-                            "move_conflict",
-                            "克隆元数据身份已存在",
-                        ));
-                    }
-                    rows.insert(uid.clone(), Arc::new(expected));
-                }
-            }
-            Ok(())
-        })
-    }
-
     pub fn group_catalog(&self) -> GroupCatalog {
         // Include assignments imported by clone or older metadata writers.
         let mut catalog = self.document.group_catalog.clone();
@@ -493,208 +451,6 @@ impl MetadataSnapshot {
         )
     }
 
-    pub(super) fn with_rewind(
-        &self,
-        uid: &str,
-        sid: &str,
-        target_uid: &str,
-        target_sid: &str,
-        request: &str,
-    ) -> Result<Self, MetadataError> {
-        self.change(|rows| {
-            let source = rows.get(uid).cloned().unwrap_or_default();
-            if source.rewind_sid.as_deref() == Some(target_sid)
-                || rows
-                    .get(target_uid)
-                    .is_some_and(|target| target.rewind_request.as_deref() == Some(request))
-            {
-                return Ok(());
-            }
-            if sid == target_sid
-                || uid == target_uid
-                || source
-                    .rewind_origins
-                    .iter()
-                    .any(|origin| origin.uid == target_uid)
-            {
-                return Err(MetadataError::new(
-                    409,
-                    "rewind_conflict",
-                    "回退目标与已记录的会话链冲突",
-                ));
-            }
-            // An explicit rewind can start again from a historical turn on this source.
-            // Only the newest confirmed branch represents that source for navigation.
-            if source.rewind_sid.is_some() {
-                let old: Vec<_> = rows
-                    .iter()
-                    .filter_map(|(k, r)| {
-                        r.rewind_origins
-                            .iter()
-                            .position(|origin| origin.uid == uid)
-                            .map(|i| (k.clone(), i))
-                    })
-                    .collect();
-                for (k, i) in old {
-                    Arc::make_mut(rows.get_mut(&k).unwrap())
-                        .rewind_origins
-                        .drain(..=i);
-                }
-            }
-            let target = Arc::make_mut(rows.entry(target_uid.to_owned()).or_default());
-            target.rewind_request = Some(request.to_owned());
-            target.rewind_origins = source.rewind_origins.clone();
-            target.rewind_origins.push(RewindOrigin {
-                uid: uid.to_owned(),
-                sid: sid.to_owned(),
-            });
-            if target.nest_initialized != Some(true) && target.nest_parent.is_none() {
-                target.nest_parent = source.nest_parent.clone();
-                target.nest_initialized = source.nest_initialized;
-            }
-            if !target.starred {
-                target.starred = source.starred;
-                target.starred_at = source.starred_at;
-            }
-            if target.group.is_none() {
-                target.group = source.group.clone();
-            }
-            Arc::make_mut(rows.entry(uid.to_owned()).or_default()).rewind_sid =
-                Some(target_sid.to_owned());
-            Ok(())
-        })
-    }
-
-    pub fn with_group_catalog_update(
-        &self,
-        update: &GroupCatalogUpdate,
-    ) -> Result<Self, MetadataError> {
-        let mut next = self.clone();
-        let mut catalog = self.group_catalog();
-        catalog.apply(update)?;
-        for (uid, row) in &self.document.sessions {
-            if row
-                .group
-                .as_deref()
-                .is_some_and(|name| catalog.deleted(name))
-            {
-                Arc::make_mut(next.document.sessions.get_mut(uid).unwrap()).group = None;
-            }
-        }
-        next.document.group_catalog = catalog;
-        self.finish_change(next)
-    }
-
-    pub fn with_group(
-        &self,
-        uid: &str,
-        group: Option<Option<String>>,
-    ) -> Result<Self, MetadataError> {
-        validate_uid(uid)?;
-        let group = group
-            .map(|name| name.map(|name| clean_name(&name)).transpose())
-            .transpose()?;
-        let mut next = self.clone();
-        if let Some(Some(name)) = &group {
-            if next.document.group_catalog.deleted(name) {
-                return Err(MetadataError::new(
-                    409,
-                    "group_deleted",
-                    "分组已删除，请重新选择",
-                ));
-            }
-            next.document.group_catalog.groups.insert(name.clone());
-        }
-        let row = Arc::make_mut(next.document.sessions.entry(uid.to_owned()).or_default());
-        if let Some(group) = group {
-            row.group = group;
-        }
-        self.finish_change(next)
-    }
-
-    pub fn with_starred(&self, uid: &str, starred: bool, at: f64) -> Result<Self, MetadataError> {
-        validate_uid(uid)?;
-        epoch(at)?;
-        self.change(|rows| {
-            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
-            row.starred = starred;
-            row.starred_at = if starred {
-                Some(row.starred_at.unwrap_or(at))
-            } else {
-                None
-            };
-            Ok(())
-        })
-    }
-
-    /// Idempotent per path: recording the same published path twice keeps one
-    /// entry and the revision unchanged.
-    pub fn with_attachment(
-        &self,
-        uid: &str,
-        attachment: Attachment,
-    ) -> Result<Self, MetadataError> {
-        validate_uid(uid)?;
-        validate_attachment(&attachment)?;
-        self.change(|rows| {
-            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
-            if row
-                .attachments
-                .iter()
-                .any(|existing| existing.path == attachment.path)
-            {
-                return Ok(());
-            }
-            row.attachments.push(attachment);
-            Ok(())
-        })
-    }
-
-    pub fn with_initial_continuation(
-        &self,
-        uid: &str,
-        edge: Predecessor,
-    ) -> Result<Self, MetadataError> {
-        validate_uid(uid)?;
-        validate_uid(&edge.session_uid)?;
-        self.change(|rows| {
-            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
-            if row.continuation_initialized == Some(true) {
-                return Ok(());
-            }
-            if !row
-                .predecessors
-                .iter()
-                .any(|old| old.session_uid == edge.session_uid && old.node_id == edge.node_id)
-            {
-                row.predecessors.push(edge);
-            }
-            row.continuation_initialized = Some(true);
-            Ok(())
-        })
-    }
-
-    pub fn with_predecessor(
-        &self,
-        uid: &str,
-        edge: Predecessor,
-        remove: bool,
-    ) -> Result<Self, MetadataError> {
-        validate_uid(uid)?;
-        validate_uid(&edge.session_uid)?;
-        self.change(|rows| {
-            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
-            row.predecessors
-                .retain(|old| old.session_uid != edge.session_uid || old.node_id != edge.node_id);
-            if !remove {
-                row.predecessors.push(edge);
-            }
-            row.predecessors
-                .sort_by(|a, b| (&a.node_id, &a.session_uid).cmp(&(&b.node_id, &b.session_uid)));
-            Ok(())
-        })
-    }
-
     pub fn nest_parent(&self, uid: &str) -> Option<&NestParent> {
         self.document.sessions.get(uid)?.nest_parent.as_ref()
     }
@@ -732,37 +488,6 @@ impl MetadataSnapshot {
             }
         }
         Ok(needed)
-    }
-
-    /// Only legacy automatic links awaiting initialization can be repaired.
-    /// A user choice is never invalidated by native creation timestamps.
-    pub fn without_invalid_initial_nest_parents(
-        &self,
-        invalid: &[(String, NestParent)],
-    ) -> Result<Self, MetadataError> {
-        self.change(|rows| {
-            for (uid, parent) in invalid {
-                if let Some(row) = rows.get_mut(uid)
-                    && row.nest_initialized == Some(false)
-                    && row.nest_parent.as_ref() == Some(parent)
-                {
-                    let row = Arc::make_mut(row);
-                    row.nest_parent = None;
-                    row.nest_initialized = Some(true);
-                }
-            }
-            Ok(())
-        })
-    }
-
-    /// A successful SDK create without an initiator is independent. A later
-    /// retry is not another launch and must not infer a different caller.
-    pub fn with_initial_nest_decision(&self, uid: &str) -> Result<Self, MetadataError> {
-        validate_uid(uid)?;
-        self.change(|rows| {
-            Arc::make_mut(rows.entry(uid.to_owned()).or_default()).nest_initialized = Some(true);
-            Ok(())
-        })
     }
 
     pub fn with_initial_nest_parents(
@@ -803,77 +528,6 @@ impl MetadataSnapshot {
                     row.nest_initialized = Some(true);
                 }
             }
-            Ok(())
-        })
-    }
-
-    pub fn with_nest_display(
-        &self,
-        uid: &str,
-        parent: Option<NestParent>,
-    ) -> Result<Self, MetadataError> {
-        validate_uid(uid)?;
-        let parent = if let Some(parent) = parent {
-            let parent = NestParent {
-                node_id: parent.node_id,
-                binding: parent.binding,
-                source: parent.source.trim().to_owned(),
-                sid: parent.sid.trim().to_owned(),
-            };
-            field(&parent.source)?;
-            field(&parent.sid)?;
-            Some(parent)
-        } else {
-            None
-        };
-        let mut next = self.clone();
-        let row = Arc::make_mut(next.document.sessions.entry(uid.to_owned()).or_default());
-        row.nest_parent = parent;
-        row.nest_initialized = Some(true);
-        next.document.ssh_launches.remove(uid);
-        self.finish_change(next)
-    }
-
-    pub fn with_fork_visibility(
-        &self,
-        uids: &[String],
-        visible: bool,
-    ) -> Result<Self, MetadataError> {
-        for uid in uids {
-            validate_uid(uid)?
-        }
-        self.change(|rows| {
-            for uid in uids {
-                Arc::make_mut(rows.entry(uid.clone()).or_default()).fork_parent_visible = visible
-            }
-            Ok(())
-        })
-    }
-
-    /// Replace the display pin. Re-pinning the identical tip/target/boundary
-    /// is a no-op that keeps the original `pinned_at` and revision. This is a
-    /// read-model preference only: no native write, no CLI signal.
-    pub fn with_timeline_pin(&self, uid: &str, pin: TimelinePin) -> Result<Self, MetadataError> {
-        validate_uid(uid)?;
-        field(&pin.tip)?;
-        if let Some(target) = &pin.target {
-            field(target)?
-        }
-        if let Some(at) = pin.pinned_at {
-            epoch(at)?
-        }
-        self.change(|rows| {
-            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
-            if row.timeline.as_ref().is_some_and(|current| {
-                current.tip == pin.tip
-                    && current.stale_end == pin.stale_end
-                    && current.target == pin.target
-                    && current.cli == pin.cli
-            }) {
-                return Ok(());
-            }
-            row.timeline = Some(pin);
-            row.timeline_revision = increment(row.timeline_revision)?;
             Ok(())
         })
     }
@@ -1012,18 +666,11 @@ impl MetadataSnapshot {
             }
         }
 
-        let top_level_after = |row: &Value, has_nest_parent: bool| -> bool {
-            row["pending"] != true
-                && row["source"] != "shell"
-                && !row["agent_id"].as_str().is_some_and(|s| !s.is_empty())
-                && !has_nest_parent
-        };
-
         let has_edges = rows.iter().enumerate().any(|(idx, row)| {
             let uid = row["uid"].as_str().unwrap_or("");
             let has_parent = raw_parents[idx].is_some() && !self_parents.contains(uid);
             row.is_object()
-                && top_level_after(row, has_parent)
+                && super::relations::top_level_with_parent(row, has_parent)
                 && self
                     .document
                     .sessions
@@ -1038,13 +685,20 @@ impl MetadataSnapshot {
                 .map(|(idx, row)| {
                     let uid = row["uid"].as_str().unwrap_or("");
                     let has_parent = raw_parents[idx].is_some() && !self_parents.contains(uid);
-                    (uid, (row.as_ref(), top_level_after(row, has_parent)))
+                    (
+                        uid,
+                        (
+                            row.as_ref(),
+                            super::relations::top_level_with_parent(row, has_parent),
+                        ),
+                    )
                 })
                 .collect();
             for (idx, owner) in rows.iter().enumerate() {
                 let owner_uid = owner["uid"].as_str().unwrap_or("");
                 let has_parent = raw_parents[idx].is_some() && !self_parents.contains(owner_uid);
-                if !owner.is_object() || !top_level_after(owner, has_parent) {
+                if !owner.is_object() || !super::relations::top_level_with_parent(owner, has_parent)
+                {
                     continue;
                 }
                 let Some(saved) = self.document.sessions.get(owner_uid) else {
@@ -1053,12 +707,10 @@ impl MetadataSnapshot {
                 for edge in &saved.predecessors {
                     let uid = super::relations::resolve(owner, edge);
                     if let Some(&(source, true)) = known.get(uid.as_str()) {
-                        let mut back = super::relations::descriptor(owner, source);
-                        back.kind.clone_from(&edge.kind);
-                        back.status.clone_from(&edge.status);
-                        back.artifact.clone_from(&edge.artifact);
-                        back.evidence.clone_from(&edge.evidence);
-                        reverse.entry(uid).or_default().push(back);
+                        reverse
+                            .entry(uid)
+                            .or_default()
+                            .push(super::relations::reverse_edge(owner, source, edge));
                     }
                 }
             }
@@ -1123,15 +775,7 @@ impl MetadataSnapshot {
         {
             row["nest_parent"]["sid"] = json!(next_sid);
         }
-        row["successors"] = if successors.is_empty() {
-            Value::Array(Vec::new())
-        } else {
-            json!(successors)
-        };
-        if !row["predecessors"].is_array() {
-            row["predecessors"] = Value::Array(Vec::new());
-        }
-        row["relations_top_level"] = Value::Bool(super::relations::top_level(row));
+        super::relations::set_row_relations(row, successors);
     }
 
     fn nest_decision(&self, uid: &str) -> Option<&Row> {
@@ -1413,4 +1057,385 @@ fn clean_name(name: &str) -> Result<String, MetadataError> {
 }
 fn clean_names(names: &BTreeSet<String>) -> Result<BTreeSet<String>, MetadataError> {
     names.iter().map(|name| clean_name(name)).collect()
+}
+
+impl MetadataStore {
+    fn change_rows(
+        &self,
+        update: impl Fn(&mut im::OrdMap<String, Arc<Row>>) -> Result<(), MetadataError>,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        self.update(|snapshot| snapshot.change(&update))
+    }
+
+    pub(crate) fn record_rewind(
+        &self,
+        uid: &str,
+        sid: &str,
+        target_uid: &str,
+        target_sid: &str,
+        request: &str,
+    ) -> Result<(), MetadataError> {
+        self.change_rows(|rows| {
+            let source = rows.get(uid).cloned().unwrap_or_default();
+            if source.rewind_sid.as_deref() == Some(target_sid)
+                || rows
+                    .get(target_uid)
+                    .is_some_and(|target| target.rewind_request.as_deref() == Some(request))
+            {
+                return Ok(());
+            }
+            if sid == target_sid
+                || uid == target_uid
+                || source
+                    .rewind_origins
+                    .iter()
+                    .any(|origin| origin.uid == target_uid)
+            {
+                return Err(MetadataError::new(
+                    409,
+                    "rewind_conflict",
+                    "回退目标与已记录的会话链冲突",
+                ));
+            }
+            // An explicit rewind can start again from a historical turn on this source.
+            // Only the newest confirmed branch represents that source for navigation.
+            if source.rewind_sid.is_some() {
+                let old: Vec<_> = rows
+                    .iter()
+                    .filter_map(|(k, r)| {
+                        r.rewind_origins
+                            .iter()
+                            .position(|origin| origin.uid == uid)
+                            .map(|i| (k.clone(), i))
+                    })
+                    .collect();
+                for (k, i) in old {
+                    Arc::make_mut(rows.get_mut(&k).unwrap())
+                        .rewind_origins
+                        .drain(..=i);
+                }
+            }
+            let target = Arc::make_mut(rows.entry(target_uid.to_owned()).or_default());
+            target.rewind_request = Some(request.to_owned());
+            target.rewind_origins = source.rewind_origins.clone();
+            target.rewind_origins.push(RewindOrigin {
+                uid: uid.to_owned(),
+                sid: sid.to_owned(),
+            });
+            if target.nest_initialized != Some(true) && target.nest_parent.is_none() {
+                target.nest_parent = source.nest_parent.clone();
+                target.nest_initialized = source.nest_initialized;
+            }
+            if !target.starred {
+                target.starred = source.starred;
+                target.starred_at = source.starred_at;
+            }
+            if target.group.is_none() {
+                target.group = source.group.clone();
+            }
+            Arc::make_mut(rows.entry(uid.to_owned()).or_default()).rewind_sid =
+                Some(target_sid.to_owned());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Compare-and-insert/remove exact clone rows; concurrent unrelated metadata
+    /// remains in the latest document. Rollback never erases a changed row.
+    pub fn transfer_rows(
+        &self,
+        incoming: &BTreeMap<String, Value>,
+        remove: bool,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        self.change_rows(|rows| {
+            for (uid, value) in incoming {
+                validate_uid(uid)?;
+                let expected: Row = serde_json::from_value(value.clone()).map_err(|_| {
+                    MetadataError::new(409, "move_metadata_invalid", "复制元数据无效")
+                })?;
+                if expected == Row::default() {
+                    continue;
+                }
+                if remove {
+                    if let Some(current) = rows.get(uid) {
+                        if current.as_ref() != &expected {
+                            return Err(MetadataError::new(
+                                409,
+                                "move_recovery_required",
+                                "克隆元数据已变化，保留现场等待恢复",
+                            ));
+                        }
+                        rows.remove(uid);
+                    }
+                } else {
+                    if rows.contains_key(uid) {
+                        return Err(MetadataError::new(
+                            409,
+                            "move_conflict",
+                            "克隆元数据身份已存在",
+                        ));
+                    }
+                    rows.insert(uid.clone(), Arc::new(expected));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn merge_group_catalog(
+        &self,
+        update: &GroupCatalogUpdate,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        self.update(|snapshot| {
+            let mut next = snapshot.clone();
+            let mut catalog = snapshot.group_catalog();
+            catalog.apply(update)?;
+            for (uid, row) in &snapshot.document.sessions {
+                if row
+                    .group
+                    .as_deref()
+                    .is_some_and(|name| catalog.deleted(name))
+                {
+                    Arc::make_mut(next.document.sessions.get_mut(uid).unwrap()).group = None;
+                }
+            }
+            next.document.group_catalog = catalog;
+            snapshot.finish_change(next)
+        })
+    }
+
+    pub fn set_group(
+        &self,
+        uid: &str,
+        group: Option<Option<String>>,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        validate_uid(uid)?;
+        let group = group
+            .map(|name| name.map(|name| clean_name(&name)).transpose())
+            .transpose()?;
+        self.update(|snapshot| {
+            let mut next = snapshot.clone();
+            if let Some(Some(name)) = &group {
+                if next.document.group_catalog.deleted(name) {
+                    return Err(MetadataError::new(
+                        409,
+                        "group_deleted",
+                        "分组已删除，请重新选择",
+                    ));
+                }
+                next.document.group_catalog.groups.insert(name.clone());
+            }
+            let row = Arc::make_mut(next.document.sessions.entry(uid.to_owned()).or_default());
+            if let Some(group) = &group {
+                row.group.clone_from(group);
+            }
+            snapshot.finish_change(next)
+        })
+    }
+
+    pub fn set_starred(
+        &self,
+        uid: &str,
+        starred: bool,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| {
+                MetadataError::new(
+                    503,
+                    "metadata_clock_invalid",
+                    "系统时钟无效，不能记录收藏时间",
+                )
+            })?
+            .as_secs_f64();
+        validate_uid(uid)?;
+        epoch(at)?;
+        self.change_rows(|rows| {
+            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
+            row.starred = starred;
+            row.starred_at = if starred {
+                Some(row.starred_at.unwrap_or(at))
+            } else {
+                None
+            };
+            Ok(())
+        })
+    }
+
+    /// Records a published upload path for a session; idempotent per path.
+    pub fn record_attachment(
+        &self,
+        uid: &str,
+        attachment: Attachment,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        validate_uid(uid)?;
+        validate_attachment(&attachment)?;
+        self.change_rows(|rows| {
+            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
+            if !row
+                .attachments
+                .iter()
+                .any(|existing| existing.path == attachment.path)
+            {
+                row.attachments.push(attachment.clone());
+            }
+            Ok(())
+        })
+    }
+
+    pub fn set_fork_visibility(
+        &self,
+        uids: &[String],
+        visible: bool,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        for uid in uids {
+            validate_uid(uid)?;
+        }
+        self.change_rows(|rows| {
+            for uid in uids {
+                Arc::make_mut(rows.entry(uid.clone()).or_default()).fork_parent_visible = visible;
+            }
+            Ok(())
+        })
+    }
+
+    /// Only legacy automatic links awaiting initialization can be repaired.
+    /// A user choice is never invalidated by native creation timestamps.
+    pub fn discard_invalid_initial_nest_parents(
+        &self,
+        invalid: &[(String, NestParent)],
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        self.change_rows(|rows| {
+            for (uid, parent) in invalid {
+                if let Some(row) = rows.get_mut(uid)
+                    && row.nest_initialized == Some(false)
+                    && row.nest_parent.as_ref() == Some(parent)
+                {
+                    let row = Arc::make_mut(row);
+                    row.nest_parent = None;
+                    row.nest_initialized = Some(true);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// A successful SDK create without an initiator is independent. A later
+    /// retry is not another launch and must not infer a different caller.
+    pub fn initialize_nest_decision(
+        &self,
+        uid: &str,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        validate_uid(uid)?;
+        self.change_rows(|rows| {
+            Arc::make_mut(rows.entry(uid.to_owned()).or_default()).nest_initialized = Some(true);
+            Ok(())
+        })
+    }
+
+    pub fn initialize_continuation(
+        &self,
+        uid: &str,
+        edge: Predecessor,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        validate_uid(uid)?;
+        validate_uid(&edge.session_uid)?;
+        self.change_rows(|rows| {
+            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
+            if row.continuation_initialized == Some(true) {
+                return Ok(());
+            }
+            if !row
+                .predecessors
+                .iter()
+                .any(|old| old.session_uid == edge.session_uid && old.node_id == edge.node_id)
+            {
+                row.predecessors.push(edge.clone());
+            }
+            row.continuation_initialized = Some(true);
+            Ok(())
+        })
+    }
+
+    pub fn set_predecessor(
+        &self,
+        uid: &str,
+        edge: Predecessor,
+        remove: bool,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        validate_uid(uid)?;
+        validate_uid(&edge.session_uid)?;
+        self.change_rows(|rows| {
+            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
+            row.predecessors
+                .retain(|old| old.session_uid != edge.session_uid || old.node_id != edge.node_id);
+            if !remove {
+                row.predecessors.push(edge.clone());
+            }
+            row.predecessors
+                .sort_by(|a, b| (&a.node_id, &a.session_uid).cmp(&(&b.node_id, &b.session_uid)));
+            Ok(())
+        })
+    }
+
+    pub fn set_nest_display(
+        &self,
+        uid: &str,
+        parent: Option<NestParent>,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        validate_uid(uid)?;
+        let parent = if let Some(parent) = parent {
+            let parent = NestParent {
+                node_id: parent.node_id,
+                binding: parent.binding,
+                source: parent.source.trim().to_owned(),
+                sid: parent.sid.trim().to_owned(),
+            };
+            field(&parent.source)?;
+            field(&parent.sid)?;
+            Some(parent)
+        } else {
+            None
+        };
+        self.update(|snapshot| {
+            let mut next = snapshot.clone();
+            let row = Arc::make_mut(next.document.sessions.entry(uid.to_owned()).or_default());
+            row.nest_parent.clone_from(&parent);
+            row.nest_initialized = Some(true);
+            next.document.ssh_launches.remove(uid);
+            snapshot.finish_change(next)
+        })
+    }
+
+    /// Persist a pin that follows a rewind the CLI made on its own screen. The
+    /// caller must have verified the target against the frozen native
+    /// inventory; this writes no native file.
+    pub fn set_timeline_pin(
+        &self,
+        uid: &str,
+        pin: TimelinePin,
+    ) -> Result<Arc<MetadataSnapshot>, MetadataError> {
+        validate_uid(uid)?;
+        field(&pin.tip)?;
+        if let Some(target) = &pin.target {
+            field(target)?;
+        }
+        if let Some(at) = pin.pinned_at {
+            epoch(at)?;
+        }
+        self.change_rows(|rows| {
+            let row = Arc::make_mut(rows.entry(uid.to_owned()).or_default());
+            if row.timeline.as_ref().is_some_and(|current| {
+                current.tip == pin.tip
+                    && current.stale_end == pin.stale_end
+                    && current.target == pin.target
+                    && current.cli == pin.cli
+            }) {
+                return Ok(());
+            }
+            row.timeline = Some(pin.clone());
+            row.timeline_revision = increment(row.timeline_revision)?;
+            Ok(())
+        })
+    }
 }

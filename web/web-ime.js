@@ -524,10 +524,6 @@ globalThis.WebIme = (() => {
       }
     }
 
-    async refreshContext(force = true) {
-      return this.syncHostContext(force);
-    }
-
     async syncHostContext(force = false) {
       if (typeof this.opts.getContext !== 'function') {
         this.activeScopeNames = this.resolveScopeNames(null);
@@ -697,7 +693,6 @@ globalThis.WebIme = (() => {
         this.tier2Ms = resp.tier2_ms;
         this.neuralModel = resp.neural_model || this.neuralModel;
         this.opts.onCandidates?.(resp);
-        this.renderHeaderMetaOnly();
         return;
       }
 
@@ -2154,8 +2149,6 @@ globalThis.WebIme = (() => {
       this.pillNoteEl.hidden = !this.systemImeActive;
     }
 
-    renderHeaderMetaOnly() {}
-
     renderFloat() {
       if (!this.activeEl || !this.rawKeys || this.kbVisible || !this.enabled) {
         hideTopLayer(this.floatEl);
@@ -2164,7 +2157,6 @@ globalThis.WebIme = (() => {
 
       this.floatPyEl.textContent = this.preeditPinyin || this.rawKeys;
       this.floatRawEl.textContent = this.rawKeys;
-      this.renderHeaderMetaOnly();
 
       const pageSize = this.opts.pageSize;
       const totalPages = Math.max(1, Math.ceil(this.candidates.length / pageSize));
@@ -2332,6 +2324,5 @@ globalThis.WebIme = (() => {
     getInstance() {
       return instance;
     },
-    KEYCAP_ROWS,
   });
 })();

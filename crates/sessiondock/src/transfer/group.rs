@@ -82,15 +82,12 @@ impl Group {
 }
 
 pub fn derive(snapshot: &SessionSnapshot, selected: &str) -> Result<Group, TransferError> {
-    derive_cached(snapshot, selected, &super::references::Cache::default())
-}
-
-pub(super) fn derive_cached(
-    snapshot: &SessionSnapshot,
-    selected: &str,
-    cache: &super::references::Cache,
-) -> Result<Group, TransferError> {
-    Inventory::default().group(snapshot, selected, &[], cache)
+    Inventory::default().group(
+        snapshot,
+        selected,
+        &[],
+        &super::references::Cache::default(),
+    )
 }
 
 /// Publication verifies the delivered graph, not a new migration of the target

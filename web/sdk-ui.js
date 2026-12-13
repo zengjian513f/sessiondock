@@ -341,6 +341,120 @@ const SdkUI = {
     }
   },
 
+  agyEffortLabel(value, fallback = value) {
+    return value === 'xhigh' ? 'Extra' : fallback;
+  },
+
+  agyModelCatalog(catalog) {
+    const order = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'auto'];
+    const groups = new Map(), levels = new Set(catalog.efforts || []);
+    for (const model of catalog.models) {
+      const match = model.id.match(/^(.*)-(none|minimal|low|medium|high|xhigh|max|ultra|auto)(?:-thinking)?$/);
+      const id = match?.[1] || model.id;
+      const name = match ? (model.name === model.id ? id : (model.name || id)
+        .replace(/\s*\((?:none|minimal|low|medium|high|xhigh|max|ultra|auto)(?:\s+thinking)?\)\s*$/i, '')) : model.name;
+      if (!groups.has(id)) groups.set(id, {...model, id, name, variants: null, base: null});
+      const group = groups.get(id);
+      if (match) {
+        group.variants ||= {};
+        group.variants[match[2]] = model.id;
+        levels.add(match[2]);
+      } else {
+        group.base = model;
+        group.name = model.name;
+      }
+    }
+    const efforts = order.filter(level => levels.has(level));
+    const models = [...groups.values()].map(group => {
+      if (!group.variants) return group.base;
+      if (group.base) group.variants[''] = group.base.id;
+      return {...group, efforts: [...(group.base ? [''] : []),
+        ...efforts.filter(level => Object.hasOwn(group.variants, level))]};
+    });
+    return {...catalog, models, efforts};
+  },
+
+  nativeSdkModelCatalog(raw, source) {
+    const options = raw?.configOptions || [];
+    const choices = Array.isArray(raw) ? raw : raw?.data || raw?.models?.availableModels || raw?.models
+      || options.find(option => option.id === 'model')?.options || [];
+    const models = (Array.isArray(choices) ? choices : []).map(model => typeof model === 'string' ? {id: model, name: model} : {
+      ...model, id: model.id || model.modelId || model.value || model.model,
+      name: model.displayName || model.name || model.id || model.value,
+      efforts: model.efforts || model.supportedEffortLevels || model.variants
+        || model._meta?.reasoningEfforts?.map(option => typeof option === 'string' ? option : option.value || option.id)
+        || options.find(option => option.id === 'reasoning_effort')?.options?.map(option => option.value),
+    }).filter(model => model.id && !model.hidden);
+    const catalog = {models, efforts: [...new Set(models.flatMap(model => model.efforts || []))]};
+    return source === 'agy' ? this.agyModelCatalog(catalog) : catalog;
+  },
+
+  codexModelCatalog(raw) {
+    const rows = Array.isArray(raw?.data) ? raw.data : [];
+    const models = rows.filter(row => !row.hidden).map(row => ({id: row.model,
+      name: row.displayName || row.model, default_effort: row.defaultReasoningEffort,
+      service_tiers: row.serviceTiers,
+      efforts: (row.supportedReasoningEfforts || []).map(value => value.reasoningEffort)}));
+    return {models, default_model: rows.find(row => row.isDefault)?.model,
+      efforts: [...new Set(models.flatMap(row => row.efforts))]};
+  },
+
+  actionButton({action, label, title = label, icon, id, onClick}) {
+    const button = el('button', 'new-model-option sdk-action');
+    button.type = 'button';
+    if (id) button.id = id;
+    if (action) button.dataset.sdkAction = action;
+    button.title = title;
+    button.setAttribute('aria-label', label);
+    button.innerHTML = uiIcon(icon);
+    if (action) button.append(el('span', 'sdk-action-label', label));
+    if (onClick) button.onclick = onClick;
+    return button;
+  },
+
+  scheduleRetry(view, timerKey, delayKey, fn) {
+    view[timerKey] = setTimeout(fn, view[delayKey]);
+    view[delayKey] = Math.min(view[delayKey] * 2, 30000);
+  },
+
+  paintModelEffortPickers(view, {
+    models, modelId, modelTitle, hideEmptyModel = false, afterModel, syncPicker = false,
+    efforts, chosenEffort, switchingModel = false,
+    effortLabel = id => UsageUI.effort(id), allowEmptyEffort = false, hideEmptyEffort = false,
+  }) {
+    const modelSelect = view.pane.querySelector('#sdk-model');
+    modelSelect.replaceChildren();
+    for (const row of models) {
+      const id = typeof row === 'string' ? row : row.id || row.model || row.modelId;
+      const text = typeof row === 'string' ? row : row.label || row.displayName || row.name || id;
+      if (id && ![...modelSelect.options].some(option => option.value === id)) modelSelect.add(new Option(text, id));
+    }
+    ConversationUI.selectValue(modelSelect, modelId, '选择模型');
+    afterModel?.(modelSelect);
+    modelSelect.title = modelTitle ? modelTitle(modelSelect) : (modelId || '模型');
+    modelSelect.closest('.sdk-model').hidden = hideEmptyModel;
+    if (syncPicker) view.syncModelPicker?.();
+    const effortSelect = view.pane.querySelector('#sdk-effort');
+    effortSelect.replaceChildren();
+    for (const row of efforts) {
+      const id = typeof row === 'string' ? row : row.reasoningEffort || row.id;
+      if (id != null && ![...effortSelect.options].some(option => option.value === id)) {
+        const option = new Option(id ? effortLabel(id) : 'CLI 默认', id);
+        if (row?.description) option.title = row.description;
+        effortSelect.add(option);
+      }
+    }
+    let chosen = chosenEffort;
+    if (chosen && ![...effortSelect.options].some(option => option.value === chosen)) {
+      if (switchingModel && !view.settingChoices.has('effort')) chosen = '';
+      else effortSelect.add(new Option(effortLabel(chosen), chosen));
+    }
+    if (allowEmptyEffort) effortSelect.value = chosen;
+    else ConversationUI.selectValue(effortSelect, chosen, '选择强度');
+    effortSelect.title = `推理强度：${effortSelect.selectedOptions[0]?.textContent || '未返回'}`;
+    effortSelect.closest('label').hidden = hideEmptyEffort && !efforts.length && !chosen;
+  },
+
   bindModelPicker(view) {
     const pane = view.pane;
     const select = pane.querySelector('#sdk-model');
@@ -1351,9 +1465,15 @@ const SdkUI = {
       this.layoutToolbar();
       sdkSyncSettings(this);
     },
+    clearCommandInput(text) {
+      if (this.input?.value !== text) return;
+      this.input.value = '';
+      this.fitInput();
+      if (typeof CodexSdkCompose !== 'undefined') CodexSdkCompose.input(this);
+    },
     mountToolbar(generation) {
       this.toolbarBindings = new AbortController();
-      for (const [trigger, id] of [['#sdk-more', '#sdk-more-menu'], ['#sdk-usage-toggle', '#sdk-usage-menu'], ['.sdk-status', '#sdk-status-menu']]) {
+      for (const [trigger, id] of [['#sdk-more', '#sdk-more-menu'], ['.sdk-status', '#sdk-status-menu']]) {
         const button = this.pane.querySelector(trigger), menu = this.pane.querySelector(id);
         if (button && menu?.hasAttribute('popover')) ConversationUI.bindPopover(button, menu, this.pane);
       }
@@ -1444,10 +1564,7 @@ const SdkUI = {
         if (!cached) {
           const {data, bytes} = await fetchMessages(this.uid, {agent: this.agent, windowed: true});
           if (!this.current(generation)) return;
-          cachePut(key, {meta: data.meta, msgs: data.messages, presentation: data.presentation, version: data.version,
-            end: data.end, anchor: data.anchor, activity: data.activity, bytes,
-            prompt: data.prompt || null, cli: data.cli ?? null,
-            total: data.message_total, partial: data.partial || null});
+          cacheMessages(key, data, bytes);
           cached = cacheGet(key);
         }
         this.historyFailed = false;

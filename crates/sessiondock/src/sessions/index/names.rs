@@ -144,11 +144,7 @@ fn parse(bytes: &[u8]) -> Result<BTreeMap<String, Name>, SessionError> {
             // Non-string dictionary keys cannot match a session SID.
             continue;
         };
-        let title = match thread_name {
-            Value::String(value) => value.clone(),
-            Value::Bool(value) => if *value { "True" } else { "False" }.to_owned(),
-            value => value.to_string(),
-        };
+        let title = super::summary::py_str(thread_name);
         names.insert(
             sid.to_owned(),
             Name {

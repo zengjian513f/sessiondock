@@ -774,7 +774,7 @@ impl TransferService {
         let staged = codex::stage(&op.plan, &directory.join("staging"))?;
         let rewritten = native::rewrite(&op.native, &op.plan, &staged, &self.home)?;
         if op.new_ids() {
-            native::preflight(&rewritten)?;
+            native::preflight_copy(&rewritten, false)?;
         }
         if let Some(files) = &op.file_plan {
             let staging = directory.join("staging-files");
@@ -1429,44 +1429,51 @@ impl TransferService {
         }
         map
     }
-    fn remember_index(&self, index: &journal::Index) {
+    fn public_and_local_link<N>(
+        op: &Operation<N>,
+    ) -> (Value, Option<crate::session_links::Record>) {
+        let mut public = Self::public(op);
+        public["incoming"] = op.incoming_digest.is_some().into();
+        // Cross-node records belong to the Hub. Local copies also remain
+        // discoverable when made through a direct node page.
+        let local_link =
+            (!op.moving && op.incoming_digest.is_none()).then(|| crate::session_links::Record {
+                id: op.id.clone(),
+                created_ms: op.created_ms,
+                mode: "clone".into(),
+                phase: op.phase.clone(),
+                mappings: Self::link_map(op),
+                ..Default::default()
+            });
+        (public, local_link)
+    }
+    fn store_public_link(
+        &self,
+        id: String,
+        public: Value,
+        local_link: Option<crate::session_links::Record>,
+    ) {
         self.progress_public
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(index.summary.id.clone(), index.public.clone());
-        if let Some(record) = &index.local_link {
+            .insert(id, public);
+        if let Some(record) = local_link {
             self.link_records
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(record.id.clone(), record.clone());
+                .insert(record.id.clone(), record);
         }
     }
+    fn remember_index(&self, index: &journal::Index) {
+        self.store_public_link(
+            index.summary.id.clone(),
+            index.public.clone(),
+            index.local_link.clone(),
+        );
+    }
     fn remember_links<N>(&self, op: &Operation<N>) {
-        let mut public = Self::public(op);
-        public["incoming"] = op.incoming_digest.is_some().into();
-        self.progress_public
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(op.id.clone(), public);
-        // Cross-node records belong to the Hub. Local copies also remain
-        // discoverable when made through a direct node page.
-        if op.incoming_digest.is_some() || op.moving {
-            return;
-        }
-        self.link_records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                op.id.clone(),
-                crate::session_links::Record {
-                    id: op.id.clone(),
-                    created_ms: op.created_ms,
-                    mode: "clone".into(),
-                    phase: op.phase.clone(),
-                    mappings: Self::link_map(op),
-                    ..Default::default()
-                },
-            );
+        let (public, local_link) = Self::public_and_local_link(op);
+        self.store_public_link(op.id.clone(), public, local_link);
     }
     pub fn link_records(&self) -> Vec<crate::session_links::Record> {
         self.link_records

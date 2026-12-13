@@ -1003,7 +1003,7 @@ impl SessionStore {
                 );
             }
         }
-        let metadata = self.metadata_snapshot();
+        let metadata = self.metadata.as_ref().map(|store| store.snapshot());
         let revision = metadata.as_ref().map(|snapshot| snapshot.revision());
         if let Some(previous) = &state.published {
             if Arc::ptr_eq(&previous.index, &index)
@@ -1336,15 +1336,7 @@ impl SessionStore {
         {
             return Ok(entry.snapshot.clone());
         }
-        let cached = self
-            .views
-            .try_lock()
-            .ok()
-            .map(|views| (views.decorations(), views.revision()));
-        let (mut patched, revision) = match cached {
-            Some((views, revision)) => (decorated_wire_rows(&published, &views), Some(revision)),
-            None => (HashMap::new(), None),
-        };
+        let (mut patched, revision) = self.try_decorated_wire_rows(&published);
         let mut items = Vec::with_capacity(published.rows.len());
         for (pos, row) in published.rows.iter().enumerate() {
             if let Some(decorated) = patched.remove(&pos) {
@@ -1429,15 +1421,7 @@ impl SessionStore {
                 return Ok(out);
             }
         }
-        let cached = self
-            .views
-            .try_lock()
-            .ok()
-            .map(|views| (views.decorations(), views.revision()));
-        let (mut patched, revision) = match cached {
-            Some((views, revision)) => (decorated_wire_rows(&published, &views), Some(revision)),
-            None => (HashMap::new(), None),
-        };
+        let (mut patched, revision) = self.try_decorated_wire_rows(&published);
         let (mut out, session_arcs, child_counts) = if let Some((expanded, node_id)) = projection {
             let plan = sidebar::plan(
                 published
@@ -1568,16 +1552,24 @@ impl SessionStore {
         Ok((bytes, Some(prepared)))
     }
 
+    fn try_decorated_wire_rows(
+        &self,
+        published: &Published,
+    ) -> (HashMap<usize, Value>, Option<u64>) {
+        match self.views.try_lock().ok() {
+            Some(views) => (
+                decorated_wire_rows(published, &views.decorations()),
+                Some(views.revision()),
+            ),
+            None => (HashMap::new(), None),
+        }
+    }
+
     /// The published list rendered for the wire: assembled from pre-stripped
     /// `wire_row`s, decorated from the view cache when its lock is free (an
     /// open in progress is never waited for; anchors then stay absent).
     fn render_wire_value(&self, published: &Published) -> Value {
-        let mut patched = self
-            .views
-            .try_lock()
-            .ok()
-            .map(|views| decorated_wire_rows(published, &views.decorations()))
-            .unwrap_or_default();
+        let (mut patched, _) = self.try_decorated_wire_rows(published);
         let mut sessions = Vec::with_capacity(published.rows.len());
         for (pos, row) in published.rows.iter().enumerate() {
             if let Some(decorated) = patched.remove(&pos) {
@@ -1689,7 +1681,7 @@ impl SessionStore {
         };
         let pin = (!owner.is_agent()
             && owner.source == "claude"
-            && !is_claude_subagent_path(owner.source, &owner.data))
+            && claude_subagent_id(owner.source, &owner.data).is_none())
         .then(|| {
             pool.published
                 .metadata
@@ -1907,10 +1899,6 @@ impl SessionStore {
     ) -> Result<RewindTarget, SessionError> {
         let snapshot = self.open(uid, "", true)?;
         views::claude_rewind_target(&snapshot.view.parsed, target)
-    }
-
-    fn metadata_snapshot(&self) -> Option<Arc<MetadataSnapshot>> {
-        self.metadata.as_ref().map(|store| store.snapshot())
     }
 }
 
@@ -2469,10 +2457,6 @@ fn claude_subagent_id<'a>(source: &str, data: &'a Path) -> Option<&'a str> {
             .filter(|agent| !agent.is_empty())
     })
     .flatten()
-}
-
-fn is_claude_subagent_path(source: &str, data: &Path) -> bool {
-    claude_subagent_id(source, data).is_some()
 }
 
 fn claude_agent_of(candidate: &Candidate) -> String {

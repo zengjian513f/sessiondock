@@ -445,26 +445,11 @@ pub(super) fn read(
             options,
         );
     };
-    let mut headers = headers(mime, &name, attachment, size);
-    let (status, start, length) = match range(options.effective_range(), size) {
-        Ok(value) => value,
-        Err(()) => {
-            headers.insert("Content-Range".into(), format!("bytes */{size}"));
-            headers.insert("Content-Length".into(), "0".into());
-            return Ok(FileResponse {
-                status: 416,
-                headers,
-                body: FileBody::Empty,
-            });
-        }
-    };
-    headers.insert("Content-Length".into(), length.to_string());
-    if status == 206 {
-        headers.insert(
-            "Content-Range".into(),
-            format!("bytes {start}-{}/{size}", start + length - 1),
-        );
-    }
+    let (status, start, length, headers) =
+        match prepare_range_headers(mime, &name, attachment, size, options) {
+            Ok(prepared) => prepared,
+            Err(response) => return Ok(response),
+        };
     target.verify()?;
     let mut file = target.file()?;
     file.seek(SeekFrom::Start(start)).map_err(FileError::io)?;
@@ -488,14 +473,37 @@ fn bytes_response(
     attachment: bool,
     options: &ReadOptions,
 ) -> Result<FileResponse, FileError> {
-    let size = data.len() as u64;
+    let (status, start, length, headers) =
+        match prepare_range_headers(mime, name, attachment, data.len() as u64, options) {
+            Ok(prepared) => prepared,
+            Err(response) => return Ok(response),
+        };
+    Ok(FileResponse {
+        status,
+        headers,
+        body: if options.head {
+            FileBody::Empty
+        } else if status == 200 {
+            FileBody::Bytes(data)
+        } else {
+            FileBody::Bytes(data[start as usize..(start + length) as usize].to_vec())
+        },
+    })
+}
+fn prepare_range_headers(
+    mime: &str,
+    name: &str,
+    attachment: bool,
+    size: u64,
+    options: &ReadOptions,
+) -> Result<(u16, u64, u64, BTreeMap<String, String>), FileResponse> {
     let mut headers = headers(mime, name, attachment, size);
     let (status, start, length) = match range(options.effective_range(), size) {
         Ok(value) => value,
         Err(()) => {
             headers.insert("Content-Range".into(), format!("bytes */{size}"));
             headers.insert("Content-Length".into(), "0".into());
-            return Ok(FileResponse {
+            return Err(FileResponse {
                 status: 416,
                 headers,
                 body: FileBody::Empty,
@@ -509,15 +517,5 @@ fn bytes_response(
             format!("bytes {start}-{}/{size}", start + length - 1),
         );
     }
-    Ok(FileResponse {
-        status,
-        headers,
-        body: if options.head {
-            FileBody::Empty
-        } else if status == 200 {
-            FileBody::Bytes(data)
-        } else {
-            FileBody::Bytes(data[start as usize..(start + length) as usize].to_vec())
-        },
-    })
+    Ok((status, start, length, headers))
 }

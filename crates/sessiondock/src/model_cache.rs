@@ -4,8 +4,7 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
-    io::{self, Write},
+    fs, io,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -103,9 +102,10 @@ pub fn has_models(value: &Value) -> bool {
         || non_empty(&value["data"])
         || non_empty(&value["raw"]["data"])
         || non_empty(&value["models"]["availableModels"])
-        || value["configOptions"]
-            .as_array()
-            .is_some_and(|opts| opts.iter().any(|o| o["id"] == "model" && non_empty(&o["options"])))
+        || value["configOptions"].as_array().is_some_and(|opts| {
+            opts.iter()
+                .any(|o| o["id"] == "model" && non_empty(&o["options"]))
+        })
 }
 
 pub fn load(path: &Path, fingerprint: &str) -> Option<(u64, Value)> {
@@ -123,39 +123,10 @@ pub fn load(path: &Path, fingerprint: &str) -> Option<(u64, Value)> {
 }
 
 pub fn save(path: &Path, fingerprint: &str, value: &Value) -> io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(parent)?;
-    let mut nonce = [0u8; 8];
-    let _ = getrandom::fill(&mut nonce);
-    let suffix = u64::from_le_bytes(nonce);
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "models.json".into());
-    let temp = parent.join(format!(".{name}.{suffix:016x}.tmp"));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let payload = json!({
         "fingerprint": fingerprint,
         "updated_at_ms": now_ms(),
         "value": value,
     });
-    let result = (|| {
-        let mut file = options.open(&temp)?;
-        file.write_all(&serde_json::to_vec(&payload)?)?;
-        file.sync_all()?;
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    crate::sdk_common::save_atomic_unique(path, &payload)
 }

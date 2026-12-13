@@ -52,10 +52,9 @@ pub const DEFAULT_SOURCE: Source = Source::Codex;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const STDOUT_TAIL: usize = 200_000;
 const STDERR_TAIL: usize = 40_000;
-/// Secret keys (underscores folded to dashes), the bundle
-/// documents' redaction list; the audit intake's wider list is not used
-/// here because a manifest legitimately names the worker `token`.
-const SECRET_KEYS: [&str; 11] = [
+/// Secret keys (underscores folded to dashes), shared redaction list for
+/// bundle documents and browser audit intake.
+pub(crate) const SECRET_KEYS: [&str; 11] = [
     "authorization",
     "proxy-authorization",
     "cookie",
@@ -920,42 +919,56 @@ fn tail(text: &str, chars: usize) -> String {
 /// For bundle documents: secret-looking keys become
 /// `<redacted>`; nesting beyond 12 levels is cut. Paths are kept.
 pub fn redact(value: &Value) -> Value {
-    fn walk(value: &Value, depth: usize) -> Value {
-        if depth > 12 {
-            return Value::String("<depth-limit>".into());
-        }
-        match value {
-            Value::Object(map) => {
-                let mut clean = Map::new();
-                for (key, item) in map {
-                    let folded: String = key
-                        .chars()
-                        .map(|c| {
-                            if c == '_' {
-                                '-'
-                            } else {
-                                c.to_ascii_lowercase()
-                            }
-                        })
-                        .collect();
-                    clean.insert(
-                        key.clone(),
-                        if SECRET_KEYS.contains(&folded.as_str()) {
-                            Value::String("<redacted>".into())
-                        } else {
-                            walk(item, depth + 1)
-                        },
-                    );
-                }
-                Value::Object(clean)
-            }
-            Value::Array(items) => {
-                Value::Array(items.iter().map(|item| walk(item, depth + 1)).collect())
-            }
-            other => other.clone(),
-        }
+    sanitize(value, 0, 12)
+}
+
+pub(crate) fn sanitize(value: &Value, depth: usize, max_depth: usize) -> Value {
+    if depth > max_depth {
+        return Value::String("<depth-limit>".into());
     }
-    walk(value, 0)
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| sanitize(item, depth + 1, max_depth))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut clean = Map::new();
+            for (key, item) in map {
+                let item = if secret_key(key) {
+                    Value::String("<redacted>".into())
+                } else {
+                    sanitize(item, depth + 1, max_depth)
+                };
+                clean.insert(key.clone(), item);
+            }
+            Value::Object(clean)
+        }
+        other => other.clone(),
+    }
+}
+
+fn secret_key(key: &str) -> bool {
+    let folded: std::borrow::Cow<'_, str> = if key
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        std::borrow::Cow::Borrowed(key)
+    } else {
+        std::borrow::Cow::Owned(
+            key.chars()
+                .map(|c| {
+                    if c == '_' {
+                        '-'
+                    } else {
+                        c.to_ascii_lowercase()
+                    }
+                })
+                .collect(),
+        )
+    };
+    SECRET_KEYS.contains(&folded.as_ref())
 }
 
 /// Object keys in sorted order at every level.

@@ -30,52 +30,51 @@ pub struct Stamp {
     pub identity: String,
 }
 
+fn symlink_meta_or_trash_err(path: &Path, is_dir: bool) -> Result<fs::Metadata, TrashError> {
+    fs::symlink_metadata(path).map_err(|error| {
+        match (error.kind() == io::ErrorKind::NotFound, is_dir) {
+            (true, false) => TrashError::new(
+                409,
+                "changed_since_inventory",
+                "会话文件已不在索引记录的位置",
+            ),
+            (true, true) => TrashError::new(
+                409,
+                "changed_since_inventory",
+                "会话目录已不在索引记录的位置",
+            ),
+            (false, false) => TrashError::new(503, "stat_failed", "会话文件暂时不可检查"),
+            (false, true) => TrashError::new(503, "stat_failed", "会话目录暂时不可检查"),
+        }
+    })
+}
+
 impl Stamp {
     /// Capture the named entry itself so a moved link remains a link.
     pub fn capture(path: &Path) -> Result<Self, TrashError> {
-        let metadata = fs::symlink_metadata(path).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                TrashError::new(
-                    409,
-                    "changed_since_inventory",
-                    "会话文件已不在索引记录的位置",
-                )
-            } else {
-                TrashError::new(503, "stat_failed", "会话文件暂时不可检查")
-            }
-        })?;
-        if !metadata.file_type().is_symlink() && !metadata.is_file() {
-            return Err(TrashError::new(
-                403,
-                "not_regular_file",
-                "索引命名的路径不是文件",
-            ));
-        }
-        Ok(Self::from_metadata(&metadata))
+        Self::capture_role(path, FileRole::Data)
     }
 
-    /// Capture a whole Grok session directory or its named link for reporting.
-    pub fn capture_directory(path: &Path) -> Result<Self, TrashError> {
-        let metadata = fs::symlink_metadata(path).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                TrashError::new(
-                    409,
-                    "changed_since_inventory",
-                    "会话目录已不在索引记录的位置",
-                )
+    pub(super) fn capture_role(path: &Path, role: FileRole) -> Result<Self, TrashError> {
+        let is_dir = role == FileRole::Directory;
+        let metadata = symlink_meta_or_trash_err(path, is_dir)?;
+        let valid = metadata.file_type().is_symlink()
+            || if is_dir {
+                metadata.is_dir()
             } else {
-                TrashError::new(503, "stat_failed", "会话目录暂时不可检查")
-            }
-        })?;
-        if !metadata.file_type().is_symlink() && !metadata.is_dir() {
-            return Err(TrashError::new(
-                403,
-                "not_directory",
-                "索引命名的路径不是目录",
-            ));
+                metadata.is_file()
+            };
+        if !valid {
+            return Err(if is_dir {
+                TrashError::new(403, "not_directory", "索引命名的路径不是目录")
+            } else {
+                TrashError::new(403, "not_regular_file", "索引命名的路径不是文件")
+            });
         }
         let mut stamp = Self::from_metadata(&metadata);
-        stamp.size = directory_bytes(path);
+        if is_dir {
+            stamp.size = directory_bytes(path);
+        }
         Ok(stamp)
     }
 

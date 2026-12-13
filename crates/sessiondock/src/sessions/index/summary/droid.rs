@@ -2,7 +2,8 @@
 use serde_json::Value;
 
 use super::{
-    AgentMeta, CLAUDE_HEAD_LINES, Input, Records, RowSummary, clip, iso_seconds, native_identity,
+    AgentMeta, CLAUDE_HEAD_LINES, Input, Records, RowSummary, clip, native_identity,
+    record_time_bounds,
 };
 
 pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
@@ -37,27 +38,7 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
         .rev()
         .find_map(|record| record.value["message"]["modelId"].as_str())
         .map_or(Value::Null, |model| Value::String(model.to_owned()));
-    let fallback = iso_seconds(data.stamp.mtime_ns);
-    let first_ts = records.all().find_map(|record| {
-        crate::sessions::text::normalized(&record.value["timestamp"])
-            .as_str()
-            .map(str::to_owned)
-    });
-    let updated = if first_ts.is_some() {
-        records
-            .all()
-            .rev()
-            .find_map(|record| {
-                crate::sessions::text::normalized(&record.value["timestamp"])
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .or_else(|| first_ts.clone())
-            .unwrap_or_default()
-    } else {
-        fallback.clone()
-    };
-    let created = first_ts.unwrap_or(fallback);
+    let (created, updated) = record_time_bounds(&records, data.stamp.mtime_ns);
     let (native_id, declared_ids) = native_identity(
         records
             .all()

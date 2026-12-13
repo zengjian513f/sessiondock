@@ -43,6 +43,7 @@ impl StderrRing {
 pub(crate) struct HostedFields<'a> {
     pub checkpoint: &'a mut Option<PathBuf>,
     pub last_checkpoint_error: &'a mut Option<String>,
+    pub stdout_offset: &'a mut u64,
     pub host_key: &'a mut Option<String>,
     pub seq: &'a mut u64,
     pub items: &'a mut crate::sdk_frames::Rows,
@@ -62,6 +63,7 @@ pub(crate) struct HostedFields<'a> {
     pub runtime_error: &'a mut Option<String>,
     pub last_turn: &'a mut Value,
     pub error_kind: &'a mut Option<&'static str>,
+    pub stderr: &'a mut StderrRing,
     pub events: &'a mut crate::sdk_frames::Frames,
 }
 
@@ -109,6 +111,7 @@ macro_rules! impl_hosted_live {
                 crate::sdk_common::hosted::HostedFields {
                     checkpoint: &mut self.checkpoint,
                     last_checkpoint_error: &mut self.last_checkpoint_error,
+                    stdout_offset: &mut self.stdout_offset,
                     host_key: &mut self.host_key,
                     seq: &mut self.seq,
                     items: &mut self.items,
@@ -128,6 +131,7 @@ macro_rules! impl_hosted_live {
                     runtime_error: &mut self.runtime_error,
                     last_turn: &mut self.last_turn,
                     error_kind: &mut self.error_kind,
+                    stderr: &mut self.stderr,
                     events: &mut self.events,
                 }
             }
@@ -1113,4 +1117,378 @@ impl Runtime<'_> {
             }
         }
     }
+}
+
+pub(crate) fn retire_written_stream_request<L: HostedLive>(
+    live_mutex: &Mutex<L>,
+    frame: &Value,
+) -> io::Result<()> {
+    if frame["type"] == "control_response"
+        && let Some(id) = frame["response"]["request_id"].as_str()
+    {
+        let mut live = lock_live(live_mutex);
+        {
+            let fields = live.hosted_mut();
+            if let Some(card) = fields.requests.remove(id) {
+                super::projection::retire_dialog(fields.items, &card);
+            }
+        }
+        live.save_checkpoint()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn retire_written_rpc_request<L: HostedLive>(
+    live_mutex: &Mutex<L>,
+    frame: &Value,
+    response_type: &str,
+) -> io::Result<()> {
+    if frame["type"] == response_type
+        && let Some(id) = frame["id"].as_str()
+    {
+        let mut live = lock_live(live_mutex);
+        live.hosted_mut().requests.remove(id);
+        live.save_checkpoint()?;
+    }
+    Ok(())
+}
+
+pub(crate) struct JsonLineProjection<S, L, W, O, P> {
+    source: &'static str,
+    parse_error: &'static str,
+    check_offset_only_err: bool,
+    session: Arc<S>,
+    live_of: fn(&S) -> &Mutex<L>,
+    on_written: W,
+    observe_frame: O,
+    publish_with: P,
+    batch: MilestoneBatch,
+}
+
+impl<S, L, W, O, P> JsonLineProjection<S, L, W, O, P>
+where
+    L: HostedLive,
+    W: Fn(&Arc<S>, &Value) -> io::Result<()>,
+    O: FnMut(&Arc<S>, Value, u64, Option<String>) -> StreamStep,
+    P: Fn(&Arc<S>, &mut L, bool),
+{
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        source: &'static str,
+        parse_error: &'static str,
+        check_offset_only_err: bool,
+        session: Arc<S>,
+        live_of: fn(&S) -> &Mutex<L>,
+        on_written: W,
+        observe_frame: O,
+        publish_with: P,
+    ) -> Self {
+        Self {
+            source,
+            parse_error,
+            check_offset_only_err,
+            session,
+            live_of,
+            on_written,
+            observe_frame,
+            publish_with,
+            batch: MilestoneBatch::new(),
+        }
+    }
+}
+
+impl<S, L, W, O, P> Projection for JsonLineProjection<S, L, W, O, P>
+where
+    L: HostedLive,
+    W: Fn(&Arc<S>, &Value) -> io::Result<()>,
+    O: FnMut(&Arc<S>, Value, u64, Option<String>) -> StreamStep,
+    P: Fn(&Arc<S>, &mut L, bool),
+{
+    fn checkpoint(&self) -> io::Result<()> {
+        lock_live((self.live_of)(&self.session)).save_checkpoint()
+    }
+
+    fn written(&self, frame: &Value) -> io::Result<()> {
+        (self.on_written)(&self.session, frame)
+    }
+
+    fn write_failed(&self, error: &str) {
+        fail_write((self.live_of)(&self.session), error, |live| {
+            (self.publish_with)(&self.session, live, true);
+        });
+    }
+
+    fn stdout(&mut self, batch: Stdout<'_>) -> Result<(), String> {
+        let live_mutex = (self.live_of)(&self.session);
+        for (next, line) in batch.lines() {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                *lock_live(live_mutex).hosted_mut().stdout_offset = next;
+                self.batch.mark_whitespace();
+                continue;
+            }
+            let frame: Value =
+                serde_json::from_slice(line).map_err(|_| self.parse_error.to_owned())?;
+            let step = (self.observe_frame)(&self.session, frame, next, batch.received_at(next));
+            self.batch.record(step);
+            let check_err = matches!(step, StreamStep::Published)
+                || (self.check_offset_only_err && matches!(step, StreamStep::OffsetOnly));
+            if check_err
+                && let Some(error) = lock_live(live_mutex)
+                    .hosted_mut()
+                    .last_checkpoint_error
+                    .clone()
+            {
+                return Err(error);
+            }
+        }
+        self.batch
+            .finish(self.source, &batch, live_mutex, |live, force| {
+                (self.publish_with)(&self.session, live, force);
+            })
+    }
+
+    fn stderr(&self, line: String) {
+        lock_live((self.live_of)(&self.session))
+            .hosted_mut()
+            .stderr
+            .push(line);
+    }
+
+    fn last_diagnostic(&self) -> String {
+        lock_live((self.live_of)(&self.session))
+            .hosted_mut()
+            .stderr
+            .last()
+    }
+}
+
+pub(crate) async fn prepare_hosted_client<L: HostedLive>(
+    session_ref: HostedSessionRef<'_>,
+    live_mutex: &Mutex<L>,
+) -> Result<(PathBuf, PathBuf, Option<Client>), String> {
+    let checkpoint = adapter_checkpoint_path(
+        session_ref.state_dir,
+        session_ref.source,
+        session_ref.uid,
+        session_ref.sid,
+    )?;
+    ensure_checkpoint_loaded(
+        live_mutex,
+        &checkpoint,
+        session_ref.source,
+        MissingCheckpoint::SetPath,
+    )?;
+    let directory = session_ref.state_dir.unwrap().join("sdkhost");
+    let existing_key = lock_live(live_mutex).hosted_mut().host_key.clone();
+    let attached = match &existing_key {
+        Some(key) => Some(
+            Client::attach(&directory, key)
+                .await
+                .map_err(|e| host_error(session_ref.source, e))?,
+        ),
+        None => None,
+    };
+    Ok((checkpoint, directory, attached))
+}
+
+pub(crate) enum RetirePolicy {
+    RetiredOrDeliberate,
+    DrainedExit,
+}
+
+pub(crate) enum SpawnOutcome {
+    Attached {
+        status: Status,
+        stop: CancellationToken,
+    },
+    RetryLaunch,
+    Disconnected,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn spawn_hosted_runtime<S, L, P>(
+    source: &'static str,
+    client: Client,
+    checkpoint: &Path,
+    frame_id: fn(&Value) -> Option<String>,
+    allow_launch: bool,
+    session: &Arc<S>,
+    live_of: fn(&S) -> &Mutex<L>,
+    session_stop: &CancellationToken,
+    shutdown: CancellationToken,
+    profile: &crate::lifecycle::launcher::CliProfile,
+    retire_policy: RetirePolicy,
+    before_run: impl FnOnce(&Arc<S>) -> Result<(), String> + Send + 'static,
+    mut projection: P,
+    publish_on_finish: impl FnOnce(&Arc<S>, &mut L) + Send + 'static,
+) -> Result<SpawnOutcome, String>
+where
+    S: Send + Sync + 'static,
+    L: HostedLive + Send + 'static,
+    P: Projection + Send + 'static,
+{
+    let client = Arc::new(client);
+    let status = client.status().await.map_err(|e| host_error(source, e))?;
+    let key = lock_live(live_of(session))
+        .hosted_mut()
+        .host_key
+        .clone()
+        .unwrap();
+    let sender = open_outbox_sender(checkpoint, &key, source, frame_id)?;
+    let stop = session_stop.child_token();
+    let (done, done_rx) = watch::channel(false);
+    {
+        let mut live = lock_live(live_of(session));
+        let fields = live.hosted_mut();
+        *fields.outbound = Some(sender.clone());
+        *fields.pid = Some(status.pid);
+        *fields.runtime_stop = Some(stop.clone());
+        *fields.runtime_done = Some(done_rx);
+    }
+    let (caught_up, wait_catchup) = oneshot::channel();
+    let session_task = session.clone();
+    let stop_task = stop.clone();
+    let secrets = super::diagnostic_secrets(profile);
+    tokio::spawn(async move {
+        let mut caught_up = Some(caught_up);
+        let mut end = Termination::default();
+        let outcome = async {
+            before_run(&session_task)?;
+            let stdout_offset = *lock_live(live_of(&session_task)).hosted_mut().stdout_offset;
+            Runtime {
+                client: &client,
+                sender: &sender,
+                shutdown: &shutdown,
+                stop: &stop_task,
+                secrets: &secrets,
+            }
+            .run(&mut projection, stdout_offset, &mut caught_up, &mut end)
+            .await
+        }
+        .await;
+        let should_retire = match retire_policy {
+            RetirePolicy::RetiredOrDeliberate => !end.detached && (end.retired || end.deliberate),
+            RetirePolicy::DrainedExit => {
+                let exited = client
+                    .status()
+                    .await
+                    .ok()
+                    .is_some_and(|s| s.exit.is_some() && s.stdout_eof && s.stderr_eof);
+                !end.detached && end.retired && exited
+            }
+        };
+        finish_runtime(
+            live_of(&session_task),
+            RuntimeFinish {
+                source,
+                sender: &sender,
+                end: &end,
+                should_retire,
+                outcome,
+                done,
+                caught_up,
+            },
+            |live| publish_on_finish(&session_task, live),
+        );
+    });
+    wait_catchup.await.map_err(|e| host_error(source, e))??;
+    let (disconnected, key_cleared) = {
+        let mut live = lock_live(live_of(session));
+        let fields = live.hosted_mut();
+        (fields.outbound.is_none(), fields.host_key.is_none())
+    };
+    if disconnected {
+        return Ok(if allow_launch && key_cleared {
+            SpawnOutcome::RetryLaunch
+        } else {
+            SpawnOutcome::Disconnected
+        });
+    }
+    Ok(SpawnOutcome::Attached { status, stop })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn probe_unattached_models<S, F, Fut>(
+    sdk: &'static str,
+    refresh: bool,
+    target: &Value,
+    profile: &crate::lifecycle::launcher::CliProfile,
+    capabilities: Value,
+    cached_models: impl FnOnce() -> Option<Value>,
+    check_home: impl FnOnce() -> Result<(), String>,
+    build_probe: impl FnOnce(String, PathBuf) -> Arc<S>,
+    ensure_and_read: F,
+    cancel: impl FnOnce(&S),
+) -> Result<Value, String>
+where
+    F: FnOnce(Arc<S>) -> Fut,
+    Fut: Future<Output = Result<Value, String>>,
+{
+    if !refresh && let Some(models) = cached_models() {
+        return Ok(serde_json::json!({"models": models, "capabilities": capabilities}));
+    }
+    check_home()?;
+    let cwd = super::probe_models_cwd(target, profile)?;
+    let sid = super::uuid_v4().map_err(|_| format!("{sdk}_sdk: random identity unavailable"))?;
+    let session = build_probe(sid, cwd);
+    let result = ensure_and_read(session.clone())
+        .await
+        .map(|models| serde_json::json!({"models": models, "capabilities": capabilities}));
+    cancel(&session);
+    result
+}
+
+pub(crate) fn find_cached_models<'a, S: 'a>(
+    sessions: impl IntoIterator<Item = &'a Arc<S>>,
+    read_models: impl Fn(&S) -> Value,
+) -> Option<Value> {
+    sessions.into_iter().find_map(|s| {
+        let models = read_models(s);
+        models
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+            .then_some(models)
+    })
+}
+
+pub(crate) fn loaded_session_uids<'a, S: 'a, L: HostedLive>(
+    sessions: impl IntoIterator<Item = &'a Arc<S>>,
+    live_of: fn(&S) -> &Mutex<L>,
+    uid_of: impl Fn(&S) -> String,
+) -> Vec<String> {
+    sessions
+        .into_iter()
+        .filter(|session| {
+            let mut live = lock_live(live_of(session));
+            let fields = live.hosted_mut();
+            *fields.ready && fields.outbound.is_some()
+        })
+        .map(|session| uid_of(session))
+        .collect()
+}
+
+pub(crate) fn subscribe_session<S, L: HostedLive>(
+    source: &str,
+    session: Option<Arc<S>>,
+    live_of: fn(&S) -> &Mutex<L>,
+    snapshot_of: impl FnOnce(&S, &L) -> Value,
+) -> Result<
+    (
+        Value,
+        tokio::sync::broadcast::Receiver<crate::sdk_frames::Frame>,
+    ),
+    String,
+> {
+    let session = session.ok_or_else(|| format!("{source}_sdk: session not open"))?;
+    let mut live = lock_live(live_of(&session));
+    {
+        let fields = live.hosted_mut();
+        if !*fields.ready || fields.outbound.is_none() {
+            return Err(format!(
+                "{source}_sdk: native runtime is not ready; reopen this session"
+            ));
+        }
+    }
+    let rx = live.hosted().1.subscribe();
+    Ok((snapshot_of(&session, &live), rx))
 }

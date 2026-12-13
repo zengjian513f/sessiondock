@@ -413,10 +413,6 @@ fn file_name_uid(name: &str) -> Option<String> {
         .map(|_| uid)
 }
 
-fn check_private_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)
-}
-
 impl SearchCache {
     /// Open the existing private directory and take stock of its entries;
     /// `None` keeps everything in memory. Leftover temporaries are removed;
@@ -430,7 +426,7 @@ impl SearchCache {
         };
         let limit = match &dir {
             Some(dir) => {
-                check_private_dir(dir)?;
+                fs::create_dir_all(dir)?;
                 let mut found = Vec::new();
                 for entry in fs::read_dir(dir)? {
                     let entry = entry?;

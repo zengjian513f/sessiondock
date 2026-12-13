@@ -275,8 +275,6 @@ async function fetchTermList(node = '', force = false, observation) {
     T.cli_chat_sources = data.cli_chat_sources;
     T.codex_sdk = (data.codex_sdk ?? SessionDockCapabilities.config.codex_sdk) === true;
     T.native_sdks = data.native_sdks || SessionDockCapabilities.config.native_sdks || {};
-    T.bug_report = data.bug_report === true;
-    T.bug_report_worker = data.bug_report_worker === true;
     syncBugReportAvailability();
     T.home = data.home || '';
     const hadSelected = String(S.sel || '').startsWith('tmux:')
@@ -769,48 +767,35 @@ function bugReportNodeName(id = bugReportNode()) {
 function showBugReportToast(report, worker, reportType = 'bug') {
   const toast = $('#bug-report-toast');
   clearTimeout(bugReportToastTimer);
-  toast.replaceChildren();
-  const text = document.createElement('span');
   const label = SOURCES[worker?.source]?.name || '处理';
   const where = worker?.node_name ? `到 ${worker.node_name}` : '';
-  text.textContent = worker ? `${report} 已保存${where}，${label} 处理会话正在启动` : `${report} ${reportType === 'feature' ? '需求' : '诊断'}已保存`;
+  const body = worker ? `${report} 已保存${where}，${label} 处理会话正在启动` : `${report} ${reportType === 'feature' ? '需求' : '诊断'}已保存`;
   const dismiss = () => {
     clearTimeout(bugReportToastTimer);
     toast.classList.add('hidden');
   };
-  const open = document.createElement('button');
-  open.type = 'button';
-  open.className = 'btn primary';
-  open.textContent = '打开';
-  open.onclick = async () => {
-    dismiss();
-    await loadTermList();
-    if (worker.mode === 'sdk') {
-      if (worker.session) T.sdkSessions = [...T.sdkSessions.filter(row => row.uid !== worker.uid), worker.session];
-      await refreshLive(true);
-      await openSession(worker.uid);
-      SessionContentView.open('sdk', worker.uid, null);
-      return;
-    }
-    const pending = (T.pending || []).find(item => item.name === worker.name) || worker;
-    await openPendingSession(pending);
-  };
-  const ignore = document.createElement('button');
+  const open = worker ? el('button', 'btn primary', '打开') : null;
+  if (open) {
+    open.type = 'button';
+    open.onclick = async () => {
+      dismiss();
+      await loadTermList();
+      if (worker.mode === 'sdk') {
+        if (worker.session) T.sdkSessions = [...T.sdkSessions.filter(row => row.uid !== worker.uid), worker.session];
+        await refreshLive(true);
+        await openSession(worker.uid);
+        SessionContentView.open('sdk', worker.uid, null);
+        return;
+      }
+      const pending = (T.pending || []).find(item => item.name === worker.name) || worker;
+      await openPendingSession(pending);
+    };
+  }
+  const ignore = el('button', 'btn', '忽略');
   ignore.type = 'button';
-  ignore.className = 'btn';
-  ignore.textContent = '忽略';
   ignore.title = worker ? '关闭通知，处理会话继续运行' : '关闭通知';
   ignore.onclick = dismiss;
-  const head = document.createElement('div');
-  head.className = 'app-float-head';
-  const title = document.createElement('strong');
-  title.textContent = '报告已提交';
-  head.appendChild(title);
-  const actions = document.createElement('div');
-  actions.className = 'app-float-actions';
-  actions.append(ignore);
-  if (worker) actions.append(open);
-  toast.append(head, text, actions);
+  fillAppFloat(toast, {title: '报告已提交', body, actions: [ignore, open]});
   toast.classList.remove('hidden');
   bugReportToastTimer = setTimeout(dismiss, 20000);
 }
@@ -985,7 +970,8 @@ function bindDialogBackdropClose(dialog) {
   });
 }
 
-function bindTermAttachPicker({button, menu, fileInput, outsideRoot, pickerSelector, pasteTarget, dropZone, addFiles, beforeOpen, onToggle, onClose, onAction}) {
+function bindTermAttachPicker({button, menu, fileInput, outsideRoot, pickerSelector, pasteTarget, dropZone, addFiles, beforeOpen, onToggle, onClose, onAction, signal}) {
+  const listenerOpts = signal ? {signal} : undefined;
   const close = () => {
     menu.classList.add('hidden'); onClose?.();
     button.classList.remove('on'); button.setAttribute('aria-expanded', 'false');
@@ -1003,8 +989,8 @@ function bindTermAttachPicker({button, menu, fileInput, outsideRoot, pickerSelec
     if (!onAction?.(item.dataset.attach)) chooseAttachmentFiles(item.dataset.attach, fileInput, addFiles);
   };
   fileInput.onchange = event => { addFiles([...event.target.files]); event.target.value = ''; };
-  outsideRoot.addEventListener('click', event => { if (!event.target.closest(pickerSelector)) close(); });
-  pasteTarget.addEventListener('paste', event => pasteAttachmentFiles(event, addFiles));
+  outsideRoot.addEventListener('click', event => { if (!event.target.closest(pickerSelector)) close(); }, listenerOpts);
+  pasteTarget.addEventListener('paste', event => pasteAttachmentFiles(event, addFiles), listenerOpts);
   bindFileDrop(dropZone, addFiles);
   return close;
 }
@@ -1581,56 +1567,6 @@ function scheduleCwdCompletions() {
 // 读取中/不可用时只是禁用并换文字，不改布局。
 const modelCatalogs = new Map();
 
-function agyEffortLabel(value, fallback = value) {
-  return value === 'xhigh' ? 'Extra' : fallback;
-}
-
-// Agy's catalog lists concrete model/effort combinations. Group them for the
-// two controls, but keep each native ID for the launch request.
-function agyModelCatalog(catalog) {
-  const order = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'auto'];
-  const groups = new Map(), levels = new Set(catalog.efforts || []);
-  for (const model of catalog.models) {
-    const match = model.id.match(/^(.*)-(none|minimal|low|medium|high|xhigh|max|ultra|auto)(?:-thinking)?$/);
-    const id = match?.[1] || model.id;
-    const name = match ? (model.name === model.id ? id : (model.name || id)
-      .replace(/\s*\((?:none|minimal|low|medium|high|xhigh|max|ultra|auto)(?:\s+thinking)?\)\s*$/i, '')) : model.name;
-    if (!groups.has(id)) groups.set(id, {...model, id, name, variants: null, base: null});
-    const group = groups.get(id);
-    if (match) {
-      group.variants ||= {};
-      group.variants[match[2]] = model.id;
-      levels.add(match[2]);
-    } else {
-      group.base = model;
-      group.name = model.name;
-    }
-  }
-  const efforts = order.filter(level => levels.has(level));
-  const models = [...groups.values()].map(group => {
-    if (!group.variants) return group.base;
-    if (group.base) group.variants[''] = group.base.id;
-    return {...group, efforts: [...(group.base ? [''] : []),
-      ...efforts.filter(level => Object.hasOwn(group.variants, level))]};
-  });
-  return {...catalog, models, efforts};
-}
-
-function nativeSdkModelCatalog(raw, source) {
-  const options=raw?.configOptions || [];
-  const choices=Array.isArray(raw) ? raw : raw?.data || raw?.models?.availableModels || raw?.models
-    || options.find(option=>option.id==='model')?.options || [];
-  const models=(Array.isArray(choices)?choices:[]).map(model=>typeof model==='string'?{id:model,name:model}:{
-    ...model,id:model.id || model.modelId || model.value || model.model,
-    name:model.displayName || model.name || model.id || model.value,
-    efforts:model.efforts || model.supportedEffortLevels || model.variants
-      || model._meta?.reasoningEfforts?.map(option=>typeof option==='string'?option:option.value || option.id)
-      || options.find(option=>option.id==='reasoning_effort')?.options?.map(option=>option.value),
-  }).filter(model=>model.id && !model.hidden);
-  const catalog={models,efforts:[...new Set(models.flatMap(model=>model.efforts || []))]};
-  return source==='agy'?agyModelCatalog(catalog):catalog;
-}
-
 function fetchModelCatalog(node, source, options = {}) {
   const refresh = options?.refresh === true;
   const key = (HUB_MODE ? node + '|' : '') + source + '|' + agentStartMode(source);
@@ -1647,16 +1583,9 @@ function fetchModelCatalog(node, source, options = {}) {
             body:JSON.stringify({source,...(HUB_MODE?{_node:node}:{}),...(refresh?{refresh:true}:{})}),cache:'no-store'})
           : await fetch(appUrl(`${sdk ? 'api/codex-sdk/models' : 'api/term/models'}?${params}`), {cache: 'no-store'});
         const data = response.ok ? await response.json() : null;
-        if(native)return data ? nativeSdkModelCatalog(data.raw || data,source) : null;
-        if (sdk && Array.isArray(data?.raw?.data)) {
-          const models = data.raw.data.filter(row => !row.hidden).map(row => ({id: row.model,
-            name: row.displayName || row.model, default_effort: row.defaultReasoningEffort,
-            service_tiers: row.serviceTiers,
-            efforts: (row.supportedReasoningEfforts || []).map(value => value.reasoningEffort)}));
-          return {models, default_model: data.raw.data.find(row => row.isDefault)?.model,
-            efforts: [...new Set(models.flatMap(row => row.efforts))]};
-        }
-        return Array.isArray(data?.models) ? (source === 'agy' ? agyModelCatalog(data) : data) : null;
+        if (native) return data ? SdkUI.nativeSdkModelCatalog(data.raw || data, source) : null;
+        if (sdk && Array.isArray(data?.raw?.data)) return SdkUI.codexModelCatalog(data.raw);
+        return Array.isArray(data?.models) ? (source === 'agy' ? SdkUI.agyModelCatalog(data) : data) : null;
       } catch { return null; }
     })().then(catalog => {
       if (!catalog) modelCatalogs.delete(key); // 下次打开再试
@@ -1715,7 +1644,7 @@ function createModelPicker(prefix, {source, node, storeKey}) {
       !!catalog?.models.length);
     const options = variants ? [...(Object.hasOwn(variants, '') ? [''] : []), ...catalog.efforts] : efforts;
     select.replaceChildren(...options.map(value => {
-      const option = new Option((agy ? agyEffortLabel(value) : value) || 'CLI 默认', value);
+      const option = new Option((agy ? SdkUI.agyEffortLabel(value) : value) || 'CLI 默认', value);
       option.disabled = !efforts.includes(value);
       if (option.disabled) option.title = '该模型不提供此强度';
       return option;
@@ -2097,12 +2026,15 @@ function pendingSelectionGone(name) {
   if (detail && !S.sel) detail.innerHTML = '<div class="empty">该会话已被删除。</div>';
 }
 
+const pendingReceiptPayload = row => ({
+  record_id: row.record_id, instance_id: row.instance_id, ...(HUB_MODE ? {_node: row.node_id} : {}),
+});
+
 async function stopPendingSession(info, button) {
   if (!await appConfirm(`停止会话「${pendingTitle(info)}」?\n\n停止后才可以删除会话记录。`)) return;
   if (button) button.disabled = true;
   try {
-    const result = await post('api/term/kill', {record_id: info.record_id, instance_id: info.instance_id,
-      ...(HUB_MODE ? {_node: info.node_id} : {})});
+    const result = await post('api/term/kill', pendingReceiptPayload(info));
     if (result.error) throw new Error(result.error);
     const current = T.pending.find(row => row.record_id === info.record_id);
     if (current) Object.assign(current, result);
@@ -2133,13 +2065,11 @@ async function discardPendingSession(info) {
   // view through `term/discard`; a running one must be stopped first.
   const current = T.pending.find(row => row.record_id === info.record_id) || info;
   if (current.running && !current.stale) {
-    const result = await post('api/term/kill', {record_id: current.record_id, instance_id: current.instance_id,
-      ...(HUB_MODE ? {_node: current.node_id} : {})});
+    const result = await post('api/term/kill', pendingReceiptPayload(current));
     if (result.error) throw new Error(result.error);
     Object.assign(current, result);
   }
-  const dropped = await post('api/term/discard', {record_id: current.record_id, instance_id: current.instance_id,
-    ...(HUB_MODE ? {_node: current.node_id} : {})});
+  const dropped = await post('api/term/discard', pendingReceiptPayload(current));
   if (dropped.error) throw new Error(dropped.error);
   discardAbandonedNewSession(info);
 }
@@ -2359,7 +2289,7 @@ async function createNewSession(e) {
         if (origin) {
           await CodexSdkCompose.sendInitial(SdkView.active, d.uid);
         } else if (PROJECT_VIEW.prompt && SdkView.uid === d.uid && !SdkView.active?.input?.value.trim()) {
-          await CodexSdkActions.restoreInput(SdkView.active, PROJECT_VIEW.prompt + '\n\n');
+          await SdkUI.restoreInput(SdkView.active, PROJECT_VIEW.prompt + '\n\n');
         }
       } finally {
         ConsoleUI.busy.delete(d.uid);
@@ -3204,17 +3134,8 @@ function toggleTermPane(name) {
   if (pane.classList.contains('hidden') || !sessionHasChatView(T.uid || S.sel)) {
     return openTermPane(name, true, MOBILE.matches && sessionHasChatView(T.uid || S.sel) ? null : 'full');
   }
-  if (typeof sessionTerminalFirst === 'function' && sessionTerminalFirst()) {
-    T.mode = T.mode === 'full' ? 'collapsed' : 'full';
-    store.set('termmode', T.mode);
-    rememberTermLayout(name);
-    layoutTermPane();
-    renderTakeoverBtn();
-    if (T.mode === 'full') return openTermPane(name);
-    fitTerm(true, true);
-    return;
-  }
-  if (!MOBILE.matches) {
+  const terminalFirst = typeof sessionTerminalFirst === 'function' && sessionTerminalFirst();
+  if (terminalFirst || !MOBILE.matches) {
     // 分屏状态点按钮也进入纯终端；下一次再切到纯对话。
     T.mode = T.mode === 'full' ? 'collapsed' : 'full';
     store.set('termmode', T.mode);
@@ -3222,6 +3143,7 @@ function toggleTermPane(name) {
     layoutTermPane();
     renderTakeoverBtn();
     if (T.mode === 'full') return openTermPane(name);
+    if (terminalFirst) fitTerm(true, true);
     return;
   }
   closeTermPane();

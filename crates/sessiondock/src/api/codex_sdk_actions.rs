@@ -9,7 +9,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::codex_sdk::{resolve_thread, rpc};
+use super::codex_sdk::{ok_raw, resolve_thread, rpc};
 use crate::{codex_sdk::RpcError, error::ApiError, state::AppState};
 
 #[derive(Deserialize)]
@@ -55,8 +55,7 @@ pub async fn get_goal(
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
     let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
-    let raw = sdk.goal(&id, "get", Value::Null).await.map_err(rpc)?;
-    Ok(Json(json!({"ok":true,"raw":raw})))
+    ok_raw(sdk.goal(&id, "get", Value::Null).await.map_err(rpc)?)
 }
 
 pub async fn clear_goal(
@@ -64,8 +63,7 @@ pub async fn clear_goal(
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
     let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
-    let raw = sdk.goal(&id, "clear", Value::Null).await.map_err(rpc)?;
-    Ok(Json(json!({"ok":true,"raw":raw})))
+    ok_raw(sdk.goal(&id, "clear", Value::Null).await.map_err(rpc)?)
 }
 
 #[derive(Deserialize)]
@@ -83,11 +81,11 @@ pub async fn set_goal(
     Json(body): Json<GoalUpdate>,
 ) -> Result<Json<Value>, ApiError> {
     let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
-    let raw = sdk
-        .goal(&id, "set", Value::Object(body.values))
-        .await
-        .map_err(rpc)?;
-    Ok(Json(json!({"ok":true,"raw":raw})))
+    ok_raw(
+        sdk.goal(&id, "set", Value::Object(body.values))
+            .await
+            .map_err(rpc)?,
+    )
 }
 
 #[derive(Deserialize)]
@@ -105,7 +103,7 @@ pub async fn rename(
     let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
     let raw = sdk.rename_thread(&id, &body.name).await.map_err(rpc)?;
     state.reader.store.invalidate_inventory();
-    Ok(Json(json!({"ok":true,"raw":raw})))
+    ok_raw(raw)
 }
 
 #[derive(Deserialize)]
@@ -184,11 +182,11 @@ pub async fn turns(
     Json(body): Json<Turns>,
 ) -> Result<Json<Value>, ApiError> {
     let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
-    let raw = sdk
-        .list_turns(&id, body.cursor.as_deref())
-        .await
-        .map_err(rpc)?;
-    Ok(Json(json!({"ok":true,"raw":raw})))
+    ok_raw(
+        sdk.list_turns(&id, body.cursor.as_deref())
+            .await
+            .map_err(rpc)?,
+    )
 }
 
 #[derive(Deserialize)]
@@ -209,7 +207,7 @@ pub async fn revert(
         .await
         .map_err(rpc)?;
     state.reader.store.invalidate_inventory();
-    Ok(Json(json!({"ok":true,"raw":raw})))
+    ok_raw(raw)
 }
 
 pub async fn compact(
@@ -217,8 +215,7 @@ pub async fn compact(
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
     let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
-    let raw = sdk.compact_thread(&id).await.map_err(rpc)?;
-    Ok(Json(json!({"ok":true,"raw":raw})))
+    ok_raw(sdk.compact_thread(&id).await.map_err(rpc)?)
 }
 
 #[derive(Deserialize)]
@@ -234,6 +231,5 @@ pub async fn review(
     Json(body): Json<Review>,
 ) -> Result<Json<Value>, ApiError> {
     let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
-    let raw = sdk.review_thread(&id, body.target).await.map_err(rpc)?;
-    Ok(Json(json!({"ok":true,"raw":raw})))
+    ok_raw(sdk.review_thread(&id, body.target).await.map_err(rpc)?)
 }

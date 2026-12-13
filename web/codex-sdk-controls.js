@@ -23,32 +23,25 @@ const CodexSdkControls = {
     view.settingChoices = new Map(); view.nativeSettingValues = new Map();
     const state = {uid: view.uid, generation: view.generation, panel: null};
     this.states.set(view, state);
-    const pickers = view.pane.querySelector('.sdk-pickers');
-    const label = document.createElement('label');
-    label.className = 'new-effort sdk-mode'; label.title = '协作模式';
-    label.innerHTML = '<span class="visually-hidden">协作模式</span><select id="sdk-mode" aria-label="协作模式"><option value="" disabled hidden>模式</option><option value="default">执行模式</option><option value="plan">计划模式</option></select>';
-    label.querySelector('select').onchange = async event => {
-      const mode = event.target.value;
-      if (!mode) return;
-      event.target.disabled = true;
-      try { await this.settings(view, {mode}); }
-      catch (error) { if (this.current(view, state)) view.setFeedback(`切换模式失败：${error.message}`, true); }
-      finally { if (this.current(view, state)) { event.target.disabled = false; this.paint(view); } }
+    const pickers = view.pane.querySelector('.sdk-pickers'), more = pickers.querySelector('#sdk-more');
+    const addSelect = (cls, id, title, optionsHtml, onPick, afterDone) => {
+      const holder = el('label', `new-effort ${cls}`); holder.title = title;
+      holder.innerHTML = `<span class="visually-hidden">${title}</span><select id="${id}" aria-label="${title}">${optionsHtml}</select>`;
+      holder.querySelector('select').onchange = async event => {
+        const value = event.target.value;
+        if (!value) return;
+        event.target.disabled = true;
+        afterDone?.();
+        try { await onPick(value); }
+        catch (error) { if (this.current(view, state)) view.setFeedback(`切换${title}失败：${error.message}`, true); }
+        finally { if (this.current(view, state)) { event.target.disabled = false; (afterDone || (() => this.paint(view)))(); } }
+      };
+      pickers.insertBefore(holder, more);
     };
-    pickers.insertBefore(label, pickers.querySelector('#sdk-more'));
-    const tier = document.createElement('label');
-    tier.className = 'new-effort sdk-tier'; tier.title = '服务档位';
-    tier.innerHTML = '<span class="visually-hidden">服务档位</span><select id="sdk-tier" aria-label="服务档位"><option value="" disabled hidden>档位</option></select>';
-    tier.querySelector('select').onchange = async event => {
-      const service_tier = event.target.value;
-      if (!service_tier) return;
-      event.target.disabled = true;
-      this.paintTier(view);
-      try { await this.settings(view, {service_tier}); }
-      catch (error) { if (this.current(view, state)) view.setFeedback(`切换服务档位失败：${error.message}`, true); }
-      finally { if (this.current(view, state)) { event.target.disabled = false; this.paintTier(view); } }
-    };
-    pickers.insertBefore(tier, label);
+    addSelect('sdk-tier', 'sdk-tier', '服务档位', '<option value="" disabled hidden>档位</option>',
+      service_tier => this.settings(view, {service_tier}), () => this.paintTier(view));
+    addSelect('sdk-mode', 'sdk-mode', '协作模式', '<option value="" disabled hidden>模式</option><option value="default">执行模式</option><option value="plan">计划模式</option>',
+      mode => this.settings(view, {mode}));
     this.mountPermissions(view, state);
   },
 
@@ -197,10 +190,7 @@ const CodexSdkControls = {
   async command(view, text) {
     const state = this.states.get(view), input = view.input;
     const handled = await this.execute(view, text);
-    if (handled && this.current(view, state) && view.input === input && input.value === text) {
-      input.value = ''; view.fitInput();
-      if (typeof CodexSdkCompose !== 'undefined') CodexSdkCompose.input(view);
-    }
+    if (handled && this.current(view, state) && view.input === input) view.clearCommandInput(text);
     return handled;
   },
 

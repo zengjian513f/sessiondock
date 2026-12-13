@@ -76,10 +76,6 @@ fn unsupported(message: impl Into<String>) -> SessionError {
     SessionError::new(501, message)
 }
 
-fn text<'a>(value: &'a Value, field: &str) -> &'a str {
-    value[field].as_str().unwrap_or("")
-}
-
 pub fn mark_unsupported(row: &mut Value, message: &str) {
     row["supported"] = json!(false);
     if !row["migration_warnings"].is_array() {
@@ -869,26 +865,7 @@ pub(super) fn history_link(entry: &CandidateRef) -> Result<Option<(&str, u64)>, 
     let Some(codex) = &entry.summary.codex else {
         return Ok(None);
     };
-    let base = &codex.history_base;
-    if base.is_null() {
-        return Ok(None);
-    }
-    if !base.is_object() {
-        return Err(unsupported("history_base 必须是对象"));
-    }
-    let declared = text(base, "thread_id");
-    let parent = if declared.is_empty() {
-        codex.forked_from_id.as_str()
-    } else {
-        declared
-    };
-    if parent.is_empty() {
-        return Err(unsupported("history_base 缺少父线程 ID"));
-    }
-    let cut = base["end_byte_offset"]
-        .as_u64()
-        .ok_or_else(|| unsupported("history_base 前缀偏移必须是非负整数"))?;
-    Ok(Some((parent, cut)))
+    crate::sessions::history::codex_history_base(&codex.history_base, &codex.forked_from_id)
 }
 
 /// Build the rows, agent ownership and catalog seeds for one snapshot.

@@ -166,12 +166,7 @@ impl SearchService {
                 match match_identity(query, identity, cancelled) {
                     Ok(Some(outcome)) => scanned = Scanned::Matched(Some(outcome)),
                     Ok(None) => {}
-                    Err(error) => {
-                        return Scanned::Error(SessionError {
-                            status: error.status,
-                            message: error.message,
-                        });
-                    }
+                    Err(error) => return Scanned::Error(error.into()),
                 }
             }
             match scanned {
@@ -199,7 +194,7 @@ impl SearchService {
                     }
                     let mut error = json!({"uid":uid, "source":row["source"],
                         "name":agent.unwrap_or(row)["title"], "status":error.status,
-                        "code":if error.status == 501 { "unsupported_history" } else { "session_error" },
+                        "code":super::session_error_code(error.status),
                         "error":error.message});
                     if agent.is_some() {
                         error["agent"] = json!(id);
@@ -387,10 +382,7 @@ impl SearchService {
         }
         match self.matches(reader, uid, query, cancelled, buffer) {
             Ok(outcome) => Scanned::Matched(outcome),
-            Err(error) => Scanned::Error(SessionError {
-                status: error.status,
-                message: error.message,
-            }),
+            Err(error) => Scanned::Error(error.into()),
         }
     }
 

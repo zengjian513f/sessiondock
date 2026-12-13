@@ -25,7 +25,7 @@ pub mod transfer;
 
 pub use client::{Client, ClientError, JSON_LIMIT, Target};
 pub use identity::{NodeToken, PROTOCOL};
-pub use registry::{Monitor, Network, Node, Registry, RegistryError};
+pub use registry::{Monitor, Network, Registry, RegistryError};
 
 /// Largest browser request body the hub reads before proxying (`hub.py`
 /// `BODY_LIMIT`); attachment uploads stream separately.

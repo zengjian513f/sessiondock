@@ -659,7 +659,7 @@ pub(crate) async fn shared(
             Ok::<_, ApiError>((permit, catalog, receipts))
         }) => result.map_err(|error| match error {
             SharedError::Prepare(error) => error,
-            SharedError::Runtime(_) => unavailable(),
+            SharedError::Runtime => unavailable(),
         }),
     }
 }

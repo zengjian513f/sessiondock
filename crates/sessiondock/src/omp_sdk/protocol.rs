@@ -1,13 +1,7 @@
 //! Oh My Pi (`omp --mode rpc`) wire protocol translation.
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Observation {
-    OffsetOnly,
-    Delta,
-    Milestone,
-    Published,
-}
+pub(super) use crate::sdk_common::hosted::StreamStep as Observation;
 
 pub(super) fn request(id: &str, body: &Value) -> Value {
     let mut body = body.clone();
@@ -111,11 +105,15 @@ fn apply_message_usage(live: &mut Live, message: &Value) {
     let output = u["output"].as_u64().unwrap_or(0);
     let cache_read = u["cacheRead"].as_u64().unwrap_or(0);
     let cache_write = u["cacheWrite"].as_u64().unwrap_or(0);
-    let total = u["totalTokens"].as_u64().unwrap_or(input + output + cache_read + cache_write);
+    let total = u["totalTokens"]
+        .as_u64()
+        .unwrap_or(input + output + cache_read + cache_write);
     let prev_in = live.usage["input_tokens"].as_u64().unwrap_or(0);
     let prev_out = live.usage["output_tokens"].as_u64().unwrap_or(0);
     let prev_cr = live.usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
-    let prev_cw = live.usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    let prev_cw = live.usage["cache_creation_input_tokens"]
+        .as_u64()
+        .unwrap_or(0);
     live.usage["input_tokens"] = json!(prev_in + input);
     live.usage["output_tokens"] = json!(prev_out + output);
     live.usage["cache_read_input_tokens"] = json!(prev_cr + cache_read);
@@ -187,7 +185,6 @@ pub(super) fn observe_at(
             live.native_running = true;
             live.streaming_message.clear();
             live.streaming_blocks.clear();
-            live.streaming_rows.clear();
         }
         "message_start" => {
             let message = &frame["message"];
@@ -203,7 +200,11 @@ pub(super) fn observe_at(
                     let text = content_text(&message["content"]);
                     let native_ts = message["timestamp"]
                         .as_u64()
-                        .or_else(|| message["timestamp"].as_i64().and_then(|v| u64::try_from(v).ok()))
+                        .or_else(|| {
+                            message["timestamp"]
+                                .as_i64()
+                                .and_then(|v| u64::try_from(v).ok())
+                        })
                         .map(|ms| format!("ts:{ms}"));
                     if message["steering"] == true {
                         for receipt in live.accepted.values_mut() {
@@ -251,14 +252,13 @@ pub(super) fn observe_at(
                     is_delta = true;
                     live.streaming_message = msg_id;
                     live.streaming_blocks.clear();
-                    live.streaming_rows.clear();
                     if let Some(model) = format_model(message) {
                         live.model = Some(model);
                     }
                 }
                 "toolResult" => {
                     milestone = true;
-                    observe_tool_result(&mut live, message, received_at.as_deref());
+                    observe_tool_message(&mut live, message, received_at.as_deref());
                 }
                 _ => return Observation::OffsetOnly,
             }
@@ -275,98 +275,37 @@ pub(super) fn observe_at(
             };
             match ev_type {
                 "thinking_start" | "thinking_delta" | "thinking_end" => {
-                    let row_id = format!("{msg_id}:thinking:{idx}");
-                    let prev = live
-                        .streaming_blocks
-                        .get(&idx)
-                        .and_then(|v| v["text"].as_str())
-                        .unwrap_or("")
-                        .to_owned();
-                    let next_text = if ev_type == "thinking_end" {
-                        ev["content"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or(prev)
-                    } else if let Some(delta) = ev["delta"].as_str() {
-                        format!("{prev}{delta}")
-                    } else {
-                        prev
-                    };
-                    live.streaming_blocks
-                        .insert(idx, json!({"type": "thinking", "text": next_text}));
-                    if !next_text.is_empty() {
-                        upsert_item(
-                            &mut live,
-                            json!({
-                                "id": row_id,
-                                "role": "thinking",
-                                "text": next_text,
-                                "content": next_text,
-                                "streaming": ev_type != "thinking_end",
-                                "received_at": received_at
-                            }),
-                        );
-                    }
+                    observe_content_delta(
+                        &mut live,
+                        &msg_id,
+                        idx,
+                        ev,
+                        true,
+                        ev_type == "thinking_end",
+                        received_at.as_deref(),
+                    );
                 }
                 "text_start" | "text_delta" | "text_end" => {
-                    let row_id = format!("{msg_id}:text:{idx}");
-                    let prev = live
-                        .streaming_blocks
-                        .get(&idx)
-                        .and_then(|v| v["text"].as_str())
-                        .unwrap_or("")
-                        .to_owned();
-                    let next_text = if ev_type == "text_end" {
-                        ev["content"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or(prev)
-                    } else if let Some(delta) = ev["delta"].as_str() {
-                        format!("{prev}{delta}")
-                    } else {
-                        prev
-                    };
-                    live.streaming_blocks
-                        .insert(idx, json!({"type": "text", "text": next_text}));
-                    if !next_text.is_empty() {
-                        upsert_item(
-                            &mut live,
-                            json!({
-                                "id": row_id,
-                                "role": "assistant",
-                                "text": next_text,
-                                "content": next_text,
-                                "phase": if ev_type == "text_end" { "final" } else { "progress" },
-                                "streaming": ev_type != "text_end",
-                                "received_at": received_at
-                            }),
-                        );
-                    }
+                    observe_content_delta(
+                        &mut live,
+                        &msg_id,
+                        idx,
+                        ev,
+                        false,
+                        ev_type == "text_end",
+                        received_at.as_deref(),
+                    );
                 }
                 "toolcall_end" => {
                     milestone = true;
                     let tc = &ev["toolCall"];
-                    let call_id = tc["id"].as_str().unwrap_or("").to_owned();
-                    let name = tc["name"].as_str().unwrap_or("tool").to_owned();
-                    let args = tc.get("arguments").cloned().unwrap_or(Value::Null);
-                    if !call_id.is_empty() {
-                        let text = serde_json::to_string_pretty(&args)
-                            .unwrap_or_else(|_| args.to_string());
-                        upsert_item(
-                            &mut live,
-                            json!({
-                                "id": format!("tool:{call_id}"),
-                                "call_id": call_id,
-                                "role": "tool",
-                                "name": name,
-                                "input": args,
-                                "args": args,
-                                "text": text,
-                                "status": "running",
-                                "received_at": received_at
-                            }),
-                        );
-                    }
+                    upsert_tool_call(
+                        &mut live,
+                        tc["id"].as_str().unwrap_or(""),
+                        tc["name"].as_str().unwrap_or("tool"),
+                        tc.get("arguments").cloned().unwrap_or(Value::Null),
+                        received_at.as_deref(),
+                    );
                 }
                 _ => return Observation::OffsetOnly,
             }
@@ -430,27 +369,13 @@ pub(super) fn observe_at(
                                 }
                             }
                             Some("toolCall") => {
-                                let call_id = block["id"].as_str().unwrap_or("").to_owned();
-                                let name = block["name"].as_str().unwrap_or("tool").to_owned();
-                                let args = block.get("arguments").cloned().unwrap_or(Value::Null);
-                                if !call_id.is_empty() {
-                                    let text = serde_json::to_string_pretty(&args)
-                                        .unwrap_or_else(|_| args.to_string());
-                                    upsert_item(
-                                        &mut live,
-                                        json!({
-                                            "id": format!("tool:{call_id}"),
-                                            "call_id": call_id,
-                                            "role": "tool",
-                                            "name": name,
-                                            "input": args,
-                                            "args": args,
-                                            "text": text,
-                                            "status": "running",
-                                            "received_at": received_at
-                                        }),
-                                    );
-                                }
+                                upsert_tool_call(
+                                    &mut live,
+                                    block["id"].as_str().unwrap_or(""),
+                                    block["name"].as_str().unwrap_or("tool"),
+                                    block.get("arguments").cloned().unwrap_or(Value::Null),
+                                    received_at.as_deref(),
+                                );
                             }
                             _ => {}
                         }
@@ -475,32 +400,18 @@ pub(super) fn observe_at(
                     live.last_turn = json!({"status": "interrupted", "reason": "aborted"});
                 }
             } else if role == "toolResult" {
-                observe_tool_result(&mut live, message, received_at.as_deref());
+                observe_tool_message(&mut live, message, received_at.as_deref());
             }
         }
         "tool_execution_start" => {
             milestone = true;
-            let call_id = frame["toolCallId"].as_str().unwrap_or("").to_owned();
-            let name = frame["toolName"].as_str().unwrap_or("tool").to_owned();
-            let args = frame.get("args").cloned().unwrap_or(Value::Null);
-            if !call_id.is_empty() {
-                let text = serde_json::to_string_pretty(&args)
-                    .unwrap_or_else(|_| args.to_string());
-                upsert_item(
-                    &mut live,
-                    json!({
-                        "id": format!("tool:{call_id}"),
-                        "call_id": call_id,
-                        "role": "tool",
-                        "name": name,
-                        "input": args,
-                        "args": args,
-                        "text": text,
-                        "status": "running",
-                        "received_at": received_at
-                    }),
-                );
-            }
+            upsert_tool_call(
+                &mut live,
+                frame["toolCallId"].as_str().unwrap_or(""),
+                frame["toolName"].as_str().unwrap_or("tool"),
+                frame.get("args").cloned().unwrap_or(Value::Null),
+                received_at.as_deref(),
+            );
         }
         "tool_execution_update" => {
             is_delta = true;
@@ -518,36 +429,14 @@ pub(super) fn observe_at(
         }
         "tool_execution_end" => {
             milestone = true;
-            let call_id = frame["toolCallId"].as_str().unwrap_or("");
-            let name = frame["toolName"].as_str().unwrap_or("tool");
-            let is_error = frame["isError"] == true;
-            let out = content_text(&frame["result"]["content"]);
-            if !call_id.is_empty() {
-                let id = format!("tool:{call_id}");
-                if let Some(pos) = live.items.iter().position(|row| row["id"] == id)
-                    && let Some(item) = live.items.get_mut(pos)
-                {
-                    item["status"] = json!(if is_error { "error" } else { "done" });
-                    item["output"] = json!(out);
-                    item["result"] = json!(out);
-                    item["error"] = json!(is_error);
-                } else {
-                    upsert_item(
-                        &mut live,
-                        json!({
-                            "id": id,
-                            "call_id": call_id,
-                            "role": "tool",
-                            "name": name,
-                            "output": out,
-                            "result": out,
-                            "error": is_error,
-                            "status": if is_error { "error" } else { "done" },
-                            "received_at": received_at
-                        }),
-                    );
-                }
-            }
+            observe_tool_result(
+                &mut live,
+                frame["toolCallId"].as_str().unwrap_or(""),
+                frame["toolName"].as_str().unwrap_or("tool"),
+                &frame["result"]["content"],
+                frame["isError"] == true,
+                received_at.as_deref(),
+            );
         }
         "turn_end" => {
             milestone = true;
@@ -642,10 +531,7 @@ pub(super) fn observe_at(
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter_map(|o| {
-                            o.as_str()
-                                .map(|s| json!({"label": s, "value": s}))
-                        })
+                        .filter_map(|o| o.as_str().map(|s| json!({"label": s, "value": s})))
                         .collect(),
                     "confirm" => vec![
                         json!({"label": "允许", "value": true}),
@@ -708,14 +594,98 @@ pub(super) fn observe_at(
     Observation::Published
 }
 
-fn observe_tool_result(live: &mut Live, message: &Value, received_at: Option<&str>) {
-    let call_id = message["toolCallId"].as_str().unwrap_or("");
+fn observe_content_delta(
+    live: &mut Live,
+    msg_id: &str,
+    idx: u64,
+    ev: &Value,
+    is_thinking: bool,
+    is_end: bool,
+    received_at: Option<&str>,
+) {
+    let kind = if is_thinking { "thinking" } else { "text" };
+    let prev = live
+        .streaming_blocks
+        .get(&idx)
+        .and_then(|v| v["text"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let next_text = if is_end {
+        ev["content"].as_str().map(str::to_owned).unwrap_or(prev)
+    } else if let Some(delta) = ev["delta"].as_str() {
+        format!("{prev}{delta}")
+    } else {
+        prev
+    };
+    live.streaming_blocks
+        .insert(idx, json!({"type": kind, "text": next_text}));
+    if !next_text.is_empty() {
+        let mut item = json!({
+            "id": format!("{msg_id}:{kind}:{idx}"),
+            "role": if is_thinking { "thinking" } else { "assistant" },
+            "text": next_text,
+            "content": next_text,
+            "streaming": !is_end,
+            "received_at": received_at
+        });
+        if !is_thinking {
+            item["phase"] = json!(if is_end { "final" } else { "progress" });
+        }
+        upsert_item(live, item);
+    }
+}
+
+fn upsert_tool_call(
+    live: &mut Live,
+    call_id: &str,
+    name: &str,
+    args: Value,
+    received_at: Option<&str>,
+) {
+    if call_id.is_empty() {
+        return;
+    }
+    let text = serde_json::to_string_pretty(&args).unwrap_or_else(|_| args.to_string());
+    upsert_item(
+        live,
+        json!({
+            "id": format!("tool:{call_id}"),
+            "call_id": call_id,
+            "role": "tool",
+            "name": name,
+            "input": args,
+            "args": args,
+            "text": text,
+            "status": "running",
+            "received_at": received_at
+        }),
+    );
+}
+
+fn observe_tool_message(live: &mut Live, message: &Value, received_at: Option<&str>) {
+    observe_tool_result(
+        live,
+        message["toolCallId"].as_str().unwrap_or(""),
+        message["toolName"].as_str().unwrap_or("tool"),
+        &message["content"],
+        message["isError"] == true,
+        received_at,
+    );
+}
+
+fn observe_tool_result(
+    live: &mut Live,
+    call_id: &str,
+    name: &str,
+    content: &Value,
+    is_error: bool,
+    received_at: Option<&str>,
+) {
     if call_id.is_empty() {
         return;
     }
     let id = format!("tool:{call_id}");
-    let out = content_text(&message["content"]);
-    let is_error = message["isError"] == true;
+    let out = content_text(content);
     if let Some(pos) = live.items.iter().position(|row| row["id"] == id)
         && let Some(item) = live.items.get_mut(pos)
     {
@@ -730,7 +700,7 @@ fn observe_tool_result(live: &mut Live, message: &Value, received_at: Option<&st
                 "id": id,
                 "call_id": call_id,
                 "role": "tool",
-                "name": message["toolName"].as_str().unwrap_or("tool"),
+                "name": name,
                 "output": out,
                 "result": out,
                 "error": is_error,
@@ -743,9 +713,7 @@ fn observe_tool_result(live: &mut Live, message: &Value, received_at: Option<&st
 
 /// Convert a SessionDock `/api/native-sdk/respond` payload into `extension_ui_response`.
 pub(super) fn ui_response(card: &Value, result: &Value) -> Result<Value, String> {
-    let id = card["key"]
-        .as_str()
-        .ok_or("omp_sdk: request key missing")?;
+    let id = card["key"].as_str().ok_or("omp_sdk: request key missing")?;
     let method = card["method"].as_str().unwrap_or("select");
     if result == "cancelled" || result["behavior"] == "cancelled" {
         return Ok(json!({

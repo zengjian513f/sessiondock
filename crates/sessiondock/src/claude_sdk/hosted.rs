@@ -1,15 +1,12 @@
 //! Restartable stream transport. Only this adapter interprets Claude frames.
 use super::*;
-use crate::sdk_common::diagnostic_secrets;
 use crate::sdk_common::hosted::{
-    HostedSessionRef, MilestoneBatch, MissingCheckpoint, Projection, Runtime, RuntimeFinish,
-    Stdout, StreamStep, Termination, adapter_checkpoint_path, ensure_checkpoint_loaded, fail_write,
-    finish_runtime, open_outbox_sender, reattach_session, recover_session, wait_pending_initialize,
+    HostedSessionRef, JsonLineProjection, RetirePolicy, SpawnOutcome, prepare_hosted_client,
+    reattach_session, recover_session, retire_written_stream_request, spawn_hosted_runtime,
+    wait_pending_initialize,
 };
-use crate::sdk_common::outbox::Sender;
-use crate::sdk_common::projection::{retire_dialog, stream_frame_id};
+use crate::sdk_common::projection::stream_frame_id;
 use sdkhost_client::Client;
-use tokio::sync::oneshot;
 
 fn error(error: impl std::fmt::Display) -> String {
     format!("claude_sdk_host: {error}")
@@ -69,24 +66,8 @@ impl Bridge {
             return Ok(());
         }
         self.native_home()?;
-        let checkpoint = adapter_checkpoint_path(
-            self.state_dir.as_deref(),
-            "claude",
-            &session.uid,
-            &session.sid,
-        )?;
-        ensure_checkpoint_loaded(
-            &session.live,
-            &checkpoint,
-            "claude",
-            MissingCheckpoint::SetPath,
-        )?;
-        let directory = self.state_dir.as_ref().unwrap().join("sdkhost");
-        let existing_key = lock(&session.live).host_key.clone();
-        let attached = match &existing_key {
-            Some(key) => Some(Client::attach(&directory, key).await.map_err(error)?),
-            None => None,
-        };
+        let (checkpoint, directory, attached) =
+            prepare_hosted_client(self.session_ref(session), &session.live).await?;
         let resumed = attached.is_some();
         let client = if let Some(client) = attached {
             client
@@ -153,36 +134,51 @@ impl Bridge {
                 .await
                 .map_err(error)?
         };
-        let client = Arc::new(client);
-        let status = client.status().await.map_err(error)?;
-        let key = lock(&session.live).host_key.clone().unwrap();
-        let sender = open_outbox_sender(&checkpoint, &key, "claude", stream_frame_id)?;
-        let stop = session.stop.child_token();
-        let (done, done_rx) = watch::channel(false);
-        {
-            let mut live = lock(&session.live);
-            live.outbound = Some(sender.clone());
-            live.pid = Some(status.pid);
-            live.runtime_stop = Some(stop.clone());
-            live.runtime_done = Some(done_rx);
-        }
-        let (caught_up, wait_catchup) = oneshot::channel();
-        tokio::spawn(run(
-            client,
+        let projection = JsonLineProjection::new(
+            "claude",
+            "claude_sdk: invalid native stream-json output",
+            true,
             session.clone(),
-            sender,
+            |s: &Session| &s.live,
+            |s, frame| retire_written_stream_request(&s.live, frame),
+            |s, frame, next, at| {
+                let refresh = frame["type"] == "result"
+                    || (frame["type"] == "system" && frame["subtype"] == "compact_boundary");
+                let step = protocol::observe_at(s, frame, Some(next), at);
+                if refresh {
+                    s.schedule_usage();
+                }
+                step
+            },
+            |s, live, force| s.publish_with(live, force),
+        );
+        match spawn_hosted_runtime(
+            "claude",
+            client,
+            &checkpoint,
+            stream_frame_id,
+            allow_launch,
+            session,
+            |s| &s.live,
+            &session.stop,
             self.shutdown.clone(),
-            stop,
-            done,
-            caught_up,
-            diagnostic_secrets(&self.profile),
-        ));
-        wait_catchup.await.map_err(error)??;
-        if lock(&session.live).outbound.is_none() {
-            if allow_launch && lock(&session.live).host_key.is_none() {
-                return Box::pin(self.attach_hosted(session, true)).await;
-            }
-            return Ok(());
+            &self.profile,
+            RetirePolicy::RetiredOrDeliberate,
+            |s| {
+                protocol::restore_initial_requests(s);
+                if let Some(err) = lock(&s.live).last_checkpoint_error.clone() {
+                    return Err(err);
+                }
+                Ok(())
+            },
+            projection,
+            |s, live| s.publish(live),
+        )
+        .await?
+        {
+            SpawnOutcome::Attached { .. } => {}
+            SpawnOutcome::RetryLaunch => return Box::pin(self.attach_hosted(session, true)).await,
+            SpawnOutcome::Disconnected => return Ok(()),
         }
         if resumed
             && wait_pending_initialize("claude", &session.live, |r| r["subtype"] == "initialize")
@@ -191,124 +187,5 @@ impl Bridge {
             return Ok(());
         }
         self.initialize_session(session).await
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run(
-    client: Arc<Client>,
-    session: Arc<Session>,
-    sender: Sender,
-    shutdown: CancellationToken,
-    stop: CancellationToken,
-    done: watch::Sender<bool>,
-    caught_up: oneshot::Sender<Result<(), String>>,
-    secrets: Vec<String>,
-) {
-    let mut caught_up = Some(caught_up);
-    let mut end = Termination::default();
-    let outcome = async {
-        protocol::restore_initial_requests(&session);
-        if let Some(error) = lock(&session.live).last_checkpoint_error.clone() {
-            return Err(error);
-        }
-        let stdout_offset = lock(&session.live).stdout_offset;
-        Runtime {
-            client: &client,
-            sender: &sender,
-            shutdown: &shutdown,
-            stop: &stop,
-            secrets: &secrets,
-        }
-        .run(
-            &mut SessionProjection {
-                session: &session,
-                batch: MilestoneBatch::new(),
-            },
-            stdout_offset,
-            &mut caught_up,
-            &mut end,
-        )
-        .await
-    }
-    .await;
-    let should_retire = !end.detached && (end.retired || end.deliberate);
-    finish_runtime(
-        &session.live,
-        RuntimeFinish {
-            source: "claude",
-            sender: &sender,
-            end: &end,
-            should_retire,
-            outcome,
-            done,
-            caught_up,
-        },
-        |live| session.publish(live),
-    );
-}
-
-struct SessionProjection<'a> {
-    session: &'a Arc<Session>,
-    batch: MilestoneBatch,
-}
-
-impl Projection for SessionProjection<'_> {
-    fn checkpoint(&self) -> io::Result<()> {
-        lock(&self.session.live).save_checkpoint()
-    }
-
-    fn written(&self, frame: &Value) -> io::Result<()> {
-        if frame["type"] == "control_response"
-            && let Some(id) = frame["response"]["request_id"].as_str()
-        {
-            let mut live = lock(&self.session.live);
-            if let Some(card) = live.requests.remove(id) {
-                retire_dialog(&mut live.items, &card);
-            }
-            live.save_checkpoint()?;
-        }
-        Ok(())
-    }
-
-    fn write_failed(&self, error: &str) {
-        fail_write(&self.session.live, error, |live| self.session.publish(live));
-    }
-
-    fn stdout(&mut self, batch: Stdout<'_>) -> Result<(), String> {
-        let session = self.session;
-        for (next, line) in batch.lines() {
-            if line.iter().all(u8::is_ascii_whitespace) {
-                lock(&session.live).stdout_offset = next;
-                self.batch.mark_whitespace();
-                continue;
-            }
-            let frame: Value = serde_json::from_slice(line)
-                .map_err(|_| "claude_sdk: invalid native stream-json output")?;
-            let refresh = frame["type"] == "result"
-                || (frame["type"] == "system" && frame["subtype"] == "compact_boundary");
-            let step = protocol::observe_at(session, frame, Some(next), batch.received_at(next));
-            self.batch.record(step);
-            if refresh {
-                session.schedule_usage();
-            }
-            if matches!(step, StreamStep::OffsetOnly | StreamStep::Published)
-                && let Some(error) = lock(&session.live).last_checkpoint_error.clone()
-            {
-                return Err(error);
-            }
-        }
-        self.batch
-            .finish("claude", &batch, &session.live, |live, force| {
-                session.publish_with(live, force);
-            })
-    }
-
-    fn stderr(&self, line: String) {
-        lock(&self.session.live).stderr.push(line);
-    }
-
-    fn last_diagnostic(&self) -> String {
-        lock(&self.session.live).stderr.last()
     }
 }

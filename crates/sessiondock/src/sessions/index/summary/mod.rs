@@ -308,6 +308,74 @@ pub(super) fn declared_single_id(
     }
 }
 
+pub(super) struct MirrorSpec {
+    pub source: &'static str,
+    pub format: &'static str,
+    pub untitled: &'static str,
+    pub missing_err: &'static str,
+    pub invalid_err: &'static str,
+    pub format_err: &'static str,
+}
+
+pub(super) fn summarize_mirror(
+    input: &Input<'_>,
+    spec: &MirrorSpec,
+    extra_updated: impl FnOnce(&Value) -> Option<String>,
+    user_title: impl FnOnce(&Records) -> Option<String>,
+) -> (RowSummary, Value, Records) {
+    let directory = input
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (info, summary_stamp, hard_error) = decode_sidecar_json(
+        &input.sidecar,
+        spec.missing_err,
+        spec.invalid_err,
+        |value| {
+            (value["format"] == spec.format)
+                .then_some(())
+                .ok_or_else(|| spec.format_err.to_owned())
+        },
+    );
+    let session = &info["session"];
+    let sid = text_if_truthy(&session["id"]).unwrap_or(directory);
+    let records = match &input.data {
+        Some(data) => Records::parse(data, CLAUDE_HEAD_LINES),
+        None => Records::empty(),
+    };
+    let title = text_if_truthy(&session["title"])
+        .or_else(|| user_title(&records))
+        .unwrap_or_else(|| spec.untitled.to_owned());
+    let fallback = fallback_iso(input.data.as_ref(), summary_stamp);
+    let created = norm_ts(&session["time_created"]).unwrap_or_else(|| fallback.clone());
+    let updated = norm_ts(&session["time_updated"])
+        .max(extra_updated(session))
+        .unwrap_or(fallback);
+    let warnings = if hard_error.is_some() {
+        Vec::new()
+    } else {
+        skipped_warnings(spec.source, &records)
+    };
+    let (native_id, declared_ids) = declared_single_id(hard_error.is_none(), session.get("id"));
+    let mut row = RowSummary::base(
+        sid,
+        clip(title.trim(), 110),
+        text_if_truthy(&session["directory"]).unwrap_or_default(),
+        created,
+        updated,
+        input.data.as_ref(),
+        summary_stamp,
+    );
+    row.model = session["model"]["id"].clone();
+    row.branch = session["agent"].clone();
+    row.native_id = native_id;
+    row.declared_ids = declared_ids;
+    row.unsupported = hard_error;
+    row.warnings = warnings;
+    (row, info, records)
+}
+
 /// Summarize one candidate from the bytes the index read.
 pub fn summarize(input: &Input<'_>) -> RowSummary {
     match input.source {
@@ -516,7 +584,7 @@ impl Records {
     }
 
     /// Every record seen, in file order, each physical line once.
-    pub fn all(&self) -> impl DoubleEndedIterator<Item = &Record> {
+    pub fn all(&self) -> impl DoubleEndedIterator<Item = &Record> + Clone {
         self.head
             .records
             .iter()
@@ -548,6 +616,25 @@ pub fn cursor_head(data: &DataFile<'_>, end: u64) -> Option<String> {
         "{CURSOR_SCHEMA}:{}",
         &crate::sessions::hash(bytes)[..16]
     ))
+}
+
+/// First and last normalized `timestamp` across `records`, falling back to `mtime_ns`.
+pub(super) fn record_time_bounds(records: &Records, mtime_ns: u128) -> (String, String) {
+    let fallback = iso_seconds(mtime_ns);
+    let ts_of = |record: &Record| {
+        crate::sessions::text::normalized(&record.value["timestamp"])
+            .as_str()
+            .map(str::to_owned)
+    };
+    let Some(created) = records.all().find_map(ts_of) else {
+        return (fallback.clone(), fallback);
+    };
+    let updated = records
+        .all()
+        .rev()
+        .find_map(ts_of)
+        .unwrap_or_else(|| created.clone());
+    (created, updated)
 }
 
 /// Last record (file order) whose timestamp normalizes, tail first, then the

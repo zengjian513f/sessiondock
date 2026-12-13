@@ -2,8 +2,8 @@
 use super::Inner;
 use serde_json::{Value, json};
 use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom},
+    ops::ControlFlow,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -150,50 +150,26 @@ impl Inner {
 }
 
 fn native_error(path: &str, turn: &str) -> Option<Value> {
-    let mut file = File::open(path).ok()?;
-    let mut offset = file.metadata().ok()?.len();
-    let mut carry = Vec::new();
-    while offset > 0 {
-        let size = offset.min(64 * 1024) as usize;
-        offset -= size as u64;
-        file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut bytes = vec![0; size];
-        file.read_exact(&mut bytes).ok()?;
-        bytes.extend_from_slice(&carry);
-        let boundary = if offset == 0 {
-            0
-        } else {
-            bytes
-                .iter()
-                .position(|b| *b == b'\n')
-                .map_or(bytes.len(), |i| i + 1)
-        };
-        for line in bytes[boundary..].rsplit(|b| *b == b'\n') {
-            let Ok(row) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
-            if row["type"] != "event_msg" {
-                continue;
-            }
-            let payload = &row["payload"];
-            match payload["type"].as_str() {
-                Some("task_complete") => {
-                    return (payload["turn_id"] == turn).then(|| {
-                        if !payload["error"].is_null() {
-                            payload["error"].clone()
-                        } else {
-                            payload["last_agent_message"]
-                                .as_str()
-                                .and_then(reasoning_disabled)
-                                .unwrap_or(Value::Null)
-                        }
-                    });
-                }
-                Some("task_started" | "turn_aborted") => return None,
-                _ => {}
-            }
+    super::usage::scan_jsonl_reverse(Path::new(path), |row| {
+        if row["type"] != "event_msg" {
+            return ControlFlow::Continue(());
         }
-        carry = bytes[..boundary].to_vec();
-    }
-    None
+        let payload = &row["payload"];
+        match payload["type"].as_str() {
+            Some("task_complete") => ControlFlow::Break((payload["turn_id"] == turn).then(|| {
+                if !payload["error"].is_null() {
+                    payload["error"].clone()
+                } else {
+                    payload["last_agent_message"]
+                        .as_str()
+                        .and_then(reasoning_disabled)
+                        .unwrap_or(Value::Null)
+                }
+            })),
+            Some("task_started" | "turn_aborted") => ControlFlow::Break(None),
+            _ => ControlFlow::Continue(()),
+        }
+    })
+    .flatten()
+    .flatten()
 }

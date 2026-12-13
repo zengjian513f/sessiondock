@@ -183,7 +183,7 @@ impl TransferService {
     }
     pub fn abort_target(&self, id: &str) -> Result<Operation, TransferError> {
         let _work = self.progress.enter(id);
-        let mut op = self.load(id)?;
+        let op = self.load(id)?;
         if !op.moving && op.phase == "complete" {
             return Ok(op);
         }
@@ -202,33 +202,33 @@ impl TransferService {
             self.cleanup_staging(&op)?;
             return Ok(op);
         }
-        if matches!(
+        let needs_rollback = matches!(
             op.phase.as_str(),
             "ready" | "rollback_required" | "aborting"
-        ) {
-            op.phase = "aborting".into();
-            self.save(&op)?;
-            self.rollback(&op)?;
-        }
-        op.phase = "aborted".into();
-        self.save(&op)?;
-        self.cleanup_staging(&op)?;
-        self.compact_after_finish(&mut op);
-        Ok(op)
+        );
+        self.finish_abort(op, needs_rollback)
     }
     pub fn abort_local(&self, id: &str) -> Result<Operation, TransferError> {
         let _work = self.progress.enter(id);
-        let mut op = self.load(id)?;
+        let op = self.load(id)?;
         if op.moving || op.incoming_digest.is_some() {
             return Err(TransferError::new("move_plan_stale", "此操作不是同机复制"));
         }
         if op.phase == "complete" {
             return Ok(op);
         }
-        if matches!(
+        let needs_rollback = matches!(
             op.phase.as_str(),
             "publishing" | "verifying" | "rollback_required" | "aborting"
-        ) {
+        );
+        self.finish_abort(op, needs_rollback)
+    }
+    fn finish_abort(
+        &self,
+        mut op: Operation,
+        needs_rollback: bool,
+    ) -> Result<Operation, TransferError> {
+        if needs_rollback {
             op.phase = "aborting".into();
             self.save(&op)?;
             self.rollback(&op)?;

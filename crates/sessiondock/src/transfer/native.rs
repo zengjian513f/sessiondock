@@ -500,22 +500,65 @@ pub fn rewrite(
     Ok(result)
 }
 
-/// Verify schema and all target primary keys before any file is published.
-pub fn preflight(native: &Native) -> Result<(), TransferError> {
-    preflight_copy(native, false)
+#[derive(Clone, Copy)]
+enum TableSide {
+    Target,
+    Source,
 }
+
+fn open_rw_db(path: &Path) -> Result<Connection, TransferError> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    Ok(db)
+}
+
+fn same_primary_key(table: &Table, a: &Row, b: &Row) -> bool {
+    table.keys.iter().all(|k| a.get(k) == b.get(k))
+}
+
+fn delete_by_keys(db: &Connection, table: &Table, row: &Row) -> Result<(), TransferError> {
+    let clause = table
+        .keys
+        .iter()
+        .map(|k| format!("{}=?", quote(k)))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    db.execute(
+        &format!("DELETE FROM {} WHERE {clause}", quote(&table.name)),
+        rusqlite::params_from_iter(table.keys.iter().map(|k| sql(&row[k]))),
+    )?;
+    Ok(())
+}
+
+fn read_checked_table(
+    db: &Connection,
+    table: &Table,
+    side: TableSide,
+) -> Result<Table, TransferError> {
+    let Some(current) = read(db, &table.name, &row_ids(table))? else {
+        return Err(match side {
+            TableSide::Target => TransferError::new("move_native_unsupported", "目标表不存在"),
+            TableSide::Source => TransferError::new("move_native_unsupported", "源端原生表不存在"),
+        });
+    };
+    if current.schema != table.schema {
+        return Err(match side {
+            TableSide::Target => TransferError::new("move_plan_stale", "原生数据库结构已变化"),
+            TableSide::Source => {
+                TransferError::new("move_plan_stale", "源端原生记录已变化，保留清理现场")
+            }
+        });
+    }
+    Ok(current)
+}
+
+/// Verify schema and all target primary keys before any file is published.
 pub fn preflight_copy(native: &Native, reuse: bool) -> Result<(), TransferError> {
     for database in &native.databases {
         let db = Connection::open_with_flags(&database.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         for table in &database.tables {
-            let current = read(&db, &table.name, &row_ids(table))?
-                .ok_or_else(|| TransferError::new("move_native_unsupported", "目标表不存在"))?;
-            if current.schema != table.schema {
-                return Err(TransferError::new(
-                    "move_plan_stale",
-                    "原生数据库结构已变化",
-                ));
-            }
+            let current = read_checked_table(&db, table, TableSide::Target)?;
             if reuse
                 && !shared_table(&table.name)
                 && current.rows.iter().any(|row| !table.rows.contains(row))
@@ -532,7 +575,7 @@ pub fn preflight_copy(native: &Native, reuse: bool) -> Result<(), TransferError>
                 if let Some(existing) = current
                     .rows
                     .iter()
-                    .find(|r| table.keys.iter().all(|k| r.get(k) == row.get(k)))
+                    .find(|r| same_primary_key(table, r, row))
                 {
                     if (reuse || shared_table(&table.name)) && existing == row {
                         continue;
@@ -637,19 +680,12 @@ pub fn preflight_prefix(
     for database in &mut before.databases {
         let db = Connection::open_with_flags(&database.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         for table in &mut database.tables {
-            let current = read(&db, &table.name, &row_ids(table))?
-                .ok_or_else(|| TransferError::new("move_native_unsupported", "目标表不存在"))?;
-            if current.schema != table.schema {
-                return Err(TransferError::new(
-                    "move_plan_stale",
-                    "原生数据库结构已变化",
-                ));
-            }
+            let current = read_checked_table(&db, table, TableSide::Target)?;
             for old in &current.rows {
                 let next = table
                     .rows
                     .iter()
-                    .find(|row| table.keys.iter().all(|k| row.get(k) == old.get(k)));
+                    .find(|row| same_primary_key(table, row, old));
                 let Some(next) = next else {
                     if shared_table(&table.name) {
                         continue;
@@ -719,10 +755,7 @@ fn update_row(db: &Connection, table: &Table, row: &Row) -> Result<(), TransferE
 /// projection. Shared projects remain in place for unrelated source sessions.
 pub fn retire(native: &Native, apply: bool) -> Result<(), TransferError> {
     for database in native.databases.iter().rev() {
-        let mut db =
-            Connection::open_with_flags(&database.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA foreign_keys=ON")?;
+        let mut db = open_rw_db(&database.path)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for table in database
             .tables
@@ -730,14 +763,7 @@ pub fn retire(native: &Native, apply: bool) -> Result<(), TransferError> {
             .rev()
             .filter(|t| !shared_table(&t.name))
         {
-            let current = read(&tx, &table.name, &row_ids(table))?
-                .ok_or_else(|| TransferError::new("move_native_unsupported", "源端原生表不存在"))?;
-            if current.schema != table.schema {
-                return Err(TransferError::new(
-                    "move_plan_stale",
-                    "源端原生记录已变化，保留清理现场",
-                ));
-            }
+            let current = read_checked_table(&tx, table, TableSide::Source)?;
             // A large projection must not scan every planned row for every
             // current row. Index only primary keys, then compare the full row.
             // Keep buckets for nullable/duplicate keys and old keyless journals.
@@ -784,16 +810,7 @@ pub fn retire(native: &Native, apply: bool) -> Result<(), TransferError> {
                 );
                 for (index, row) in current.rows.iter().enumerate() {
                     progress.set(index as u64);
-                    let clause = table
-                        .keys
-                        .iter()
-                        .map(|k| format!("{}=?", quote(k)))
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
-                    tx.execute(
-                        &format!("DELETE FROM {} WHERE {clause}", quote(&table.name)),
-                        rusqlite::params_from_iter(table.keys.iter().map(|k| sql(&row[k]))),
-                    )?;
+                    delete_by_keys(&tx, table, row)?;
                 }
             }
         }
@@ -950,10 +967,7 @@ pub fn insert_with_prefix(
     before: Option<&Native>,
 ) -> Result<(), TransferError> {
     for database in &native.databases {
-        let mut db =
-            Connection::open_with_flags(&database.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA foreign_keys=ON")?;
+        let mut db = open_rw_db(&database.path)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS _sessiondock_clone_journal (operation_id TEXT PRIMARY KEY, receipt TEXT NOT NULL)")?;
         let mut inserted = database.clone();
@@ -962,14 +976,7 @@ pub fn insert_with_prefix(
         }
         let mut replaced = inserted.clone();
         for (table_index, table) in database.tables.iter().enumerate() {
-            let current = read(&tx, &table.name, &row_ids(table))?
-                .ok_or_else(|| TransferError::new("move_native_unsupported", "目标表不存在"))?;
-            if current.schema != table.schema {
-                return Err(TransferError::new(
-                    "move_plan_stale",
-                    "原生数据库结构已变化",
-                ));
-            }
+            let current = read_checked_table(&tx, table, TableSide::Target)?;
             let approved = before
                 .and_then(|n| n.databases.iter().find(|d| d.path == database.path))
                 .and_then(|d| d.tables.iter().find(|t| t.name == table.name));
@@ -999,7 +1006,7 @@ pub fn insert_with_prefix(
                     && let Some(existing) = current
                         .rows
                         .iter()
-                        .find(|r| table.keys.iter().all(|k| r.get(k) == row.get(k)))
+                        .find(|r| same_primary_key(table, r, row))
                 {
                     if existing == row {
                         continue;
@@ -1050,9 +1057,7 @@ pub fn insert_with_prefix(
 /// row is retained and the operation stays blocked for recovery.
 pub fn rollback(native: &Native, operation: &str) -> Result<(), TransferError> {
     for database in native.databases.iter().rev() {
-        let mut db =
-            Connection::open_with_flags(&database.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        db.execute_batch("PRAGMA foreign_keys=ON")?;
+        let mut db = open_rw_db(&database.path)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let exists:i64=tx.query_row("SELECT count(*) FROM sqlite_master WHERE name='_sessiondock_clone_journal' AND type='table'",[],|r|r.get(0))?;
         if exists == 0 {
@@ -1125,10 +1130,14 @@ pub fn rollback(native: &Native, operation: &str) -> Result<(), TransferError> {
                     .find(|t| t.name == table.name)
                     .unwrap();
                 for original in &old.rows {
-                    let same_key =
-                        |r: &&Row| table.keys.iter().all(|k| r.get(k) == original.get(k));
-                    let found = current.rows.iter().find(same_key);
-                    let published = planned.rows.iter().find(same_key);
+                    let found = current
+                        .rows
+                        .iter()
+                        .find(|r| same_primary_key(table, r, original));
+                    let published = planned
+                        .rows
+                        .iter()
+                        .find(|r| same_primary_key(table, r, original));
                     if found == Some(original) {
                         continue;
                     }
@@ -1142,11 +1151,11 @@ pub fn rollback(native: &Native, operation: &str) -> Result<(), TransferError> {
                 }
             }
             for row in &table.rows {
-                let found = current
+                if let Some(found) = current
                     .rows
                     .iter()
-                    .find(|r| table.keys.iter().all(|k| r.get(k) == row.get(k)));
-                if let Some(found) = found {
+                    .find(|r| same_primary_key(table, r, row))
+                {
                     if found != row {
                         return Err(TransferError::new(
                             "move_recovery_required",
@@ -1159,17 +1168,7 @@ pub fn rollback(native: &Native, operation: &str) -> Result<(), TransferError> {
                             "本次导入的项目或分组已被其他记录引用，保留现场",
                         ));
                     }
-                    let clause = table
-                        .keys
-                        .iter()
-                        .map(|k| format!("{}=?", quote(k)))
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
-                    let values = table.keys.iter().map(|k| sql(&row[k])).collect::<Vec<_>>();
-                    tx.execute(
-                        &format!("DELETE FROM {} WHERE {clause}", quote(&table.name)),
-                        rusqlite::params_from_iter(values),
-                    )?;
+                    delete_by_keys(&tx, table, row)?;
                 }
             }
         }
