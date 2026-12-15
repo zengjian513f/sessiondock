@@ -780,7 +780,7 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
     for gate in ('rewind-reply', 'rewind-reply-db'):
         (fixture.root / 'release' / gate).unlink(missing_ok=True)
     fixture.release('rewind-echo')
-    prompt = 'hold:rewind-echo'
+    prompt = '/swarm hold:rewind-echo'
     abandoned = '这条旧消息已回退'
     theme = 'dark' if width < 720 else 'light'
     context = browser.new_context(viewport={'width': width, 'height': 900}, color_scheme=theme,
@@ -911,7 +911,8 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
         page.keyboard.press('Escape')
         expect(operation).to_be_visible()
         # Repeat a message already present in retained history. The new
-        # delivery must use the reused index, even without a stream echo.
+        # delivery must use the reused index, even when Agy generates its own
+        # clientMessageId in SQLite and omits the stream echo.
         (fixture.root / 'rewind-reply-delay').touch()
         receipt = send(page, prompt)
         expect(operation).to_have_count(1)
@@ -924,6 +925,7 @@ def exercise_rewind_echo(browser, base, fixture, screenshots, width=1280):
         page.wait_for_function('''id => window.__agySnapshot?.raw?.items.some(
             item => item.request_id === id && item.role === 'user' && item.native_echo)''',
             arg=receipt['request_id'])
+        expect(live.locator('.msg[data-role="user"]').filter(has_text=prompt)).to_have_count(0)
         # Cross a history poll with the new user step and the old reply still
         # in both SQLite and JSONL.
         page.wait_for_timeout(2200)

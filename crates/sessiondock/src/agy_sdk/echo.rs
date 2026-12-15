@@ -4,7 +4,7 @@ use crate::sdk_message_time::MessageTime;
 use crate::sessions::agy::steps::bytes_field;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 fn unbound(item: &Value) -> bool {
     item["role"] == "user" && item["native_id"].is_null() && item["status"] != "unknown"
@@ -125,29 +125,30 @@ pub(super) async fn compacted_since(process: &ProcessConfig, live: &Live, first:
 // The native uncompressed CascadeStep stores UserInput at field 19, whose
 // fields 2 and 19 are userResponse and clientMessageId (Agy 1.5.9).
 pub(super) async fn refresh(process: &ProcessConfig, live: &Live, turn: &Turn) {
-    let (requests, stdin) = {
+    let (controls, stdin) = {
         let data = live.data.lock().unwrap();
-        let requests: Vec<String> = data
+        let controls: HashMap<String, bool> = data
             .items
             .iter()
-            .filter(|item| unbound(item) && is_control_input(item))
-            .filter_map(|item| item["request_id"].as_str().map(str::to_owned))
+            .filter(|item| is_control_input(item))
+            .filter_map(|item| Some((item["request_id"].as_str()?.to_owned(), unbound(item))))
             .collect();
         let stdin = turn.first_native_step.filter(|_| {
             data.items
                 .iter()
                 .any(|item| unbound(item) && item["request_id"] == turn.id)
         });
-        (requests, stdin)
+        (controls, stdin)
     };
-    if requests.is_empty() && stdin.is_none() {
+    let pending_controls = controls.values().any(|&pending| pending);
+    if !pending_controls && stdin.is_none() {
         return;
     }
     let path = process.native_path(&live.sid);
     let stdin = stdin.map(|first| (first, turn.id.clone(), turn.text.clone()));
     let matches = tokio::task::spawn_blocking(move || -> Option<Vec<(u64, String)>> {
         let db = read_steps(&path).ok()?;
-        let first = if requests.is_empty() { stdin.as_ref()?.0 } else { 0 };
+        let first = if pending_controls { 0 } else { stdin.as_ref()?.0 };
         let mut query = db.prepare("SELECT idx, step_payload FROM steps WHERE idx>=?1 AND step_type=14 AND status=3 AND step_format=0 AND step_payload IS NOT NULL").ok()?;
         let rows = query.query_map([first], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, Vec<u8>>(1)?))).ok()?;
         let mut found = Vec::new();
@@ -156,17 +157,18 @@ pub(super) async fn refresh(process: &ProcessConfig, live: &Live, turn: &Turn) {
         for row in rows {
             let (index, payload) = row.ok()?;
             let Some(user) = bytes_field(&payload, 19) else { continue; };
-            if let Some(id) = bytes_field(user, 19).filter(|id| !id.is_empty()) {
-                if let Some(request) = requests.iter().find(|request| request.as_bytes() == id) {
+            let client_id = bytes_field(user, 19).and_then(|id| std::str::from_utf8(id).ok());
+            if let Some((request, pending)) = client_id.and_then(|id| controls.get_key_value(id)) {
+                if *pending {
                     found.push((index, request.clone()));
                 }
             } else if let Some((first, _, text)) = &stdin
                 && index >= *first
                 && bytes_field(user, 2) == Some(text.as_bytes())
             {
-                // stdin has no clientMessageId. Only a unique matching row
-                // written after this serialized turn's pre-send checkpoint
-                // can supply the missing echo, including after index reuse.
+                // The stdin frame carries no request ID, and Agy can generate
+                // its own clientMessageId. Require a unique exact input match
+                // after the pre-send checkpoint, including after index reuse.
                 ambiguous |= stdin_step.replace(index).is_some();
             }
         }

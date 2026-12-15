@@ -371,12 +371,14 @@ for line in sys.stdin:
     content='<USER_REQUEST>\n'+text+'\n</USER_REQUEST>'
     if (root/'model-notice').exists():
         content+='\n<USER_SETTINGS_CHANGE>\n'+(root/'model-notice').read_text()+'\n</USER_SETTINGS_CHANGE>'
-    rewind_reply=text=='hold:rewind-echo' and (root/'rewind-reply-delay').exists()
+    rewind_prompt=text=='/swarm hold:rewind-echo'
+    rewind_reply=rewind_prompt and (root/'rewind-reply-delay').exists()
     rewind_created='2026-10-18T00:01:00Z'
     after_rewind_clock = {'created_at':'2026-10-18T00:02:00Z'} if text in (
         'hold:rewind-foreground','继续使用同一个 Agy 实例') else {}
     native_record('USER_INPUT',content,input_text=text,
-                  **({'created_at':rewind_created} if rewind_reply else after_rewind_clock))
+                  **({'created_at':rewind_created, 'client_message_id':str(uuid.uuid4())}
+                     if rewind_reply else after_rewind_clock))
     # A reused index can be persisted without another headless notification.
     if index!=rewound_index and not (text=='hold:foreground' and (root/'omit-foreground-echo').exists()):
         step('user_input',state='DONE')
@@ -586,7 +588,8 @@ for line in sys.stdin:
         advance()
         result('SUCCESS',answer)
         continue
-    if text=='hold:rewind-echo':
+    if rewind_prompt:
+        text='hold:rewind-echo'
         from datetime import datetime, timezone
         stamp=datetime.now(timezone.utc).isoformat()
         for prompt in ('核对报告','检查任务进度'):
