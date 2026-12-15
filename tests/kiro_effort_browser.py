@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Kiro native effort capability and stale-value handling through Chromium."""
 from __future__ import annotations
+
 import argparse
 import json
 from pathlib import Path
@@ -9,6 +10,7 @@ import tempfile
 from types import SimpleNamespace
 
 from kiro_sdk_fixtures import FakeKiroAcp, KiroFixture
+from sdk_usage_fixtures import refresh_native_sdk_models, select_sdk_model
 
 
 class EffortPeer(FakeKiroAcp):
@@ -117,7 +119,8 @@ def run(args):
 
                 # A supported model can still set high. Switching back drops
                 # the formerly confirmed value in snapshots and the picker.
-                page.locator("#sdk-model").select_option("claude-haiku-5.5")
+                refresh_native_sdk_models(page, args.screenshots / 'kiro-model-refresh.png' if args.screenshots else None)
+                select_sdk_model(page, "claude-haiku-5.5")
                 page.wait_for_function("window.__kiroSnapshot.model === 'claude-haiku-5.5'")
                 expect(page.locator("#sdk-effort")).to_be_visible()
                 expect(page.locator("#sdk-effort")).to_be_enabled()
@@ -144,12 +147,12 @@ def run(args):
                 page.locator("#sdk-send").click()
                 page.wait_for_function("window.__kiroSnapshot.items.some(item => item.text?.includes('Synthetic no-effort reply'))")
                 page.wait_for_function("!window.__kiroSnapshot.running")
-                page.locator("#sdk-model").select_option("claude-haiku-5.5")
+                select_sdk_model(page, "claude-haiku-5.5")
                 page.wait_for_function("window.__kiroSnapshot.model === 'claude-haiku-5.5'")
                 expect(page.locator("#sdk-effort")).to_be_visible()
                 expect(page.locator("#sdk-effort")).to_have_value("max")
                 expect(page.locator("#sdk-model")).to_be_enabled()
-                page.locator("#sdk-model").select_option("auto")
+                select_sdk_model(page, "auto")
                 page.wait_for_function("window.__kiroSnapshot.model === 'auto' && window.__kiroSnapshot.effort === null")
 
                 # Refresh restores the checkpoint without reviving old effort.

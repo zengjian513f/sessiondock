@@ -17,7 +17,7 @@ import tempfile
 from types import SimpleNamespace
 
 from playwright.sync_api import expect, sync_playwright
-from sdk_usage_fixtures import assert_inline_usage, assert_usage_outside_menu, close_more, refresh_usage, reveal
+from sdk_usage_fixtures import select_sdk_model, assert_inline_usage, assert_usage_outside_menu, close_more, refresh_usage, reveal
 from sdk_ui_fixtures import reveal_sdk_tool, start_sdk
 
 from codex_sdk_browser import server
@@ -159,8 +159,7 @@ def exercise(browser, base, fixture, screenshots):
     assert pending["running"] and pending["requests"][0]["type"] == "approval"
     expect(page.locator('.sdk-request .sdk-request-title')).to_contain_text('Synthetic permission for <workspace> & notes')
     prompts_before_settings = len(fixture.received('session/prompt'))
-    if not page.locator('#sdk-model').is_visible():page.locator('#sdk-more').click()
-    page.locator('#sdk-model').select_option('fake-other')
+    select_sdk_model(page, 'fake-other')
     expect(page.locator('#sdk-model')).to_be_enabled()
     page.locator('#sdk-effort').select_option('high')
     expect(page.locator('#sdk-send')).to_be_enabled()

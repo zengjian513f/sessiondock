@@ -572,6 +572,7 @@ const SdkUI = {
     const button = pane.querySelector('#sdk-model-pick');
     const label = button.firstElementChild;
     const menu = pane.querySelector('#sdk-model-menu');
+    const refreshButton = menu.querySelector('.sdk-model-refresh');
     const pickerModels = () => {
       if (select._pickerModels && select._modelBaseLen === select.options.length) return select._pickerModels;
       const opts = select.options, list = [];
@@ -602,7 +603,12 @@ const SdkUI = {
     });
     view.syncModelPicker = () => {
       const count = select.options.length - (select.options[0]?.hidden ? 1 : 0);
-      const usePopover = Boolean(refreshCatalog) || ConversationUI.modelSearchNeeded(count);
+      const canRefresh = Boolean(refreshButton) && view.capabilities?.models !== false;
+      if (refreshButton) {
+        refreshButton.disabled = !canRefresh;
+        refreshButton.closest('.sdk-model-menu-footer').hidden = !canRefresh;
+      }
+      const usePopover = canRefresh || ConversationUI.modelSearchNeeded(count);
       if (button.hidden === usePopover) {
         const focused = document.activeElement === (usePopover ? select : button) || picker.isOpen();
         select.hidden = usePopover;
@@ -2018,7 +2024,11 @@ const SdkUI = {
     const rowWidth = row.clientWidth;
     if (row.dataset.footerWidth && Number(row.dataset.footerWidth) !== rowWidth) view.closeToolbarMenus();
     // Reparenting overflow controls would dismiss their nested popover and lose the search.
-    if (row.querySelector('#sdk-model-menu:popover-open')) return;
+    const openModelMenu = row.querySelector('#sdk-model-menu:popover-open');
+    if (openModelMenu) {
+      ConversationUI.placePopover(openModelMenu, row.querySelector('#sdk-model-pick'), 360);
+      return;
+    }
     const controlMeta = n => {
       const modelSelect = n.id === 'sdk-model' ? n : n.querySelector('#sdk-model');
       if (!modelSelect) return [n.hidden, n.textContent, n.querySelector('select')?.value];

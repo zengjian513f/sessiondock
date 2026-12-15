@@ -11,6 +11,8 @@ Other sources do not offer it; Codex subagents use the same view. No real CLI or
 """
 from __future__ import annotations
 
+from sdk_usage_fixtures import select_sdk_model
+
 import argparse
 import asyncio
 from contextlib import contextmanager
@@ -395,7 +397,7 @@ def browser_check(corpus, base, fake, screenshots=None):
             expect(command_box).to_have_value('')
             command_box.fill('/model')
             pane.locator('#sdk-send').click()
-            expect(pane.locator('#sdk-model')).to_be_focused()
+            expect(pane.locator('#sdk-model-pick')).to_be_focused()
             command_box.fill('/effort')
             pane.locator('#sdk-send').click()
             expect(pane.locator('#sdk-effort')).to_be_focused()
@@ -420,14 +422,14 @@ def browser_check(corpus, base, fake, screenshots=None):
             expect(effort).to_have_value("xhigh")
             fake.set_settings("fake-sol", "high")
             expect(model).to_have_value("fake-sol")
-            model.select_option("fake-luna")
+            select_sdk_model(page, "fake-luna")
             expect(effort.locator('option[value="medium"]')).to_have_count(1)
             effort.select_option("medium")
             expect(effort).to_be_enabled()
             fake.set_settings("fake-sol", "low")
             expect(model).to_have_value("fake-sol")
             expect(effort).to_have_value("low")
-            model.select_option("fake-luna")
+            select_sdk_model(page, "fake-luna")
             expect(model).to_be_enabled()
             effort.select_option("medium")
             expect(effort).to_be_enabled()

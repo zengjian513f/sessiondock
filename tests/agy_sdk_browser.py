@@ -26,7 +26,7 @@ from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 from playwright.sync_api import expect, sync_playwright
-from sdk_usage_fixtures import assert_inline_usage, assert_usage_outside_menu, close_more, refresh_usage
+from sdk_usage_fixtures import select_sdk_model, assert_inline_usage, assert_usage_outside_menu, close_more, refresh_usage
 from agy_sdk_fixtures import AgyFixture, MODEL, SID, TITLE
 from history_fixtures import BINARY, REPO, Corpus, claude_row, isolated_server
 from hub_fixtures import Hub
@@ -431,7 +431,7 @@ def exercise(browser, base, fixture, screenshots=None):
         models = post(page, base, 'models', {'uid': uid})
         assert MODEL in [row['id'] for row in models['models']], models
         assert not fixture.inputs(), 'open/model discovery must not submit a prompt'
-        page.locator('#sdk-model').select_option('synthetic-agy')
+        select_sdk_model(page, 'synthetic-agy')
         expect(page.locator('#sdk-model')).to_be_enabled()
         expect(page.locator('#sdk-effort')).to_be_visible()
         page.locator('#sdk-effort').select_option('high')

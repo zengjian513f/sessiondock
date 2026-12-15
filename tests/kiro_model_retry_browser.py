@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Kiro model/transient failure backoff, cancellation and no input replay in Chromium."""
 from __future__ import annotations
+
 import argparse
 from contextlib import ExitStack
 import json
@@ -10,6 +11,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 from kiro_sdk_fixtures import FakeKiroAcp, KiroFixture
+from sdk_usage_fixtures import select_sdk_model
 
 CONTINUE = '重试：继续上次未完成的任务。保留已完成的工作，从未完成处继续，不要重复执行已完成的操作。'
 ERROR = "The model 'claude-opus-5.5' is not available. Please select a different model and try again. (Request ID: fixture-model-error)"
@@ -142,7 +144,7 @@ def exercise(browser, base, fixture, width, theme, shots, long=False, binary=Non
     send('FAIL change settings');wait(15)
     # Use the existing model selector, not a direct backend mutation.
     current=page.locator('#sdk-model').input_value()
-    page.locator('#sdk-model').select_option('claude-haiku-5.5' if current=='auto' else 'auto')
+    select_sdk_model(page, 'claude-haiku-5.5' if current=='auto' else 'auto')
     page.wait_for_function('!SdkView.raw.retry')
     send('OTHER_ERROR')
     page.wait_for_function('SdkView.raw.error?.includes("authentication failed")')

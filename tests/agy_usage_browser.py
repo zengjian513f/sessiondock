@@ -18,7 +18,7 @@ from node_auth_fixtures import TOKEN, node_env
 from sdkhost_fixtures import stop_private_sdkhosts
 from history_fixtures import BINARY, REPO, Corpus, isolated_server
 from send_browser import initialize
-from sdk_usage_fixtures import assert_inline_usage, assert_usage_outside_menu, refresh_usage
+from sdk_usage_fixtures import select_sdk_model, assert_inline_usage, assert_usage_outside_menu, refresh_usage
 
 
 def compact_button(page):
@@ -129,8 +129,7 @@ def exercise(browser, base, fixture, screenshots):
     for route in held_open:route.continue_()
     context.unroute('**/api/native-sdk/open')
     page.wait_for_function('NativeSdkView.connected && !NativeSdkView.loadingUsage && !!NativeSdkView.raw.session_id')
-    if not page.locator('#sdk-model').is_visible():page.locator('#sdk-more').click()
-    page.locator('#sdk-model').select_option('gemini-synthetic')
+    select_sdk_model(page, 'gemini-synthetic')
     page.wait_for_function('!NativeSdkView.settingChoices.size')
     page.keyboard.press('Escape')
     # No token data: only the selected pool stays inline; no empty token card.
@@ -191,8 +190,7 @@ def exercise(browser, base, fixture, screenshots):
                                ('unknown-synthetic',['Gemini','Claude/GPT'],[]),
                                ('gemini-synthetic',['Gemini'],['Claude/GPT'])]:
         page.keyboard.press('Escape')
-        if not page.locator('#sdk-model').is_visible():page.locator('#sdk-more').click()
-        page.locator('#sdk-model').select_option(model)
+        select_sdk_model(page, model)
         page.wait_for_function('!NativeSdkView.settingChoices.size')
         expect(footer.locator('.sdk-quota-name')).to_have_text(inline)
         if not page.locator('#sdk-more-menu').is_visible():page.locator('#sdk-more').click()

@@ -18,7 +18,7 @@ from playwright.sync_api import expect, sync_playwright
 from codex_sdk_browser import THREAD, build, server
 from codex_sdk_controls_browser import ControlsServer
 from history_fixtures import BINARY
-from sdk_usage_fixtures import assert_inline_usage, assert_reset_countdown
+from sdk_usage_fixtures import select_sdk_model, assert_inline_usage, assert_reset_countdown
 
 
 def single_row(page):
@@ -77,15 +77,15 @@ def exercise(browser, base, corpus, fake, theme, scale, screenshots):
         assert not page.locator(selector + ' option[value=""]').count(), selector
         assert not any(word in page.locator(selector).text_content() for word in ('沿用', '未返回', 'Default')), selector
     fake.set_settings('fake-sol', 'high')
-    model_picker = page.locator('#sdk-model')
-    expect(model_picker).to_have_value('fake-sol')
+    model_picker = page.locator('#sdk-model-pick')
+    expect(page.locator('#sdk-model')).to_have_value('fake-sol')
     short_width = model_picker.bounding_box()['width']
     assert 60 * scale / 100 < short_width < 130 * scale / 100, short_width
     if screenshots:
         page.screenshot(path=str(screenshots / f'{theme}-{scale}-short-models.png'))
     fake.set_settings('gpt-6.1-sol-realistic-long-model-name-2026-10-17', 'xhigh')
     expect(page.locator('#sdk-model')).to_have_value('gpt-6.1-sol-realistic-long-model-name-2026-10-17')
-    page.wait_for_function('width => document.querySelector("#sdk-model").getBoundingClientRect().width > width + 5', arg=short_width)
+    page.wait_for_function('width => document.querySelector("#sdk-model-pick").getBoundingClientRect().width > width + 5', arg=short_width)
     fake.settings['serviceTier'] = 'ultrafast'
     fake.set_settings(fake.settings['model'], fake.settings['effort'])
     expect(page.locator('#sdk-tier')).to_have_value('ultrafast')
@@ -201,7 +201,7 @@ def exercise(browser, base, corpus, fake, theme, scale, screenshots):
     assert not fake.methods('account/rateLimitResetCredit/consume')
     page.locator('#sdk-input').fill('窄屏下保留尚未发送的草稿 / realistic project')
     page.locator('#sdk-more').click()
-    page.locator('#sdk-model').select_option('fake-luna')
+    select_sdk_model(page, 'fake-luna')
     page.locator('#sdk-effort').select_option('medium')
     page.keyboard.press('Escape')
     expect(page.locator('#sdk-input')).to_have_value('窄屏下保留尚未发送的草稿 / realistic project')

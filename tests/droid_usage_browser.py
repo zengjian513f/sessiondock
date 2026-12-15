@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Droid context and account quotas stay visible; cumulative usage leaves the footer."""
 import tempfile
+from sdk_usage_fixtures import select_sdk_model
 from datetime import datetime
 import json
 import re
@@ -46,16 +47,14 @@ def check(page,base,f,state,out,hub=False):
     page.screenshot(path=str(out/'sdk-mobile-dark.png'),full_page=True)
     for model,expected in [('glm-synthetic','Standard'),('custom:synthetic',None),('claude-synthetic','Standard')]:
         page.keyboard.press('Escape')
-        if not page.locator('#sdk-model').is_visible():page.locator('#sdk-more').click()
-        page.locator('#sdk-model').select_option(model)
+        select_sdk_model(page, model)
         page.wait_for_function('!NativeSdkView.settingChoices.size')
         expect(gauges.locator('.sdk-quota-name')).to_have_text([expected] if expected else ['Standard','Core'])
     state['used']=100
     send(page,'/usage')
     expect(gauges).to_contain_text('100%')
     page.keyboard.press('Escape')
-    if not page.locator('#sdk-model').is_visible():page.locator('#sdk-more').click()
-    page.locator('#sdk-model').select_option('glm-synthetic')
+    select_sdk_model(page, 'glm-synthetic')
     expect(gauges.locator('.sdk-quota-name')).to_have_text(['Core'])
     if not page.locator('#sdk-more-menu').is_visible():page.locator('#sdk-more').click()
     expect(page.locator('#sdk-more-menu .sdk-quota-name')).to_have_text(['Standard'])

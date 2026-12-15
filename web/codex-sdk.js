@@ -30,7 +30,8 @@ const CodexSdkView = {
     this.limits=null;this.cachedUsage=remembered?.usage || null;
     this.limitsRecordedAt=null;this.limitsAccountAt=null;
     SdkUI.mount(this, {name: 'Codex', readOnly, historyReady,
-      settings: (view, values) => CodexSdkControls.settings(view, values)});
+      settings: (view, values) => CodexSdkControls.settings(view, values),
+      refreshModels: () => this.loadModels(generation, {refresh: true})});
     pane.querySelector('.sdk-gauges').innerHTML = `
       <span class="sdk-gauge" data-gauge="context" hidden></span>
       <span class="sdk-gauge" data-gauge="5h" hidden></span>
@@ -211,14 +212,23 @@ const CodexSdkView = {
     if (this.openFailed) this.start(this.generation);
   },
 
-  async loadModels(generation) {
+  async loadModels(generation, {refresh = false} = {}) {
+    if (!this.current(generation)) return false;
     try {
-      const response = await fetch(appUrl(`api/codex-sdk/models?${new URLSearchParams({uid: this.uid, ...(this.agent ? {agent: this.agent} : {})})}`));
+      const params = new URLSearchParams({uid: this.uid});
+      if (this.agent) params.set('agent', this.agent);
+      if (refresh) params.set('refresh', '1');
+      const request = fetch(appUrl(`api/codex-sdk/models?${params}`), {cache: 'no-store'});
+      this.modelCatalogRequest = request;
+      const response = await request;
       const data = await response.json();
-      if (!this.current(generation) || !data?.ok) return;
-      this.models = (data.raw?.data || []).filter(model => !model.hidden);
+      if (!this.current(generation) || this.modelCatalogRequest !== request || !data?.ok) return false;
+      const models = (data.raw?.data || []).filter(model => !model.hidden);
+      if (refresh && !models.length) return false;
+      this.models = models;
       this.paintPickers();
-    } catch { /* 模型列表只影响选择器，发送仍使用会话当前设置 */ }
+      return true;
+    } catch { return false; }
   },
 
   // ---------------------------------------------------------------- 用量
@@ -1175,7 +1185,13 @@ const CodexSdkView = {
         if (value) {
           if (![...select.options].some(option => option.value === value)) throw new Error(`${command === 'model' ? '模型' : '推理强度'}不在可选列表中`);
           await CodexSdkControls.settings(this, {[command]:value});
-        } else select.focus();
+        } else {
+          const trigger = command === 'model'
+            ? this.pane.querySelector('#sdk-model-pick:not([hidden])') || select : select;
+          const overflow = trigger.closest('#sdk-more-menu');
+          if (overflow && !overflow.matches(':popover-open')) this.pane.querySelector('#sdk-more').click();
+          trigger.focus();
+        }
         break;
       }
       case 'status': this.setNotice(`模型：${this.summary?.settings?.model || '未返回'}；推理强度：${this.summary?.settings?.effort || '未返回'}；${this.turn ? '运行中' : '空闲'}`); break;

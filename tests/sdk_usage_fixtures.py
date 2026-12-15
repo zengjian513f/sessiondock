@@ -1,4 +1,5 @@
 """Browser interactions for always-visible SDK usage and optional details."""
+import json
 import re
 import time
 from playwright.sync_api import expect
@@ -60,6 +61,30 @@ def reveal(page, selector):
         page.locator('#sdk-more').click()
     expect(control).to_be_visible()
     return control
+
+
+def select_sdk_model(page, model):
+    page.evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+    reveal(page, '#sdk-model-pick').click()
+    page.locator(f'#sdk-model-options [role="option"][title={json.dumps(model)}]').click()
+
+
+def refresh_native_sdk_models(page, screenshot=None):
+    reveal(page, '#sdk-model-pick').click()
+    menu = page.locator('#sdk-model-menu')
+    with page.expect_request('**/api/native-sdk/models') as request:
+        menu.get_by_role('button', name='刷新模型列表').click()
+    assert request.value.post_data_json['refresh'] is True
+    expect(menu.get_by_role('status')).to_have_text('已刷新')
+    page.wait_for_function('''() => {
+        const trigger = document.querySelector('#sdk-model-pick').getBoundingClientRect();
+        const menu = document.querySelector('#sdk-model-menu').getBoundingClientRect();
+        const anchor = trigger.left + trigger.width / 2;
+        return trigger.width > 0 && menu.left <= anchor && menu.right >= anchor;
+    }''')
+    if screenshot:
+        page.screenshot(path=screenshot)
+    menu.get_by_role('button', name='刷新模型列表').press('Escape')
 
 
 def close_more(page):

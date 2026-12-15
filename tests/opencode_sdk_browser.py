@@ -16,7 +16,7 @@ import tempfile
 from types import SimpleNamespace
 
 from playwright.sync_api import expect, sync_playwright
-from sdk_usage_fixtures import assert_inline_usage, assert_usage_outside_menu, reveal
+from sdk_usage_fixtures import select_sdk_model, assert_inline_usage, assert_usage_outside_menu, reveal
 from sdk_ui_fixtures import start_sdk
 
 from browser_runtime import wait_for_async
@@ -169,7 +169,7 @@ def main():
                     listen(uid)
                     expect(page.locator('#sdk-model option[value="synthetic/catalog-tail"]')).to_have_count(1)
                     print('OpenCode SDK: native catalog beyond 600 KB pipe boundary fully reaches browser picker', flush=True)
-                    page.locator('#sdk-model').select_option('synthetic/fake-opencode')
+                    select_sdk_model(page, 'synthetic/fake-opencode')
                     page.locator('#sdk-effort').select_option('high')
                     expect(page.locator('#sdk-send')).to_be_enabled()
                     assert native.sessions[SID]['model']['variant'] == 'high'

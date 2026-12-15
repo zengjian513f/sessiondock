@@ -4,6 +4,7 @@ import argparse
 import json
 import tempfile
 import uuid
+from sdk_usage_fixtures import refresh_native_sdk_models, select_sdk_model
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from droid_sdk_fixtures import DroidFixture
@@ -88,7 +89,8 @@ def check(fixture,base,screenshots):
         open_sdk(page,fixture,expect)
         thinking_references(page,expect,screenshots/'droid-research-wide-light.png' if screenshots else None)
         expect(page.locator('.sdk-history')).to_contain_text('earlier Droid answer')
-        page.locator('#sdk-model').select_option('fake-droid-2')
+        refresh_native_sdk_models(page, screenshots / 'droid-model-refresh.png' if screenshots else None)
+        select_sdk_model(page, 'fake-droid-2')
         expect(page.locator('#sdk-send')).to_be_enabled()
         page.locator('#sdk-effort').select_option('high')
         expect(page.locator('#sdk-send')).to_be_enabled()

@@ -9,6 +9,8 @@ permission answers.
 """
 from __future__ import annotations
 
+from sdk_usage_fixtures import refresh_native_sdk_models, select_sdk_model
+
 import argparse
 import json
 from pathlib import Path
@@ -85,7 +87,8 @@ def browser_check(fixture, base, screenshots):
         assert SECRET not in json.dumps(quiet), "initialize account token leaked into the snapshot"
 
         # Choices apply immediately, without a model prompt.
-        page.locator("#sdk-model").select_option("fake-buddy-2")
+        refresh_native_sdk_models(page, screenshots / 'codebuddy-model-refresh.png' if screenshots else None)
+        select_sdk_model(page, "fake-buddy-2")
         expect(page.locator("#sdk-model")).to_be_enabled()
         page.locator("#sdk-effort").select_option("high")
         expect(page.locator("#sdk-send")).to_be_enabled()

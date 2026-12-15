@@ -1,6 +1,7 @@
 """Confirm out-of-order account notifications before publishing a quota decrease."""
 import argparse
 import asyncio
+from sdk_usage_fixtures import select_sdk_model
 from datetime import datetime, timezone
 from contextlib import ExitStack
 from pathlib import Path
@@ -213,16 +214,14 @@ def main():
                     page.locator('#sdk-more').click()
                     expect(page.locator('#sdk-more-menu .sdk-quota-name')).to_have_text(['Fake Luna'])
                     page.keyboard.press('Escape')
-                    if not page.locator('#sdk-model').is_visible():page.locator('#sdk-more').click()
-                    page.locator('#sdk-model').select_option('fake-luna')
+                    select_sdk_model(page, 'fake-luna')
                     expect(page.locator('[data-gauge="5h"] b')).to_have_text('9%')
                     expect(page.locator('[data-gauge="7d"]')).to_be_hidden()
                     if not page.locator('#sdk-more-menu').is_visible():page.locator('#sdk-more').click()
                     expect(page.locator('#sdk-more-menu .sdk-quota-name')).to_have_text(['Codex'])
                     page.screenshot(path=str(args.screenshots / f'{mode}-{width}-model-pool.png'))
                     page.keyboard.press('Escape')
-                    if not page.locator('#sdk-model').is_visible():page.locator('#sdk-more').click()
-                    page.locator('#sdk-model').select_option('fake-sol')
+                    select_sdk_model(page, 'fake-sol')
                     expect(gauge).to_have_text('0%')
                     page.keyboard.press('Escape')
                     # An unmatched model keeps every available pool visible.

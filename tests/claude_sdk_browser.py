@@ -8,7 +8,7 @@ uses a private PTY running a fixed synthetic shell loop.
 from __future__ import annotations
 
 import argparse
-from sdk_usage_fixtures import assert_inline_usage, assert_usage_outside_menu, close_more, refresh_usage, reveal
+from sdk_usage_fixtures import select_sdk_model, assert_inline_usage, assert_usage_outside_menu, close_more, refresh_usage, reveal
 import base64
 import json
 from pathlib import Path
@@ -217,10 +217,15 @@ def browser_check(fixture, base, screenshots):
                 if request.method == "POST" and "/api/native-sdk/turn" in request.url else None)
         page.on("request", lambda request: settings.append(request.post_data_json)
                 if request.method == "POST" and "/api/native-sdk/settings" in request.url else None)
+        page.route('**/api/native-sdk/models', lambda route: route.fulfill(json={'ok': True, 'raw': {'models': [
+            {'id': 'fake-claude', 'name': 'Synthetic Claude', 'efforts': ['low', 'high']},
+            {'id': 'fake-claude-alt', 'name': 'Synthetic Claude Alternate', 'efforts': ['low', 'high']},
+        ]}}))
         page.goto(base, wait_until="networkidle")
         open_sdk(page, fixture, expect)
         assert len(fixture.frames("spawn")) == 1
-        page.locator('#sdk-model').select_option('fake-claude')
+        select_sdk_model(page, 'fake-claude-alt')
+        select_sdk_model(page, 'fake-claude')
         expect(page.locator('#sdk-model')).to_be_enabled()
         page.locator('#sdk-effort').select_option('high')
         expect(page.locator('#sdk-send')).to_be_enabled()

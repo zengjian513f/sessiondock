@@ -10,6 +10,8 @@ picker and the live footer silently offered no effort. This suite reproduces
 the native schema and asserts effort surfaces on every picker.
 """
 from __future__ import annotations
+
+from sdk_usage_fixtures import select_sdk_model
 import argparse
 import json
 from pathlib import Path
@@ -125,7 +127,7 @@ def run(args):
 
                 # Switch to the effort-bearing model: the live footer must now
                 # surface the native effortLevels and accept a change.
-                page.locator("#sdk-model").select_option("claude-opus-5.5")
+                select_sdk_model(page, "claude-opus-5.5")
                 page.wait_for_function("window.__kiroSnapshot.model === 'claude-opus-5.5'")
                 page.wait_for_function("window.__kiroSnapshot.capabilities.effort === true")
                 expect(page.locator("#sdk-effort")).to_be_visible()
@@ -155,11 +157,11 @@ def run(args):
                 assert auto["efforts"] == [] and auto["hasEffort"] is False, auto
 
                 # Setting effort on a hasEffort:false model is rejected natively.
-                page.locator("#sdk-model").select_option("auto")
+                select_sdk_model(page, "auto")
                 page.wait_for_function("window.__kiroSnapshot.model === 'auto'")
                 rejected = api_raw(page, "settings", {"uid": uid, "effort": "high"})
                 assert rejected["status"] >= 400 and "kiro_sdk_setting_unavailable" in json.dumps(rejected), rejected
-                page.locator("#sdk-model").select_option("claude-opus-5.5")
+                select_sdk_model(page, "claude-opus-5.5")
                 page.wait_for_function("window.__kiroSnapshot.capabilities.effort === true")
 
                 # The NEW-SESSION picker reuses the running session's native

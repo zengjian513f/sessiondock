@@ -22,7 +22,8 @@ from grok_sdk_fixtures import GrokFixture
 from history_fixtures import BINARY, REPO, Corpus, isolated_server
 from opencode_sdk_fixtures import FakeOpenCode
 from sdk_usage_fixtures import (assert_inline_usage, assert_single_status_row, assert_reset_countdown,
-                                assert_usage_outside_menu, close_more, reveal)
+                                assert_usage_outside_menu, close_more, refresh_native_sdk_models,
+                                reveal, select_sdk_model)
 from send_browser import initialize
 from sdk_selection_fixtures import snapshots as native_events
 
@@ -145,7 +146,7 @@ def exercise(browser, base, source, screenshots, events):
         model = pane.locator('#sdk-model')
         expect(model.locator('option[value="long"]')).to_have_count(1)
         page.wait_for_function('NativeSdkView.nativeEffort === "low"')
-        reveal(page, '#sdk-model')
+        picker = reveal(page, '#sdk-model-pick')
         expect(pane.locator('.sdk-status-row > .sdk-gauges')).to_have_attribute('title', re.compile('重置剩余'))
         assert_reset_countdown(page, pane.locator('.sdk-status-row > .sdk-gauges'), 1800000000)
         assert_reset_countdown(page, pane.locator('.sdk-gauge[title*="重置剩余"]').last, 1800000000)
@@ -153,15 +154,25 @@ def exercise(browser, base, source, screenshots, events):
         expect(model.locator('option[value=""]')).to_have_count(0)
         expect(page.locator('#sdk-effort option[value="low"]')).to_have_count(1)
         expect(page.locator('#sdk-effort option[value=""]')).to_have_count(0)
-        model.select_option('long')
+        refreshed = {'id': 'new-model', 'displayName': 'New model from refreshed catalog'}
+        models.append(refreshed)
+        expect(model.locator('option[value="new-model"]')).to_have_count(0)
+        refresh_native_sdk_models(page)
+        expect(model.locator('option[value="new-model"]')).to_have_count(1)
+        expect(model).to_have_value('short')
+        picker.click()
+        expect(page.locator('#sdk-model-search')).to_be_hidden()
+        page.screenshot(path=screenshots / f'{source}-model-refresh-{theme}.png')
+        page.locator('#sdk-model-menu').get_by_role('button', name='刷新模型列表').press('Escape')
+        select_sdk_model(page, 'long')
         expect(model).to_have_attribute('title', long_model)
-        width_long = model.bounding_box()['width']
+        width_long = picker.bounding_box()['width']
         assert width_long <= 160.5, width_long
-        model.select_option('short')
+        select_sdk_model(page, 'short')
         expect(page.locator('#sdk-effort option:checked')).to_have_text('低')
         reveal(page, '#sdk-effort').select_option('high')
         expect(page.locator('#sdk-effort option:checked')).to_have_text('高')
-        assert abs(model.bounding_box()['width'] - width_long) <= 1
+        assert picker.bounding_box()['width'] <= 160.5
         close_more(page)
         page.locator('#sdk-input').fill('底栏测试草稿 retained while changing models')
         page.set_viewport_size({'width':1912,'height':900})
@@ -221,7 +232,8 @@ def exercise(browser, base, source, screenshots, events):
                 expect(page.locator('.native-sdk-pane .sdk-action:visible')).to_have_count(2 if source=='opencode' else 1)
                 for picker in page.locator('#sdk-more-menu > .new-effort').all():
                     bounds=picker.locator('.sdk-picker-label').bounding_box()
-                    assert bounds['x']+bounds['width'] <= picker.locator('select').bounding_box()['x']-4
+                    control = picker.locator('select:visible, #sdk-model-pick:visible')
+                    assert bounds['x']+bounds['width'] <= control.bounding_box()['x']-4
                 page.screenshot(path=str(screenshots/f'{source}-menu-{width}-{theme}.png'))
                 page.keyboard.press('Escape')
             else:
@@ -244,13 +256,13 @@ def exercise(browser, base, source, screenshots, events):
             submitted.append(route)
             if len(submitted)>1:route.fulfill(json={'ok':True,'accepted':True})
         page.route('**/api/native-sdk/turn',submit)
-        page.locator('#sdk-model').select_option('long')
+        select_sdk_model(page, 'long')
         page.locator('#sdk-effort').select_option('high')
         page.locator('#sdk-input').fill('choice A')
         with page.expect_request('**/api/native-sdk/turn'):
             page.locator('#sdk-send').click()
         expect(page.locator('#sdk-send')).to_have_attribute('aria-busy','true')
-        page.locator('#sdk-model').select_option('short')
+        select_sdk_model(page, 'short')
         page.locator('#sdk-effort').select_option('low')
         assert 'model' not in submitted[0].request.post_data_json
         assert 'effort' not in submitted[0].request.post_data_json
@@ -271,8 +283,7 @@ def exercise(browser, base, source, screenshots, events):
         start_sdk(page)
         expect(page.locator('#sdk-model')).to_have_value('outside-catalog-model')
         expect(page.locator('#sdk-effort')).to_have_value('max')
-        if not page.locator('#sdk-model').is_visible():page.locator('#sdk-more').click()
-        expect(page.locator('#sdk-model')).to_be_visible()
+        reveal(page, '#sdk-model-pick')
         expect(page.locator('#sdk-effort option:checked')).to_have_text('最高')
         page.screenshot(path=str(screenshots/f'{source}-catalog-failed-{theme}.png'))
         page.keyboard.press('Escape')

@@ -424,7 +424,7 @@ const ConversationUI = {
     const open = () => {
       if (button.disabled || isOpen()) return;
       const next = models();
-      if (!next.length && !refreshButton) return;
+      if (!next.length && (!refreshButton || refreshButton.disabled)) return;
       setModels(next);
       search.hidden = !this.modelSearchNeeded(all.length);
       search.value = '';
@@ -484,7 +484,7 @@ const ConversationUI = {
         event.stopPropagation();
         close(true);
       } else if (event.key === 'Tab') {
-        if (refreshButton && !event.shiftKey && (event.target === search || event.target === box)) {
+        if (refreshButton && !refreshButton.disabled && !event.shiftKey && (event.target === search || event.target === box)) {
           event.preventDefault();
           refreshButton.focus();
         } else close(true);

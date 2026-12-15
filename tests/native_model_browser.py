@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 import tempfile
 from types import SimpleNamespace
 
@@ -16,7 +17,7 @@ from native_sdk_queue_fixtures import NativeQueueFixture
 from node_auth_fixtures import TOKEN, node_env
 from project_view_browser import open_project_frame
 from sdk_ui_fixtures import start_sdk
-from sdk_usage_fixtures import reveal
+from sdk_usage_fixtures import select_sdk_model, reveal
 
 
 def open_other(browser, base, sid, theme='light'):
@@ -52,7 +53,7 @@ def codex(browser, root, binary, screenshots):
             expect(page.locator('.dhead')).to_contain_text('fake-sol')
             native.set_settings('fake-private-model', 'xhigh')
             expect(page.locator('#sdk-model')).to_have_value('fake-private-model')
-            page.locator('#sdk-model').select_option('fake-luna')
+            select_sdk_model(page, 'fake-luna')
             page.wait_for_function('CodexSdkView.summary?.settings?.model === "fake-luna"')
             assert any(row['params'].get('model') == 'fake-luna'
                        for row in native.methods('thread/settings/update'))
@@ -98,16 +99,27 @@ def exercise_model_search(browser, base, corpus, fake, theme, width, screenshots
         more, overflow = target.locator('#sdk-more'), target.locator('#sdk-more-menu')
         menu, search = target.locator('#sdk-model-menu'), target.locator('#sdk-model-search')
         expect(select.locator('option')).to_have_count(10)
-        expect(trigger).to_be_hidden()
-        if not select.is_visible():
+        command = target.locator('#sdk-input')
+        command.fill('/model')
+        target.locator('#sdk-send').click()
+        expect(trigger).to_be_focused()
+        if not trigger.is_visible():
             more.click()
-        select.click()
+        trigger.click()
         expect(search).to_be_hidden()
-        page.keyboard.press('Escape')
-
+        refresh = menu.get_by_role('button', name='刷新模型列表')
+        expect(refresh).to_be_visible()
+        if screenshots:
+            menu.screenshot(path=screenshots / f'{width}-{theme}-short-model-refresh.png')
         catalog.append(chosen)
-        page.reload(wait_until='domcontentloaded')
+        with page.expect_request('**/api/codex-sdk/models?*') as request:
+            refresh.click()
+        assert parse_qs(urlsplit(request.value.url).query)['refresh'] == ['1']
+        expect(menu.get_by_role('status')).to_have_text('已刷新')
         expect(select.locator('option')).to_have_count(11)
+        expect(search).to_be_visible()
+        expect(menu.get_by_role('option')).to_have_count(11)
+        refresh.press('Escape')
         expect(trigger).to_be_enabled()
         draft = target.locator('#sdk-input')
         draft.fill('Keep this draft while looking for a model')
@@ -314,9 +326,7 @@ def exercise(browser, fixture, screenshots, *, same_model=False):
             page.wait_for_function('NativeSdkView.raw && !NativeSdkView.raw.running')
             expect(page.locator('#sdk-model')).to_have_value(current)
             if source == 'grok':
-                if not page.locator('#sdk-model').is_visible():
-                    page.locator('#sdk-more').click()
-                page.locator('#sdk-model').select_option('fake-other')
+                select_sdk_model(page, 'fake-other')
                 selected(page, 'Fake Other', 'fake-other')
                 current = 'fake-other'
             else:

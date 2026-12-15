@@ -365,7 +365,7 @@ const NativeSdkView = {
     pane.classList.add('native-sdk-pane');
     SdkUI.mount(this, {name, readOnly, historyReady,
       settings: (view, values) => NativeSdkControls.settings(view, values),
-      refreshModels: source === 'omp' ? () => this.loadModels(generation, {refresh: true}) : undefined});
+      refreshModels: () => this.loadModels(generation, {refresh: true})});
     if (agent && readOnly) this.setFeedback('当前子会话只读，请切回主会话发送。');
     NativeSdkControls.mount(this);
     this.mountToolbar(generation);
@@ -658,7 +658,7 @@ const NativeSdkView = {
           select.selectedOptions[0].textContent += '（上次使用）';
       },
       modelTitle: select => select.selectedOptions[0]?.textContent || '模型',
-      hideEmptyModel: !this.models.length && !modelName && (this.readOnly || !this.uid.startsWith('omp:')),
+      hideEmptyModel: !this.models.length && !modelName && (this.readOnly || this.capabilities.models === false),
       syncPicker: true,
       efforts: kiroEffortUnavailable ? [] : selected?.supportedReasoningEfforts || selected?.efforts || [],
       chosenEffort,
