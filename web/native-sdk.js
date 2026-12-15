@@ -364,7 +364,8 @@ const NativeSdkView = {
     const name = SOURCES[source]?.name || NATIVE_SDK_SOURCES[source]?.title || 'Agent';
     pane.classList.add('native-sdk-pane');
     SdkUI.mount(this, {name, readOnly, historyReady,
-      settings: (view, values) => NativeSdkControls.settings(view, values)});
+      settings: (view, values) => NativeSdkControls.settings(view, values),
+      refreshModels: source === 'omp' ? () => this.loadModels(generation, {refresh: true}) : undefined});
     if (agent && readOnly) this.setFeedback('当前子会话只读，请切回主会话发送。');
     NativeSdkControls.mount(this);
     this.mountToolbar(generation);
@@ -607,16 +608,21 @@ const NativeSdkView = {
     }, 1000);
   },
 
-  async loadModels(generation) {
-    if (this.capabilities.models === false) return;
+  async loadModels(generation, {refresh = false} = {}) {
+    if (!this.current(generation) || this.capabilities.models === false) return false;
     try {
-      const response = await this.request('api/native-sdk/models', {uid:this.uid});
-      if (!this.current(generation)) return;
-      this.models = SdkUI.nativeSdkModelCatalog(response.raw || response, '').models;
+      const request = this.request('api/native-sdk/models', {uid:this.uid, ...(refresh ? {refresh:true} : {})});
+      this.modelCatalogRequest = request;
+      const response = await request;
+      if (!this.current(generation) || this.modelCatalogRequest !== request) return false;
+      const {models} = SdkUI.nativeSdkModelCatalog(response.raw || response, '');
+      if (refresh && !models.length) return false;
+      this.models = models;
       this.paintPickers();
       this.layoutToolbar();
       if (this.raw?.pending_launch) this.paintStatus();
-    } catch { /* A failed catalog does not prevent sending with native settings. */ }
+      return true;
+    } catch { return false; }
   },
 
   modelChoices() {
@@ -652,7 +658,7 @@ const NativeSdkView = {
           select.selectedOptions[0].textContent += '（上次使用）';
       },
       modelTitle: select => select.selectedOptions[0]?.textContent || '模型',
-      hideEmptyModel: !this.models.length && !modelName,
+      hideEmptyModel: !this.models.length && !modelName && (this.readOnly || !this.uid.startsWith('omp:')),
       syncPicker: true,
       efforts: kiroEffortUnavailable ? [] : selected?.supportedReasoningEfforts || selected?.efforts || [],
       chosenEffort,

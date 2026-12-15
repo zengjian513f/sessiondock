@@ -12,7 +12,7 @@ from history_fixtures import BINARY
 from hub_fixtures import Hub
 from new_session_model_browser import open_dialog
 from node_auth_fixtures import TOKEN, free_port, node_env
-from omp_sdk_fixtures import GATEWAY_MODELS, OmpFixture
+from omp_sdk_fixtures import GATEWAY_MODELS, MODELS, OmpFixture
 from sdk_usage_fixtures import close_more, reveal
 
 
@@ -31,6 +31,7 @@ def check_model_picker(browser, fixture, base, screenshots):
         search = page.locator('#sdk-model-search')
         choices = page.locator('#sdk-model-options')
         expect(search).to_be_focused()
+        expect(menu.get_by_role('button', name='刷新模型列表')).to_be_visible()
         search.press_sequentially('vercel')
         expect(choices.get_by_role('option')).to_have_count(len(GATEWAY_MODELS))
         row = choices.locator(f'[title="{model["selector"]}"]')
@@ -57,6 +58,62 @@ def check_model_picker(browser, fixture, base, screenshots):
         expect(trigger).to_be_focused()
         close_more(page)
         page.close()
+
+
+def check_model_refresh(page, fixture, expect, screenshots):
+    trigger = reveal(page, '#sdk-model-pick')
+    trigger.click()
+    menu = page.locator('#sdk-model-menu')
+    search = menu.get_by_role('searchbox')
+    refresh = menu.get_by_role('button', name='刷新模型列表')
+    status = menu.get_by_role('status')
+    current = page.locator('#sdk-model').input_value()
+    model = {
+        'provider': 'openai-codex', 'kind': 'chat', 'id': 'gpt-6.3-astra',
+        'selector': 'openai-codex/gpt-6.3-astra', 'name': 'GPT-6.3 Astra',
+        'thinking': ['low', 'medium', 'high'],
+    }
+    new_choice = menu.locator(f'[title="{model["selector"]}"]')
+    search.fill('openai')
+    expect(new_choice).to_have_count(0)
+    expect(menu.get_by_role('option').first).to_be_visible()
+
+    intercepted = []
+    page.route('**/api/native-sdk/models', lambda route: intercepted.append(route), times=1)
+    search.press('Tab')
+    expect(refresh).to_be_focused()
+    refresh.press('Enter')
+    expect(refresh).to_have_attribute('aria-busy', 'true')
+    expect(status).to_have_text('正在刷新…')
+    expect(menu.get_by_role('option').first).to_be_visible()
+    assert intercepted[0].request.post_data_json == {'agent': '', 'uid': fixture.uid, 'refresh': True}
+    intercepted[0].fulfill(status=503, json={'error': 'fixture catalog unavailable'})
+    expect(status).to_have_text('刷新失败，可重试')
+    expect(search).to_have_value('openai')
+    expect(menu.get_by_role('option').first).to_be_visible()
+    if screenshots:
+        menu.screenshot(path=screenshots / 'omp-model-refresh-error.png')
+
+    fixture.model_catalog.write_text(json.dumps({'models': [*MODELS, model]}))
+    with page.expect_response('**/api/native-sdk/models') as response:
+        refresh.click()
+    catalog = response.value.json()
+    assert response.value.ok and catalog.get('ok'), catalog
+    assert model['selector'] in [row['id'] for row in catalog['raw']['models']], catalog
+    expect(status).to_have_text('已刷新')
+    expect(menu).to_be_visible()
+    expect(search).to_have_value('openai')
+    expect(page.locator('#sdk-model')).to_have_value(current)
+    expect(new_choice).to_be_visible()
+    if screenshots:
+        menu.screenshot(path=screenshots / 'omp-model-refresh-success.png')
+    new_choice.click()
+    expect(page.locator('#sdk-model')).to_have_value(model['selector'])
+    expect(page.locator('#sdk-send')).to_be_enabled()
+    assert any(row.get('type') == 'set_model' and row.get('provider') == model['provider']
+               and row.get('modelId') == model['id']
+               for row in map(json.loads, fixture.received.read_text().splitlines()))
+    close_more(page)
 
 
 def verify_sdk_and_cli(fixture, base, screenshots):
@@ -96,6 +153,7 @@ def verify_sdk_and_cli(fixture, base, screenshots):
         expect(reminder_card.locator('.system-card-body')).to_be_hidden()
         # 3. Model, thinking effort, and Fast mode settings work live via RPC
         check_model_picker(browser, fixture, base, screenshots)
+        check_model_refresh(page, fixture, expect, screenshots)
         reveal(page, '#sdk-model-pick').click()
         page.locator('#sdk-model-search').fill('luna openai')
         page.locator('#sdk-model-options').get_by_role('option').click()

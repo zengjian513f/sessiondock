@@ -165,9 +165,11 @@ const ConversationUI = {
     },
   },
 
-  bindModelPicker(button, menu, {models, selected, choose, place, onClose, favoriteScope}) {
+  bindModelPicker(button, menu, {models, selected, choose, place, onClose, favoriteScope, refreshCatalog}) {
     const search = menu.querySelector('.new-model-search');
     const box = menu.querySelector('.new-model-options');
+    const refreshButton = menu.querySelector('.sdk-model-refresh');
+    const refreshStatus = menu.querySelector('.sdk-model-refresh-status');
     const isOpen = () => menu.matches(':popover-open');
     const scopeKey = () => {
       try {
@@ -422,10 +424,11 @@ const ConversationUI = {
     const open = () => {
       if (button.disabled || isOpen()) return;
       const next = models();
-      if (!next.length) return;
+      if (!next.length && !refreshButton) return;
       setModels(next);
       search.hidden = !this.modelSearchNeeded(all.length);
       search.value = '';
+      if (refreshStatus && !refreshButton.hasAttribute('aria-busy')) refreshStatus.textContent = '';
       menu.showPopover();
       render();
       (search.hidden ? box : search).focus();
@@ -445,9 +448,29 @@ const ConversationUI = {
     button.onkeydown = event => {
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); open(); }
     };
+    if (refreshButton) {
+      refreshButton.onclick = async () => {
+        if (refreshButton.hasAttribute('aria-busy')) return;
+        refreshButton.setAttribute('aria-busy', 'true');
+        refreshButton.setAttribute('aria-disabled', 'true');
+        refreshStatus.textContent = '正在刷新…';
+        const refreshed = await refreshCatalog();
+        refreshButton.removeAttribute('aria-busy');
+        refreshButton.removeAttribute('aria-disabled');
+        refreshStatus.textContent = refreshed ? '已刷新' : '刷新失败，可重试';
+      };
+    }
     search.oninput = () => render();
     menu.onkeydown = event => {
       if (event.isComposing) return;
+      if (event.target === refreshButton) {
+        if (event.key === 'Tab' && event.shiftKey) {
+          event.preventDefault();
+          (search.hidden ? box : search).focus();
+          return;
+        }
+        if (event.key !== 'Escape' && event.key !== 'Tab') return;
+      }
       // The star is a nested control: Enter/Space must toggle it, not choose a model.
       if ((event.key === 'Enter' || event.key === ' ') && event.target.closest?.('.new-model-favorite')) return;
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -461,7 +484,10 @@ const ConversationUI = {
         event.stopPropagation();
         close(true);
       } else if (event.key === 'Tab') {
-        close(true);
+        if (refreshButton && !event.shiftKey && (event.target === search || event.target === box)) {
+          event.preventDefault();
+          refreshButton.focus();
+        } else close(true);
       }
     };
     box.onclick = event => {
@@ -477,13 +503,14 @@ const ConversationUI = {
     };
     return {
       close, isOpen,
-      refresh() {
+      refresh: () => {
         if (!isOpen()) return;
         const next = models();
         const scope = scopeKey();
         const favSig = `${scope}\u0000${favoritesApi._scopeEntry(scope).signature}`;
         const prevActiveId = rows[active]?.id;
         if (setModels(next) || favSig !== renderedFavorites) {
+          if (refreshButton && this.modelSearchNeeded(all.length)) search.hidden = false;
           render(prevActiveId);
         } else {
           const choice = selected();

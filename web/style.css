@@ -671,6 +671,12 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
 .new-model-refresh:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .new-model-refresh:disabled { opacity: .45; cursor: not-allowed; }
 .new-model-refresh[aria-busy="true"] { opacity: .85; color: var(--accent); cursor: progress; }
+.sdk-model-menu-footer {
+  display: flex; flex: none; align-items: center; justify-content: space-between;
+  gap: 6px; padding: 4px 3px 1px; border-top: 1px solid var(--border);
+}
+.sdk-model-refresh-status { color: var(--muted); font-size: 11px; }
+.sdk-model-refresh { width: auto; height: 30px; padding: 0 7px; gap: 5px; font: 12px/1 var(--sans); }
 @media (prefers-reduced-motion: no-preference) {
   .new-model-refresh[aria-busy="true"] > .ui-icon { animation: send-spin .75s linear infinite; }
 }

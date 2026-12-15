@@ -235,7 +235,7 @@ const SdkUI = {
       return false;
     }
   },
-  mount(view, {name, readOnly, historyReady, settings}) {
+  mount(view, {name, readOnly, historyReady, settings, refreshModels}) {
     view.backgroundTasks = null;
     const pane = view.pane;
     pane.setAttribute('aria-label', `${name} SDK`);
@@ -254,6 +254,12 @@ const SdkUI = {
               <div id="sdk-model-menu" class="new-model-menu model-options-menu" popover="auto">
                 <input id="sdk-model-search" class="new-model-search" type="search" placeholder="搜索模型" aria-label="搜索模型" autocomplete="off" spellcheck="false" aria-controls="sdk-model-options">
                 <div id="sdk-model-options" class="new-model-options" role="listbox" aria-label="模型" tabindex="-1"></div>
+                ${refreshModels ? `<div class="sdk-model-menu-footer">
+                  <span class="sdk-model-refresh-status" role="status"></span>
+                  <button type="button" class="new-model-refresh sdk-model-refresh">
+                    ${uiIcon('refresh')}<span>刷新模型列表</span>
+                  </button>
+                </div>` : ''}
               </div>
             </div>
             <label class="new-effort sdk-effort" title="推理强度" hidden><span class="visually-hidden">推理强度</span><select id="sdk-effort" aria-label="推理强度"></select></label>
@@ -329,7 +335,7 @@ const SdkUI = {
       getUid: () => view.uid || '',
     });
     this.bindSteerSend(view);
-    this.bindModelPicker(view);
+    this.bindModelPicker(view, refreshModels);
     queueMicrotask(() => { if (typeof paintTransferFreezeControls === 'function') paintTransferFreezeControls(); });
     for (const kind of ['model', 'effort']) {
       pane.querySelector(`#sdk-${kind}`).onchange = async event => {
@@ -560,7 +566,7 @@ const SdkUI = {
     effortSelect.closest('label').hidden = hideEmptyEffort && !efforts.length && !chosen;
   },
 
-  bindModelPicker(view) {
+  bindModelPicker(view, refreshCatalog) {
     const pane = view.pane;
     const select = pane.querySelector('#sdk-model');
     const button = pane.querySelector('#sdk-model-pick');
@@ -588,6 +594,7 @@ const SdkUI = {
         select.dispatchEvent(new Event('change', {bubbles: true}));
       },
       place,
+      refreshCatalog,
       onClose: () => view.layoutToolbar(),
     });
     pane.querySelector('#sdk-more-menu').addEventListener('scroll', () => {
@@ -595,15 +602,15 @@ const SdkUI = {
     });
     view.syncModelPicker = () => {
       const count = select.options.length - (select.options[0]?.hidden ? 1 : 0);
-      const searchable = ConversationUI.modelSearchNeeded(count);
-      if (button.hidden === searchable) {
-        const focused = document.activeElement === (searchable ? select : button) || picker.isOpen();
-        select.hidden = searchable;
-        button.hidden = !searchable;
-        if (!searchable) picker.close();
-        if (focused) (searchable ? button : select).focus();
+      const usePopover = Boolean(refreshCatalog) || ConversationUI.modelSearchNeeded(count);
+      if (button.hidden === usePopover) {
+        const focused = document.activeElement === (usePopover ? select : button) || picker.isOpen();
+        select.hidden = usePopover;
+        button.hidden = !usePopover;
+        if (!usePopover) picker.close();
+        if (focused) (usePopover ? button : select).focus();
       }
-      if (!searchable) return;
+      if (!usePopover) return;
       const text = select.selectedOptions[0]?.textContent || '选择模型';
       if (label.textContent !== text) label.textContent = text;
       button.title = select.title;

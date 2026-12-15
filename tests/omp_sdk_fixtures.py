@@ -185,6 +185,7 @@ class OmpFixture(CodebuddyFixture):
     def __init__(self, root):
         super().__init__(root)
         self.agent_dir = self.home / '.omp' / 'agent'
+        self.model_catalog = self.agent_dir / 'fixture-models.json'
         self.sessions = self.agent_dir / 'sessions'
         self.agent_dir.mkdir(parents=True, exist_ok=True)
         (self.agent_dir / 'config.yml').write_text(
@@ -304,7 +305,9 @@ def fake_cli():
         print('Current version: omp/19.4.11 (up to date)')
         return
     if len(args) >= 1 and args[0] == 'models':
-        print(json.dumps({'models': MODELS}))
+        agent_dir = Path(os.environ['PI_CODING_AGENT_DIR'])
+        model_catalog = agent_dir / 'fixture-models.json'
+        print(model_catalog.read_text() if model_catalog.exists() else json.dumps({'models': MODELS}))
         return
 
     log = Path(os.environ['SESSIONDOCK_FAKE_OMP_LOG'])
