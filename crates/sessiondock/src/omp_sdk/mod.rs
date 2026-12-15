@@ -357,10 +357,23 @@ impl Bridge {
     }
 
     pub async fn stop(&self, uid: &str) -> Result<bool, String> {
-        let Some(session) = lock(&self.state).sessions.remove(uid) else {
+        let Some(session) = lock(&self.state).sessions.get(uid).cloned() else {
             return Ok(false);
         };
-        stop_session("OMP", &session.live, &session.stop).await
+        stop_session("OMP", &session.live, &session.stop).await?;
+        lock(&self.state).sessions.remove(uid);
+        Ok(true)
+    }
+
+    pub(crate) fn discard_released_creation(&self, uid: &str) -> Result<Value, String> {
+        let mut state = lock(&self.state);
+        if state.sessions.contains_key(uid) {
+            return Err("omp_sdk_session_busy: SDK 运行时尚未释放，请先停止会话".into());
+        }
+        state
+            .creates
+            .retain(|_, (_, receipt)| receipt["uid"] != uid);
+        Ok(json!({"discarded":true,"native_history_preserved":true}))
     }
 
     pub fn loaded_uids(&self) -> Vec<String> {

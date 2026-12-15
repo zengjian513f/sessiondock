@@ -356,7 +356,7 @@ impl NativeSdks {
         let target = &target;
         let source = target["source"].as_str().unwrap_or_default();
         let uid = target["uid"].as_str().ok_or("SDK 缺少 UID")?;
-        let _mode = if matches!(source, "kiro" | "droid" | "claude") {
+        let _mode = if matches!(source, "kiro" | "droid" | "claude" | "omp") {
             Some(
                 self.mode_lock(source, target["native_uid"].as_str().unwrap_or(uid))
                     .lock_owned()
@@ -675,23 +675,21 @@ impl NativeSdks {
         if source == "kiro" && method == "discard" {
             return self.discard_native(source, target).await;
         }
-        let mut _mode = if matches!(source, "kiro" | "droid" | "claude")
-            && !target["uid"].as_str().unwrap_or_default().is_empty()
-            && (matches!(
+        let uid = target["uid"].as_str().unwrap_or_default();
+        let mode_action = match source {
+            "claude" | "droid" => !matches!(method, "interrupt" | "respond"),
+            "kiro" => matches!(
                 method,
                 "open" | "turn" | "settings" | "compact" | "fork" | "stop" | "close" | "reattach"
-            ) || (matches!(source, "claude" | "droid")
-                && !matches!(method, "interrupt" | "respond")))
-        {
+            ),
+            "omp" => matches!(method, "open" | "discard"),
+            _ => false,
+        };
+        let mut _mode = if mode_action && !uid.is_empty() {
             Some(
-                self.mode_lock(
-                    source,
-                    target["native_uid"]
-                        .as_str()
-                        .unwrap_or_else(|| target["uid"].as_str().unwrap()),
-                )
-                .lock_owned()
-                .await,
+                self.mode_lock(source, target["native_uid"].as_str().unwrap_or(uid))
+                    .lock_owned()
+                    .await,
             )
         } else {
             None
@@ -705,10 +703,10 @@ impl NativeSdks {
             self.guard_managed_cli(source, &target).await?;
         }
         let scope = input_queue::scope(&target);
-        // Stop releases Claude's binding and bridge session but retains the
+        // Stop releases the binding and bridge session but retains the
         // creation receipt. Discard can retire that receipt without opening it,
         // including after a restart clears the in-memory stopped set.
-        let released_claude_creation = source == "claude"
+        let released_creation = matches!(source, "claude" | "omp")
             && method == "discard"
             && target["agent"].as_str().is_none_or(str::is_empty)
             && target["uid"].as_str().is_some_and(|uid| {
@@ -716,14 +714,21 @@ impl NativeSdks {
                     row["source"] == source
                         && row["sid"] == target["session_id"]
                         && row["cwd"] == target["cwd"]
-                }) && !self.claude_sdk_bound(uid)
+                }) && match source {
+                    "claude" => !self.claude_sdk_bound(uid),
+                    _ => !self
+                        .bindings
+                        .lock()
+                        .expect("SDK bindings")
+                        .contains_key(&scope),
+                }
             });
         if method == "open" {
             self.stopped
                 .lock()
                 .expect("SDK stopped scopes")
                 .remove(&scope);
-        } else if !released_claude_creation
+        } else if !released_creation
             && self
                 .stopped
                 .lock()
@@ -804,11 +809,12 @@ impl NativeSdks {
         if let Some(intent) = &rewind {
             self.admit_rewind(intent)?;
         }
-        let dispatched = if released_claude_creation {
-            let Provider::Claude(bridge) = bridge else {
-                unreachable!()
-            };
-            bridge.discard_released_creation(target["uid"].as_str().unwrap())
+        let dispatched = if released_creation {
+            match bridge {
+                Provider::Claude(bridge) => bridge.discard_released_creation(uid),
+                Provider::Omp(bridge) => bridge.discard_released_creation(uid),
+                _ => unreachable!(),
+            }
         } else {
             dispatch!(
                 bridge,
@@ -1507,7 +1513,7 @@ impl NativeSdks {
         input: Value,
     ) -> Result<Value, String> {
         let target = self.canonical_target(&target);
-        let _mode = if matches!(source, "kiro" | "droid" | "claude") {
+        let _mode = if matches!(source, "kiro" | "droid" | "claude" | "omp") {
             Some(
                 self.mode_lock(
                     source,

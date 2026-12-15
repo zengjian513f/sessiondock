@@ -5,9 +5,13 @@ import json
 import tempfile
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 from claude_sdk_browser import open_sdk, post, send, snapshot, wait_snapshot
 from history_fixtures import BINARY
+from hub_fixtures import Hub
+from new_session_model_browser import open_dialog
+from node_auth_fixtures import TOKEN, free_port, node_env
 from omp_sdk_fixtures import GATEWAY_MODELS, OmpFixture
 from sdk_usage_fixtures import close_more, reveal
 
@@ -300,12 +304,103 @@ def verify_sdkhost_restart(fixture):
         browser.close()
 
 
+def stop_new_sdk(page, base, fixture, expect, node_id=None):
+    page.goto(base, wait_until='networkidle')
+    open_dialog(page)
+    page.locator('input[name="new-source"][value="omp"]').check()
+    if node_id:
+        page.locator('#new-node').select_option(node_id)
+    page.locator('#new-cwd').fill(str(fixture.cwd))
+    with page.expect_response('**/api/native-sdk/create') as creation:
+        page.locator('#new-session-go').click()
+    assert creation.value.ok, creation.value.text()
+    created = creation.value.json()
+    uid = created['uid']
+    page.wait_for_function('uid => NativeSdkView.connected && S.liveSdk.has(uid)', arg=uid)
+    expect(page.locator('#sdk-send')).to_be_enabled()
+    toggle = page.locator('#a-session-toggle')
+    if not toggle.is_visible():
+        page.locator('#a-more').click()
+    expect(toggle).to_have_attribute('data-run-intent', 'stop')
+    with page.expect_response('**/api/native-sdk/stop') as stopped:
+        toggle.click()
+        confirm = page.locator('dialog.app-popup[open]')
+        if confirm.is_visible():
+            confirm.get_by_role('button', name='确定', exact=True).click()
+    assert stopped.value.ok and stopped.value.json()['stopped'], stopped.value.text()
+    page.wait_for_function('uid => !S.liveSdk.has(uid) && !ConsoleUI.busy.has(uid)', arg=uid)
+    return uid, created['session_id']
+
+
+def discard_new_sdk(page, base, fixture, uid, sid, expect, screenshots, label, *, header=False):
+    row = page.locator(f'#side .item[data-uid="{uid}"]')
+    if header:
+        page.locator('#a-more').click()
+        action = page.locator('#a-session-action')
+        expect(action).to_have_attribute('aria-label', '丢弃当前会话')
+    else:
+        row.click(button='right')
+        action = page.locator('#item-menu [data-act="delete"]')
+        expect(action).to_have_text('丢弃会话')
+    if screenshots:
+        page.screenshot(path=screenshots / f'omp-{label}-action.png')
+    spawns = fixture.frames('spawn')
+    with page.expect_response('**/api/native-sdk/discard') as discard:
+        action.click()
+    result = discard.value.json()
+    assert discard.value.ok and result['discarded'] and result['native_history_preserved'], result
+    expect(row).to_have_count(0)
+    expect(page.locator('#detail .empty')).to_have_text('已丢弃会话')
+    if screenshots:
+        page.screenshot(path=screenshots / f'omp-{label}-success.png')
+    page.reload(wait_until='networkidle')
+    assert all(row['uid'] != uid for row in page.request.get(base + '/api/term/list').json()['sdk_sessions'])
+    expect(row).to_have_count(0)
+    assert fixture.frames('spawn') == spawns, 'Discard reopened OMP'
+    assert not list(fixture.path.parent.glob(f'*_{sid}.jsonl'))
+
+
+def verify_stopped_discard(fixture, screenshots):
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        port = free_port()
+        with fixture.server(BINARY, node_env(fixture.root, port, '127.0.0.0/8')) as base:
+            hub_root = fixture.root / 'hub'
+            hub_root.mkdir()
+            hub = Hub(BINARY.resolve().with_name('sessiondock-hub'), hub_root,
+                      [SimpleNamespace(name='OMP Node', token=TOKEN, port=port)])
+            hub.start()
+            try:
+                hub_base = f'http://127.0.0.1:{hub.port}'
+                node_id = (fixture.root / 'ids/node-id').read_text().strip()
+                page = browser.new_page(viewport={'width': 1793, 'height': 948}, color_scheme='dark')
+                uid, sid = stop_new_sdk(page, hub_base, fixture, expect, node_id)
+                discard_new_sdk(page, hub_base, fixture, uid, sid, expect, screenshots, 'hub-stopped-sidebar')
+                page.close()
+            finally:
+                hub.stop()
+            page = browser.new_page()
+            uid, sid = stop_new_sdk(page, base, fixture, expect)
+            page.close()
+        with fixture.server(BINARY) as base:
+            page = browser.new_page(viewport={'width': 390, 'height': 844}, color_scheme='light')
+            page.goto(base, wait_until='networkidle')
+            page.locator(f'#side .item[data-uid="{uid}"]').click()
+            discard_new_sdk(page, base, fixture, uid, sid, expect, screenshots, 'restarted-header', header=True)
+            page.close()
+        browser.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--screenshots', type=Path)
     args = parser.parse_args()
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='sessiondock-omp-discard-') as tmp:
+        verify_stopped_discard(OmpFixture(Path(tmp)), args.screenshots)
     with tempfile.TemporaryDirectory(prefix='sessiondock-omp-test-') as tmp:
         fixture = OmpFixture(Path(tmp))
         with fixture.server(BINARY) as base:

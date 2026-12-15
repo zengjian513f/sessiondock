@@ -16,6 +16,8 @@
   的外部进程占用（`shared_tui: false`）。
 - 若 profile 未显式设置 `PI_CODING_AGENT_DIR` 且 `SESSIONDOCK_OMP_ROOT` 以 `/sessions` 结尾，
   桥接向子进程传入其父目录作为 `PI_CODING_AGENT_DIR`。
+- 停止释放 SDK 运行时并保留未落盘的创建回执。丢弃已释放的回执在节点重启后仍可用，
+  无需启动 OMP，原生会话文件保持原状。
 
 ## 能力与协议映射
 
