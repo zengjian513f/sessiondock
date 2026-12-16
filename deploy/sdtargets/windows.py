@@ -212,7 +212,8 @@ class WindowsNode(TargetHandler):
         parts = [
             "echo ===VER===", "ver",
             "echo ===SVC===", 'tasklist /FI "IMAGENAME eq sessiondock.exe" /FO CSV /NH',
-            "echo ===META===", f'curl.exe -sS --max-time 8 "{self.t.health_url}" 2>nul',
+            # Keep the next section marker separate from compact JSON.
+            "echo ===META===", f'curl.exe -sS --max-time 8 --write-out "\\n" "{self.t.health_url}" 2>nul',
         ]
         for name in self.bins:
             parts += [f"echo ===VERSION:{name}===", f'type "{p}\\bin\\{name}.exe.version" 2>nul']

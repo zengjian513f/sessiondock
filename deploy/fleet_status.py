@@ -72,7 +72,7 @@ def inner_command(t: Target) -> str:
         raise ValueError(f"unknown target kind {t.kind!r}")
     pfx = t.prefix.rstrip("\\/")
     return " & ".join([
-        f"curl.exe -sS --max-time 6 {t.health_url}",
+        f'curl.exe -sS --max-time 6 --write-out "\\n" "{t.health_url}"',
         f'for /f "usebackq delims=" %V in ("{pfx}\\bin\\sessiondock.exe.version") do @echo version=%V',
         f"type {pfx}\\etc\\deployed-commit",
         'tasklist /FI "IMAGENAME eq ptyhost.exe" /NH',
