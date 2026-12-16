@@ -15,7 +15,7 @@ from sdk_ui_fixtures import start_sdk
 from playwright.sync_api import expect, sync_playwright
 from codex_sdk_browser import THREAD, build, server
 from codex_sdk_status_browser import StatusDaemon
-from history_fixtures import BINARY, codex_message
+from history_fixtures import BINARY, codex_message, codex_row, encoded
 from hub_fixtures import Hub, free_port
 from node_auth_fixtures import TOKEN, node_env
 
@@ -37,6 +37,91 @@ def runtime(corpus, binary, root, mode):
                 yield f'http://127.0.0.1:{hub.port}'
             finally:
                 hub.stop()
+
+
+def exercise_process_reentry(page, path, snapshots, label):
+    turn = 'long-completed-process'
+    rows = [codex_row('event_msg', {'type': 'task_started', 'turn_id': turn})]
+    progress = [f'历史过程 {index:03d}' for index in range(100)]
+    commands = [f'check record {index:03d}' for index in range(100)]
+
+    def message(role, phase, body):
+        row = codex_message(role, body)
+        row['payload'].update(turn_id=turn, phase=phase)
+        return row
+
+    rows.append(message('user', None, '检查长回合的历史过程'))
+    for title in progress:
+        rows.append(message('assistant', 'commentary', title + '\n\n' + '- 核对合成记录\n' * 30))
+    for index, command in enumerate(commands):
+        common = {'turn_id': turn, 'call_id': f'process-call-{index}'}
+        rows.extend([
+            codex_row('response_item', {**common, 'type': 'function_call', 'name': 'exec_command',
+                                        'arguments': json.dumps({'cmd': command})}),
+            codex_row('response_item', {**common, 'type': 'function_call_output',
+                                        'output': '合成检查结果\n' * 40}),
+        ])
+    rows.append(message('assistant', 'final_answer', '长回合的最终结论'))
+    rows.append(codex_row('event_msg', {'type': 'task_complete', 'turn_id': turn}))
+    with path.open('ab') as native:
+        native.write(b''.join(map(encoded, rows)))
+
+    history = page.locator('.sdk-history')
+    group = history.locator(f'.turn-process[data-turn-id="{turn}"]')
+    body = group.locator('.turn-process-body')
+    expect(history.get_by_text('长回合的最终结论', exact=True)).to_be_visible()
+    expect(group).to_have_class('msg turn-process folded')
+    chat = page.locator(f'#msgs:visible .turn-process[data-turn-id="{turn}"]')
+
+    def leave_during_batch(node, label, last):
+        node.evaluate('node => { window.retainedProcessNode = node; }')
+        # Hold the first yielded batch until the user switches to chat.
+        page.evaluate('''() => {
+          const schedule = window.setTimeout;
+          window.setTimeout = (callback, delay, ...args) => {
+            if (callback.name === 'paint' && new Error().stack.includes('/message-render.js')) {
+              window.setTimeout = schedule;
+              window.detachedProcessBatch = () => callback(...args);
+              return 0;
+            }
+            return schedule(callback, delay, ...args);
+          };
+        }''')
+        node.get_by_role('button', name=label).click()
+        assert page.evaluate('typeof detachedProcessBatch === "function"')
+        expect(last).to_have_count(0)
+        page.locator('#a-chat').click()
+        expect(chat).to_be_visible()
+        page.evaluate('''() => {
+          if (retainedProcessNode.isConnected) throw new Error('SDK history is still mounted');
+          detachedProcessBatch();
+          delete window.detachedProcessBatch;
+        }''')
+
+    last_progress = body.get_by_text(progress[-1], exact=True)
+    leave_during_batch(group, '展开本轮过程', last_progress)
+    chat.get_by_role('button', name='展开本轮过程').click()
+    expect(chat.get_by_text(progress[-1], exact=True)).to_be_visible()
+    page.locator('#a-sdk').click()
+    expect(last_progress).to_be_visible()
+    expect(body.locator('.msg[data-role="assistant"]')).to_have_count(len(progress))
+    assert group.evaluate('node => node === retainedProcessNode')
+    if snapshots:
+        last_progress.scroll_into_view_if_needed()
+        page.screenshot(path=str(snapshots/f'{label}-resumed-process.png'))
+    tools = body.locator('.grp')
+    last_tool = tools.locator('.tool-entry').filter(has_text=commands[-1])
+    leave_during_batch(tools, '展开工具调用组', last_tool)
+    chat_tools = chat.locator('.grp')
+    chat_tools.get_by_role('button', name='展开工具调用组').click()
+    expect(chat_tools.locator('.tool-entry')).to_have_count(len(commands))
+    page.locator('#a-sdk').click()
+    expect(last_tool).to_be_visible()
+    expect(tools.locator('.tool-entry')).to_have_count(len(commands))
+    assert tools.evaluate('node => node === retainedProcessNode')
+    if snapshots:
+        last_tool.scroll_into_view_if_needed()
+        page.screenshot(path=str(snapshots/f'{label}-resumed-tools.png'))
 
 
 def exercise(browser, binary, mode, width, theme, screenshots):
@@ -228,9 +313,10 @@ def exercise(browser, binary, mode, width, theme, screenshots):
             expect(history.locator('.history-gap')).to_have_count(0, timeout=30000)
             expect(history).to_contain_text('assistant history row 0300')
             assert all('/page?' in url or parse_qs(urlsplit(url).query).get('window') == ['1'] for url in reads), reads
+            exercise_process_reentry(page, path, screenshots, f'{mode}-{width}-{theme}')
             assert not errors, errors
             context.close()
-        print(f'PASS SDK pages {mode}/{width}/{theme}: window-only entry/reset, explicit pages, native live race, retry/reload, detach guard, completion, chain', flush=True)
+        print(f'PASS SDK pages {mode}/{width}/{theme}: window-only entry/reset, explicit pages, native live race, retry/reload, detach guard, completion, chain, process reentry', flush=True)
 
 
 def main():

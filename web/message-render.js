@@ -1174,6 +1174,22 @@ function turnProcessSummary(items) {
   return {stats, paths, errors};
 }
 
+function paintMessageBatches(node, paintBatch) {
+  const generation = renderSeq;
+  const paint = () => {
+    if (!node.isConnected) {
+      // SDK history can retain this exact DOM tree across navigation.
+      const pending = node.closest('.sdk-history')?._pendingMessageBatches;
+      if (pending || generation !== renderSeq) {
+        pending?.add(paint);
+        return;
+      }
+    }
+    if (paintBatch()) setTimeout(paint, 0);
+  };
+  paint();
+}
+
 /** 已完成回合的外层过程合集。折叠态只造摘要 DOM；第一次展开才渲染 Markdown、
  *  diff 和现有工具组，大会话既减少高度，也避免为不可见过程支付首屏成本。 */
 function turnProcessNode(turn, initiallyOpen = false, buildGroup = groupNode) {
@@ -1222,19 +1238,17 @@ function turnProcessNode(turn, initiallyOpen = false, buildGroup = groupNode) {
     if (materialized) return false;
     materialized = true;
     if (turn.materialize) { turn.materialize(); return true; }
-    const plan = turn.plan || planMessages(items), generation = renderSeq;
+    const plan = turn.plan || planMessages(items);
     let offset = 0;
-    const paint = () => {
-      if (generation !== renderSeq && !n.isConnected) return;
+    paintMessageBatches(n, () => {
       const started = performance.now(), fragment = document.createDocumentFragment();
       while (offset < plan.length && performance.now() - started < 8) {
         buildPlan(fragment, [plan[offset++]], null, buildGroup);
       }
       body.appendChild(fragment);
       if (S.term && !body.hidden && n.isConnected) { markMatches(body); updateMatchNav(); }
-      if (offset < plan.length) setTimeout(paint, 0);
-    };
-    paint();
+      return offset < plan.length;
+    });
     return true;
   };
   const fold = () => {
@@ -1424,12 +1438,10 @@ function groupNode(items, initiallyOpen = false, externalNodes = null) {
     if (!n._toolsMaterialized) {
       n._toolsMaterialized = true;
       n._toolsBuilding = true;
-      const generation = renderSeq;
       const action = n.querySelector(':scope > .disclosure');
       const pending = n._toolItems;
       let offset = 0;
-      const paint = () => {
-        if (generation !== renderSeq && !n.isConnected) return;
+      paintMessageBatches(n, () => {
         const started = performance.now();
         const fragment = document.createDocumentFragment();
         while (offset < pending.length && performance.now() - started < 8) {
@@ -1437,19 +1449,17 @@ function groupNode(items, initiallyOpen = false, externalNodes = null) {
           fragment.appendChild(item === n._activeItem && n._activeEntry ? n._activeEntry : toolEntry(item));
         }
         n.insertBefore(fragment, action);
-        if (offset < pending.length) setTimeout(paint, 0);
-        else {
-          n._toolsBuilding = false;
-          n._renderedToolItems = pending;
-          n._refreshToolTail?.();
-          if (n._pendingToolItems) {
-            const latest = n._pendingToolItems;
-            n._pendingToolItems = null;
-            syncGroupNode(n, latest);
-          }
+        if (offset < pending.length) return true;
+        n._toolsBuilding = false;
+        n._renderedToolItems = pending;
+        n._refreshToolTail?.();
+        if (n._pendingToolItems) {
+          const latest = n._pendingToolItems;
+          n._pendingToolItems = null;
+          syncGroupNode(n, latest);
         }
-      };
-      paint();
+        return false;
+      });
     }
     n.classList.remove('folded');
     if (deferredExternalTools) { externalOpened = true; paintExternalTools(); }

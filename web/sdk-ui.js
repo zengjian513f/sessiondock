@@ -73,6 +73,7 @@ const SdkUI = {
     if (!view.history?._sdkPlan) return;
     const key = viewKey(view.uid, view.agent), entry = cache.get(key);
     if (!entry) return;
+    view.history._pendingMessageBatches = new Set();
     for (const record of view.operationRecords.values()) record.remove();
     this.historyViews.delete(key);
     const state = searchExpansionStates.get(view.box);
@@ -313,6 +314,8 @@ const SdkUI = {
       // Gap controls carry request/generation state. Recreate just that slot
       // so a cancelled page cannot leave the reentered view's button disabled.
       for (const entry of view.history._sdkPlan.entries) if (entry.plan.gap) entry.node.remove();
+      for (const paint of view.history._pendingMessageBatches) setTimeout(paint, 0);
+      delete view.history._pendingMessageBatches;
       // Optional decoration may have been interrupted while this view left.
       paintSyntax(view.history);
       renderFormulae(view.history);
