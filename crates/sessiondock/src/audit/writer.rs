@@ -126,11 +126,12 @@ impl Writer {
             .segment
             .as_ref()
             .is_none_or(|segment| segment.date != today);
-        let mut appended_from = None;
+        let mut expected_before = None;
         let result = if rotate { self.rotate(&today) } else { Ok(()) }.and_then(|()| {
             let segment = self.segment.as_mut().expect("rotation opened a segment");
-            let before = segment.file.metadata()?;
-            appended_from = Some((before.len(), before.modified()?));
+            if self.retention_cache.contains_key(&segment.path) {
+                expected_before = Some(segment.bytes);
+            }
             segment.file.write_all(&batch.bytes)?;
             segment.bytes += length;
             Ok(())
@@ -140,10 +141,11 @@ impl Writer {
             Ok(()) => {
                 // Our append cannot introduce old records. Keep the cached deadline
                 // while accounting for the new suffix without reparsing the prefix.
-                if let Some(segment) = &self.segment
+                if let Some(before_len) = expected_before
+                    && let Some(segment) = &self.segment
                     && let Some(cached) = self.retention_cache.get_mut(&segment.path)
+                    && cached.0 == before_len
                     && let Ok(metadata) = segment.file.metadata()
-                    && appended_from == Some((cached.0, cached.1))
                     && cached.0 + length == metadata.len()
                 {
                     cached.0 = metadata.len();
@@ -246,60 +248,68 @@ impl Writer {
             .checked_sub(RETENTION)
             .unwrap_or(SystemTime::UNIX_EPOCH);
         let now = SystemTime::now();
-        let segments = list_named_segments(&self.directory, self.prefix);
-        self.retention_cache
-            .retain(|path, _| segments.iter().any(|s| &s.path == path));
-        for segment in segments {
-            let result = (|| {
-                let metadata = fs::metadata(&segment.path)?;
-                let modified = metadata.modified()?;
-                if self
-                    .retention_cache
-                    .get(&segment.path)
-                    .is_some_and(|cached| {
-                        cached.0 == metadata.len() && cached.1 == modified && now < cached.2
-                    })
-                {
-                    return Ok(());
-                }
-                self.shared
-                    .counters
-                    .retention_scanned_bytes
-                    .fetch_add(metadata.len(), Ordering::Relaxed);
-                let next = prune_segment(&segment.path, cutoff)?;
-                if let Ok(metadata) = fs::metadata(&segment.path) {
-                    self.retention_cache.insert(
-                        segment.path.clone(),
-                        (metadata.len(), metadata.modified()?, next),
-                    );
-                }
-                Ok::<_, io::Error>(())
-            })();
-            if let Err(error) = result {
-                self.shared
-                    .counters
-                    .write_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                self.log_error(&error);
-            }
-        }
-        // Only our exact crash-temporary names, never saved evidence or a
-        // directory/symlink. Each failure is isolated from the other segments.
+        let mut segments = Vec::new();
+        let mut temporaries = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.directory) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                let Some(base) = name.to_str().and_then(|s| s.strip_suffix(".retention-tmp"))
-                else {
+                let Some(name_str) = name.to_str() else {
                     continue;
                 };
-                if parse_named_segment(base, self.prefix).is_none() {
+                if let Some(base) = name_str.strip_suffix(".retention-tmp") {
+                    if parse_named_segment(base, self.prefix).is_some() {
+                        temporaries.push(entry.path());
+                    }
                     continue;
                 }
-                if let Ok(meta) = fs::symlink_metadata(entry.path())
+                if parse_named_segment(name_str, self.prefix).is_none() {
+                    continue;
+                }
+                let path = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&path)
                     && meta.is_file()
-                    && meta.modified().is_ok_and(|t| t < cutoff)
-                    && let Err(error) = fs::remove_file(entry.path())
                 {
+                    segments.push((path, meta.len(), meta.modified().ok()));
+                }
+            }
+        }
+        self.retention_cache
+            .retain(|path, _| segments.iter().any(|(p, _, _)| p == path));
+        let mut retained_bytes = 0u64;
+        for (path, initial_len, initial_modified) in segments {
+            let result =
+                (|| {
+                    let (len, modified) = match initial_modified {
+                        Some(modified) => (initial_len, modified),
+                        None => {
+                            let metadata = fs::metadata(&path)?;
+                            (metadata.len(), metadata.modified()?)
+                        }
+                    };
+                    if self.retention_cache.get(&path).is_some_and(|cached| {
+                        cached.0 == len && cached.1 == modified && now < cached.2
+                    }) {
+                        return Ok(len);
+                    }
+                    self.shared
+                        .counters
+                        .retention_scanned_bytes
+                        .fetch_add(len, Ordering::Relaxed);
+                    let next = prune_segment(&path, cutoff)?;
+                    if let Ok(metadata) = fs::metadata(&path) {
+                        let final_len = metadata.len();
+                        self.retention_cache
+                            .insert(path.clone(), (final_len, metadata.modified()?, next));
+                        Ok(final_len)
+                    } else {
+                        self.retention_cache.remove(&path);
+                        Ok(0)
+                    }
+                })();
+            match result {
+                Ok(final_len) => retained_bytes += final_len,
+                Err(error) => {
+                    retained_bytes += initial_len;
                     self.shared
                         .counters
                         .write_errors
@@ -308,13 +318,25 @@ impl Writer {
                 }
             }
         }
-        self.shared.counters.retained_bytes.store(
-            list_named_segments(&self.directory, self.prefix)
-                .iter()
-                .map(|s| s.size)
-                .sum(),
-            Ordering::Relaxed,
-        );
+        // Only our exact crash-temporary names, never saved evidence or a
+        // directory/symlink. Each failure is isolated from the other segments.
+        for path in temporaries {
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.is_file()
+                && meta.modified().is_ok_and(|t| t < cutoff)
+                && let Err(error) = fs::remove_file(&path)
+            {
+                self.shared
+                    .counters
+                    .write_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                self.log_error(&error);
+            }
+        }
+        self.shared
+            .counters
+            .retained_bytes
+            .store(retained_bytes, Ordering::Relaxed);
     }
 }
 

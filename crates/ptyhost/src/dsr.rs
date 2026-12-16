@@ -9,10 +9,12 @@
 //! xterm.js 不会再答一遍，应答权完全在宿主这边——无论有没有客户端连着，
 //! 行为都一样。其他查询（例如 DA `ESC[c`）保持透传，交给连着的终端回答。
 
+use std::sync::Arc;
+
 /// 切分结果里的一片：要喂给模型并转发的数据，或一个待应答的查询。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
-    Data(Vec<u8>),
+    Data(Arc<[u8]>),
     /// `ESC[6n`（dec=false）或 `ESC[?6n`（dec=true）：报告光标位置。
     CursorReport {
         dec: bool,
@@ -104,7 +106,7 @@ impl Scanner {
                             Some(piece) => {
                                 self.held.clear();
                                 if !plain.is_empty() {
-                                    pieces.push(Piece::Data(std::mem::take(&mut plain)));
+                                    pieces.push(Piece::Data(std::mem::take(&mut plain).into()));
                                 }
                                 pieces.push(piece);
                             }
@@ -122,7 +124,7 @@ impl Scanner {
             }
         }
         if !plain.is_empty() {
-            pieces.push(Piece::Data(plain));
+            pieces.push(Piece::Data(plain.into()));
         }
         pieces
     }

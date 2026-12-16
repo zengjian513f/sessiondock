@@ -5,6 +5,7 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from types import SimpleNamespace
+import gzip
 import json
 import socketserver
 from threading import Lock
@@ -61,18 +62,24 @@ def counted_node(node):
                 response = upstream.getresponse()
                 streaming = 'text/event-stream' in response.getheader('Content-Type', '')
                 payload = None if streaming else response.read()
+                encoding = (response.getheader('Content-Encoding') or '').lower()
+                is_gzip = 'gzip' in encoding
+                decoded = None if payload is None else (gzip.decompress(payload) if is_gzip else payload)
+                rewritten = False
                 if resource:
-                    counts.resources.append((self.command, self.path, response.status, len(payload)))
+                    counts.resources.append((self.command, self.path, response.status, len(decoded)))
                 observation = None
                 if tracked and self.command == 'GET' and response.status == 200:
-                    value = json.loads(payload)
+                    value = json.loads(decoded)
                     sync = response.getheader('x-sessiondock-connections') == '1'
                     if sync and counts.corrupt_base and value['base']:
                         value['base'] = '0' * 32
-                        payload = json.dumps(value, separators=(',', ':')).encode()
+                        decoded = json.dumps(value, separators=(',', ':')).encode()
+                        payload = gzip.compress(decoded) if is_gzip else decoded
+                        rewritten = True
                         counts.corrupt_base = False
                     report = value['report'] if sync else value
-                    observation = dict(bytes=len(payload), sync=sync,
+                    observation = dict(bytes=len(decoded), sync=sync,
                         revision=value.get('revision'), base=value.get('base'),
                         reset_reason=value.get('reset_reason'),
                         connections=len(report.get('connections', [])), path=self.path,
@@ -87,7 +94,12 @@ def counted_node(node):
                         return
                 self.send_response(response.status)
                 for key, value in response.getheaders():
-                    if key.lower() not in ('connection', 'transfer-encoding', 'content-length'):
+                    low = key.lower()
+                    if low in ('connection', 'transfer-encoding', 'content-length'):
+                        continue
+                    if rewritten and low == 'x-sessiondock-decoded-length':
+                        self.send_header(key, str(len(decoded)))
+                    else:
                         self.send_header(key, value)
                 if payload is not None:
                     self.send_header('Content-Length', str(len(payload)))

@@ -24,20 +24,40 @@ except OSError: print('{}')
 class ResourceAgentHandler(TargetHandler):
     kind = 'resource-agent'
     def probe(self):
-        if self.t.prefix != '/opt/resource-agent': return ProbeResult(False, 'collector prefix must be /opt/resource-agent')
-        code, out = self.sh.run('hostname\nid -u\nsudo -n true', timeout=20)
+        if self.t.prefix != '/opt/resource-agent':
+            return ProbeResult(False, 'collector prefix must be /opt/resource-agent')
+        self.node_file = self.t.extra.get('node_id_file', '/srv/sessiondock/etc/node-id')
+        script = "\n".join([
+            "sudo -n true || exit 11",
+            "printf 'hostname=%s\\n' \"$(hostname)\"",
+            "printf 'uid=%s\\n' \"$(id -u)\"",
+            f"if [ -r {q(self.node_file)} ]; then echo node_file=ok; else echo node_file=missing; fi",
+            f"printf 'active=%s\\n' \"$(systemctl is-active {UNIT} 2>/dev/null || true)\"",
+            f"printf 'version=%s\\n' \"$(cat {q(self.t.prefix + '/bin/resource-agent.version')} 2>/dev/null || true)\"",
+            f"printf 'marker=%s\\n' \"$(cat {q(self.t.prefix + '/deployed-commit')} 2>/dev/null || true)\"",
+            "exit 0",
+        ])
+        code, out = self.sh.run(script, timeout=20)
         if code:
             return failed_probe(self.t, code, out)
-        lines = out.splitlines()
-        if self.t.extra.get('expected_hostname') and lines[0] != self.t.extra['expected_hostname']:
+        facts = {}
+        for line in out.splitlines():
+            k, sep, v = line.partition('=')
+            if sep:
+                facts[k.strip()] = v.strip()
+        if 'hostname' not in facts or 'uid' not in facts:
+            return failed_probe(self.t, code or 1, out)
+        if self.t.extra.get('expected_hostname') and facts['hostname'] != self.t.extra['expected_hostname']:
             return ProbeResult(False, 'target identity mismatch')
-        self.uid = int(lines[1])
-        self.node_file = self.t.extra.get('node_id_file', '/srv/sessiondock/etc/node-id')
-        code, out = self.sh.run('test -r '+q(self.node_file), timeout=10)
-        if code: return ProbeResult(False, 'node identity file missing')
-        code, active = self.sh.run('systemctl is-active '+UNIT, timeout=10)
-        code, version = self.sh.run('cat '+q(self.t.prefix+'/bin/resource-agent.version')+' 2>/dev/null || true')
-        self.before = ProbeResult(True, 'system collector', build='resource-agent', active=active.strip()=='active', binary_versions={'resource-agent':version.strip()})
+        self.uid = int(facts['uid'])
+        if facts.get('node_file') != 'ok':
+            return ProbeResult(False, 'node identity file missing')
+        self.before = ProbeResult(
+            True, 'system collector', build='resource-agent',
+            active=facts.get('active') == 'active',
+            binary_versions={'resource-agent': facts.get('version', '')},
+            deployed_commit=facts.get('marker') or None,
+        )
         return self.before
     def plan(self):
         return ['install root-owned read-only collector and system unit', 'restart collector only; SSH and workloads have no dependency on it']
@@ -57,16 +77,16 @@ class ResourceAgentHandler(TargetHandler):
         if not self.a.source_archive:
             raise RuntimeError('collector requires the committed source archive')
         with tarfile.open(self.a.source_archive) as archive, tempfile.TemporaryDirectory(prefix='sd-collector-units-') as tmp:
+            tmp_dir = Path(tmp)
             for name in ('resource-agent.service', 'resource-agent-pss.service', 'sys-fs-resctrl.mount'):
                 data = archive.extractfile('deploy/' + name)
                 if data is None:
                     raise RuntimeError('missing snapshot unit: ' + name)
-                local = Path(tmp) / name
-                local.write_bytes(data.read())
-                self.sh.upload(local, self.temp + '/' + name)
-        self.sh.run("printf '%s\n' "+q(self.a.version)+' > '+q(self.temp+'/resource-agent.version'), check=True)
-        config = f'MONITOR_UID={self.uid}\nNODE_ID_FILE={self.node_file}\n'
-        self.sh.run("printf '%s' "+q(config)+' > '+q(self.temp+'/resource-agent.env'),check=True)
+                (tmp_dir / name).write_bytes(data.read())
+            (tmp_dir / 'resource-agent.version').write_text(self.a.version + '\n', encoding='utf-8')
+            (tmp_dir / 'resource-agent.env').write_text(
+                f'MONITOR_UID={self.uid}\nNODE_ID_FILE={self.node_file}\n', encoding='utf-8')
+            self.sh.upload(tmp_dir.as_posix() + '/', self.temp + '/')
     def discard_staging(self):
         """Remove the private /tmp staging dir (binary, units, env config)."""
         temp = getattr(self, 'temp', None)
@@ -111,13 +131,18 @@ class ResourceAgentHandler(TargetHandler):
             except ValueError: data = {}
             if data.get('collector',{}).get('events') == 'bpf': break
             time.sleep(.5)
-        _, version = self.sh.run('cat '+q(self.t.prefix+'/bin/resource-agent.version'))
-        have = version.strip()
-        _, active = self.sh.run('systemctl is-active '+UNIT)
-        _, pss = self.sh.run('systemctl is-active resource-agent-pss.service')
-        ok = (pss.strip()=='active' and data.get('service')=='resource-agent' and data.get('collector',{}).get('events')=='bpf' and have==self.a.version and active.strip()=='active')
+        _, state_out = self.sh.run("\n".join([
+            f"printf 'version=%s\\n' \"$(cat {q(self.t.prefix + '/bin/resource-agent.version')} 2>/dev/null || true)\"",
+            f"printf 'active=%s\\n' \"$(systemctl is-active {UNIT} 2>/dev/null || true)\"",
+            "printf 'pss=%s\\n' \"$(systemctl is-active resource-agent-pss.service 2>/dev/null || true)\"",
+        ]), timeout=20)
+        facts = {k: v.strip() for line in state_out.splitlines() if '=' in line for k, v in [line.split('=', 1)]}
+        have = facts.get('version', '')
+        active = facts.get('active', '')
+        pss = facts.get('pss', '')
+        ok = (pss == 'active' and data.get('service') == 'resource-agent' and data.get('collector', {}).get('events') == 'bpf' and have == self.a.version and active == 'active')
         detail = 'collector health/events/version and isolated PSS service verified' if ok else 'collector health, BPF events, PSS helper state or version verification failed'
-        return VerifyResult(ok,detail,build='resource-agent',active=active.strip()=='active',binary_versions={'resource-agent':have})
+        return VerifyResult(ok, detail, build='resource-agent', active=active == 'active', binary_versions={'resource-agent': have})
     def rollback(self, backup_dir):
         try:
             self._rollback(backup_dir)
@@ -130,25 +155,35 @@ class ResourceAgentHandler(TargetHandler):
                 except Exception as e:  # never mask the rollback outcome
                     self.log(f'staging cleanup failed: {e}')
     def _rollback(self, backup_dir):
-        if not backup_dir.startswith(self.t.prefix+'/backup-deploy-'): raise RuntimeError('invalid backup path')
-        self.sh.run('sudo -n systemctl stop '+UNIT, timeout=60)
-        self.sh.run('sudo -n rm -f '+q(self.t.prefix+'/deployed-commit')+'; if sudo -n test -f '+q(backup_dir+'/deployed-commit')+'; then sudo -n cp '+q(backup_dir+'/deployed-commit')+' '+q(self.t.prefix+'/deployed-commit')+'; fi',check=True)
-        self.sh.run('sudo -n rm -f '+q(self.t.prefix+'/bin/resource-agent.version')+'; if sudo -n test -f '+q(backup_dir+'/resource-agent.version')+'; then sudo -n cp '+q(backup_dir+'/resource-agent.version')+' '+q(self.t.prefix+'/bin/resource-agent.version')+'; fi',check=True)
-        _, has = self.sh.run('sudo -n test -f '+q(backup_dir+'/resource-agent')+' && echo yes')
-        if has.strip() == 'yes':
-            self.sh.run('sudo -n cp '+q(backup_dir+'/resource-agent')+' '+q(self.t.prefix+'/bin/resource-agent.new')+' && sudo -n mv '+q(self.t.prefix+'/bin/resource-agent.new')+' '+q(self.t.prefix+'/bin/resource-agent'),check=True)
-            for name, target in [('sys-fs-resctrl.mount','/etc/systemd/system/sys-fs-resctrl.mount'),('resource-agent-pss.service','/etc/systemd/system/resource-agent-pss.service'),('resource-agent.service','/etc/systemd/system/resource-agent.service'),('resource-agent.env','/etc/resource-agent.env')]:
-                self.sh.run('if sudo -n test -f '+q(backup_dir+'/'+name)+'; then sudo -n cp '+q(backup_dir+'/'+name)+' '+q(target)+'; else sudo -n rm -f '+q(target)+'; fi',check=True)
-            self.sh.run('sudo -n systemctl daemon-reload',check=True)
-            _, enabled = self.sh.run('sudo -n cat '+q(backup_dir+'/enabled'))
-            self.sh.run('sudo -n systemctl '+('enable' if enabled.strip()=='enabled' else 'disable')+' '+UNIT,check=True)
-            if self.before and self.before.active: self.restart()
-        else:
-            mount_backup = q(backup_dir+'/sys-fs-resctrl.mount')
-            self.sh.run('if sudo -n test -f '+mount_backup+'; then sudo -n cp '+mount_backup+' /etc/systemd/system/sys-fs-resctrl.mount; else sudo -n rm -f /etc/systemd/system/sys-fs-resctrl.mount; fi',check=True)
-            self.sh.run('sudo -n systemctl disable '+UNIT,check=True)
-            self.sh.run('sudo -n rm -f /etc/systemd/system/resource-agent.service /etc/systemd/system/resource-agent-pss.service /etc/resource-agent.env '+q(self.t.prefix+'/bin/resource-agent'),check=True)
-            self.sh.run('sudo -n systemctl daemon-reload',check=True)
+        if not backup_dir.startswith(self.t.prefix + '/backup-deploy-'):
+            raise RuntimeError('invalid backup path')
+        self.sh.run('sudo -n systemctl stop ' + UNIT, timeout=60)
+        _, out = self.sh.run("\n".join([
+            "set -e",
+            f"B={q(backup_dir)}; P={q(self.t.prefix)}",
+            'sudo -n rm -f "$P/deployed-commit" "$P/bin/resource-agent.version"',
+            'if sudo -n test -f "$B/deployed-commit"; then sudo -n cp "$B/deployed-commit" "$P/deployed-commit"; fi',
+            'if sudo -n test -f "$B/resource-agent.version"; then sudo -n cp "$B/resource-agent.version" "$P/bin/resource-agent.version"; fi',
+            'if sudo -n test -f "$B/resource-agent"; then',
+            '  sudo -n cp "$B/resource-agent" "$P/bin/resource-agent.new" && sudo -n mv "$P/bin/resource-agent.new" "$P/bin/resource-agent"',
+            '  for pair in "sys-fs-resctrl.mount:/etc/systemd/system/sys-fs-resctrl.mount" "resource-agent-pss.service:/etc/systemd/system/resource-agent-pss.service" "resource-agent.service:/etc/systemd/system/resource-agent.service" "resource-agent.env:/etc/resource-agent.env"; do',
+            '    name="${pair%%:*}"; target="${pair#*:}"',
+            '    if sudo -n test -f "$B/$name"; then sudo -n cp "$B/$name" "$target"; else sudo -n rm -f "$target"; fi',
+            '  done',
+            '  sudo -n systemctl daemon-reload',
+            '  enabled=$(sudo -n cat "$B/enabled" 2>/dev/null || true)',
+            f'  if [ "$enabled" = "enabled" ]; then sudo -n systemctl enable {UNIT}; else sudo -n systemctl disable {UNIT}; fi',
+            '  echo HAS_BINARY=yes',
+            'else',
+            '  if sudo -n test -f "$B/sys-fs-resctrl.mount"; then sudo -n cp "$B/sys-fs-resctrl.mount" /etc/systemd/system/sys-fs-resctrl.mount; else sudo -n rm -f /etc/systemd/system/sys-fs-resctrl.mount; fi',
+            f'  sudo -n systemctl disable {UNIT}',
+            '  sudo -n rm -f /etc/systemd/system/resource-agent.service /etc/systemd/system/resource-agent-pss.service /etc/resource-agent.env "$P/bin/resource-agent"',
+            '  sudo -n systemctl daemon-reload',
+            '  echo HAS_BINARY=no',
+            'fi',
+        ]), timeout=120, check=True)
+        if 'HAS_BINARY=yes' in out and self.before and self.before.active:
+            self.restart()
     def backup_versions(self, backup_dir):
         """Collector backups are flat: `<backup>/resource-agent.version`."""
         versions = {}

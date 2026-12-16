@@ -448,16 +448,16 @@ fn filter_and_relocate_sessions_answers(
     }
 }
 
+type CachedEnvelope = (Vec<Value>, axum::body::Bytes);
+type BlockingCachedWork<R> = Box<dyn FnOnce() -> (R, CachedEnvelope) + Send>;
+
 enum FullHit<R> {
     Immediate(R),
     Blocking(Box<dyn FnOnce() -> R + Send>),
+    BlockingWithCache(BlockingCachedWork<R>),
 }
 
 struct FullSessionsHit<'a> {
-    registry: &'a Registry,
-    slot_key: &'a SessionsSlotKey,
-    node_gens: &'a [u64],
-    nesting_rev: u64,
     nodes: Vec<Value>,
     errors: Vec<Value>,
     merged: Arc<MergedSessions>,
@@ -527,11 +527,9 @@ where
                 sig,
                 full_bytes,
             } => {
+                let errors_for_cache = errors.clone();
+                let sig_for_cache = sig.clone();
                 return match on_full(FullSessionsHit {
-                    registry,
-                    slot_key: &slot_key,
-                    node_gens: &node_gens,
-                    nesting_rev,
                     nodes,
                     errors,
                     merged,
@@ -544,6 +542,22 @@ where
                         .work(work)
                         .await
                         .map_err(|_| invalid("Hub 聚合任务失败")),
+                    FullHit::BlockingWithCache(work) => {
+                        let (value, (cached_nodes, cached_bytes)) = client
+                            .work(work)
+                            .await
+                            .map_err(|_| invalid("Hub 聚合任务失败"))?;
+                        registry.store_sessions_agg_bytes(
+                            &slot_key,
+                            &node_gens,
+                            nesting_rev,
+                            &errors_for_cache,
+                            &sig_for_cache,
+                            cached_nodes,
+                            cached_bytes,
+                        );
+                        Ok(value)
+                    }
                 };
             }
             SessionsAggLookup::MergedOnly(merged) => {
@@ -686,23 +700,26 @@ pub(crate) async fn observed_sessions_prepared(
                     None,
                 ));
             }
-            let prepared = sessions_prepared_list(&hit.nodes, &hit.errors, &hit.merged, &hit.sig);
             if let Some((cached_nodes, cached_bytes)) = hit.full_bytes
                 && cached_nodes == hit.nodes
             {
+                let prepared =
+                    sessions_prepared_list(&hit.nodes, &hit.errors, &hit.merged, &hit.sig);
                 return FullHit::Immediate((cached_bytes, Some(prepared)));
             }
-            let bytes = encode_sessions_envelope(&hit.nodes, &hit.errors, &hit.merged, &hit.sig);
-            hit.registry.store_sessions_agg_bytes(
-                hit.slot_key,
-                hit.node_gens,
-                hit.nesting_rev,
-                &hit.errors,
-                &hit.sig,
-                hit.nodes,
-                bytes.clone(),
-            );
-            FullHit::Immediate((bytes, Some(prepared)))
+            let FullSessionsHit {
+                nodes,
+                errors,
+                merged,
+                sig,
+                ..
+            } = hit;
+            FullHit::BlockingWithCache(Box::new(move || {
+                let prepared = sessions_prepared_list(&nodes, &errors, &merged, &sig);
+                let bytes = encode_sessions_envelope(&nodes, &errors, &merged, &sig);
+                let cached = (nodes, bytes.clone());
+                ((bytes, Some(prepared)), cached)
+            }))
         },
         |nodes, errors, merged, sig, known| {
             if known == sig {

@@ -54,7 +54,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sdtargets import Artifacts, DeployOptions, ProbeResult, Target, handler_for, load_targets  # noqa: E402
-from sdtargets.base import ShellError, failed_probe  # noqa: E402
+from sdtargets.base import ShellError, default_targets_file, failed_probe  # noqa: E402
 import testplan  # noqa: E402
 from deployment_lock import DeploymentLock, repository_lock  # noqa: E402
 
@@ -67,7 +67,7 @@ BUILD_TREE = STAGE_ROOT / "tree"
 BUILD_TARGET = STAGE_ROOT / "cargo-target"
 # The frontend is web/, served exactly as committed.
 DIRTY_SCOPE = ["crates", "web", "Cargo.toml", "Cargo.lock"]
-GOOD = {"OK", "PLANNED", "SKIPPED"}
+GOOD = {"OK", "ALREADY_CURRENT", "PLANNED", "SKIPPED"}
 COLUMNS = ("target", "kind", "result", "build", "version", "ptyhost", "s", "backup")
 PRINT_LOCK = threading.Lock()
 
@@ -142,11 +142,7 @@ class Log:
 
 # -- targets file ------------------------------------------------------------------------
 def targets_file(args) -> Path:
-    explicit = getattr(args, "targets_file", None)
-    if explicit:
-        return Path(explicit)
-    local = DEPLOY_DIR / "targets.local.json"
-    return local if local.is_file() else DEPLOY_DIR / "targets.example.json"
+    return default_targets_file(DEPLOY_DIR, getattr(args, "targets_file", None))
 
 
 def build_config(args) -> dict:
@@ -240,10 +236,14 @@ def cmd_build(args, targets: list[Target] | None = None) -> Path:
 
     snapshot_tree = source_tree(dirty_paths(included), commit)
     source_archive = None
-    if not args.web_only:
+    need_source_archive = not args.web_only and (
+        targets is None or any(t.enabled and (t.build_on_target or t.kind == "resource-agent") for t in targets)
+    )
+    if need_source_archive:
         source_archive = stage / "source.tar"
         subprocess.run(["git", "archive", "--format=tar", snapshot_tree, "-o", str(source_archive)],
                        cwd=ROOT, check=True, timeout=300)
+    if not args.web_only:
         checkout_build_tree(snapshot_tree)
     print(f"source: HEAD{' + ' + str(len(included)) + ' named uncommitted file(s)' if included else ''}"
           f" ({snapshot_tree})")
@@ -427,89 +427,97 @@ def run_push(t: Target, art: Artifacts, opts: DeployOptions, log_path: Path, ech
     finish = finisher(row, log, t0)
     log(f"push {art.short} to {t.name} ({t.kind}) prefix={t.prefix} opts={vars(opts)}")
     if not t.enabled:
-        return finish("SKIPPED", "disabled in targets file")
+        return finish("SKIPPED", "disabled: disabled in targets file")
     frontend = t.extra.get("frontend", "legacy")
     if t.kind == "resource-agent" and opts.web_only:
-        return finish("SKIPPED", "resource-agent has no frontend")
+        return finish("SKIPPED", "excluded: resource-agent has no frontend")
     if t.kind != "resource-agent" and not opts.bin_only and frontend != art.frontend:
-        return finish("SKIPPED", f"target frontend={frontend}; stage frontend={art.frontend}")
+        return finish("SKIPPED", f"excluded: target frontend={frontend}; stage frontend={art.frontend}")
     try:
         cls = handler_for(t.kind)
     except Exception as e:  # missing module, syntax error, unknown kind
         return finish("UNSUPPORTED", f"{type(e).__name__}: {e}")
-    h = cls(t, art, opts, log)
-    try:
-        before = h.probe()
-    except ShellError as e:
-        before = failed_probe(t, e.rc, e.out or str(e))
-    except Exception as e:
-        return finish("FAILED", f"probe raised {type(e).__name__}: {e}")
-    h.before = before
-    if not before.reachable:
-        return finish("SKIPPED" if before.offline else "FAILED", before.detail or "probe failed")
-    fill(row, "before", before)
-    try:
-        row["plan"] = h.plan()
-    except Exception as e:
-        return finish("FAILED", f"plan raised {type(e).__name__}: {e}")
-    for line in row["plan"]:
-        log("plan: " + line)
-    if opts.dry_run:
-        return finish("PLANNED", f"dry run; {len(row['plan'])} steps, nothing uploaded")
-    backup = None
-    staged = False
-    try:
-        h.stage()
-        staged = True
-        backup = row["backup"] = h.backup()
-        h.swap()
-        h.restart()
-        v = h.verify()
-        fill(row, "after", v)
-        if not v.ok:
-            raise RuntimeError("verify: " + v.detail)
-    except Exception as e:
-        err = f"{type(e).__name__}: {e}".splitlines()[0][:300]
-        log(f"FAILED: {e}")
-        if backup is None:
-            if not staged:  # Linux/hub and resource-agent stage() remove their own partial uploads
-                return finish("FAILED", err + " (nothing was changed on the target)")
-            try:
-                h.discard_staging()
-            except Exception as e2:
-                log(f"discard staging failed: {e2}")
-                why = f"{type(e2).__name__}: {e2}".splitlines()[0][:200]
-                return finish("FAILED", err + f" (live files unchanged; staged files may remain, discard raised {why})")
-            return finish("FAILED", err + " (staged files removed; live files unchanged)")
-        h.rollback_backup = backup
+    with cls(t, art, opts, log) as h:
         try:
-            log(f"rolling back from {backup}")
-            h.rollback(backup)
-            after = wait_healthy(h, opts.health_timeout)
-            fill(row, "after", after)
-            problems = rollback_problems(before, after, list(before.binary_versions), None, before.build)
-        except Exception as e2:
+            before = h.probe()
+        except ShellError as e:
+            before = failed_probe(t, e.rc, e.out or str(e))
+        except Exception as e:
+            return finish("FAILED", f"probe raised {type(e).__name__}: {e}")
+        h.before = before
+        if not before.reachable:
+            detail = before.detail or "probe failed"
+            return finish("SKIPPED", f"offline: {detail}") if before.offline else finish("FAILED", detail)
+        fill(row, "before", before)
+        if opts.skip_current and not opts.dry_run and before.active and art.version:
+            want_bins = h.shipped_binaries()
+            bins_match = all(before.binary_versions.get(n) == art.version for n in want_bins)
+            web_match = opts.bin_only or t.kind == "resource-agent" or before.build == art.version
+            if bins_match and web_match:
+                fill(row, "after", before)
+                return finish("ALREADY_CURRENT", f"already active on release {art.version}; skipped restart")
+        try:
+            row["plan"] = h.plan()
+        except Exception as e:
+            return finish("FAILED", f"plan raised {type(e).__name__}: {e}")
+        for line in row["plan"]:
+            log("plan: " + line)
+        if opts.dry_run:
+            return finish("PLANNED", f"dry run; {len(row['plan'])} steps, nothing uploaded")
+        backup = None
+        staged = False
+        try:
+            h.stage()
+            staged = True
+            backup = row["backup"] = h.backup()
+            h.swap()
+            h.restart()
+            v = h.verify()
+            fill(row, "after", v)
+            if not v.ok:
+                raise RuntimeError("verify: " + v.detail)
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}".splitlines()[0][:300]
+            log(f"FAILED: {e}")
+            if backup is None:
+                if not staged:  # Linux/hub and resource-agent stage() remove their own partial uploads
+                    return finish("FAILED", err + " (nothing was changed on the target)")
+                try:
+                    h.discard_staging()
+                except Exception as e2:
+                    log(f"discard staging failed: {e2}")
+                    why = f"{type(e2).__name__}: {e2}".splitlines()[0][:200]
+                    return finish("FAILED", err + f" (live files unchanged; staged files may remain, discard raised {why})")
+                return finish("FAILED", err + " (staged files removed; live files unchanged)")
+            h.rollback_backup = backup
+            try:
+                log(f"rolling back from {backup}")
+                h.rollback(backup)
+                after = wait_healthy(h, opts.health_timeout)
+                fill(row, "after", after)
+                problems = rollback_problems(before, after, list(before.binary_versions), None, before.build)
+            except Exception as e2:
+                if opts.keep_backups > 0:
+                    try:
+                        row["pruned"] = h.prune_backups(opts.keep_backups)
+                    except Exception as cleanup_error:
+                        log(f"backup retention failed: {cleanup_error}")
+                return finish("ROLLBACK_FAILED", f"{err}; rollback raised {type(e2).__name__}: {e2}")
             if opts.keep_backups > 0:
                 try:
                     row["pruned"] = h.prune_backups(opts.keep_backups)
                 except Exception as cleanup_error:
                     log(f"backup retention failed: {cleanup_error}")
-            return finish("ROLLBACK_FAILED", f"{err}; rollback raised {type(e2).__name__}: {e2}")
-        if opts.keep_backups > 0:
-            try:
+            if problems:
+                return finish("ROLLBACK_FAILED", f"{err}; after rollback: {'; '.join(problems)}")
+            return finish("ROLLED_BACK", err)
+        try:  # bookkeeping after a verified deploy never triggers a rollback
+            h.write_marker()
+            if opts.keep_backups > 0:
                 row["pruned"] = h.prune_backups(opts.keep_backups)
-            except Exception as cleanup_error:
-                log(f"backup retention failed: {cleanup_error}")
-        if problems:
-            return finish("ROLLBACK_FAILED", f"{err}; after rollback: {'; '.join(problems)}")
-        return finish("ROLLED_BACK", err)
-    try:  # bookkeeping after a verified deploy never triggers a rollback
-        h.write_marker()
-        if opts.keep_backups > 0:
-            row["pruned"] = h.prune_backups(opts.keep_backups)
-    except Exception as e:
-        return finish("WARN", f"deployed and verified, but marker/prune failed: {type(e).__name__}: {e}"[:300])
-    return finish("OK", v.detail + (f"; pruned {len(row['pruned'])}" if row["pruned"] else ""))
+        except Exception as e:
+            return finish("WARN", f"deployed and verified, but marker/prune failed: {type(e).__name__}: {e}"[:300])
+        return finish("OK", v.detail + (f"; pruned {len(row['pruned'])}" if row["pruned"] else ""))
 
 
 def run_rollback(t: Target, art: Artifacts, opts: DeployOptions, log_path: Path, echo: bool,
@@ -520,33 +528,34 @@ def run_rollback(t: Target, art: Artifacts, opts: DeployOptions, log_path: Path,
         cls = handler_for(t.kind)
     except Exception as e:
         return finish("UNSUPPORTED", f"{type(e).__name__}: {e}")
-    h = cls(t, art, opts, log)
-    try:
+    with cls(t, art, opts, log) as h:
         try:
-            before = h.probe()
-        except ShellError as e:
-            before = failed_probe(t, e.rc, e.out or str(e))
-        if not before.reachable:
-            return finish("SKIPPED" if before.offline else "FAILED", before.detail or "probe failed")
-        fill(row, "before", before)
-        if backup is None:
-            found = h.list_backups()
-            if not found:
-                return finish("FAILED", "no backup-deploy-* dir found on the target; pass --backup DIR")
-            backup = found[0]
-        row["backup"] = backup
-        expect = h.backup_versions(backup)
-        if h.kind.startswith("windows"):
-            rc, restored_build = h.sh.run(f'type "{backup}\\web\\release-version.txt" 2>nul')
-        else:
-            rc, restored_build = h.sh.run(f"cat {shlex.quote(backup + '/web/release-version.txt')} 2>/dev/null")
-        restored_build = restored_build.strip() if rc == 0 else None
-        log(f"rollback from {backup} (expect versions {(expect)})")
-        h.rollback(backup)
-        after = wait_healthy(h, opts.health_timeout)
-        fill(row, "after", after)
-    except Exception as e:
-        return finish("FAILED", f"{type(e).__name__}: {e}".splitlines()[0][:300])
+            try:
+                before = h.probe()
+            except ShellError as e:
+                before = failed_probe(t, e.rc, e.out or str(e))
+            if not before.reachable:
+                detail = before.detail or "probe failed"
+                return finish("SKIPPED", f"offline: {detail}") if before.offline else finish("FAILED", detail)
+            fill(row, "before", before)
+            if backup is None:
+                found = h.list_backups()
+                if not found:
+                    return finish("FAILED", "no backup-deploy-* dir found on the target; pass --backup DIR")
+                backup = found[0]
+            row["backup"] = backup
+            expect = h.backup_versions(backup)
+            if h.kind.startswith("windows"):
+                rc, restored_build = h.sh.run(f'type "{backup}\\web\\release-version.txt" 2>nul')
+            else:
+                rc, restored_build = h.sh.run(f"cat {shlex.quote(backup + '/web/release-version.txt')} 2>/dev/null")
+            restored_build = restored_build.strip() if rc == 0 else None
+            log(f"rollback from {backup} (expect versions {(expect)})")
+            h.rollback(backup)
+            after = wait_healthy(h, opts.health_timeout)
+            fill(row, "after", after)
+        except Exception as e:
+            return finish("FAILED", f"{type(e).__name__}: {e}".splitlines()[0][:300])
     problems = rollback_problems(before, after, list((expect or {}).keys()) or list(t.binaries), expect, restored_build)
     if problems:
         return finish("FAILED", "; ".join(problems))
@@ -615,22 +624,30 @@ def probe_markers(targets: list[Target], stage: Path, args) -> dict[str, str | N
         finally:
             log.close()
 
-    with ThreadPoolExecutor(max_workers=max(1, getattr(args, "parallel", 4))) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, getattr(args, "parallel", 8))) as pool:
         return dict(pool.map(one, [t for t in targets if t.enabled]))
 
 
-def test_plan(args, root: Path, head: str, targets=None, stage=None, source=None):
+def resolve_included_dirty(allow_dirty: list[str] | None) -> list[str]:
+    if not allow_dirty:
+        return []
+    dirty = dirty_paths(dirty_files())
+    named = [path.rstrip("/") for path in allow_dirty]
+    return [p for p in dirty if any(p == n or p.startswith(n + "/") for n in named)]
+
+
+def test_plan(args, root: Path, head: str, targets=None, stage=None, source=None, allow_dirty=None):
     base = how = None
     changed, names, patches = [], [], {}
     if args.test == 'affected':
-        markers = probe_markers(targets, stage, args) if targets and stage else {}
+        markers = probe_markers(targets, stage, args) if (targets and stage and not args.test_base) else {}
         base, how = testplan.resolve_base(args.test_base, markers, head)
-        included = dirty_paths(load_dirty_included(stage)) if stage else []
+        included = dirty_paths(load_dirty_included(stage)) if stage else resolve_included_dirty(allow_dirty)
         changed = testplan.changed_files(base, included, source or head)
         if args.web_only:
             changed = [p for p in changed if p.startswith(('web/', 'tests/')) or p.endswith('.md')]
         for path in changed:
-            if path.startswith('web/'):
+            if path.startswith('web/') and Path(path).stem in testplan.WEB_PATCH_STEMS:
                 patches[path] = git('diff', '--unified=0', base, source or head, '--', path)
         names = testplan.list_suites('target/release/sessiondock', root)
     suites = [n.strip() for n in (args.test_suites or '').split(',') if n.strip()]
@@ -641,11 +658,11 @@ def test_plan(args, root: Path, head: str, targets=None, stage=None, source=None
     return plan, base
 
 
-def run_test_gate(args, stage: Path, targets: list[Target] | None) -> None:
+def run_test_gate(args, stage: Path, targets: list[Target] | None, *, already_checked_out: bool = False) -> None:
     """Validate exactly the snapshot used by build, with separate runtime fixtures."""
     stage = stage.resolve()
     doc = json.loads((stage / 'artifacts.json').read_text())
-    if args.test != 'none':
+    if args.test != 'none' and not already_checked_out:
         checkout_build_tree(doc['source_tree'])
     plan, base = test_plan(args, BUILD_TREE, doc['commit'], targets, stage, source=doc['source_tree'])
     binary = stage / 'bin/sessiondock'
@@ -704,7 +721,9 @@ def cmd_push(args, stage: Path | None = None) -> int:
     else:
         print("stage tests: unknown (stage predates the test gate)")
     opts = DeployOptions(dry_run=args.dry_run, web_only=args.web_only, bin_only=args.bin_only,
-                         with_ptyhost=with_ptyhost, with_sdkhost=bool(args.sdkhost), keep_backups=args.keep_backups,
+                         with_ptyhost=with_ptyhost, with_sdkhost=bool(args.sdkhost),
+                         skip_current=bool(getattr(args, "skip_current", False)),
+                         keep_backups=args.keep_backups,
                          health_timeout=args.health_timeout, log_dir=stage / "logs",
                          test_mode=info.get("test_mode") or "none")
     print(f"{'DRY RUN: ' if args.dry_run else ''}push {art.short} ({'web only' if args.web_only else 'bin only' if args.bin_only else 'bin+web'}"
@@ -748,10 +767,10 @@ def cmd_deploy(args) -> int:
         if args.sdkhost and not args.web_only and any(t.kind in ('linux-node', 'macos-node', 'windows-node') for t in chosen):
             bins.append('sdkhost')
         print('artifacts: ' + ', '.join(bins + ([] if args.bin_only else ['web'])))
-        test_plan(args, ROOT, 'HEAD')
+        test_plan(args, ROOT, 'HEAD', allow_dirty=args.allow_dirty)
         return 0
     stage = cmd_build(args, chosen)
-    run_test_gate(args, stage, chosen)
+    run_test_gate(args, stage, chosen, already_checked_out=not args.web_only)
     return cmd_push(args, stage)
 
 
@@ -815,13 +834,14 @@ def main(argv: list[str] | None = None) -> int:
     push_flags.add_argument("--stage", help="explicit stage directory for push")
     push_flags.add_argument("--bin-only", action="store_true", help="skip web (keep its release version)")
     push_flags.add_argument("--dry-run", action="store_true", help="deploy: local plan only; push: probe and plan only; no publication")
-    push_flags.add_argument("--parallel", type=int, default=4)
+    push_flags.add_argument("--skip-current", action="store_true", help="skip targets already active on this exact release version")
+    push_flags.add_argument("--parallel", type=int, default=8)
     push_flags.add_argument("--keep-backups", type=int, default=5, help="0 = never prune")
     push_flags.add_argument("--health-timeout", type=float, default=45.0)
 
     p = sub.add_parser("build", parents=[common, build_flags, test_flags("none"), ship_flags],
                        help="build binaries + web snapshot into target/deploy/<stamp>-<short>/, then --test (default none)")
-    p.set_defaults(func=lambda a: (run_test_gate(a, cmd_build(a), None), 0)[1])
+    p.set_defaults(func=lambda a: (run_test_gate(a, cmd_build(a), None, already_checked_out=not a.web_only), 0)[1])
     p = sub.add_parser("push", parents=[common, ship_flags, push_flags], help="deploy a stage to targets (never tests here)")
     p.set_defaults(func=cmd_push)
     p = sub.add_parser("deploy", parents=[common, build_flags, test_flags("affected"), ship_flags, push_flags],
@@ -831,7 +851,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--targets", required=True, help="comma-separated target names")
     p.add_argument("--backup", help="backup dir on the target (default: newest backup-deploy-*)")
     p.add_argument("--stage", help="stage whose logs/ receives the per-target log (default: newest)")
-    p.add_argument("--parallel", type=int, default=4)
+    p.add_argument("--parallel", type=int, default=8)
     p.add_argument("--health-timeout", type=float, default=45.0)
     p.set_defaults(func=cmd_rollback)
 

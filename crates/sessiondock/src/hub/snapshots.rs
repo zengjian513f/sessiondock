@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 struct State {
     pending: Option<(f64, Arc<Value>)>,
     saved_sig: Option<Value>,
+    file_known: bool,
     last_attempt: Option<Instant>,
     retired: bool,
 }
@@ -39,10 +40,9 @@ impl Snapshots {
     }
     pub fn seed(&self, id: &str, sig: Value) {
         let node = self.node(id);
-        node.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .saved_sig = Some(sig);
+        let mut state = node.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.saved_sig = Some(sig);
+        state.file_known = true;
     }
     fn node(&self, id: &str) -> Arc<Node> {
         self.nodes
@@ -59,7 +59,7 @@ impl Snapshots {
         if crate::json_compat::truthy(sig)
             && state.saved_sig.as_ref() == Some(sig)
             && state.pending.is_none()
-            && self.directory.join(format!("{id}.sessions.json")).exists()
+            && state.file_known
         {
             return;
         }
@@ -111,6 +111,7 @@ impl Snapshots {
                         && state.saved_sig.as_ref() == Some(sig)
                         && dir.join(format!("{id}.sessions.json")).exists()
                     {
+                        state.file_known = true;
                         state.pending = None;
                         continue;
                     }
@@ -123,6 +124,7 @@ impl Snapshots {
                 state.last_attempt = Some(Instant::now());
                 if saved {
                     state.saved_sig = Some(data.get("sig").cloned().unwrap_or(Value::Null));
+                    state.file_known = true;
                     if state
                         .pending
                         .as_ref()

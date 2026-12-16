@@ -13,8 +13,10 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import shlex
+import sys
 
-from sdtargets import Shell, load_targets
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sdtargets import Shell, load_targets  # noqa: E402
 
 # Executed on the target, where its loopback service and state live.
 CAPTURE = r'''
@@ -80,7 +82,9 @@ def main():
     parser.add_argument("--targets", required=True)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    names = set(args.targets.split(","))
+    names = {n.strip() for n in args.targets.split(",") if n.strip()}
+    if not names:
+        parser.error("--targets must name at least one target")
     targets = load_targets(args.targets_file)
     missing = names - {target.name for target in targets}
     if missing:

@@ -1,6 +1,7 @@
 """Scoped validation planning and execution for deployment and CI."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import fnmatch
 import json
 import re
@@ -13,30 +14,76 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MODES = ("none", "affected", "full")
 DOCS = ["tests/check_docs_links.py", "tests/check_agents_md.py"]
-PTYHOST = ["terminal*", "term_*", "lifecycle*", "cutover*", "host*", "native_*", "managed_*", "send_*",
-                  "live_*", "session_stop_*", "session_freeze_*", "pending_*", "restart_state_*", "bug_report_*"]
+PTYHOST = ["terminal*", "lifecycle*", "native_*", "managed_*", "send_*", "private_hosts_browser",
+           "live_*", "session_stop_*", "session_freeze_*", "pending_*", "bug_report_*"]
+SDKHOST = ["sdkhost_*", "sdk_start_stop_browser", "sdk_loading_browser"]
 # Backend module aliases; Rust checks are selected separately by package.
 MODULE_SUITES = {
-    "sessions": ["history_*", "sessions_*", "messages_*", "native_*", "*_parity", "codex_*",
-                 "claude_*", "grok_*", "agent_*", "orphan_*", "continued_*", "fork_*",
-                 "list_rows_*", "input_history_*", "inventory_*", "symlink_*",
-                 "unicode_*", "names_*", "budget_*", "reader_pool_*", "sse_*", "rewind_*"],
-    "terminal": ["terminal_*", "term_*", "managed_*", "session_stop_*", "session_freeze_*"],
-    "lifecycle": ["lifecycle_*", "send_*", "pending_*", "restart_state_*", "live_*", "session_stop_*", "session_freeze_*"],
-    "hub": ["hub_*", "node_auth_*"], "hub_config": ["hub_*"], "bin": ["hub_*"],
+    "sessions": ["history_*", "sessions_*", "native_*", "codex_*",
+                 "claude_*", "grok_*", "agent_*", "rewind_*",
+                 "summary_projection_browser", "list_delta_browser",
+                 "concurrent_views_browser", "missing_roots_browser",
+                 "opencode_*", "droid_*", "kiro_*", "agy_*", "codebuddy_*", "omp_browser"],
+    "terminal": ["terminal_*", "managed_*", "session_stop_*", "session_freeze_*"],
+    "lifecycle": ["lifecycle_*", "send_*", "pending_*", "live_*", "session_stop_*", "session_freeze_*"],
+    "hub": ["hub_*"], "hub_config": ["hub_*"], "bin": ["hub_*"],
     "search": ["search_*"], "media": ["media_*", "native_*"], "files": ["file*"],
-    "delivery": ["delivery_*", "send_*"], "bug_report": ["bug_report_*"],
-    "audit": ["audit_*"], "metadata": ["metadata_*", "prefs_*"], "trash": ["trash_*"],
-    "runtime": ["session_freeze_*", "live_*", "spawned_by_*", "managed_*", "restart_state_*", "lifecycle_*"],
-    "bridge": ["claude_prompt_*", "prompt_*", "live_*"], "native_replay": ["native_*"],
-    "assets": ["static_assets_*", "meta_*", "prefs_*"],
+    "delivery": ["send_*", "audit_delivery_browser", "history_queue_browser"],
+    "bug_report": ["bug_report_*", "feature_report_browser"],
+    "bug_report_sdk": ["bug_report_*", "feature_report_browser"],
+    "audit": ["audit_*"], "metadata": ["metadata_*", "prefs_*"],
+    "trash": ["trash_*", "parent_trash_browser"],
+    "trash_tree": ["session_tree_delete_browser", "parent_trash_browser", "trash_interactions_browser"],
+    "runtime": ["session_freeze_*", "live_*", "spawn_chronology_browser", "managed_*", "lifecycle_*", "runtime_*"],
+    "bridge": ["startup_question_browser", "claude_sdk_browser", "live_*"],
+    "native_replay": ["native_*"],
+    "assets": ["frontend_entry_browser", "render_assets_browser", "release_version_browser", "prefs_*"],
     "syntax": ["render_assets_browser", "tool_progress_browser", "sdk_shared_ui_browser"],
+    "events": ["ui_events_browser", "ssh_events_browser"],
+    "exec": ["session_cli_browser", "codex_exec_nest_browser"],
+    "exec_jobs": ["session_cli_browser", "codex_exec_nest_browser"],
+    "file_version": ["release_version_browser"],
+    "final_screen": ["terminal_final_screen_browser"],
+    "fingerprint": ["history_browser", "history_pages_browser", "summary_projection_browser"],
+    "health": ["legacy_browser", "runtime_log_fault_browser"],
+    "integrations": ["files_browser", "session_research_browser", "project_view_browser"],
+    "json_compat": ["history_browser", "summary_projection_browser"],
+    "launch_parent": ["parent_trash_browser", "spawn_chronology_browser"],
+    "list_sync": ["list_delta_browser", "hub_browser"],
+    "log": ["server_log_browser", "runtime_log_fault_browser"],
+    "model_cache": ["native_model_browser", "new_session_model_browser", "session_model_browser"],
+    "native_sdk_rewinds": ["claude_explicit_rewind_browser", "droid_rewind_browser", "rewind_cli_browser"],
+    "node_auth": ["hub_send_browser", "hub_browser"],
+    "observe": ["page_watchdog_browser", "ui_events_browser"],
+    "omp_sdk": ["omp_browser"],
+    "operator_cli": ["session_cli_browser", "sdk_start_stop_browser"],
+    "polls": ["idle_requests_browser", "periodic_reads_browser"],
+    "project_scope": ["project_view_browser"],
+    "quota_statusline": ["quotas_browser", "quota_sync_browser"],
+    "relations": ["session_relations_browser", "remaining_ui_relations_browser"],
+    "sdk_common": ["sdk_shared_ui_browser", "sdk_progress_browser", "sdk_start_stop_browser",
+                   "sdk_loading_browser", "native_sdk_*"],
+    "sdk_frames": ["sdk_shared_ui_browser", "sdk_progress_browser", "codex_sdk_browser", "native_sdk_footer_browser"],
+    "sdk_resume": ["codex_sdk_checkpoint_browser", "codex_sdk_queue_browser", "kiro_fork_browser"],
+    "session_address": ["session_deep_link_browser", "session_link_reveal_browser", "pending_session_link_browser"],
+    "session_links": ["session_deep_link_browser", "session_link_reveal_browser", "pending_session_link_browser"],
+    "storage_maintenance": ["native_sdk_queue_browser", "kiro_recovery_browser", "kiro_replay_browser"],
+    "submission": ["codex_sdk_queue_browser", "native_sdk_queue_browser", "native_sdk_receipt_browser"],
+    "transfer": ["session_transfer_browser", "session_transfer_sources_browser"],
 }
-BROAD_MODULES = {"main", "lib", "config", "security", "state", "error"}
+BROAD_MODULES = {"main", "lib", "config", "security", "state", "error", "mod"}
 SHARED_RUST_PACKAGES = {
     "crates/runtime_log.rs": ("sessiondock", "ptyhost", "resource-agent"),
 }
 SELF_SCRIPTS = {"tests/check_docs_links.py", "tests/check_agents_md.py"}
+WEB_PATCH_STEMS = frozenset({"style", "app", "index"})
+TEST_STATIC_SUITES = {
+    "tests/fake_codex_cli.py": ["lifecycle_cli_browser", "send_native_codex_browser", "cli_menus_browser"],
+    "tests/fake_conversation_cli.py": ["lifecycle_cli_browser", "send_browser"],
+    "tests/fake_grok_echo.py": ["grok_send_echo_browser"],
+    "tests/fake_model_cli.py": ["native_model_browser", "new_session_model_browser"],
+    "tests/grok_sdk_idle_clock.c": ["grok_sdk_browser"],
+}
 say = lambda line: print(line, flush=True)   # noqa: E731  (progress must reach a redirected stdout live)
 
 
@@ -44,7 +91,7 @@ WEB_SUITES = {
     "codex-sdk": ["codex_sdk_*"], "quotas": ["quotas_browser"],
     "session-resources": ["process_links_browser"],
     "session-research": ["session_research_browser"], "session-info": ["session_relations_browser", "session_resources_browser"],
-    "session-card": ["list_rows_*", "sidebar_flat_scroll_browser"],
+    "session-card": ["list_delta_browser", "sidebar_flat_scroll_browser"],
     "file": ["files_browser"], "files": ["files_browser"],
     "search-controller": ["frontend_search_state_browser"], "regex-worker": ["regex_worker_browser"],
     "term": ["terminal_browser", "terminal_grid_browser"], "term-menu": ["session_menu_refresh_browser", "session_continue_browser"],
@@ -53,6 +100,24 @@ WEB_SUITES = {
     "popup": ["toolbar_options_browser"], "assets": ["render_assets_browser"],
     "typography": ["content_scroll_browser", "frontend_framework_browser"], "capabilities": ["legacy_browser"],
     "cli": ["cli_diagnostics_browser"], "pwa-install": ["remaining_ui_lifecycle_browser"],
+    "agy-swarm": ["agy_sdk_browser"],
+    "conversation-ui": ["conversation_*", "remaining_ui_conversation_browser"],
+    "cycle-usage": ["agent_usage_browser", "quotas_browser"],
+    "usage-ui": ["agent_usage_browser", "quotas_browser", "conversation_status_browser"],
+    "list-rows": ["list_delta_browser", "sidebar_flat_scroll_browser", "sidebar_scale_browser"],
+    "mermaid-preview": ["mermaid_browser"],
+    "native-sdk": ["native_sdk_*", "sdk_shared_ui_browser", "sdk_progress_browser"],
+    "native-sdk-controls": ["native_sdk_*", "sdk_shared_ui_browser", "sdk_progress_browser"],
+    "page-watchdog": ["page_watchdog_browser"],
+    "watchdog-worker": ["page_watchdog_browser"],
+    "path-completion": ["composer_editor_browser", "codex_sdk_compose_browser"],
+    "project-view": ["project_view_browser"],
+    "sdk-ui": ["sdk_shared_ui_browser", "sdk_progress_browser", "native_sdk_footer_browser", "codex_sdk_browser"],
+    "sessiondock-ime": ["ime_browser"],
+    "web-ime": ["ime_browser"],
+    "task-output": ["agy_task_output_browser", "codex_sdk_background_terminals_browser", "opencode_background_browser"],
+    "tool-output-stream": ["tool_output_browser", "tool_progress_browser"],
+    "voice-input": ["voice_input_browser"],
 }
 SMOKE = ["legacy_browser", "header_fold_browser", "toolbar_options_browser"]
 
@@ -63,31 +128,61 @@ def module_rule(path: str, names: list[str]) -> list[str]:
         parts = parts[1:]
     module = Path(parts[0]).stem if parts else ""
     if module in BROAD_MODULES or not module:
-        return ["legacy_browser", "hub_browser", "node_auth_*"]
+        return ["legacy_browser", "hub_browser", "hub_send_browser"]
     return MODULE_SUITES.get(module, [f"{module}*"])
 
 
-def tests_rule(path: str, names: list[str], root: Path) -> list[str]:
-    if path in SELF_SCRIPTS:
-        return [path]
-    if Path(path).stem in names:
-        stem = Path(path).stem
-        return [name for name in names if name == stem or name.startswith(stem + '_')]
-    # Follow Python imports backwards, including transitive fixture dependencies.
-    imports = {}
-    for source in (root / "tests").glob("*.py"):
+def build_test_imports(root: Path) -> dict[str, set[str]]:
+    sources = list((root / "tests").glob("*.py"))
+
+    def parse_one(source: Path) -> tuple[str, set[str]]:
         text = source.read_text(encoding='utf-8')
         deps = re.findall(r'^\s*from\s+([\w.]+)\s+import\s', text, re.M)
         for line in re.findall(r'^\s*import\s+([^\n#]+)', text, re.M):
             deps.extend(item.strip().split()[0] for item in line.split(',') if item.strip())
-        imports[source.stem] = {name.lstrip('.').split('.')[0] for name in deps}
-    affected = {Path(path).stem}
+        return source.stem, {name.lstrip('.').split('.')[0] for name in deps}
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        return dict(pool.map(parse_one, sources))
+
+
+def tests_rule(path: str, names: list[str], root: Path, imports: dict[str, set[str]] | None = None) -> list[str]:
+    if path in SELF_SCRIPTS:
+        return [path]
+    if path in TEST_STATIC_SUITES:
+        return TEST_STATIC_SUITES[path]
+    if path.startswith('tests/fixtures/'):
+        return ['cli_menus_browser']
+    stem = Path(path).stem
+    if stem in names:
+        return [name for name in names if name == stem or name.startswith(stem + '_')]
+    # Follow Python imports backwards, including transitive fixture dependencies.
+    if imports is None:
+        imports = build_test_imports(root)
+    affected = {stem}
     while True:
         expanded = affected | {name for name, deps in imports.items() if deps & affected}
         if expanded == affected:
             break
         affected = expanded
-    return sorted(affected & set(names))
+    matched = sorted(affected & set(names))
+    if matched:
+        return matched
+    # Skipped peer/transfer fixtures or suites map to local synthetic transfer coverage.
+    if any(tok in stem for tok in ('transfer', 'move', 'clone', 'background', 'receipt_chunks',
+                                   'large_manifest', 'mixed_bundle', 'prefix', 'transport',
+                                   'local_recovery', 'link_lineage', 'grok_checkpoint',
+                                   'claude_rewind', 'goals_native')):
+        return ['session_transfer_browser', 'session_transfer_sources_browser']
+    # Real-CLI suites (excluded from default sweep) and test-dir helper/reference scripts.
+    if (stem.endswith(('_real', '_real_browser', '_real_fixtures'))
+            or path in {'tests/agy_test_gateway.py', 'tests/codex_sdk_windows_fixtures.py',
+                        'tests/docs_index.py', 'tests/env_reference.py', 'tests/error_codes.py',
+                        'tests/meta_import.py', 'tests/module_map.py', 'tests/route_ledger.py',
+                        'tests/run_functional_review.py', 'tests/functional_operations.json',
+                        'tests/sse_fixtures.py'}):
+        return DOCS
+    return []
 
 
 def web_rule(path: str, patch: str) -> list[str]:
@@ -96,7 +191,7 @@ def web_rule(path: str, patch: str) -> list[str]:
         return WEB_SUITES['codex-sdk']
     if stem in WEB_SUITES:
         return WEB_SUITES[stem]
-    if stem in {'style', 'app', 'index'}:
+    if stem in WEB_PATCH_STEMS:
         # Shared files can change one surface. Use changed lines, not context lines.
         lines = [line[1:] for line in patch.splitlines() if line[:1] in {'+', '-'}
                  and not line.startswith(('+++', '---'))]
@@ -116,15 +211,22 @@ def web_rule(path: str, patch: str) -> list[str]:
     return []
 
 
-def rule_for(path: str, names: list[str], root: Path = ROOT, patch: str = '') -> tuple[str, list[str]]:
+def rule_for(path: str, names: list[str], root: Path = ROOT, patch: str = '',
+             *, test_imports: dict[str, set[str]] | None = None) -> tuple[str, list[str]]:
     if path.endswith('.md') or path in {'.gitignore', '.gitattributes', '.editorconfig', 'LICENSE', 'NOTICE'}:
         return 'docs', DOCS
     if path.startswith('web/'):
         return 'frontend', web_rule(path, patch)
+    if path.startswith('tools/agent_usage'):
+        return 'usage collector', ['agent_usage_browser']
+    if path.startswith('reference/'):
+        return 'reference', ['brand_names_check', *DOCS]
     if path.startswith('tests/'):
-        return 'test dependencies', tests_rule(path, names, root)
+        return 'test dependencies', tests_rule(path, names, root, test_imports)
     if path.startswith(('crates/ptyhost/', 'crates/ptyhost-client/', 'crates/ptyhost-screen/')):
         return 'ptyhost', PTYHOST
+    if path.startswith(('crates/sdkhost/', 'crates/sdkhost-client/')):
+        return 'sdkhost', SDKHOST
     if path.startswith(('crates/resource-agent/', 'crates/process-links/')):
         return 'collector', ['process_links_browser']
     if path.startswith('crates/sessiondock/src/'):
@@ -162,8 +264,14 @@ def plan_for(mode: str, changed: list[str], names: list[str], *, root: Path = RO
     plan = {"mode": mode, "changed": list(changed), "suites": [], "scripts": [],
             "full": mode == "full", "rules": {}, "unmapped": [], "packages": []}
     selected, scripts, packages = set(), set(), set()
+    test_imports: dict[str, set[str]] | None = None
     for path in changed if mode == 'affected' else []:
-        plan['rules'][path], targets = rule_for(path, names, root, (patches or {}).get(path, ''))
+        if path.startswith('tests/') and test_imports is None:
+            if (path not in SELF_SCRIPTS and path not in TEST_STATIC_SUITES
+                    and not path.startswith('tests/fixtures/') and Path(path).stem not in names):
+                test_imports = build_test_imports(root)
+        plan['rules'][path], targets = rule_for(path, names, root, (patches or {}).get(path, ''),
+                                                test_imports=test_imports)
         matched, extra = resolve(targets, names, root)
         selected |= matched
         scripts |= extra
@@ -174,7 +282,7 @@ def plan_for(mode: str, changed: list[str], names: list[str], *, root: Path = RO
         elif path.startswith('crates/'):
             packages.add(path.split('/')[1])
         elif path in {'Cargo.toml', 'Cargo.lock'}:
-            packages.update(['sessiondock', 'ptyhost', 'ptyhost-client'])
+            packages.update(['sessiondock', 'ptyhost', 'ptyhost-client', 'sdkhost', 'sdkhost-client'])
     if suites:
         selected = set(suites)
         plan['unmapped'] = []

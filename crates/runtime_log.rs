@@ -30,8 +30,12 @@ struct State {
     stop: AtomicBool,
     done: AtomicBool,
 }
+enum LogMessage {
+    Record { bytes: Vec<u8>, row: Value },
+    Wake,
+}
 struct Logger {
-    tx: mpsc::SyncSender<Vec<u8>>,
+    tx: mpsc::SyncSender<LogMessage>,
     state: Arc<State>,
     layer: String,
     identity: Value,
@@ -81,7 +85,7 @@ pub fn snapshot() -> Value {
 /// None explicitly means caller-owned stderr; its retention is outside this module.
 pub fn init(directory: Option<PathBuf>, layer: &str, identity: Value) {
     LOGGER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1024);
+        let (tx, rx) = mpsc::sync_channel::<LogMessage>(1024);
         let state = Arc::new(State::default());
         let worker = state.clone();
         let layer_owned = layer.to_owned();
@@ -98,6 +102,7 @@ pub fn init(directory: Option<PathBuf>, layer: &str, identity: Value) {
                     },
                     cache: BTreeMap::new(),
                     owned_segments: None,
+                    active: None,
                 };
                 let mut host_sink = if layer_owned == "server" {
                     std::env::var_os("SESSIONDOCK_PTYHOST_DIR").map(|p| Sink {
@@ -105,14 +110,52 @@ pub fn init(directory: Option<PathBuf>, layer: &str, identity: Value) {
                         scope: Scope::Exited,
                         cache: BTreeMap::new(),
                         owned_segments: None,
+                        active: None,
                     })
                 } else {
                     None
                 };
                 let mut buckets = BTreeMap::<String, Bucket>::new();
+                let mut pending_batch = Vec::<u8>::new();
                 let mut maintenance = Instant::now() - Duration::from_secs(60);
                 let mut health = Instant::now();
                 let mut reported = (0, 0, 0);
+                let process_record = |bytes: Vec<u8>,
+                                      row: Value,
+                                      buckets: &mut BTreeMap<String, Bucket>,
+                                      batch: &mut Vec<u8>,
+                                      batch_count: &mut u64| {
+                    worker.bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
+                    // Keep identities in the example, not the key: unique trace IDs cannot defeat rate limiting.
+                    let key = ["level", "event", "code", "status", "path", "source"]
+                        .map(|k| row[k].to_string())
+                        .join("|");
+                    // Low-frequency state transitions need their complete
+                    // causal sequence. They retain the same admission,
+                    // record-size and retention bounds as other events.
+                    if row["aggregation"] == "none" {
+                        batch.extend_from_slice(&bytes);
+                        *batch_count += 1;
+                    } else if let Some(b) = buckets.get_mut(&key) {
+                        b.count += 1;
+                        b.last = row;
+                        worker.coalesced.fetch_add(1, Ordering::Relaxed);
+                    } else if buckets.len() < 128 {
+                        batch.extend_from_slice(&bytes);
+                        *batch_count += 1;
+                        buckets.insert(
+                            key,
+                            Bucket {
+                                first: row.clone(),
+                                last: row,
+                                count: 0,
+                                since: Instant::now(),
+                            },
+                        );
+                    } else {
+                        worker.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                };
                 loop {
                     let maintenance_due = maintenance + Duration::from_secs(60);
                     let deadline = buckets
@@ -121,38 +164,38 @@ pub fn init(directory: Option<PathBuf>, layer: &str, identity: Value) {
                         .min()
                         .unwrap_or(maintenance_due)
                         .min(maintenance_due);
+                    pending_batch.clear();
+                    let mut pending_count = 0u64;
+                    let mut disconnected = false;
                     match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                        // Shutdown wakes an idle receiver with an empty message.
-                        Ok(bytes) if bytes.is_empty() => {}
-                        Ok(bytes) => {
-                            worker.bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
-                            let row: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                            // Keep identities in the example, not the key: unique trace IDs cannot defeat rate limiting.
-                            let key = ["level", "event", "code", "status", "path", "source"]
-                                .map(|k| row[k].to_string())
-                                .join("|");
-                            // Low-frequency state transitions need their complete
-                            // causal sequence. They retain the same admission,
-                            // record-size and retention bounds as other events.
-                            if row["aggregation"] == "none" {
-                                sink.write(&bytes, &worker);
-                            } else if let Some(b) = buckets.get_mut(&key) {
-                                b.count += 1;
-                                b.last = row;
-                                worker.coalesced.fetch_add(1, Ordering::Relaxed);
-                            } else if buckets.len() < 128 {
-                                sink.write(&bytes, &worker);
-                                buckets.insert(
-                                    key,
-                                    Bucket {
-                                        first: row.clone(),
-                                        last: row,
-                                        count: 0,
-                                        since: Instant::now(),
-                                    },
-                                );
-                            } else {
-                                worker.dropped.fetch_add(1, Ordering::Relaxed);
+                        // Shutdown wakes an idle receiver with a Wake message.
+                        Ok(LogMessage::Wake) => {}
+                        Ok(LogMessage::Record { bytes, row }) => {
+                            process_record(
+                                bytes,
+                                row,
+                                &mut buckets,
+                                &mut pending_batch,
+                                &mut pending_count,
+                            );
+                            while pending_batch.len() < 256 * 1024 {
+                                match rx.try_recv() {
+                                    Ok(LogMessage::Wake) => {}
+                                    Ok(LogMessage::Record { bytes, row }) => {
+                                        process_record(
+                                            bytes,
+                                            row,
+                                            &mut buckets,
+                                            &mut pending_batch,
+                                            &mut pending_count,
+                                        );
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => break,
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        disconnected = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -169,13 +212,19 @@ pub fn init(directory: Option<PathBuf>, layer: &str, identity: Value) {
                             row["first_timestamp_ms"] = b.first["timestamp_ms"].clone();
                             row["first_trace"] = b.first["trace"].clone();
                             row["span_ms"] = json!(b.since.elapsed().as_millis());
-                            let mut bytes = row.to_string().into_bytes();
-                            bytes.push(b'\n');
-                            sink.write(&bytes, &worker);
+                            pending_batch.extend_from_slice(row.to_string().as_bytes());
+                            pending_batch.push(b'\n');
+                            pending_count += 1;
                         }
                         false
                     });
+                    if pending_count > 0 {
+                        sink.write_batch(&pending_batch, pending_count, &worker);
+                    }
                     if maintenance.elapsed() >= Duration::from_secs(60) {
+                        // Periodically drop the cached append fd so an unlinked
+                        // or renamed log directory cannot strand this writer.
+                        sink.active = None;
                         let cleanup_started = Instant::now();
                         sink.clean(&worker);
                         if let Some(host) = &mut host_sink {
@@ -206,12 +255,12 @@ pub fn init(directory: Option<PathBuf>, layer: &str, identity: Value) {
                         row["cumulative"] = json!(true);
                         let mut bytes = row.to_string().into_bytes();
                         bytes.push(b'\n');
-                        if sink.write(&bytes, &worker) {
+                        if sink.write_batch(&bytes, 1, &worker) {
                             reported = totals;
                         }
                         health = Instant::now();
                     }
-                    if stopping && worker.bytes.load(Ordering::Relaxed) == 0 {
+                    if disconnected || (stopping && worker.bytes.load(Ordering::Relaxed) == 0) {
                         break;
                     }
                 }
@@ -270,7 +319,7 @@ pub fn emit(level: &str, event: &str, mut row: Value) {
         l.state.dropped.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    if l.tx.try_send(bytes).is_err() {
+    if l.tx.try_send(LogMessage::Record { bytes, row }).is_err() {
         l.state.bytes.fetch_sub(length, Ordering::Relaxed);
         l.state.dropped.fetch_add(1, Ordering::Relaxed);
     }
@@ -281,7 +330,7 @@ pub fn shutdown() -> bool {
         return true;
     };
     l.state.stop.store(true, Ordering::Release);
-    let _ = l.tx.try_send(Vec::new());
+    let _ = l.tx.try_send(LogMessage::Wake);
     let start = Instant::now();
     while !l.state.done.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(1) {
         std::thread::sleep(Duration::from_millis(10));
@@ -326,38 +375,47 @@ struct Sink {
     owned_segments: Option<BTreeSet<PathBuf>>,
     directory: Option<PathBuf>,
     cache: BTreeMap<PathBuf, (u64, SystemTime, u64)>,
+    active: Option<(u64, fs::File)>,
 }
 impl Sink {
-    fn write(&mut self, bytes: &[u8], s: &State) -> bool {
+    fn open_segment(dir: &PathBuf, minute: u64) -> io::Result<(PathBuf, fs::File)> {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let path = dir.join(format!("runtime-{}-{minute}.jsonl", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("runtime sink is not a regular file"));
+        }
+        Ok((path, file))
+    }
+    fn write_batch(&mut self, bytes: &[u8], count: u64, s: &State) -> bool {
         let result = (|| -> io::Result<()> {
             if let Some(dir) = &self.directory {
-                fs::create_dir_all(dir)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+                let minute = now() / 60_000;
+                if self.active.as_ref().is_none_or(|(m, _)| *m != minute) {
+                    self.active = None;
+                    let (path, file) = Self::open_segment(dir, minute)?;
+                    if let Some(known) = self.owned_segments.as_mut() {
+                        known.insert(path);
+                    }
+                    self.active = Some((minute, file));
                 }
-                // Reopen each write: rename/unlink cannot strand an active writer on an old fd.
-                let path = dir.join(format!(
-                    "runtime-{}-{}.jsonl",
-                    std::process::id(),
-                    now() / 60_000
-                ));
-                let mut opts = OpenOptions::new();
-                opts.create(true).append(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600)
-                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-                }
-                let mut file = opts.open(&path)?;
-                if !file.metadata()?.is_file() {
-                    return Err(io::Error::other("runtime sink is not a regular file"));
-                }
-                file.write_all(bytes)?;
-                if let Some(known) = self.owned_segments.as_mut() {
-                    known.insert(path);
+                let (_, file) = self.active.as_mut().unwrap();
+                if let Err(err) = file.write_all(bytes) {
+                    self.active = None;
+                    return Err(err);
                 }
                 Ok(())
             } else {
@@ -365,10 +423,10 @@ impl Sink {
             }
         })();
         if result.is_ok() {
-            s.written.fetch_add(1, Ordering::Relaxed);
+            s.written.fetch_add(count, Ordering::Relaxed);
             true
         } else {
-            s.errors.fetch_add(1, Ordering::Relaxed);
+            s.errors.fetch_add(count, Ordering::Relaxed);
             false
         }
     }
@@ -444,6 +502,8 @@ impl Sink {
             )
         };
         let mut retained = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut had_error = false;
         let cutoff = now().saturating_sub(DAY);
         for entry in entries {
             let result = (|| -> io::Result<()> {
@@ -457,16 +517,18 @@ impl Sink {
                         && pid
                             .split('-')
                             .all(|part| !part.is_empty() && part.parse::<u64>().is_ok())
-                        && path.symlink_metadata()?.is_file()
-                        && path
-                            .symlink_metadata()?
-                            .modified()?
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis()
-                            < cutoff as u128
                     {
-                        fs::remove_file(&path)?;
+                        let meta = path.symlink_metadata()?;
+                        if meta.is_file()
+                            && meta
+                                .modified()?
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis()
+                                < cutoff as u128
+                        {
+                            fs::remove_file(&path)?;
+                        }
                     }
                     return Ok(());
                 }
@@ -497,6 +559,7 @@ impl Sink {
                 if own {
                     retained.insert(path.clone());
                 }
+                seen.insert(path.clone());
                 if minute.parse::<u64>().unwrap_or(u64::MAX) >= now() / 60_000 {
                     return Ok(());
                 }
@@ -571,16 +634,19 @@ impl Sink {
                                 cacheable = true;
                                 if expiry == u64::MAX {
                                     fs::remove_file(&path)?;
+                                    seen.remove(&path);
+                                    retained.remove(&path);
                                 } else {
                                     fs::rename(&temporary, &path)?;
                                 }
                             }
                         }
-                        if cacheable && self.cache.len() < 4096 {
-                            if let Ok(meta) = fs::metadata(&path) {
-                                self.cache
-                                    .insert(path, (meta.len(), meta.modified()?, expiry));
-                            }
+                        if cacheable
+                            && self.cache.len() < 4096
+                            && let Ok(meta) = fs::metadata(&path)
+                        {
+                            self.cache
+                                .insert(path, (meta.len(), meta.modified()?, expiry));
                         }
                         Ok(())
                     }
@@ -588,13 +654,16 @@ impl Sink {
                 }
             })();
             if result.is_err() {
+                had_error = true;
                 s.cleanup_errors.fetch_add(1, Ordering::Relaxed);
             }
         }
         if own {
             self.owned_segments = Some(retained);
         }
-        self.cache.retain(|path, _| path.exists());
+        if !had_error {
+            self.cache.retain(|path, _| seen.contains(path));
+        }
     }
 }
 
@@ -638,7 +707,7 @@ fn scan_retained(
     fallback: u64,
     mut output: Option<&mut dyn Write>,
 ) -> io::Result<(bool, u64)> {
-    let mut reader = io::BufReader::new(fs::File::open(&path)?);
+    let mut reader = io::BufReader::new(fs::File::open(path)?);
     let mut line = Vec::new();
     let mut removed = false;
     let mut expiry = u64::MAX;

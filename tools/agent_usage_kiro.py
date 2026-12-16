@@ -26,7 +26,10 @@ def text_units(value):
     if not isinstance(value, str):
         value = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
     # Four ASCII characters or one non-ASCII character per estimated token.
-    return len(value) + 3 * sum(not ch.isascii() for ch in value)
+    if value.isascii():
+        return len(value)
+    ascii_len = len(value.encode('ascii', 'ignore'))
+    return len(value) + 3 * (len(value) - ascii_len)
 
 
 class Usage:

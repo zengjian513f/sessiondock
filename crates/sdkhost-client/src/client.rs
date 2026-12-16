@@ -8,8 +8,16 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[cfg(unix)]
+type Socket = tokio::net::UnixStream;
+#[cfg(windows)]
+type Socket = tokio::net::windows::named_pipe::NamedPipeClient;
+
+const POOL_MAX_IDLE: usize = 4;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Stream {
@@ -84,6 +92,8 @@ pub enum Request {
         offset: u64,
         #[serde(default)]
         compact: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_ms: Option<u64>,
     },
     Remove,
 }
@@ -143,11 +153,42 @@ fn location(dir: &Path, key: &str) -> io::Result<PathBuf> {
     }
     Ok(dir.join(key))
 }
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Client {
     dir: PathBuf,
+    pool: Arc<Mutex<Vec<BufReader<Socket>>>>,
+}
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client").field("dir", &self.dir).finish()
+    }
 }
 impl Client {
+    fn new_handle(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            pool: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+    fn take_pooled(&self) -> Option<BufReader<Socket>> {
+        self.pool.lock().ok().and_then(|mut guard| guard.pop())
+    }
+    fn return_pooled(&self, stream: BufReader<Socket>) {
+        if let Ok(mut guard) = self.pool.lock()
+            && guard.len() < POOL_MAX_IDLE
+        {
+            guard.push(stream);
+        }
+    }
+    fn is_stale_error(err: &io::Error) -> bool {
+        matches!(
+            err.kind(),
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::UnexpectedEof
+        )
+    }
     /// UTC milliseconds when the host read the last byte of a complete frame.
     /// The optional index survives host exit and output compression. Older
     /// hosts have no index; never substitute the time of this read.
@@ -190,9 +231,7 @@ impl Client {
         &self.dir
     }
     pub async fn attach(dir: &Path, key: &str) -> io::Result<Self> {
-        let client = Self {
-            dir: location(dir, key)?,
-        };
+        let client = Self::new_handle(location(dir, key)?);
         private_dir_existing(&client.dir)?;
         client.status().await?;
         Ok(client)
@@ -259,7 +298,7 @@ impl Client {
                 let _ = child.wait().await;
             });
         }
-        let client = Self { dir: destination };
+        let client = Self::new_handle(destination);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             match client.status().await {
@@ -274,22 +313,70 @@ impl Client {
         }
     }
     async fn rpc<T: serde::de::DeserializeOwned>(&self, request: Request) -> io::Result<T> {
-        let socket = match platform::connect(&self.dir).await {
-            Ok(socket) => socket,
-            Err(connect_error) => return self.offline(request, connect_error).await,
-        };
-        Self::exchange(socket, request).await
-    }
-    async fn exchange<T: serde::de::DeserializeOwned>(
-        mut socket: impl AsyncRead + AsyncWrite + Unpin,
-        request: Request,
-    ) -> io::Result<T> {
         let mut bytes = serde_json::to_vec(&request)?;
         bytes.push(b'\n');
-        socket.write_all(&bytes).await?;
+        let reusable = !matches!(request, Request::Remove);
+        if let Some(mut pooled) = self.take_pooled() {
+            match Self::exchange_stream(&mut pooled, &bytes).await {
+                Ok(response) => {
+                    if reusable {
+                        self.return_pooled(pooled);
+                    }
+                    return Self::decode_response(response);
+                }
+                Err(err) if Self::is_stale_error(&err) => {
+                    // Stale idle socket or an older one-shot sdkhost closed after
+                    // replying; reconnect once below.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let mut socket = match platform::connect(&self.dir).await {
+            Ok(socket) => BufReader::new(socket),
+            Err(connect_error) => return self.offline(request, connect_error).await,
+        };
+        let response = Self::exchange_stream(&mut socket, &bytes).await?;
+        if reusable {
+            self.return_pooled(socket);
+        }
+        Self::decode_response(response)
+    }
+    async fn rpc_live<T: serde::de::DeserializeOwned>(&self, request: &Request) -> io::Result<T> {
+        let mut bytes = serde_json::to_vec(request)?;
+        bytes.push(b'\n');
+        let reusable = !matches!(request, Request::Remove);
+        if let Some(mut pooled) = self.take_pooled() {
+            match Self::exchange_stream(&mut pooled, &bytes).await {
+                Ok(response) => {
+                    if reusable {
+                        self.return_pooled(pooled);
+                    }
+                    return Self::decode_response(response);
+                }
+                Err(err) if Self::is_stale_error(&err) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let mut socket = BufReader::new(platform::connect(&self.dir).await?);
+        let response = Self::exchange_stream(&mut socket, &bytes).await?;
+        if reusable {
+            self.return_pooled(socket);
+        }
+        Self::decode_response(response)
+    }
+    async fn exchange_stream(socket: &mut BufReader<Socket>, bytes: &[u8]) -> io::Result<Response> {
+        socket.get_mut().write_all(bytes).await?;
         let mut line = Vec::new();
-        BufReader::new(socket).read_until(b'\n', &mut line).await?;
-        let response: Response = serde_json::from_slice(&line)?;
+        let n = socket.read_until(b'\n', &mut line).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "sdkhost closed connection",
+            ));
+        }
+        serde_json::from_slice(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+    fn decode_response<T: serde::de::DeserializeOwned>(response: Response) -> io::Result<T> {
         if let Some(error) = response.error {
             return Err(io::Error::other(error));
         }
@@ -398,11 +485,7 @@ impl Client {
 
     /// The boolean distinguishes a live status reply from an exit record on disk.
     pub async fn status_with_connection(&self) -> io::Result<(Status, bool)> {
-        let result = match platform::connect(&self.dir).await {
-            Ok(socket) => Self::exchange(socket, Request::Status).await,
-            Err(error) => Err(error),
-        };
-        match result {
+        match self.rpc_live(&Request::Status).await {
             Ok(status) => Ok((status, true)),
             Err(error) => self
                 .offline(Request::Status, error)
@@ -433,11 +516,28 @@ impl Client {
         self.rpc(Request::Signal { signal }).await
     }
     pub async fn read(&self, stream: Stream, offset: u64) -> io::Result<ReadResult> {
+        self.read_inner(stream, offset, None).await
+    }
+    pub async fn read_with_wait(
+        &self,
+        stream: Stream,
+        offset: u64,
+        wait_ms: u64,
+    ) -> io::Result<ReadResult> {
+        self.read_inner(stream, offset, Some(wait_ms)).await
+    }
+    async fn read_inner(
+        &self,
+        stream: Stream,
+        offset: u64,
+        wait_ms: Option<u64>,
+    ) -> io::Result<ReadResult> {
         match self
             .rpc(Request::Read {
                 stream,
                 offset,
                 compact: true,
+                wait_ms,
             })
             .await
         {
@@ -448,6 +548,7 @@ impl Client {
                         stream,
                         offset,
                         compact: true,
+                        wait_ms,
                     },
                     e,
                 )

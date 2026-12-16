@@ -46,13 +46,138 @@ mod voice;
 
 use axum::{
     Json, Router,
-    extract::State,
-    http::StatusCode,
+    body::{Body, HttpBody, to_bytes},
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::Next,
+    response::Response,
     routing::{delete, get, post},
 };
 use serde_json::{Value, json};
+use std::io::Write;
 
 use crate::{error::ApiError, state::AppState};
+
+const GZIP_API_MIN_BYTES: usize = 4 * 1024;
+const GZIP_BLOCKING_THRESHOLD: usize = 128 * 1024;
+
+fn is_compressible_api_type(headers: &HeaderMap) -> bool {
+    let Some(value) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "application/json"
+            | "application/x-ndjson"
+            | "text/plain"
+            | "text/html"
+            | "text/css"
+            | "application/javascript"
+            | "text/javascript"
+    )
+}
+
+fn append_vary_accept_encoding(headers: &mut HeaderMap) {
+    let already = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("accept-encoding"))
+        });
+    if already {
+        return;
+    }
+    if let Some(existing) = headers
+        .get(header::VARY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        && let Ok(combined) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding"))
+    {
+        headers.insert(header::VARY, combined);
+        return;
+    }
+    headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+}
+
+fn compress_gzip_fast(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(raw.len() / 2),
+        flate2::Compression::fast(),
+    );
+    encoder.write_all(raw).ok()?;
+    let compressed = encoder.finish().ok()?;
+    (compressed.len() < raw.len()).then_some(compressed)
+}
+
+/// On-demand gzip compression for complete in-memory API responses (`>= 4 KiB`).
+/// Streaming responses (SSE, NDJSON search streams, file downloads), Range/206,
+/// 101 upgrades, HEAD, and already-encoded or binary media pass through untouched.
+pub(crate) async fn gzip_middleware(request: Request, next: Next) -> Response {
+    let wants_gzip = *request.method() != Method::HEAD
+        && !request.headers().contains_key(header::UPGRADE)
+        && crate::assets::accepts_gzip(request.headers());
+    let response = next.run(request).await;
+    if !wants_gzip {
+        return response;
+    }
+    let status = response.status();
+    if status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::PARTIAL_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+    {
+        return response;
+    }
+    let headers = response.headers();
+    if headers.contains_key(header::CONTENT_ENCODING)
+        || headers.contains_key(header::CONTENT_RANGE)
+        || !is_compressible_api_type(headers)
+    {
+        return response;
+    }
+    let Some(exact) = response.body().size_hint().exact() else {
+        return response;
+    };
+    if exact < GZIP_API_MIN_BYTES as u64 {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(raw) = to_bytes(body, usize::MAX).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    let compressed = if raw.len() >= GZIP_BLOCKING_THRESHOLD {
+        let input = raw.clone();
+        tokio::task::spawn_blocking(move || compress_gzip_fast(&input))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        compress_gzip_fast(&raw)
+    };
+    if let Some(compressed) = compressed {
+        parts
+            .headers
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        parts
+            .headers
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(compressed.len()));
+        append_vary_accept_encoding(&mut parts.headers);
+        Response::from_parts(parts, Body::from(compressed))
+    } else {
+        Response::from_parts(parts, Body::from(raw))
+    }
+}
 
 /// Match each handler's request-body policy, including raw uploads.
 pub(crate) fn request_body_limit(path: &str) -> usize {
@@ -374,6 +499,7 @@ pub fn router() -> Router<AppState> {
             std::sync::Arc::new(crate::list_sync::Store::default()),
             crate::list_sync::middleware,
         ))
+        .layer(axum::middleware::from_fn(gzip_middleware))
 }
 
 /// The node listener's tree: `/api` only, so the hub can proxy every session,

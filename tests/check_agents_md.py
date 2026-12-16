@@ -10,6 +10,7 @@ the runner skip marker.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import sys
@@ -68,8 +69,11 @@ def link_sources():
 def linked_doc_names():
     names = set()
     docs_root = DOCS.resolve()
-    for src in link_sources():
-        for match in LINK_RE.finditer(src.read_text(encoding="utf-8")):
+    sources = link_sources()
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        texts = list(pool.map(lambda p: p.read_text(encoding="utf-8"), sources))
+    for src, text in zip(sources, texts):
+        for match in LINK_RE.finditer(text):
             target = match.group(1).strip()
             if SCHEME_RE.match(target):
                 continue
@@ -89,9 +93,18 @@ def collect():
     validation = VALIDATION.read_text(encoding="utf-8") if VALIDATION.is_file() else ""
     named = agents + "\n" + validation
 
-    for path in discovered_py():
-        if path.name not in named:
-            add(findings, "undocumented", str(path.relative_to(ROOT)))
+    test_files = sorted((ROOT / "tests").glob("*.py"))
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        test_texts = list(pool.map(lambda p: p.read_text(encoding="utf-8"), test_files))
+
+    for path, text in zip(test_files, test_texts):
+        head = text.splitlines()[:40]
+        if path.name not in SKIP_PY and MAIN_RE.search(text) and SKIP_MARK not in head:
+            if path.name not in named:
+                add(findings, "undocumented", str(path.relative_to(ROOT)))
+        if any(path.stem.endswith(suffix) for suffix in TOOLS) and path.name not in validation:
+            if SKIP_MARK not in head:
+                add(findings, "missing-skip", str(path.relative_to(ROOT)))
 
     for rel in unique(TEST_RE.findall(agents)):
         if not (ROOT / rel).is_file():
@@ -104,15 +117,6 @@ def collect():
     for path in sorted(DOCS.glob("*.md")):
         if path.name not in linked:
             add(findings, "unlinked-doc", str(path.relative_to(ROOT)))
-
-    for path in sorted((ROOT / "tests").glob("*.py")):
-        if not any(path.stem.endswith(suffix) for suffix in TOOLS):
-            continue
-        if path.name in validation:
-            continue
-        lines = path.read_text(encoding="utf-8").splitlines()[:40]
-        if SKIP_MARK not in lines:
-            add(findings, "missing-skip", str(path.relative_to(ROOT)))
     return findings
 
 

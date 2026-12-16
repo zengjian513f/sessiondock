@@ -27,6 +27,7 @@ impl std::error::Error for HttpError {}
 
 pub(super) struct Client {
     pub(super) addresses: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+    nodes_cache: std::cell::RefCell<Option<Value>>,
     pub(super) legacy: bool,
     pub base: Url,
     pub node: Option<String>,
@@ -74,6 +75,7 @@ impl Client {
             .build()?;
         let mut client = Self {
             addresses: Default::default(),
+            nodes_cache: Default::default(),
             legacy: std::env::var("SESSIONDOCK_IDENTITY").as_deref() == Ok("legacy"),
             http,
             base,
@@ -124,7 +126,7 @@ impl Client {
     }
     pub async fn resolve_node(&self, name: &str) -> Result<String> {
         let nodes = self.get_global("/api/nodes", &[]).await?;
-        let nodes: Vec<_> = nodes["nodes"]
+        let found: Vec<_> = nodes["nodes"]
             .as_array()
             .into_iter()
             .flatten()
@@ -135,9 +137,11 @@ impl Client {
                         .is_some_and(|s| s.eq_ignore_ascii_case(name))
             })
             .filter_map(|n| n["id"].as_str())
+            .map(str::to_owned)
             .collect();
-        match nodes.as_slice() {
-            [id] => Ok((*id).to_owned()),
+        *self.nodes_cache.borrow_mut() = Some(nodes);
+        match found.as_slice() {
+            [id] => Ok(id.clone()),
             [] => Err(format!("找不到启用的节点 {name}").into()),
             _ => Err(format!("节点名称 {name} 有多个匹配，请使用节点 ID").into()),
         }
@@ -267,7 +271,17 @@ impl Client {
         }))
     }
     pub async fn get_global(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
-        let response = self.http.get(self.url(path)?).query(query).send().await?;
+        if path == "/api/nodes"
+            && query.is_empty()
+            && let Some(cached) = self.nodes_cache.borrow_mut().take()
+        {
+            return Ok(cached);
+        }
+        let mut req = self.http.get(self.url(path)?).query(query);
+        if let Some(timeout) = short_read_timeout(path) {
+            req = req.timeout(timeout);
+        }
+        let response = req.send().await?;
         Ok(Self::success(response).await?.json().await?)
     }
     pub async fn post_global(&self, path: &str, body: Value) -> Result<Value> {
@@ -312,7 +326,11 @@ impl Client {
         Ok(url)
     }
     pub async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
-        let response = self.http.get(self.read_url(path, query)?).send().await?;
+        let mut req = self.http.get(self.read_url(path, query)?);
+        if let Some(timeout) = short_read_timeout(path) {
+            req = req.timeout(timeout);
+        }
+        let response = req.send().await?;
         Ok(Self::success(response).await?.json().await?)
     }
     pub async fn post(&self, path: &str, mut body: Value) -> Result<Value> {
@@ -348,6 +366,25 @@ impl Client {
         }
         Ok(())
     }
+}
+
+fn short_read_timeout(path: &str) -> Option<Duration> {
+    matches!(
+        path,
+        "/api/meta"
+            | "/api/nodes"
+            | "/api/live"
+            | "/api/term/list"
+            | "/api/session/info"
+            | "/api/session/runtime"
+            | "/api/session/submission"
+            | "/api/session/conversation"
+            | "/api/session/resources"
+            | "/api/session/transfers"
+            | "/api/exec/status"
+            | "/api/codex-sdk/recorded-usage"
+    )
+    .then_some(Duration::from_secs(30))
 }
 
 pub(super) fn sdk(uid: &str) -> &'static str {

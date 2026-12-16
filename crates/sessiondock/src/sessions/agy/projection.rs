@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -38,7 +38,8 @@ struct Line {
 }
 
 impl Log {
-    fn extend(&mut self, bytes: Vec<u8>) {
+    fn index_tail(&mut self) {
+        let bytes = &self.raw;
         for line in bytes[self.at..]
             .split_inclusive(|byte| *byte == b'\n')
             .take_while(|line| line.ends_with(b"\n"))
@@ -65,7 +66,11 @@ impl Log {
                             .is_some_and(|calls| !calls.is_empty())),
             });
         }
+    }
+
+    fn extend(&mut self, bytes: Vec<u8>) {
         self.raw = bytes;
+        self.index_tail();
     }
 }
 
@@ -163,45 +168,74 @@ impl Cache {
         let same_database = previous
             .as_ref()
             .is_some_and(|snapshot| snapshot.database == database_stamps);
-        let current_steps = if same_database {
-            std::mem::take(&mut previous.as_mut().expect("database version matched").current)
+        let (current_steps, prev_steps, opened_tools) = if same_database {
+            let steps =
+                std::mem::take(&mut previous.as_mut().expect("database version matched").current);
+            (steps, None, None)
         } else {
-            let Ok(rows) = steps::current(database) else {
+            let Ok(tools) = steps::ToolRows::open(database) else {
                 return Ok(false);
             };
-            rows
+            let Ok(rows) = tools.current_steps() else {
+                return Ok(false);
+            };
+            let prev = previous
+                .as_mut()
+                .map(|snapshot| std::mem::take(&mut snapshot.current));
+            (rows, prev, Some(tools))
         };
         let same_log = previous
             .as_ref()
             .is_some_and(|snapshot| &snapshot.native == current);
-        let raw = if same_log {
-            None
+        // Verify the old prefix in 64 KiB chunks and append only the new tail
+        // directly into `snapshot.log.raw` so active sessions avoid a second
+        // full-file allocation. A rewrite or truncation drops old state.
+        let (log, old_output, old_summary, old_mirror, prev_steps) = if same_log {
+            let snapshot = previous.expect("same_log requires previous");
+            (
+                snapshot.log,
+                snapshot.output,
+                snapshot.summary,
+                snapshot.mirror,
+                prev_steps,
+            )
+        } else if let Some(mut snapshot) = previous
+            && current.size >= snapshot.log.raw.len() as u64
+        {
+            match read_append_or_replace(native, &mut snapshot.log.raw)? {
+                LogUpdate::Appended => {
+                    snapshot.log.index_tail();
+                    (
+                        snapshot.log,
+                        snapshot.output,
+                        snapshot.summary,
+                        snapshot.mirror,
+                        prev_steps,
+                    )
+                }
+                LogUpdate::Replaced(bytes) => {
+                    let mut log = Log::default();
+                    log.extend(bytes);
+                    (log, Vec::new(), TranscriptSummary::default(), None, None)
+                }
+            }
         } else {
-            Some(fs::read(native)?)
+            let mut log = Log::default();
+            log.extend(fs::read(native)?);
+            (log, Vec::new(), TranscriptSummary::default(), None, None)
         };
-        let can_extend = previous.as_ref().is_some_and(|snapshot| {
-            raw.as_ref()
-                .is_none_or(|bytes| bytes.starts_with(&snapshot.log.raw))
-        });
-        // A rewrite, truncation or source switch drops old raw ranges and
-        // summary state before running the complete selector.
-        let previous = previous.filter(|_| can_extend);
-        let (mut log, old_output, old_summary, old_mirror) =
-            previous.map_or_else(Default::default, |snapshot| {
-                (
-                    snapshot.log,
-                    snapshot.output,
-                    snapshot.summary,
-                    snapshot.mirror,
-                )
-            });
-        if let Some(bytes) = raw {
-            log.extend(bytes);
-        }
         let output = if current_steps.is_empty() {
             Vec::new()
         } else {
-            select(&log, &current_steps, database, same_database, &old_output)
+            select(
+                &log,
+                &current_steps,
+                prev_steps.as_ref(),
+                database,
+                opened_tools.as_ref(),
+                same_database,
+                &old_output,
+            )
         };
         if stamp(native).ok().as_ref() != Some(current)
             || database_version(database) != database_stamps
@@ -282,6 +316,38 @@ impl Cache {
     }
 }
 
+enum LogUpdate {
+    Appended,
+    Replaced(Vec<u8>),
+}
+
+fn read_append_or_replace(native: &Path, raw: &mut Vec<u8>) -> io::Result<LogUpdate> {
+    let mut file = fs::File::open(native)?;
+    let old_len = raw.len();
+    let mut scratch = vec![0u8; 64 * 1024];
+    let mut offset = 0usize;
+    while offset < old_len {
+        let want = (old_len - offset).min(scratch.len());
+        let read = file.read(&mut scratch[..want])?;
+        if read == 0 {
+            // File shrank concurrently: return the verified shorter prefix plus any remainder.
+            let mut replaced = raw[..offset].to_vec();
+            file.read_to_end(&mut replaced)?;
+            return Ok(LogUpdate::Replaced(replaced));
+        }
+        if scratch[..read] != raw[offset..offset + read] {
+            let mut replaced = Vec::with_capacity(old_len.max(offset + read));
+            replaced.extend_from_slice(&raw[..offset]);
+            replaced.extend_from_slice(&scratch[..read]);
+            file.read_to_end(&mut replaced)?;
+            return Ok(LogUpdate::Replaced(replaced));
+        }
+        offset += read;
+    }
+    file.read_to_end(raw)?;
+    Ok(LogUpdate::Appended)
+}
+
 fn assemble(lines: &[Output], raw: &[u8]) -> Vec<u8> {
     let length = lines.iter().map(|line| line.bytes(raw).len()).sum();
     let mut output = Vec::with_capacity(length);
@@ -294,7 +360,9 @@ fn assemble(lines: &[Output], raw: &[u8]) -> Vec<u8> {
 fn select(
     log: &Log,
     current: &BTreeMap<i64, Option<i64>>,
+    prev_steps: Option<&BTreeMap<i64, Option<i64>>>,
     database: &Path,
+    opened_tools: Option<&steps::ToolRows>,
     same_database: bool,
     previous: &[Output],
 ) -> Vec<Output> {
@@ -314,14 +382,14 @@ fn select(
                 .zip(line.created)
                 .is_none_or(|(native, logged)| native == logged)
         }) {
-            selected.push((index, line));
+            selected.push((index, native, line));
         }
     }
     let rewinds = inputs.rewinds(|index, created| current.get(&index) == Some(&Some(created)));
-    let tools = std::cell::LazyCell::new(|| steps::ToolRows::open(database).ok());
+    let lazy_tools = std::cell::LazyCell::new(|| steps::ToolRows::open(database).ok());
     let mut prior = previous.iter().peekable();
     let mut output = Vec::with_capacity(selected.len() + log.other.len());
-    for (index, line) in selected {
+    for (index, current_created, line) in selected {
         let boundary = rewinds.range(..=index).next_back().map(|(_, &time)| time);
         if line
             .created
@@ -336,7 +404,13 @@ fn select(
         {
             prior.next();
         }
-        let reused = same_database
+        let step_unchanged = same_database
+            || prev_steps
+                .and_then(|prev| prev.get(&index))
+                .is_some_and(|prev_created| {
+                    prev_created.is_some() && *prev_created == current_created
+                });
+        let reused = step_unchanged
             .then(|| prior.peek())
             .flatten()
             .filter(|entry| {
@@ -349,8 +423,8 @@ fn select(
         } else if line.tool {
             let mut record: Value =
                 serde_json::from_slice(&log.raw[line.range.clone()]).expect("indexed valid line");
+            let tools = opened_tools.or_else(|| lazy_tools.as_ref());
             tools
-                .as_ref()
                 .filter(|tools| tools.annotate(index, line.created, &mut record))
                 .map(|_| {
                     let mut bytes = serde_json::to_vec(&record).expect("JSON value");

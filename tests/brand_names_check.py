@@ -7,6 +7,7 @@ is intentionally excluded because it may contain historical descriptions.
 
 Exit 1 with every offending file:line; exit 0 with a summary otherwise.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import subprocess
@@ -20,19 +21,24 @@ ROOT = Path(__file__).resolve().parent.parent
 BANNED = re.compile("agent" + r"[\s_.-]*" + "hub", re.IGNORECASE)
 
 
+def _read_text(path):
+    try:
+        return path, path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return path, None
+
+
 def tracked_text_files():
     raw = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT)
-    for item in raw.split(b"\0"):
-        if not item:
-            continue
-        path = ROOT / item.decode()
-        if path.suffix.lower() == ".md":
-            continue
-        try:
-            path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        yield path
+    candidates = [
+        ROOT / item.decode()
+        for item in raw.split(b"\0")
+        if item and Path(item.decode()).suffix.lower() != ".md"
+    ]
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for path, text in pool.map(_read_text, candidates):
+            if text is not None:
+                yield path, text
 
 
 def check_frontend(failures):
@@ -80,9 +86,12 @@ def check_frontend(failures):
 
 def main():
     failures = []
-    paths = list(tracked_text_files())
-    for path in paths:
-        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    scanned = 0
+    for path, text in tracked_text_files():
+        scanned += 1
+        if not BANNED.search(text):
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
             if BANNED.search(line):
                 failures.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()[:160]}")
     try:
@@ -94,7 +103,7 @@ def main():
         for line in failures:
             print("  " + line)
         sys.exit(1)
-    print(f"PASS brand names check: {len(paths)} tracked non-Markdown text files contain no retired brand; "
+    print(f"PASS brand names check: {scanned} tracked non-Markdown text files contain no retired brand; "
           "manifest/page titles and PWA identity say SessionDock, no service worker is registered")
 
 

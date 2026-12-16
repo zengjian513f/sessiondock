@@ -205,9 +205,11 @@ pub struct Request<'a> {
     pub idle: Duration,
 }
 
-const POOL_MAX_IDLE_PER_TARGET: usize = 4;
+const POOL_MAX_IDLE_PER_TARGET: usize = 16;
 const POOL_MAX_TARGETS: usize = 64;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+const COALESCE_BODY_LIMIT: usize = 64 * 1024;
+const GZIP_DECODE_WORK_THRESHOLD: usize = 32 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PoolKey {
@@ -422,7 +424,7 @@ impl Client {
             name.eq_ignore_ascii_case("connection") && value_has_token(value, "close")
         });
         let use_pool = !caller_wants_close;
-        let head = encode_head_mode(target, &request, !caller_set_connection)?;
+        let head = encode_head_mode(target, &request, !caller_set_connection, "gzip")?;
         let head_only = request.method.eq_ignore_ascii_case("HEAD");
         let pool_key = PoolKey::from_target(target);
 
@@ -458,13 +460,25 @@ impl Client {
         };
 
         let status = response.status;
+        let gzipped = header(&response.headers, "content-encoding")
+            .is_some_and(|v| value_has_token(v, "gzip") || value_has_token(v, "x-gzip"));
         let keep_alive_ok =
             use_pool && response_allows_keep_alive(status, response.http11, &response.headers);
         let (raw, reusable_stream) = response.body.read_to_end_pooled(limit).await?;
         if keep_alive_ok && let Some(stream) = reusable_stream {
             self.pool_checkin(pool_key, stream);
         }
-        Ok(BufferedResponse { status, body: raw })
+        let body = if gzipped && !raw.is_empty() {
+            if raw.len() >= GZIP_DECODE_WORK_THRESHOLD {
+                self.work(move || decode_gzip_bounded(&raw, limit))
+                    .await??
+            } else {
+                decode_gzip_bounded(&raw, limit)?
+            }
+        } else {
+            raw
+        };
+        Ok(BufferedResponse { status, body })
     }
 
     /// `Registry.request`: one JSON round trip, `timeout` for connect and every
@@ -529,13 +543,89 @@ impl Client {
         request: Request<'_>,
     ) -> Result<Response, ClientError> {
         crate::log::phase("upstream_connect");
-        let mut pending = self.connect(target, &request).await?;
-        if let Some(body) = request.body {
+        let head = encode_head(target, &request)?;
+        let stream = match timeout(request.connect, connect_stream(target)).await {
+            Ok(result) => result?,
+            Err(_) => return Err(ClientError::Timeout),
+        };
+        let mut pending = Pending {
+            stream,
+            idle: request.idle,
+            head_only: request.method.eq_ignore_ascii_case("HEAD"),
+        };
+        if request.body.is_some() {
             crate::log::phase("upstream_request_body");
-            pending.send(body).await?;
         }
+        send_head_and_body(&mut pending, &head, request.body).await?;
         crate::log::phase("upstream_headers");
         pending.response().await
+    }
+
+    /// Pooled keep-alive variant of `open` for proxied requests. Reuses an idle
+    /// connection from `ConnectionPool`, retries once on a stale pre-response
+    /// close for idempotent methods (GET/HEAD), and automatically returns the
+    /// stream to the pool once `Body` reaches a clean EOF.
+    #[allow(dead_code)]
+    pub(crate) async fn open_pooled(
+        &self,
+        target: &Target,
+        request: Request<'_>,
+    ) -> Result<Response, ClientError> {
+        let caller_set_connection = request
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("connection"));
+        let caller_wants_close = request.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("connection") && value_has_token(value, "close")
+        });
+        let use_pool = !caller_wants_close;
+        let idempotent = request.method.eq_ignore_ascii_case("HEAD")
+            || request.method.eq_ignore_ascii_case("GET");
+        let head = encode_head_mode(target, &request, !caller_set_connection, "identity")?;
+        let head_only = request.method.eq_ignore_ascii_case("HEAD");
+        let pool_key = PoolKey::from_target(target);
+
+        crate::log::phase("upstream_connect");
+        let pooled = if use_pool {
+            self.pool_checkout(&pool_key)
+        } else {
+            None
+        };
+        let mut response = if let Some(stream) = pooled {
+            match send_and_read_response(stream, &head, request.body, request.idle, head_only).await
+            {
+                Ok(response) => response,
+                Err((ClientError::ConnectionClosed, false)) if idempotent => {
+                    let fresh = match timeout(request.connect, connect_stream(target)).await {
+                        Ok(result) => result?,
+                        Err(_) => return Err(ClientError::Timeout),
+                    };
+                    send_and_read_response(fresh, &head, request.body, request.idle, head_only)
+                        .await
+                        .map_err(|(error, _)| error)?
+                }
+                Err((error, _)) => return Err(error),
+            }
+        } else {
+            let fresh = match timeout(request.connect, connect_stream(target)).await {
+                Ok(result) => result?,
+                Err(_) => return Err(ClientError::Timeout),
+            };
+            send_and_read_response(fresh, &head, request.body, request.idle, head_only)
+                .await
+                .map_err(|(error, _)| error)?
+        };
+        crate::log::phase("upstream_headers");
+        if use_pool
+            && response_allows_keep_alive(response.status, response.http11, &response.headers)
+        {
+            response.body.pool_lease = Some(PoolLease {
+                pool: self.pool.clone(),
+                key: pool_key,
+            });
+            response.body.try_checkin();
+        }
+        Ok(response)
     }
 
     /// Reuse HTTP framing for an already authenticated, locally owned transport.
@@ -552,10 +642,7 @@ impl Client {
             idle: request.idle,
             head_only: request.method.eq_ignore_ascii_case("HEAD"),
         };
-        pending.send(&head).await?;
-        if let Some(body) = request.body {
-            pending.send(body).await?;
-        }
+        send_head_and_body(&mut pending, &head, request.body).await?;
         pending.response().await
     }
 
@@ -582,6 +669,26 @@ impl Client {
     }
 }
 
+async fn send_head_and_body(
+    pending: &mut Pending,
+    head: &[u8],
+    body: Option<&[u8]>,
+) -> Result<(), ClientError> {
+    match body {
+        Some(body) if !body.is_empty() && body.len() <= COALESCE_BODY_LIMIT => {
+            let mut combined = Vec::with_capacity(head.len() + body.len());
+            combined.extend_from_slice(head);
+            combined.extend_from_slice(body);
+            pending.send(&combined).await
+        }
+        Some(body) if !body.is_empty() => {
+            pending.send(head).await?;
+            pending.send(body).await
+        }
+        _ => pending.send(head).await,
+    }
+}
+
 async fn send_and_read_response(
     stream: UpstreamStream,
     head: &[u8],
@@ -594,11 +701,24 @@ async fn send_and_read_response(
         idle,
         head_only,
     };
-    pending.send(head).await.map_err(|error| (error, false))?;
-    if let Some(body) = body {
-        pending.send(body).await.map_err(|error| (error, false))?;
-    }
+    send_head_and_body(&mut pending, head, body)
+        .await
+        .map_err(|error| (error, false))?;
     pending.response_tracked().await
+}
+
+fn decode_gzip_bounded(raw: &[u8], limit: usize) -> Result<Vec<u8>, ClientError> {
+    use std::io::Read;
+    let mut decoder = flate2::read::MultiGzDecoder::new(raw);
+    let mut out = Vec::with_capacity(raw.len().saturating_mul(2).min(limit.min(4 * 1024 * 1024)));
+    let mut limited = decoder.by_ref().take(limit as u64 + 1);
+    limited
+        .read_to_end(&mut out)
+        .map_err(|_| ClientError::Invalid("bad gzip response"))?;
+    if out.len() > limit {
+        return Err(ClientError::Invalid("节点响应过大"));
+    }
+    Ok(out)
 }
 
 /// `TlsConnector::new` uses the platform trust store and verifies both the
@@ -639,13 +759,14 @@ async fn connect_stream(target: &Target) -> Result<UpstreamStream, ClientError> 
 }
 
 fn encode_head(target: &Target, request: &Request<'_>) -> Result<Vec<u8>, ClientError> {
-    encode_head_mode(target, request, false)
+    encode_head_mode(target, request, false, "identity")
 }
 
 fn encode_head_mode(
     target: &Target,
     request: &Request<'_>,
     keep_alive: bool,
+    default_accept_encoding: &str,
 ) -> Result<Vec<u8>, ClientError> {
     fn clean(value: &str) -> bool {
         !value
@@ -663,11 +784,21 @@ fn encode_head_mode(
     {
         return Err(ClientError::Invalid("malformed request target"));
     }
+    let caller_set_accept_encoding = request
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"));
     let mut head = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\n",
         request.method, request.target, target.addr
     );
     for (name, value) in target.headers() {
+        if name.eq_ignore_ascii_case("accept-encoding") {
+            if !caller_set_accept_encoding {
+                head.push_str(&format!("{name}: {default_accept_encoding}\r\n"));
+            }
+            continue;
+        }
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     let mut connection = false;
@@ -900,7 +1031,7 @@ impl Pending {
 
     async fn response_tracked(self) -> Result<Response, (ClientError, bool)> {
         let mut body = Body {
-            stream: self.stream,
+            stream: Some(self.stream),
             buffer: Vec::new(),
             pos: 0,
             pending: Vec::new(),
@@ -909,6 +1040,7 @@ impl Pending {
             idle: self.idle,
             closed: false,
             received_any: false,
+            pool_lease: None,
         };
         loop {
             let head = match body.read_head().await {
@@ -1084,9 +1216,14 @@ enum Chunk {
     Done,
 }
 
+struct PoolLease {
+    pool: Arc<Mutex<ConnectionPool>>,
+    key: PoolKey,
+}
+
 /// Decoded response body. Every socket read waits at most `idle`.
 pub struct Body {
-    stream: UpstreamStream,
+    stream: Option<UpstreamStream>,
     /// Raw bytes from the socket not yet decoded (`pos` consumed).
     buffer: Vec<u8>,
     pos: usize,
@@ -1097,6 +1234,7 @@ pub struct Body {
     idle: Duration,
     closed: bool,
     received_any: bool,
+    pool_lease: Option<PoolLease>,
 }
 
 impl Body {
@@ -1104,16 +1242,43 @@ impl Body {
         self.idle = idle;
     }
 
+    fn is_clean_eof(&self) -> bool {
+        !self.closed
+            && self.pending_pos == self.pending.len()
+            && self.available() == 0
+            && matches!(
+                self.framing,
+                Framing::Empty | Framing::Length(0) | Framing::Chunked(Chunk::Done)
+            )
+    }
+
+    fn try_checkin(&mut self) {
+        if self.is_clean_eof()
+            && let Some(lease) = self.pool_lease.take()
+            && let Some(stream) = self.stream.take()
+        {
+            lease
+                .pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .checkin(lease.key, stream);
+        }
+    }
+
     /// Hand back the socket plus raw bytes already read beyond the response
     /// head (for a 101 upgrade; nothing has been decoded from them).
     pub fn into_raw(mut self) -> (UpstreamStream, Vec<u8>) {
+        self.pool_lease = None;
         let mut raw = if self.pending_pos == 0 {
             std::mem::take(&mut self.pending)
         } else {
             self.pending[self.pending_pos..].to_vec()
         };
         raw.extend_from_slice(&self.buffer[self.pos..]);
-        (self.stream, raw)
+        (
+            self.stream.take().expect("into_raw requires live stream"),
+            raw,
+        )
     }
 
     /// Next decoded piece; `None` once the body is complete.
@@ -1133,15 +1298,25 @@ impl Body {
         self.pending_pos = 0;
         loop {
             match self.framing {
-                Framing::Empty => return Ok(None),
-                Framing::Length(0) => return Ok(None),
+                Framing::Empty => {
+                    self.try_checkin();
+                    return Ok(None);
+                }
+                Framing::Length(0) => {
+                    self.try_checkin();
+                    return Ok(None);
+                }
                 Framing::Length(remaining) => {
                     if self.available() == 0 && !self.fill().await? {
                         return Err(ClientError::ConnectionClosed);
                     }
                     let take = (self.available() as u64).min(remaining) as usize;
                     self.framing = Framing::Length(remaining - take as u64);
-                    return Ok(Some(self.take(take)));
+                    let piece = self.take(take);
+                    if remaining == take as u64 {
+                        self.try_checkin();
+                    }
+                    return Ok(Some(piece));
                 }
                 Framing::UntilClose => {
                     if self.available() == 0 && !self.fill().await? {
@@ -1150,7 +1325,10 @@ impl Body {
                     let take = self.available();
                     return Ok(Some(self.take(take)));
                 }
-                Framing::Chunked(Chunk::Done) => return Ok(None),
+                Framing::Chunked(Chunk::Done) => {
+                    self.try_checkin();
+                    return Ok(None);
+                }
                 Framing::Chunked(Chunk::Size) => {
                     let line = self.raw_line().await?;
                     let text = std::str::from_utf8(&line)
@@ -1238,8 +1416,16 @@ impl Body {
     }
 
     /// The whole body; more than `limit` bytes is an invalid response.
-    pub async fn read_to_end(self, limit: usize) -> Result<Vec<u8>, ClientError> {
-        let (out, _) = self.read_to_end_pooled(limit).await?;
+    pub async fn read_to_end(mut self, limit: usize) -> Result<Vec<u8>, ClientError> {
+        let lease = self.pool_lease.take();
+        let (out, reusable) = self.read_to_end_pooled(limit).await?;
+        if let (Some(lease), Some(stream)) = (lease, reusable) {
+            lease
+                .pool
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .checkin(lease.key, stream);
+        }
         Ok(out)
     }
 
@@ -1248,23 +1434,142 @@ impl Body {
         limit: usize,
     ) -> Result<(Vec<u8>, Option<UpstreamStream>), ClientError> {
         let mut out = match self.framing {
-            Framing::Length(len) if len <= limit as u64 => Vec::with_capacity(len as usize),
-            _ => Vec::new(),
-        };
-        while let Some(piece) = self.read().await? {
-            out.extend_from_slice(&piece);
-            if out.len() > limit {
+            Framing::Length(len) if len > limit as u64 => {
                 return Err(ClientError::Invalid("节点响应过大"));
             }
+            Framing::Length(len) => Vec::with_capacity((len as usize).min(4 * 1024 * 1024)),
+            _ => Vec::new(),
+        };
+        if self.pending_pos < self.pending.len() {
+            let slice = &self.pending[self.pending_pos..];
+            if out.len() + slice.len() > limit {
+                return Err(ClientError::Invalid("节点响应过大"));
+            }
+            out.extend_from_slice(slice);
+            self.pending.clear();
+            self.pending_pos = 0;
         }
-        let clean = !self.closed
-            && self.pending_pos == self.pending.len()
-            && self.available() == 0
-            && matches!(
-                self.framing,
-                Framing::Empty | Framing::Length(0) | Framing::Chunked(Chunk::Done)
-            );
-        Ok((out, clean.then_some(self.stream)))
+        loop {
+            match self.framing {
+                Framing::Empty | Framing::Length(0) | Framing::Chunked(Chunk::Done) => break,
+                Framing::Length(mut remaining) => {
+                    if self.available() > 0 {
+                        let take = (self.available() as u64).min(remaining) as usize;
+                        if out.len() + take > limit {
+                            return Err(ClientError::Invalid("节点响应过大"));
+                        }
+                        out.extend_from_slice(&self.buffer[self.pos..self.pos + take]);
+                        self.skip(take);
+                        remaining -= take as u64;
+                        self.framing = Framing::Length(remaining);
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
+                    if self.closed {
+                        return Err(ClientError::ConnectionClosed);
+                    }
+                    let Some(stream) = self.stream.as_mut() else {
+                        return Err(ClientError::ConnectionClosed);
+                    };
+                    let want = remaining.min(READ_CHUNK as u64);
+                    out.reserve(want as usize);
+                    let count = match timeout(self.idle, stream.take(want).read_buf(&mut out)).await
+                    {
+                        Ok(Ok(count)) => count,
+                        Ok(Err(error)) => return Err(ClientError::from_io(&error)),
+                        Err(_) => return Err(ClientError::Timeout),
+                    };
+                    if count == 0 {
+                        self.closed = true;
+                        return Err(ClientError::ConnectionClosed);
+                    }
+                    self.received_any = true;
+                    if out.len() > limit {
+                        return Err(ClientError::Invalid("节点响应过大"));
+                    }
+                    self.framing = Framing::Length(remaining - count as u64);
+                }
+                Framing::UntilClose => {
+                    if self.available() > 0 {
+                        let take = self.available();
+                        if out.len() + take > limit {
+                            return Err(ClientError::Invalid("节点响应过大"));
+                        }
+                        out.extend_from_slice(&self.buffer[self.pos..self.pos + take]);
+                        self.skip(take);
+                        continue;
+                    }
+                    if self.closed {
+                        break;
+                    }
+                    let Some(stream) = self.stream.as_mut() else {
+                        break;
+                    };
+                    let max_read = (limit - out.len() + 1).min(READ_CHUNK) as u64;
+                    out.reserve(max_read as usize);
+                    let count =
+                        match timeout(self.idle, stream.take(max_read).read_buf(&mut out)).await {
+                            Ok(Ok(count)) => count,
+                            Ok(Err(error)) => return Err(ClientError::from_io(&error)),
+                            Err(_) => return Err(ClientError::Timeout),
+                        };
+                    if count == 0 {
+                        self.closed = true;
+                        break;
+                    }
+                    self.received_any = true;
+                    if out.len() > limit {
+                        return Err(ClientError::Invalid("节点响应过大"));
+                    }
+                }
+                Framing::Chunked(Chunk::Size) => {
+                    let line = self.raw_line().await?;
+                    let text = std::str::from_utf8(&line)
+                        .map_err(|_| ClientError::Invalid("bad chunk size"))?;
+                    let digits = text.split(';').next().unwrap_or("").trim();
+                    let size = u64::from_str_radix(digits, 16)
+                        .map_err(|_| ClientError::Invalid("bad chunk size"))?;
+                    self.framing = Framing::Chunked(if size == 0 {
+                        Chunk::Trailers
+                    } else {
+                        Chunk::Data(size)
+                    });
+                }
+                Framing::Chunked(Chunk::Data(remaining)) => {
+                    if self.available() == 0 && !self.fill().await? {
+                        return Err(ClientError::ConnectionClosed);
+                    }
+                    let take = (self.available() as u64).min(remaining) as usize;
+                    if out.len() + take > limit {
+                        return Err(ClientError::Invalid("节点响应过大"));
+                    }
+                    out.extend_from_slice(&self.buffer[self.pos..self.pos + take]);
+                    self.skip(take);
+                    let left = remaining - take as u64;
+                    self.framing = Framing::Chunked(if left == 0 {
+                        Chunk::DataEnd
+                    } else {
+                        Chunk::Data(left)
+                    });
+                }
+                Framing::Chunked(Chunk::DataEnd) => {
+                    let line = self.raw_line().await?;
+                    if !line.is_empty() {
+                        return Err(ClientError::Invalid("bad chunk end"));
+                    }
+                    self.framing = Framing::Chunked(Chunk::Size);
+                }
+                Framing::Chunked(Chunk::Trailers) => {
+                    let line = self.raw_line().await?;
+                    if line.is_empty() {
+                        self.framing = Framing::Chunked(Chunk::Done);
+                    }
+                }
+            }
+        }
+        let clean = self.is_clean_eof();
+        Ok((out, clean.then(|| self.stream.take()).flatten()))
     }
 
     async fn read_head(&mut self) -> Result<Vec<u8>, ClientError> {
@@ -1288,10 +1593,7 @@ impl Body {
     async fn raw_line(&mut self) -> Result<Vec<u8>, ClientError> {
         loop {
             let available = self.available();
-            if let Some(index) = self.buffer[self.pos..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-            {
+            if let Some(index) = memchr::memchr(b'\n', &self.buffer[self.pos..]) {
                 if index + 1 > LINE_LIMIT {
                     return Err(ClientError::Invalid("response line too long"));
                 }
@@ -1338,27 +1640,33 @@ impl Body {
         if self.closed {
             return Ok(false);
         }
-        if self.pos > 0 && self.pos == self.buffer.len() {
-            self.buffer.clear();
+        if self.pos > 0 {
+            if self.pos == self.buffer.len() {
+                self.buffer.clear();
+            } else {
+                let remaining = self.buffer.len() - self.pos;
+                self.buffer.copy_within(self.pos.., 0);
+                self.buffer.truncate(remaining);
+            }
             self.pos = 0;
         }
-        // Read straight into the heap buffer: a stack scratch array would be
-        // embedded in every future up the chain.
-        let start = self.buffer.len();
-        self.buffer.resize(start + READ_CHUNK, 0);
-        let outcome = timeout(self.idle, self.stream.read(&mut self.buffer[start..])).await;
+        let Some(stream) = self.stream.as_mut() else {
+            self.closed = true;
+            return Ok(false);
+        };
+        // Read straight into spare heap capacity: no stack scratch array in the
+        // future state machine and no redundant zero-fill before the socket read.
+        self.buffer.reserve(READ_CHUNK);
+        let outcome = timeout(
+            self.idle,
+            stream.take(READ_CHUNK as u64).read_buf(&mut self.buffer),
+        )
+        .await;
         let count = match outcome {
             Ok(Ok(count)) => count,
-            Ok(Err(error)) => {
-                self.buffer.truncate(start);
-                return Err(ClientError::from_io(&error));
-            }
-            Err(_) => {
-                self.buffer.truncate(start);
-                return Err(ClientError::Timeout);
-            }
+            Ok(Err(error)) => return Err(ClientError::from_io(&error)),
+            Err(_) => return Err(ClientError::Timeout),
         };
-        self.buffer.truncate(start + count);
         if count == 0 {
             self.closed = true;
         } else {

@@ -46,7 +46,86 @@ type Document = HashMap<String, Vec<Input>>;
 pub(super) struct Queue {
     ledger: super::ledger::Ledger,
     rows: Mutex<Document>,
+    /// Tracks `(thread, turn_id)` keys that have cold (`active=0`, `state='sent'`)
+    /// records in SQLite, mapped to their uniform `turn_status` if all match or
+    /// `None` if unset/mixed. Avoids unconditional SQLite write transactions in
+    /// `settle_turn` when no unsettled cold record exists.
+    cold_turns: Mutex<HashMap<(String, String), Option<String>>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+fn note_cold_turn(
+    cold_turns: &mut HashMap<(String, String), Option<String>>,
+    thread: &str,
+    turn_id: &str,
+    turn_status: Option<&str>,
+) {
+    let key = (thread.to_owned(), turn_id.to_owned());
+    match cold_turns.get_mut(&key) {
+        None => {
+            cold_turns.insert(key, turn_status.map(str::to_owned));
+        }
+        Some(existing) => {
+            if existing.as_deref() != turn_status {
+                *existing = None;
+            }
+        }
+    }
+}
+
+fn normalize_input(mut item: Input, previous: Option<&Input>) -> Input {
+    if let Some(old) = previous {
+        if old.state == "sent" && item.state == "sending" && item.native_item_id.is_some() {
+            item.state = old.state.clone();
+        }
+        if old.native_item_id.is_some() {
+            item.native_item_id = old.native_item_id.clone();
+            item.turn_id = old.turn_id.clone();
+        }
+        if item.turn_id == old.turn_id && item.turn_status.is_none() {
+            item.turn_status = old.turn_status.clone();
+        }
+        item.receipt_dismissed |= old.receipt_dismissed;
+        if item.recovery_cursor.is_none() {
+            item.recovery_cursor = old.recovery_cursor.clone();
+        }
+    }
+    if item.state == "cancelled" || (item.state == "sent" && item.native_item_id.is_some()) {
+        item.text.clear();
+    }
+    if matches!(item.state.as_str(), "sent" | "cancelled") {
+        item.input.clear();
+        item.model = None;
+        item.effort = None;
+    }
+    item
+}
+
+fn apply_hot_row(rows: &mut Document, thread: &str, item: Input) {
+    let entries = rows.entry(thread.into()).or_default();
+    if let Some(index) = entries.iter().position(|old| old.id == item.id) {
+        if hot(&item) {
+            entries[index] = item;
+        } else {
+            entries.remove(index);
+        }
+    } else if hot(&item) {
+        entries.push(item);
+    }
+    if entries.is_empty() {
+        rows.remove(thread);
+    }
+}
+
+fn user_message_text(item: &Value) -> String {
+    item["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn storage(error: io::Error) -> RpcError {
@@ -82,9 +161,14 @@ impl Queue {
             item.state = "failed".into();
             item.error = Some("服务已重启，消息可能已发送；请核对会话后重试或撤销。".into());
         }
+        let mut cold_turns = HashMap::new();
+        for (thread, turn_id, status) in ledger.load_cold_sent_turns()? {
+            note_cold_turn(&mut cold_turns, &thread, &turn_id, status.as_deref());
+        }
         Ok(Self {
             ledger,
             rows: Mutex::new(rows),
+            cold_turns: Mutex::new(cold_turns),
             locks: Mutex::new(HashMap::new()),
         })
     }
@@ -137,10 +221,8 @@ impl Queue {
         turn: &str,
         cursor: &Value,
     ) -> Result<(), RpcError> {
-        let rows: Vec<_> = self
-            .rows
-            .lock()
-            .expect("queue")
+        let mut rows = self.rows.lock().expect("queue");
+        let updates: Vec<Input> = rows
             .get(thread)
             .into_iter()
             .flatten()
@@ -150,12 +232,12 @@ impl Queue {
                     && row.recovery_cursor.as_ref() != Some(cursor)
             })
             .cloned()
+            .map(|mut row| {
+                row.recovery_cursor = Some(cursor.clone());
+                row
+            })
             .collect();
-        for mut row in rows {
-            row.recovery_cursor = Some(cursor.clone());
-            self.update(thread, row)?;
-        }
-        Ok(())
+        self.commit_batch(&mut rows, thread, updates, None)
     }
 
     pub(super) fn settle_turn(&self, thread: &str, turn: &Value) -> Result<(), RpcError> {
@@ -165,31 +247,60 @@ impl Queue {
         if !matches!(status, "completed" | "interrupted" | "failed") {
             return Ok(());
         }
-        for item in turn["items"].as_array().into_iter().flatten() {
-            self.consumed(thread, id, item)?;
-        }
-        let inputs: Vec<_> = self
-            .rows
-            .lock()
-            .expect("queue")
-            .get(thread)
-            .into_iter()
-            .flatten()
-            .filter(|row| {
-                matches!(row.state.as_str(), "sending" | "sent")
+        let mut rows = self.rows.lock().expect("queue");
+        let mut working: Option<Vec<Input>> = rows.get(thread).cloned();
+        let mut dirty_indices = std::collections::BTreeSet::new();
+        if let Some(entries) = working.as_mut() {
+            for item in turn["items"].as_array().into_iter().flatten() {
+                if item["type"] != "userMessage" {
+                    continue;
+                }
+                let Some(native_id) = item["id"].as_str() else {
+                    continue;
+                };
+                let text = user_message_text(item);
+                let trimmed = text.trim();
+                let Some(idx) = entries.iter().position(|row| {
+                    matches!(row.state.as_str(), "sending" | "sent")
+                        && row.native_item_id.is_none()
+                        && row.turn_id.as_deref().is_none_or(|value| value == id)
+                        && row.text.trim() == trimmed
+                }) else {
+                    continue;
+                };
+                if self.ledger.consumed(thread, native_id).map_err(storage)? {
+                    continue;
+                }
+                entries[idx].turn_id = Some(id.into());
+                entries[idx].native_item_id = Some(native_id.into());
+                entries[idx].turn_status = Some(status.into());
+                dirty_indices.insert(idx);
+            }
+            for (idx, row) in entries.iter_mut().enumerate() {
+                if matches!(row.state.as_str(), "sending" | "sent")
                     && row.turn_id.as_deref() == Some(id)
                     && row.turn_status.as_deref() != Some(status)
-            })
-            .cloned()
-            .collect();
-        self.ledger
-            .settle_cold(thread, id, status)
-            .map_err(storage)?;
-        for mut input in inputs {
-            input.turn_status = Some(status.into());
-            self.update(thread, input)?;
+                {
+                    row.turn_status = Some(status.into());
+                    dirty_indices.insert(idx);
+                }
+            }
         }
-        Ok(())
+        let updates: Vec<Input> = match working {
+            Some(entries) if !dirty_indices.is_empty() => dirty_indices
+                .into_iter()
+                .map(|idx| entries[idx].clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let needs_cold = self
+            .cold_turns
+            .lock()
+            .expect("cold turns")
+            .get(&(thread.to_owned(), id.to_owned()))
+            .is_some_and(|recorded| recorded.as_deref() != Some(status));
+        let settle = needs_cold.then_some((id, status));
+        self.commit_batch(&mut rows, thread, updates, settle)
     }
 
     pub(super) fn dismiss_terminal_receipts(
@@ -197,10 +308,8 @@ impl Queue {
         thread: &str,
         superseded: impl Fn(&str) -> bool,
     ) -> Result<bool, RpcError> {
-        let inputs: Vec<_> = self
-            .rows
-            .lock()
-            .expect("queue")
+        let mut rows = self.rows.lock().expect("queue");
+        let updates: Vec<Input> = rows
             .get(thread)
             .into_iter()
             .flatten()
@@ -211,12 +320,13 @@ impl Queue {
                     && row.turn_id.as_deref().is_some_and(&superseded)
             })
             .cloned()
+            .map(|mut row| {
+                row.receipt_dismissed = true;
+                row
+            })
             .collect();
-        let changed = !inputs.is_empty();
-        for mut input in inputs {
-            input.receipt_dismissed = true;
-            self.update(thread, input)?;
-        }
+        let changed = !updates.is_empty();
+        self.commit_batch(&mut rows, thread, updates, None)?;
         Ok(changed)
     }
 
@@ -227,38 +337,30 @@ impl Queue {
         let Some(id) = item["id"].as_str() else {
             return Ok(());
         };
-        let text = item["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| part["type"] == "text")
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = user_message_text(item);
+        let trimmed = text.trim();
         let input = {
             let rows = self.rows.lock().expect("queue");
             let Some(entries) = rows.get(thread) else {
                 return Ok(());
             };
+            let Some(candidate) = entries.iter().find(|row| {
+                matches!(row.state.as_str(), "sending" | "sent")
+                    && row.native_item_id.is_none()
+                    && row.turn_id.as_deref().is_none_or(|value| value == turn)
+                    && row.text.trim() == trimmed
+            }) else {
+                return Ok(());
+            };
             if self.ledger.consumed(thread, id).map_err(storage)? {
                 return Ok(());
             }
-            entries
-                .iter()
-                .find(|row| {
-                    matches!(row.state.as_str(), "sending" | "sent")
-                        && row.native_item_id.is_none()
-                        && row.turn_id.as_deref().is_none_or(|value| value == turn)
-                        && row.text.trim() == text.trim()
-                })
-                .cloned()
+            candidate.clone()
         };
-        if let Some(mut input) = input {
-            input.turn_id = Some(turn.into());
-            input.native_item_id = Some(id.into());
-            self.update(thread, input)?;
-        }
-        Ok(())
+        let mut input = input;
+        input.turn_id = Some(turn.into());
+        input.native_item_id = Some(id.into());
+        self.update(thread, input)
     }
 
     fn get(&self, thread: &str, id: &str) -> Result<Option<Input>, RpcError> {
@@ -299,7 +401,56 @@ impl Queue {
             .collect()
     }
 
-    fn update(&self, thread: &str, mut item: Input) -> Result<(), RpcError> {
+    fn commit_batch(
+        &self,
+        rows: &mut Document,
+        thread: &str,
+        updates: Vec<Input>,
+        settle_cold: Option<(&str, &str)>,
+    ) -> Result<(), RpcError> {
+        if updates.is_empty() && settle_cold.is_none() {
+            return Ok(());
+        }
+        let normalized: Vec<Input> = updates
+            .into_iter()
+            .map(|item| {
+                let previous = rows
+                    .get(thread)
+                    .and_then(|entries| entries.iter().find(|old| old.id == item.id));
+                normalize_input(item, previous)
+            })
+            .collect();
+        let batch_refs: Vec<(&str, bool, &Input)> = normalized
+            .iter()
+            .map(|item| (item.id.as_str(), hot(item), item))
+            .collect();
+        self.ledger
+            .save_batch(thread, &batch_refs, settle_cold)
+            .map_err(storage)?;
+        let mut cold_turns = self.cold_turns.lock().expect("cold turns");
+        if let Some((turn, status)) = settle_cold
+            && let Some(slot) = cold_turns.get_mut(&(thread.to_owned(), turn.to_owned()))
+        {
+            *slot = Some(status.to_owned());
+        }
+        for item in normalized {
+            if !hot(&item)
+                && item.state == "sent"
+                && let Some(turn_id) = item.turn_id.as_deref()
+            {
+                note_cold_turn(
+                    &mut cold_turns,
+                    thread,
+                    turn_id,
+                    item.turn_status.as_deref(),
+                );
+            }
+            apply_hot_row(rows, thread, item);
+        }
+        Ok(())
+    }
+
+    fn update(&self, thread: &str, item: Input) -> Result<(), RpcError> {
         let mut rows = self.rows.lock().expect("queue");
         // Native consumption can arrive before the RPC reply. Preserve that
         // evidence when the dispatch task later publishes its captured input.
@@ -314,46 +465,23 @@ impl Queue {
                 .get::<Input>(thread, &item.id)
                 .map_err(storage)?,
         };
-        if let Some(old) = previous.as_ref() {
-            if old.state == "sent" && item.state == "sending" && item.native_item_id.is_some() {
-                item.state = old.state.clone();
-            }
-            if old.native_item_id.is_some() {
-                item.native_item_id = old.native_item_id.clone();
-                item.turn_id = old.turn_id.clone();
-            }
-            if item.turn_id == old.turn_id && item.turn_status.is_none() {
-                item.turn_status = old.turn_status.clone();
-            }
-            item.receipt_dismissed |= old.receipt_dismissed;
-            if item.recovery_cursor.is_none() {
-                item.recovery_cursor = old.recovery_cursor.clone();
-            }
-        }
-        if item.state == "cancelled" || (item.state == "sent" && item.native_item_id.is_some()) {
-            item.text.clear();
-        }
-        if matches!(item.state.as_str(), "sent" | "cancelled") {
-            item.input.clear();
-            item.model = None;
-            item.effort = None;
-        }
+        let item = normalize_input(item, previous.as_ref());
+        let is_hot = hot(&item);
         self.ledger
-            .save(thread, &item.id, hot(&item), &item)
+            .save(thread, &item.id, is_hot, &item)
             .map_err(storage)?;
-        let entries = rows.entry(thread.into()).or_default();
-        if let Some(index) = entries.iter().position(|old| old.id == item.id) {
-            if hot(&item) {
-                entries[index] = item;
-            } else {
-                entries.remove(index);
-            }
-        } else if hot(&item) {
-            entries.push(item);
+        if !is_hot
+            && item.state == "sent"
+            && let Some(turn_id) = item.turn_id.as_deref()
+        {
+            note_cold_turn(
+                &mut self.cold_turns.lock().expect("cold turns"),
+                thread,
+                turn_id,
+                item.turn_status.as_deref(),
+            );
         }
-        if entries.is_empty() {
-            rows.remove(thread);
-        }
+        apply_hot_row(&mut rows, thread, item);
         Ok(())
     }
 }

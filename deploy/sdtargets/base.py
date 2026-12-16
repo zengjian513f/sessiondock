@@ -28,9 +28,11 @@ from __future__ import annotations
 
 import json
 import shlex
+import shutil
 import subprocess
+import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as dataclass_fields
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -85,6 +87,7 @@ class DeployOptions:
     bin_only: bool = False
     with_ptyhost: bool = False
     with_sdkhost: bool = False
+    skip_current: bool = False
     keep_backups: int = 5
     health_timeout: float = 45.0
     log_dir: Path = Path("target/deploy")
@@ -146,23 +149,71 @@ class Shell:
     Every call has a timeout; nothing here is interactive.
     """
 
-    def __init__(self, target: Target, log: Callable[[str], None] | None = None):
+    def __init__(self, target: Target, log: Callable[[str], None] | None = None,
+                 *, control_master: bool = False):
         self.t = target
         self.log = log or (lambda s: None)
         # Remote POSIX commands run as `sh -c <cmd>`: the login shell on some nodes is
         # zsh, whose `nomatch` aborts on an unmatched glob. Windows targets (cmd.exe
         # strings) get the raw command; a handler may also pass `posix=` per call.
         self.posix = not target.kind.startswith("windows")
+        self._control_dir: Path | None = None
+        self._control_path: str | None = None
+        if control_master:
+            self.enable_mux()
+
+    def __enter__(self) -> Shell:
+        self.enable_mux()
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
+
+    def enable_mux(self) -> None:
+        """Enable a private short-path OpenSSH ControlMaster for this target."""
+        if self._control_path is not None or self.t.ssh is None:
+            return
+        lowered = " ".join(self.t.ssh_opts).lower()
+        if "controlmaster" in lowered or "controlpath" in lowered:
+            return
+        base_tmp = "/tmp" if Path("/tmp").is_dir() else None
+        self._control_dir = Path(tempfile.mkdtemp(prefix="sd-ssh-", dir=base_tmp))
+        self._control_dir.chmod(0o700)
+        self._control_path = str(self._control_dir / "m")
+
+    def close(self) -> None:
+        control_dir, control_path = self._control_dir, self._control_path
+        self._control_dir = self._control_path = None
+        if control_path and self.t.ssh is not None and Path(control_path).exists():
+            argv = ["ssh", "-o", "BatchMode=yes", "-o", f"ControlPath={control_path}", "-O", "exit"]
+            if self.t.ssh_port:
+                argv += ["-p", str(self.t.ssh_port)]
+            argv.append(self.t.ssh)
+            try:
+                subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if control_dir is not None:
+            shutil.rmtree(control_dir, ignore_errors=True)
 
     # -- ssh plumbing -----------------------------------------------------------
+    def _mux_opts(self) -> list[str]:
+        if not self._control_path:
+            return []
+        return ["-o", "ControlMaster=auto", "-o", f"ControlPath={self._control_path}", "-o", "ControlPersist=60"]
+
+    def ssh_options(self) -> list[str]:
+        # User ssh_opts precede defaults because OpenSSH applies first-match-wins.
+        return [*self.t.ssh_opts, *SSH_BASE_OPTS, *self._mux_opts()]
+
     def ssh_argv(self) -> list[str]:
-        argv = ["ssh", *SSH_BASE_OPTS, *self.t.ssh_opts]
+        argv = ["ssh", *self.ssh_options()]
         if self.t.ssh_port:
             argv += ["-p", str(self.t.ssh_port)]
         return argv + [self.t.ssh]
 
     def rsync_rsh(self) -> str:
-        parts = ["ssh", *SSH_BASE_OPTS, *self.t.ssh_opts]
+        parts = ["ssh", *self.ssh_options()]
         if self.t.ssh_port:
             parts += ["-p", str(self.t.ssh_port)]
         return " ".join(shlex.quote(p) for p in parts)
@@ -192,13 +243,19 @@ class Shell:
             raise ShellError(cmd, p.returncode, out)
         return p.returncode, out
 
-    def upload(self, local: Path, remote: str, *, delete: bool = False,
-               timeout: float = 300) -> None:
+    def upload(self, local: Path | str, remote: str, *, delete: bool = False,
+               timeout: float = 300, copy_dest: str | None = None, checksum: bool = False) -> None:
         """rsync `local` to `remote` (local path when target.ssh is None).
         Pass a trailing slash on `local` for directory-content semantics."""
         argv = ["rsync", "-a", "--no-owner", "--no-group"]
+        if self.t.ssh is not None:
+            argv.append("-z")
+        if checksum:
+            argv.append("--checksum")
         if delete:
             argv.append("--delete")
+        if copy_dest:
+            argv.append(f"--copy-dest={copy_dest}")
         if self.t.ssh is not None:
             argv += ["-e", self.rsync_rsh()]
             dest = f"{self.t.ssh}:{remote}"
@@ -247,6 +304,27 @@ class TargetHandler:
         self.sh = Shell(target, log)
         self.backup_dir: str | None = None
         self.before: ProbeResult | None = None
+
+    def __enter__(self) -> TargetHandler:
+        self.sh.enable_mux()
+        return self
+
+    def __exit__(self, *_) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self.sh.close()
+
+    def shipped_binaries(self) -> list[str]:
+        """Binary names this run would replace (empty under --web-only)."""
+        if self.o.web_only or self.a.web_only:
+            return []
+        names = list(self.t.binaries)
+        if self.o.with_ptyhost and self.kind in ("linux-node", "macos-node", "windows-node") and "ptyhost" not in names:
+            names.append("ptyhost")
+        if self.o.with_sdkhost and self.kind in ("linux-node", "macos-node", "windows-node") and "sdkhost" not in names:
+            names.append("sdkhost")
+        return names
 
     def check_sdkhost_dependency(self, binaries: list[str]) -> None:
         """A node upgrade must not leave its stdio SDKs without their host."""
@@ -389,10 +467,55 @@ def handler_for(kind: str) -> type[TargetHandler]:
     return HANDLERS[kind]
 
 
-def load_targets(path: Path) -> list[Target]:
-    doc = json.loads(Path(path).read_text())
-    out = []
-    for raw in doc["targets"]:
-        raw = dict(raw)
-        out.append(Target(**raw))
+_TARGET_FIELDS = frozenset(f.name for f in dataclass_fields(Target))
+
+
+def default_targets_file(deploy_dir: Path, explicit: str | Path | None = None,
+                         *, fallback_example: bool = True) -> Path:
+    if explicit:
+        return Path(explicit)
+    local = deploy_dir / "targets.local.json"
+    if local.is_file() or not fallback_example:
+        return local
+    return deploy_dir / "targets.example.json"
+
+
+def load_targets(path: Path, *, allow_list: bool = False) -> list[Target]:
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(doc, dict) and isinstance(doc.get("targets"), list):
+        items = doc["targets"]
+    elif allow_list and isinstance(doc, list):
+        items = doc
+    elif allow_list and isinstance(doc, dict) and "name" in doc:
+        items = [doc]
+    else:
+        raise ValueError("missing 'targets' list")
+    out: list[Target] = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            raise ValueError("target is not an object")
+        unknown = set(raw) - _TARGET_FIELDS
+        if unknown:
+            raise ValueError(f"unknown target field(s): {sorted(unknown)}")
+        name, kind, prefix = raw.get("name"), raw.get("kind"), raw.get("prefix")
+        if not name or not kind or prefix is None:
+            raise ValueError("target requires name, kind, prefix")
+        opts = raw.get("ssh_opts") or []
+        if isinstance(opts, str):
+            opts = shlex.split(opts)
+        port = raw.get("ssh_port")
+        out.append(Target(
+            name=str(name),
+            kind=str(kind),
+            prefix=str(prefix),
+            ssh=str(raw["ssh"]) if raw.get("ssh") else None,
+            ssh_port=int(port) if port is not None else None,
+            ssh_opts=list(opts),
+            health_url=str(raw.get("health_url") or "http://127.0.0.1:8741/api/meta"),
+            service=dict(raw.get("service") or {}),
+            binaries=list(raw.get("binaries") or ["sessiondock"]),
+            build_on_target=bool(raw.get("build_on_target", False)),
+            extra=dict(raw.get("extra") or {}),
+            enabled=bool(raw.get("enabled", True)),
+        ))
     return out

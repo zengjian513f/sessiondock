@@ -103,10 +103,24 @@ pub async fn list(
                 },
             )?;
             if query.identity == "sid" {
-                let value = serde_json::from_slice(&bytes).map_err(|e| SessionError {
-                    status: 500,
-                    message: e.to_string(),
-                })?;
+                let value = if let Some(prepared) = prepared {
+                    let mut map = serde_json::Map::with_capacity(
+                        prepared.collections.len() + prepared.envelope.len() + 1,
+                    );
+                    for (name, _, rows) in prepared.collections {
+                        map.insert(
+                            name.into(),
+                            Value::Array(rows.iter().map(|row| (**row).clone()).collect()),
+                        );
+                    }
+                    map.extend(prepared.envelope);
+                    Value::Object(map)
+                } else {
+                    serde_json::from_slice(&bytes).map_err(|e| SessionError {
+                        status: 500,
+                        message: e.to_string(),
+                    })?
+                };
                 let value = crate::session_links::public::list(
                     value,
                     public_node.as_deref().unwrap_or(&node_id),
@@ -631,9 +645,14 @@ pub async fn watch(
             } else {
                 Vec::new()
             };
-            Ok((packet(body, prompt, cursor), echoes))
+            let initial_claude_rev = match &first_scope {
+                Some(PromptScope::Claude { sid }) => prompts.claude_revision(sid),
+                _ => None,
+            };
+            Ok((packet(body, prompt, cursor), echoes, initial_claude_rev))
         })
         .await?;
+    let initial_claude_rev = first.2;
     let first_echoes = std::mem::take(&mut first.1);
     let mut first = first.0;
     codex_prompt_field(&state, scope.as_ref(), &mut first.prompt, &mut probe).await;
@@ -648,10 +667,7 @@ pub async fn watch(
     }
     let stream = async_stream::stream! {
         // `prompt_revision` / `codex_prompt`: what the last packet carried.
-        let mut claude_revision = match &scope {
-            Some(PromptScope::Claude { sid }) => state.prompts.claude_revision(sid),
-            _ => None,
-        };
+        let mut claude_revision = initial_claude_rev;
         let mut codex_prompt = first.prompt.clone().unwrap_or(Value::Null);
         let mut last_cli = first.cli.clone().unwrap_or(Value::Null);
         let mut poll = tokio::time::interval(PROMPT_POLL);
@@ -761,20 +777,24 @@ pub async fn watch(
                     if main_view {
                         retire_echoes(&echo_state, &echo_uid, &body, &snapshot);
                     }
-                    Ok(packet(body, prompt, request_cursor))
+                    // `_claude_prompt` may have deleted the file: resync the stamp off the async worker.
+                    let next_claude_rev = match &packet_scope {
+                        Some(PromptScope::Claude { sid }) => prompts.claude_revision(sid),
+                        _ => None,
+                    };
+                    Ok((packet(body, prompt, request_cursor), next_claude_rev))
                 }).await,
                 Err(error) => Err(error),
             };
             match result {
-                Ok(mut next) => {
+                Ok((mut next, next_claude_rev)) => {
                     codex_prompt_field(&state, scope.as_ref(), &mut next.prompt, &mut probe).await;
                     if main_view {
                         next.cli = cli_field(&state, &watched_uid, true);
                         last_cli = next.cli.clone().unwrap_or(Value::Null);
                     }
                     match &scope {
-                        // `_claude_prompt` may have deleted the file: resync the stamp.
-                        Some(PromptScope::Claude { sid }) => claude_revision = state.prompts.claude_revision(sid),
+                        Some(PromptScope::Claude { .. }) => claude_revision = next_claude_rev,
                         Some(PromptScope::Codex { .. }) => codex_prompt = next.prompt.clone().unwrap_or(Value::Null),
                         None => {}
                     }

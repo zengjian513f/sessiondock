@@ -1,4 +1,5 @@
 """Chromium move publication, large source retirement and restart recovery."""
+# run_validation: skip
 # run_validation: serial
 import argparse
 from contextlib import ExitStack

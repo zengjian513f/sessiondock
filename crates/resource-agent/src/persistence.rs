@@ -248,7 +248,7 @@ impl Store {
         fs::set_permissions(&database, fs::Permissions::from_mode(0o600))?;
         let db = Connection::open(database).map_err(error)?;
         db.busy_timeout(Duration::from_secs(30)).map_err(error)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
           CREATE TABLE IF NOT EXISTS snapshots(scope TEXT PRIMARY KEY,data TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS evidence(scope TEXT,section TEXT,key TEXT,data TEXT NOT NULL,PRIMARY KEY(scope,section,key)) WITHOUT ROWID;").map_err(error)?;
         let scope = serde_json::to_string(&(node, boot)).map_err(error)?;

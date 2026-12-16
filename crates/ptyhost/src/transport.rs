@@ -41,7 +41,10 @@ impl Listener {
         match self {
             #[cfg(unix)]
             Self::Unix(l) => l.accept().map(|(s, _)| Stream::Unix(s)),
-            Self::Tcp(l) => l.accept().map(|(s, _)| Stream::Tcp(s)),
+            Self::Tcp(l) => l.accept().map(|(s, _)| {
+                let _ = s.set_nodelay(true);
+                Stream::Tcp(s)
+            }),
         }
     }
 }
@@ -54,10 +57,9 @@ impl Stream {
 
     #[cfg_attr(unix, allow(dead_code))]
     pub fn connect_tcp(port: u16) -> io::Result<Self> {
-        Ok(Self::Tcp(std::net::TcpStream::connect((
-            "127.0.0.1",
-            port,
-        ))?))
+        let s = std::net::TcpStream::connect(("127.0.0.1", port))?;
+        let _ = s.set_nodelay(true);
+        Ok(Self::Tcp(s))
     }
 
     pub fn try_clone(&self) -> io::Result<Self> {

@@ -81,9 +81,11 @@ async function initQuotas(container) {
     if(!response.ok) throw new Error([502,503,504].includes(response.status)?'节点暂不可达':`读取失败（HTTP ${response.status}）`);
     return response.json();
   }
-  const timeFmt = new Intl.DateTimeFormat(undefined,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
-  const fullTimeFmt = new Intl.DateTimeFormat();
-  const enIntFmt = new Intl.NumberFormat('en-US');
+  const {timeFmt, fullTimeFmt, enIntFmt} = initQuotas._fmt ||= {
+    timeFmt: new Intl.DateTimeFormat(undefined,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}),
+    fullTimeFmt: new Intl.DateTimeFormat(),
+    enIntFmt: new Intl.NumberFormat('en-US'),
+  };
   function formatLocalTime(value) {
     const d=new Date(value);
     return Number.isFinite(d.getTime()) ? fullTimeFmt.format(d) : d.toLocaleString();

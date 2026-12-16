@@ -25,12 +25,14 @@ def plan(base=None, head='HEAD', full=False):
     full = full or len(git('rev-list', '--parents', '-n', '1', head).split()) == 1
     paths = git('diff', '--name-only', base, head).splitlines()
     names = testplan.list_suites('target/debug/sessiondock')
-    patches = {p: git('diff', '--unified=0', base, head, '--', p) for p in paths if p.startswith('web/')}
+    patches = {p: git('diff', '--unified=0', base, head, '--', p)
+               for p in paths if p.startswith('web/') and Path(p).stem in testplan.WEB_PATCH_STEMS}
     selected = testplan.plan_for('full' if full else 'affected', paths, names, patches=patches)
     if selected['unmapped']:
         raise ValueError('add affected-suite mapping for: ' + ', '.join(selected['unmapped']))
     if full:
-        selected['packages'] = ['sessiondock', 'ptyhost', 'ptyhost-client', 'ptyhost-screen', 'process-links', 'resource-agent']
+        selected['packages'] = ['sessiondock', 'ptyhost', 'ptyhost-client', 'ptyhost-screen',
+                                'sdkhost', 'sdkhost-client', 'process-links', 'resource-agent']
         selected['suites'] = [n for n in names if not n.startswith('cargo_')]
     selected['suites'] = [n for n in selected['suites'] if n not in {'brand_names_check', 'check_docs_links', 'check_agents_md'}]
     selected['base'], selected['head'] = base, git('rev-parse', head)
@@ -74,9 +76,9 @@ def run_rust(selected):
 def run_browser(selected):
     if not selected['suites']:
         return
-    run(['cargo', 'build', '--locked', '-p', 'sessiondock', '-p', 'ptyhost'])
+    run(['cargo', 'build', '--locked', '-p', 'sessiondock', '-p', 'ptyhost', '-p', 'sdkhost'])
     if selected['full']:
-        run(['cargo', 'build', '--release', '--locked', '-p', 'sessiondock', '-p', 'ptyhost'])
+        run(['cargo', 'build', '--release', '--locked', '-p', 'sessiondock', '-p', 'ptyhost', '-p', 'sdkhost'])
     run([sys.executable, 'tests/run_validation.py', '--only', ','.join(selected['suites']),
          '--binary', 'target/debug/sessiondock', '--browser-jobs', '2', '--keep-going',
          '--json', 'target/validation/ci.json'])

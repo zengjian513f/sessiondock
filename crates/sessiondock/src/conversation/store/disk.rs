@@ -87,16 +87,25 @@ pub(super) fn open(directory: &Path) -> Result<(Connection, Document)> {
 }
 const UPSERT: &str = "INSERT INTO records VALUES(?1,?2,?3) ON CONFLICT(section,key) DO UPDATE SET data=excluded.data";
 
+fn blocking_io<T>(f: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 pub(super) fn save_draft(db: &Connection, key: &str, draft: &Draft) -> Result<()> {
-    db.prepare_cached(UPSERT)
-        .map_err(failure)?
-        .execute(params![
-            "drafts",
-            key,
-            serde_json::to_string(draft).map_err(failure)?
-        ])
-        .map_err(failure)?;
-    Ok(())
+    let encoded = serde_json::to_string(draft).map_err(failure)?;
+    blocking_io(|| {
+        db.prepare_cached(UPSERT)
+            .map_err(failure)?
+            .execute(params!["drafts", key, encoded])
+            .map_err(failure)?;
+        Ok(())
+    })
 }
 
 fn changes<T: PartialEq + Serialize>(
@@ -141,8 +150,10 @@ fn records(tx: &Transaction<'_>, before: &Document, after: &Document) -> Result<
     )
 }
 pub(super) fn persist(db: &mut Connection, before: &Document, after: &Document) -> Result<()> {
-    let tx = db.transaction().map_err(failure)?;
-    records(&tx, before, after)?;
-    tx.commit().map_err(failure)?;
-    Ok(())
+    blocking_io(|| {
+        let tx = db.transaction().map_err(failure)?;
+        records(&tx, before, after)?;
+        tx.commit().map_err(failure)?;
+        Ok(())
+    })
 }

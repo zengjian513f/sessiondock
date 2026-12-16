@@ -46,10 +46,11 @@ impl Receipts {
                 "receipt index failed; delivery remains uncertain",
             ));
         }
-        self.index
-            .query_row("SELECT state FROM receipts WHERE id=?1", [id], |r| {
-                Ok(Receipt { state: r.get(0)? })
-            })
+        let mut stmt = self
+            .index
+            .prepare_cached("SELECT state FROM receipts WHERE id=?1")
+            .map_err(io::Error::other)?;
+        stmt.query_row([id], |r| Ok(Receipt { state: r.get(0)? }))
             .optional()
             .map_err(io::Error::other)
     }
@@ -61,13 +62,15 @@ impl Receipts {
         // A partial log/index failure is fail-closed for the host's lifetime:
         // never let a retry turn missing cache evidence into a second pipe write.
         self.failed = true;
-        serde_json::to_writer(
-            &mut self.log,
-            &serde_json::json!({"id":id,"receipt":receipt}),
-        )?;
-        self.log.write_all(b"\n")?;
+        let mut line = serde_json::to_vec(&serde_json::json!({"id": id, "receipt": &receipt}))?;
+        line.push(b'\n');
+        self.log.write_all(&line)?;
         self.log.sync_data()?;
-        self.index.execute("INSERT INTO receipts VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET state=excluded.state", [id,state]).map_err(io::Error::other)?;
+        let mut stmt = self
+            .index
+            .prepare_cached("INSERT INTO receipts VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET state=excluded.state")
+            .map_err(io::Error::other)?;
+        stmt.execute([id, state]).map_err(io::Error::other)?;
         self.failed = false;
         Ok(receipt)
     }

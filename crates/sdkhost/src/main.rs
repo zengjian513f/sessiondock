@@ -106,8 +106,8 @@ mod host {
             Err(io::Error::last_os_error())
         }
     }
-    fn persist(state: &State) -> io::Result<()> {
-        let temp = state.dir.join("status.tmp");
+    fn persist_snapshot(dir: &std::path::Path, status: &Status) -> io::Result<()> {
+        let temp = dir.join("status.tmp");
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -115,9 +115,19 @@ mod host {
             .mode(0o600)
             .open(&temp)?;
         use std::io::Write;
-        f.write_all(&serde_json::to_vec(&state.status)?)?;
+        f.write_all(&serde_json::to_vec(status)?)?;
         f.sync_data()?;
-        sdkhost_client::platform::replace(&temp, &state.dir.join("status.json"))
+        sdkhost_client::platform::replace(&temp, &dir.join("status.json"))
+    }
+    async fn persist_shared(state: &Shared, persist_lock: &Arc<Mutex<()>>) -> io::Result<()> {
+        let _guard = persist_lock.lock().await;
+        let (dir, status) = {
+            let s = state.lock().await;
+            (s.dir.clone(), s.status.clone())
+        };
+        tokio::task::spawn_blocking(move || persist_snapshot(&dir, &status))
+            .await
+            .map_err(io::Error::other)?
     }
     fn receipt(state: &mut State, id: &str, status: &str) -> io::Result<Receipt> {
         state.receipts.save(id, status)
@@ -130,13 +140,18 @@ mod host {
         notify: Arc<Notify>,
         stdout: bool,
     ) -> io::Result<()> {
-        let mut output = sdkhost_client::segments::Writer::new(path.clone())?;
-        let mut timing = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path.with_extension("time"))?;
-        let mut bytes = [0; 65536];
+        let (mut output, mut timing) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let output = sdkhost_client::segments::Writer::new(path.clone())?;
+            let timing = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(path.with_extension("time"))?;
+            Ok((output, timing))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let mut bytes = vec![0u8; 65536];
         let mut end = 0u64;
         loop {
             let n = reader.read(&mut bytes).await?;
@@ -147,19 +162,20 @@ mod host {
             if n == 0 {
                 break;
             }
-            let chunk = bytes[..n].to_vec();
-            output = tokio::task::spawn_blocking(move || {
-                output.write(&chunk)?;
-                Ok::<_, io::Error>(output)
-            })
-            .await
-            .map_err(io::Error::other)??;
             // Opaque byte ranges, not parsed SDK messages. Save the receipt
             // instant before making these bytes visible to attached readers.
             end += n as u64;
-            use std::io::Write;
-            timing.write_all(&end.to_le_bytes())?;
-            timing.write_all(&received.to_le_bytes())?;
+            let mut record = [0u8; 16];
+            record[..8].copy_from_slice(&end.to_le_bytes());
+            record[8..].copy_from_slice(&received.to_le_bytes());
+            (output, timing, bytes) = tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                output.write(&bytes[..n])?;
+                timing.write_all(&record)?;
+                Ok::<_, io::Error>((output, timing, bytes))
+            })
+            .await
+            .map_err(io::Error::other)??;
             {
                 let mut s = state.lock().await;
                 if stdout {
@@ -170,15 +186,18 @@ mod host {
             }
             notify.notify_waiters();
         }
-        timing.sync_data()?;
-        tokio::task::spawn_blocking(move || output.finish())
-            .await
-            .map_err(io::Error::other)?
+        tokio::task::spawn_blocking(move || {
+            timing.sync_data()?;
+            output.finish()
+        })
+        .await
+        .map_err(io::Error::other)?
     }
     async fn handle(
         request: Request,
         state: &Shared,
         notify: &Arc<Notify>,
+        persist_lock: &Arc<Mutex<()>>,
     ) -> io::Result<serde_json::Value> {
         match request {
             Request::Status => Ok(serde_json::to_value(&state.lock().await.status)?),
@@ -213,14 +232,17 @@ mod host {
             Request::CloseStdin { id } => {
                 let input = state.lock().await.input.clone();
                 let mut input = input.lock().await;
-                let mut s = state.lock().await;
-                if let Some(r) = s.receipts.get(&id)? {
-                    return Ok(serde_json::to_value(r)?);
+                {
+                    let mut s = state.lock().await;
+                    if let Some(r) = s.receipts.get(&id)? {
+                        return Ok(serde_json::to_value(r)?);
+                    }
+                    receipt(&mut s, &id, "unknown")?;
+                    input.take();
+                    s.status.stdin_closed = true;
                 }
-                receipt(&mut s, &id, "unknown")?;
-                input.take();
-                s.status.stdin_closed = true;
-                persist(&s)?;
+                persist_shared(state, persist_lock).await?;
+                let mut s = state.lock().await;
                 Ok(serde_json::to_value(receipt(&mut s, &id, "written")?)?)
             }
             Request::Signal { signal } => {
@@ -240,8 +262,10 @@ mod host {
                 stream,
                 offset,
                 compact,
+                wait_ms,
             } => {
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+                let wait = std::time::Duration::from_millis(wait_ms.unwrap_or(250).min(10_000));
+                let deadline = tokio::time::Instant::now() + wait;
                 let (len, exited) = loop {
                     let notified = notify.notified();
                     let (len, eof) = {
@@ -385,7 +409,8 @@ mod host {
             receipts: crate::receipts::Receipts::new(&dir)?,
             signals,
         }));
-        persist(&*state.lock().await)?;
+        let persist_lock = Arc::new(Mutex::new(()));
+        persist_shared(&state, &persist_lock).await?;
         for name in ["stdout", "stderr"] {
             std::fs::OpenOptions::new()
                 .write(true)
@@ -405,27 +430,31 @@ mod host {
         ] {
             let state = state.clone();
             let notify = notify.clone();
+            let persist_lock = persist_lock.clone();
             let path = dir.join(if stdout { "stdout" } else { "stderr" });
             tokio::spawn(async move {
                 let result = drain(reader, path, state.clone(), notify.clone(), stdout).await;
-                let mut s = state.lock().await;
-                if stdout {
-                    s.status.stdout_eof = true;
-                } else {
-                    s.status.stderr_eof = true;
+                {
+                    let mut s = state.lock().await;
+                    if stdout {
+                        s.status.stdout_eof = true;
+                    } else {
+                        s.status.stderr_eof = true;
+                    }
+                    if let Err(error) = result {
+                        s.status.output_error =
+                            Some(format!("sdkhost output persistence: {error}"));
+                    }
                 }
-                if let Err(error) = result {
-                    s.status.output_error = Some(format!("sdkhost output persistence: {error}"));
-                }
-                if let Err(error) = persist(&s) {
+                if let Err(error) = persist_shared(&state, &persist_lock).await {
                     eprintln!("sdkhost status persistence: {error}");
                 }
-                drop(s);
                 notify.notify_waiters();
             });
         }
         let waiting = state.clone();
         let wait_notify = notify.clone();
+        let wait_persist = persist_lock.clone();
         tokio::spawn(async move {
             // Keep the exited child unreaped until inherited output pipes close.
             // Its zombie reserves the process-group identity, so explicit stop can
@@ -453,26 +482,36 @@ mod host {
                     let (pid, status) = (info.si_pid, info.si_status);
                     (rc, pid, status, info.si_code)
                 };
-                let exited = {
+                let (exited, done, recorded_exit) = {
                     let mut s = waiting.lock().await;
+                    let mut recorded_exit = false;
                     if rc == 0 && pid != 0 && s.status.exit.is_none() {
                         let normal = code == libc::CLD_EXITED;
                         s.status.exit = Some(Exit {
                             code: normal.then_some(status),
                             signal: (!normal).then_some(status),
                         });
-                        if let Err(error) = persist(&s) {
-                            eprintln!("sdkhost exit persistence: {error}");
-                        }
+                        recorded_exit = true;
                     }
-                    if s.status.exit.is_some() && s.status.stdout_eof && s.status.stderr_eof {
-                        break;
-                    }
-                    s.status.exit.is_some()
+                    let done =
+                        s.status.exit.is_some() && s.status.stdout_eof && s.status.stderr_eof;
+                    (s.status.exit.is_some(), done, recorded_exit)
                 };
+                if recorded_exit && let Err(error) = persist_shared(&waiting, &wait_persist).await {
+                    eprintln!("sdkhost exit persistence: {error}");
+                }
+                if done {
+                    break;
+                }
                 tokio::select! {
                     Some((signal, reply)) = signal_requests.recv() => {
-                        let _ = reply.send(signal_session(child_pid as i32, signal));
+                        let result = tokio::task::spawn_blocking(move || {
+                            signal_session(child_pid as i32, signal)
+                        })
+                        .await
+                        .map_err(io::Error::other)
+                        .and_then(|res| res);
+                        let _ = reply.send(result);
                     }
                     _ = sigchld.recv(), if !exited => {}
                     _ = &mut notified, if exited => {}
@@ -494,9 +533,13 @@ mod host {
                 tokio::select! {
                     exit = child.wait(), if !exited => {
                         if let Ok(exit) = exit {
-                            let mut s = waiting.lock().await;
-                            s.status.exit = Some(Exit { code: exit.code(), signal: None });
-                            if let Err(e) = persist(&s) { eprintln!("sdkhost exit persistence: {e}"); }
+                            {
+                                let mut s = waiting.lock().await;
+                                s.status.exit = Some(Exit { code: exit.code(), signal: None });
+                            }
+                            if let Err(e) = persist_shared(&waiting, &wait_persist).await {
+                                eprintln!("sdkhost exit persistence: {e}");
+                            }
                         }
                     }
                     Some((signal, reply)) = signal_requests.recv() => { let _ = reply.send(job.signal(signal)); }
@@ -510,9 +553,9 @@ mod host {
             {
                 let mut s = waiting.lock().await;
                 s.status.stdin_closed = true;
-                if let Err(error) = persist(&s) {
-                    eprintln!("sdkhost status persistence: {error}");
-                }
+            }
+            if let Err(error) = persist_shared(&waiting, &wait_persist).await {
+                eprintln!("sdkhost status persistence: {error}");
             }
             loop {
                 let notified = wait_notify.notified();
@@ -532,39 +575,47 @@ mod host {
             let socket = listener.accept().await?;
             let shared = state.clone();
             let notify = notify.clone();
+            let persist_lock = persist_lock.clone();
             tokio::spawn(async move {
                 let mut socket = BufReader::new(socket);
                 let mut line = Vec::new();
-                if socket.read_until(b'\n', &mut line).await.is_err() {
-                    return;
-                }
-                let request = serde_json::from_slice::<Request>(&line);
-                let remove = matches!(request, Ok(Request::Remove));
-                let response = match request {
-                    Ok(r) => match handle(r, &shared, &notify).await {
-                        Ok(value) => Response {
-                            value: Some(value),
-                            error: None,
+                loop {
+                    line.clear();
+                    match socket.read_until(b'\n', &mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let request = serde_json::from_slice::<Request>(&line);
+                    let remove = matches!(request, Ok(Request::Remove));
+                    let response = match request {
+                        Ok(r) => match handle(r, &shared, &notify, &persist_lock).await {
+                            Ok(value) => Response {
+                                value: Some(value),
+                                error: None,
+                            },
+                            Err(e) => Response {
+                                value: None,
+                                error: Some(e.to_string()),
+                            },
                         },
                         Err(e) => Response {
                             value: None,
                             error: Some(e.to_string()),
                         },
-                    },
-                    Err(e) => Response {
-                        value: None,
-                        error: Some(e.to_string()),
-                    },
-                };
-                let success = response.error.is_none();
-                if let Ok(mut bytes) = serde_json::to_vec(&response) {
+                    };
+                    let success = response.error.is_none();
+                    let Ok(mut bytes) = serde_json::to_vec(&response) else {
+                        break;
+                    };
                     bytes.push(b'\n');
-                    let _ = socket.get_mut().write_all(&bytes).await;
-                }
-                if remove && success {
-                    let s = shared.lock().await;
-                    let _ = std::fs::remove_dir_all(&s.dir);
-                    std::process::exit(0);
+                    if socket.get_mut().write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                    if remove && success {
+                        let s = shared.lock().await;
+                        let _ = std::fs::remove_dir_all(&s.dir);
+                        std::process::exit(0);
+                    }
                 }
             });
         }

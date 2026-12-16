@@ -750,7 +750,29 @@ globalThis.VoiceInput = (() => {
       else openMenu();
     }
 
+    const BATCH_BAR_WEIGHTS = [0.65, 1.0, 0.85, 0.55];
+    const LIVE_BAR_WEIGHTS = [0.55, 0.9, 1.0, 0.8, 0.5];
+    let pillView = null;
+
+    function ensurePillMounted(tone = 'normal', mode = 'compact', forcePlace = false, durationMs = 0) {
+      clearTimeout(pillTimer);
+      pillTimer = null;
+      const wasOpen = pill.matches(':popover-open');
+      const modeChanged = !wasOpen || pill.dataset.mode !== mode;
+      if (pill.dataset.tone !== tone) pill.dataset.tone = tone;
+      if (pill.dataset.mode !== mode) pill.dataset.mode = mode;
+      if (!wasOpen) {
+        mountPopover(pill, button);
+      } else if (modeChanged || forcePlace) {
+        placePopover(pill, button);
+      }
+      if (durationMs > 0) {
+        pillTimer = setTimeout(() => hidePill(), durationMs);
+      }
+    }
+
     function showPill(contentNodeOrText, {tone = 'normal', mode = 'compact', durationMs = 0} = {}) {
+      pillView = null;
       clearTimeout(pillTimer);
       pillTimer = null;
       pill.dataset.tone = tone;
@@ -771,133 +793,277 @@ globalThis.VoiceInput = (() => {
     }
 
     function hidePill() {
+      pillView = null;
       clearTimeout(pillTimer);
       pillTimer = null;
       delete pill.dataset.mode;
       hidePopoverSafe(pill);
     }
 
-    function createMeterBars(level = 0, weights = [0.65, 1.0, 0.85, 0.55], className = 'voice-bars') {
+    function createMeterBars(level = 0, weights = BATCH_BAR_WEIGHTS, className = 'voice-bars') {
       const bars = document.createElement('span');
       bars.className = className;
       bars.setAttribute('aria-hidden', 'true');
+      const barEls = [];
       for (const w of weights) {
         const bar = document.createElement('i');
         const h = Math.round(4 + Math.min(1, level * 6.8 * w) * 10);
         bar.style.height = `${h}px`;
+        bar._h = h;
         bars.appendChild(bar);
+        barEls.push(bar);
       }
+      bars._barEls = barEls;
       return bars;
+    }
+
+    function updateMeterBars(bars, level = 0, weights = BATCH_BAR_WEIGHTS) {
+      const barEls = bars._barEls;
+      for (let i = 0; i < barEls.length; i++) {
+        const h = Math.round(4 + Math.min(1, level * 6.8 * weights[i]) * 10);
+        if (barEls[i]._h !== h) {
+          barEls[i]._h = h;
+          barEls[i].style.height = `${h}px`;
+        }
+      }
     }
 
     function renderBatchRecordingPill(level = 0) {
       const meta = modelMeta(currentModelId(), availableProviders());
-      const frag = document.createDocumentFragment();
-      if (!cancelReady) {
-        const dot = document.createElement('span');
-        dot.className = 'voice-rec-dot';
-        frag.append(dot, createMeterBars(level));
-      }
-      const text = document.createElement('span');
-      text.className = 'voice-status-text';
       const elapsed = formatElapsed(Date.now() - recordStartedAt);
-      text.textContent = cancelReady
+      const nextText = cancelReady
         ? `松开手指取消录音 (${elapsed})`
         : `正在录音 ${elapsed}（${meta.short}）· 松手转写 / 上滑取消`;
-      frag.appendChild(text);
-      showPill(frag, {tone: cancelReady ? 'cancel' : 'normal', mode: 'compact'});
+      const tone = cancelReady ? 'cancel' : 'normal';
+      let view = pillView;
+      let layoutChanged = false;
+      if (!view || view.kind !== 'batch') {
+        const dot = document.createElement('span');
+        dot.className = 'voice-rec-dot';
+        const bars = createMeterBars(level, BATCH_BAR_WEIGHTS);
+        const text = document.createElement('span');
+        text.className = 'voice-status-text';
+        text.textContent = nextText;
+        pill.replaceChildren(...(cancelReady ? [text] : [dot, bars, text]));
+        view = pillView = {kind: 'batch', dot, bars, text, lastCancel: cancelReady, lastText: nextText};
+        layoutChanged = true;
+      } else {
+        if (view.lastCancel !== cancelReady) {
+          view.lastCancel = cancelReady;
+          if (cancelReady) {
+            view.dot.remove();
+            view.bars.remove();
+          } else {
+            pill.prepend(view.dot, view.bars);
+          }
+          layoutChanged = true;
+        }
+        if (!cancelReady) updateMeterBars(view.bars, level, BATCH_BAR_WEIGHTS);
+        if (view.lastText !== nextText) {
+          const lenChanged = view.lastText.length !== nextText.length;
+          view.lastText = nextText;
+          view.text.textContent = nextText;
+          if (lenChanged) layoutChanged = true;
+        }
+      }
+      ensurePillMounted(tone, 'compact', layoutChanged);
     }
 
     function renderRealtimeCard(rt, level = 0) {
       if (!rt) return;
-      const card = document.createElement('div');
-      card.className = 'voice-live-card';
-      if (rt.finalizing) card.dataset.phase = 'finalizing';
-      else if (cancelReady) card.dataset.phase = 'cancel';
-      else card.dataset.phase = rt.ready ? 'streaming' : 'connecting';
-
-      const head = document.createElement('div');
-      head.className = 'voice-live-head';
-
-      const left = document.createElement('div');
-      left.className = 'voice-live-title';
-      const dot = document.createElement('span');
-      dot.className = 'voice-live-dot';
-      const badge = document.createElement('span');
-      badge.className = 'voice-live-badge';
-      if (cancelReady) badge.textContent = '松手撤回';
-      else if (rt.finalizing) badge.textContent = '正在收尾';
-      else badge.textContent = '实时听写';
-
-      const modelSpan = document.createElement('span');
-      modelSpan.className = 'voice-live-model';
-      modelSpan.textContent = rt.meta.short;
-      left.append(dot, badge, modelSpan);
-
-      const right = document.createElement('div');
-      right.className = 'voice-live-right';
-      if (!cancelReady && !rt.finalizing) {
-        right.appendChild(createMeterBars(level, [0.55, 0.9, 1.0, 0.8, 0.5], 'voice-bars voice-live-bars'));
-      }
-      const timer = document.createElement('span');
-      timer.className = 'voice-live-timer';
-      timer.textContent = formatElapsed(Date.now() - recordStartedAt);
-      right.appendChild(timer);
-
-      head.append(left, right);
-      card.appendChild(head);
-
-      const body = document.createElement('div');
-      body.className = 'voice-live-body';
-      const hasWords = Boolean(rt.committedText || rt.interimText);
-      if (cancelReady) {
-        body.dataset.empty = 'true';
-        const warn = document.createElement('span');
-        warn.className = 'voice-live-placeholder';
-        warn.textContent = hasWords
-          ? '松开手指将取消录音，并自动撤回刚写入输入框的文字'
-          : '松开手指取消本次实时语音输入';
-        body.appendChild(warn);
-      } else if (!hasWords) {
-        body.dataset.empty = 'true';
-        const ph = document.createElement('span');
-        ph.className = 'voice-live-placeholder';
-        ph.textContent = rt.finalizing
-          ? '正在校准尾音…'
-          : (rt.ready ? '请开始说话，文字将边说边写入输入框…' : '正在建立实时流连接，可直接开始说话…');
-        const caret = document.createElement('span');
-        caret.className = 'voice-live-caret';
-        caret.setAttribute('aria-hidden', 'true');
-        body.append(ph, caret);
-      } else {
-        if (rt.committedText) {
-          const committed = document.createElement('span');
-          committed.className = 'voice-live-committed';
-          committed.textContent = rt.committedText;
-          body.appendChild(committed);
-        }
-        if (rt.interimText) {
-          const interim = document.createElement('span');
-          interim.className = 'voice-live-interim';
-          interim.textContent = rt.interimText;
-          body.appendChild(interim);
-        }
-        const caret = document.createElement('span');
-        caret.className = 'voice-live-caret';
-        caret.setAttribute('aria-hidden', 'true');
-        body.appendChild(caret);
-      }
-      card.appendChild(body);
-
-      const foot = document.createElement('div');
-      foot.className = 'voice-live-foot';
-      foot.textContent = rt.finalizing
+      const phase = rt.finalizing ? 'finalizing' : (cancelReady ? 'cancel' : (rt.ready ? 'streaming' : 'connecting'));
+      const badgeText = cancelReady ? '松手撤回' : (rt.finalizing ? '正在收尾' : '实时听写');
+      const modelText = rt.meta.short;
+      const showBars = !cancelReady && !rt.finalizing;
+      const elapsedText = formatElapsed(Date.now() - recordStartedAt);
+      const footText = rt.finalizing
         ? '正在完成最后词句校准 · 单击话筒可立即结束'
         : (cancelReady ? '向下移回按钮继续听写' : '边说边出字 · 松手完成 · 上滑或按 Esc 取消撤回');
-      card.appendChild(foot);
+      const hasWords = Boolean(rt.committedText || rt.interimText);
+      const tone = cancelReady ? 'cancel' : 'normal';
 
-      showPill(card, {tone: cancelReady ? 'cancel' : 'normal', mode: 'realtime'});
-      body.scrollTop = body.scrollHeight;
+      let view = pillView;
+      let layoutChanged = false;
+      let textChanged = false;
+
+      if (!view || view.kind !== 'realtime') {
+        const card = document.createElement('div');
+        card.className = 'voice-live-card';
+        card.dataset.phase = phase;
+
+        const head = document.createElement('div');
+        head.className = 'voice-live-head';
+
+        const left = document.createElement('div');
+        left.className = 'voice-live-title';
+        const dot = document.createElement('span');
+        dot.className = 'voice-live-dot';
+        const badge = document.createElement('span');
+        badge.className = 'voice-live-badge';
+        badge.textContent = badgeText;
+        const modelSpan = document.createElement('span');
+        modelSpan.className = 'voice-live-model';
+        modelSpan.textContent = modelText;
+        left.append(dot, badge, modelSpan);
+
+        const right = document.createElement('div');
+        right.className = 'voice-live-right';
+        const bars = createMeterBars(level, LIVE_BAR_WEIGHTS, 'voice-bars voice-live-bars');
+        const timer = document.createElement('span');
+        timer.className = 'voice-live-timer';
+        timer.textContent = elapsedText;
+        if (showBars) right.append(bars, timer);
+        else right.append(timer);
+
+        head.append(left, right);
+        card.appendChild(head);
+
+        const body = document.createElement('div');
+        body.className = 'voice-live-body';
+        card.appendChild(body);
+
+        const foot = document.createElement('div');
+        foot.className = 'voice-live-foot';
+        foot.textContent = footText;
+        card.appendChild(foot);
+
+        const placeholder = document.createElement('span');
+        placeholder.className = 'voice-live-placeholder';
+        const committed = document.createElement('span');
+        committed.className = 'voice-live-committed';
+        const interim = document.createElement('span');
+        interim.className = 'voice-live-interim';
+        const caret = document.createElement('span');
+        caret.className = 'voice-live-caret';
+        caret.setAttribute('aria-hidden', 'true');
+
+        pill.replaceChildren(card);
+        view = pillView = {
+          kind: 'realtime',
+          card, badge, modelSpan, right, bars, timer, body, foot,
+          placeholder, committed, interim, caret,
+          lastPhase: phase,
+          lastBadge: badgeText,
+          lastModel: modelText,
+          lastShowBars: showBars,
+          lastElapsed: elapsedText,
+          lastFoot: footText,
+          lastBodyMode: '',
+          lastPlaceholder: '',
+          lastCommitted: '',
+          lastInterim: '',
+          lastBodyHeight: -1,
+        };
+        layoutChanged = true;
+      } else {
+        if (view.lastPhase !== phase) {
+          view.lastPhase = phase;
+          view.card.dataset.phase = phase;
+        }
+        if (view.lastBadge !== badgeText) {
+          view.lastBadge = badgeText;
+          view.badge.textContent = badgeText;
+        }
+        if (view.lastModel !== modelText) {
+          view.lastModel = modelText;
+          view.modelSpan.textContent = modelText;
+        }
+        if (view.lastShowBars !== showBars) {
+          view.lastShowBars = showBars;
+          if (showBars) view.right.prepend(view.bars);
+          else view.bars.remove();
+        }
+        if (showBars) updateMeterBars(view.bars, level, LIVE_BAR_WEIGHTS);
+        if (view.lastElapsed !== elapsedText) {
+          view.lastElapsed = elapsedText;
+          view.timer.textContent = elapsedText;
+        }
+        if (view.lastFoot !== footText) {
+          view.lastFoot = footText;
+          view.foot.textContent = footText;
+          layoutChanged = true;
+        }
+      }
+
+      if (cancelReady) {
+        const warnText = hasWords
+          ? '松开手指将取消录音，并自动撤回刚写入输入框的文字'
+          : '松开手指取消本次实时语音输入';
+        if (view.lastBodyMode !== 'cancel') {
+          view.lastBodyMode = 'cancel';
+          view.body.dataset.empty = 'true';
+          view.lastPlaceholder = warnText;
+          view.placeholder.textContent = warnText;
+          view.body.replaceChildren(view.placeholder);
+          textChanged = true;
+        } else if (view.lastPlaceholder !== warnText) {
+          view.lastPlaceholder = warnText;
+          view.placeholder.textContent = warnText;
+          textChanged = true;
+        }
+      } else if (!hasWords) {
+        const phText = rt.finalizing
+          ? '正在校准尾音…'
+          : (rt.ready ? '请开始说话，文字将边说边写入输入框…' : '正在建立实时流连接，可直接开始说话…');
+        if (view.lastBodyMode !== 'empty') {
+          view.lastBodyMode = 'empty';
+          view.body.dataset.empty = 'true';
+          view.lastPlaceholder = phText;
+          view.placeholder.textContent = phText;
+          view.body.replaceChildren(view.placeholder, view.caret);
+          textChanged = true;
+        } else if (view.lastPlaceholder !== phText) {
+          view.lastPlaceholder = phText;
+          view.placeholder.textContent = phText;
+          textChanged = true;
+        }
+      } else {
+        const nextCommitted = rt.committedText || '';
+        const nextInterim = rt.interimText || '';
+        const modeChanged = view.lastBodyMode !== 'words';
+        if (modeChanged || view.lastCommitted !== nextCommitted || view.lastInterim !== nextInterim) {
+          if (modeChanged) {
+            view.lastBodyMode = 'words';
+            delete view.body.dataset.empty;
+            const nodes = [];
+            if (nextCommitted) {
+              view.committed.textContent = nextCommitted;
+              nodes.push(view.committed);
+            }
+            if (nextInterim) {
+              view.interim.textContent = nextInterim;
+              nodes.push(view.interim);
+            }
+            nodes.push(view.caret);
+            view.body.replaceChildren(...nodes);
+          } else {
+            if (view.lastCommitted !== nextCommitted) {
+              view.committed.textContent = nextCommitted;
+              if (nextCommitted && !view.committed.parentNode) view.body.prepend(view.committed);
+              else if (!nextCommitted && view.committed.parentNode) view.committed.remove();
+            }
+            if (view.lastInterim !== nextInterim) {
+              view.interim.textContent = nextInterim;
+              if (nextInterim && !view.interim.parentNode) view.body.insertBefore(view.interim, view.caret);
+              else if (!nextInterim && view.interim.parentNode) view.interim.remove();
+            }
+          }
+          view.lastCommitted = nextCommitted;
+          view.lastInterim = nextInterim;
+          textChanged = true;
+        }
+      }
+
+      if (textChanged && !layoutChanged) {
+        const nextBodyH = view.body.offsetHeight;
+        if (nextBodyH !== view.lastBodyHeight) {
+          view.lastBodyHeight = nextBodyH;
+          layoutChanged = true;
+        }
+      }
+      ensurePillMounted(tone, 'realtime', layoutChanged);
+      if (layoutChanged) view.lastBodyHeight = view.body.offsetHeight;
+      if (textChanged) view.body.scrollTop = view.body.scrollHeight;
     }
 
     function snapshotInputSelection() {
@@ -980,22 +1146,30 @@ globalThis.VoiceInput = (() => {
       const processor = ctx.createScriptProcessor(2048, 1, 1);
       const gain = ctx.createGain();
       gain.gain.value = 0;
+      const streaming = typeof onPcm16k === 'function';
       const chunks = [];
       let pcmCarry = new Int16Array(0);
+      let rtSampleCount = 0;
+      let rtSumSq = 0;
+      let rtPeak = 0;
 
       processor.onaudioprocess = event => {
         const channel = event.inputBuffer.getChannelData(0);
-        const copy = new Float32Array(channel.length);
-        copy.set(channel);
-        chunks.push(copy);
         let sq = 0;
-        for (let i = 0; i < copy.length; i += 4) sq += copy[i] * copy[i];
-        const rms = Math.sqrt(sq / Math.max(1, Math.ceil(copy.length / 4)));
+        for (let i = 0; i < channel.length; i += 4) sq += channel[i] * channel[i];
+        const rms = Math.sqrt(sq / Math.max(1, Math.ceil(channel.length / 4)));
         onLevel?.(rms);
 
-        if (typeof onPcm16k === 'function') {
-          const down = downsampleFloatToPcm16(copy, sampleRate, TARGET_SAMPLE_RATE);
+        if (streaming) {
+          const down = downsampleFloatToPcm16(channel, sampleRate, TARGET_SAMPLE_RATE);
           if (down.length > 0) {
+            for (let i = 0; i < down.length; i++) {
+              const s = down[i] / 32768;
+              const abs = Math.abs(s);
+              if (abs > rtPeak) rtPeak = abs;
+              rtSumSq += s * s;
+            }
+            rtSampleCount += down.length;
             const combined = new Int16Array(pcmCarry.length + down.length);
             combined.set(pcmCarry, 0);
             combined.set(down, pcmCarry.length);
@@ -1006,6 +1180,10 @@ globalThis.VoiceInput = (() => {
             }
             pcmCarry = combined.slice(offset);
           }
+        } else {
+          const copy = new Float32Array(channel.length);
+          copy.set(channel);
+          chunks.push(copy);
         }
       };
       source.connect(processor);
@@ -1027,16 +1205,31 @@ globalThis.VoiceInput = (() => {
 
       return {
         async stop() {
-          if (typeof onPcm16k === 'function' && pcmCarry.length > 0) {
+          if (streaming && pcmCarry.length > 0) {
             onPcm16k(pcmCarry);
             pcmCarry = new Int16Array(0);
           }
           await cleanup();
+          if (streaming) {
+            const durationMs = rtSampleCount ? Math.round((rtSampleCount / TARGET_SAMPLE_RATE) * 1000) : 0;
+            const finalRms = rtSampleCount ? Math.sqrt(rtSumSq / rtSampleCount) : 0;
+            return {
+              wavBytes: new Uint8Array(0),
+              base64: '',
+              realtimeStatsOnly: true,
+              durationMs,
+              rms: finalRms,
+              peak: rtPeak,
+            };
+          }
           return encodeWav16k(chunks, sampleRate);
         },
         async cancel() {
           chunks.length = 0;
           pcmCarry = new Int16Array(0);
+          rtSampleCount = 0;
+          rtSumSq = 0;
+          rtPeak = 0;
           await cleanup();
         },
       };
@@ -1413,7 +1606,8 @@ globalThis.VoiceInput = (() => {
         return;
       }
 
-      const silentAudio = !encoded.base64 || encoded.durationMs < 180 || (encoded.rms < 0.0008 && encoded.peak < 0.004);
+      const silentAudio = (!encoded.realtimeStatsOnly && !encoded.base64)
+        || encoded.durationMs < 180 || (encoded.rms < 0.0008 && encoded.peak < 0.004);
 
       if (rt) {
         const hasLiveWords = Boolean((rt.committedText + rt.interimText).trim());

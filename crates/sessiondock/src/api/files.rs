@@ -17,7 +17,7 @@ use crate::{
 };
 use axum::{
     Json,
-    body::{Body, Bytes, to_bytes},
+    body::{Body, Bytes},
     extract::{
         Query, Request, State,
         rejection::{JsonRejection, QueryRejection},
@@ -276,12 +276,13 @@ fn response_body(
                 while reader.remaining() > 0 {
                     if shutdown.is_cancelled() { Err(io::Error::other("file transfer cancelled"))?; }
                     let capacity = lease.clone();
+                    let size = reader.remaining().min(STREAM_CHUNK_BYTES as u64) as usize;
                     let job = tokio::task::spawn_blocking(move || -> io::Result<_> {
                         let _capacity = capacity;
-                        let mut chunk = vec![0;STREAM_CHUNK_BYTES];
+                        let mut chunk = vec![0; size];
                         let count = reader.read(&mut chunk)?;
                         chunk.truncate(count);
-                        Ok((reader,chunk))
+                        Ok((reader, chunk))
                     });
                     let result = tokio::select! {
                         _ = shutdown.cancelled() => Err(io::Error::other("file transfer cancelled")),
@@ -466,11 +467,61 @@ pub async fn upload_attachment(
         .unwrap_or("")
         .to_owned();
     let lease = write_admission(&state).await?;
-    let bytes = to_bytes(request.into_body(), limit)
+    let (file, temp_path) = tokio::task::spawn_blocking(tempfile::NamedTempFile::new)
         .await
-        .map_err(|_| too_large())?;
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "file_io",
+                "临时附件创建失败",
+            )
+        })?
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "file_io",
+                "临时附件创建失败",
+            )
+        })?
+        .into_parts();
+    let mut staged =
+        tokio::io::BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    let mut total = 0usize;
+    let mut stream = request.into_body().into_data_stream();
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        let chunk = chunk.map_err(|_| too_large())?;
+        total = total.checked_add(chunk.len()).ok_or_else(too_large)?;
+        if total > limit {
+            return Err(too_large());
+        }
+        if !chunk.is_empty() {
+            sha2::Digest::update(&mut hasher, &chunk);
+            tokio::io::AsyncWriteExt::write_all(&mut staged, &chunk)
+                .await
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "file_io",
+                        "临时附件写入失败",
+                    )
+                })?;
+        }
+    }
+    tokio::io::AsyncWriteExt::flush(&mut staged)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "file_io",
+                "临时附件写入失败",
+            )
+        })?;
+    drop(staged);
+    let sha256_hex = format!("{:x}", sha2::Digest::finalize(hasher));
     let metadata = state.metadata.clone();
     work(&state, lease, move |store| {
+        let _temp_guard = &temp_path;
         let view;
         let (scope, record_metadata) = match pending_cwd.as_deref() {
             Some(cwd) => (
@@ -486,7 +537,7 @@ pub async fn upload_attachment(
                 (scope(&view, &query.uid, &query.agent), true)
             }
         };
-        let mut upload = match writer.session_attachment_upload(
+        let mut upload = match writer.session_attachment_publish(
             &scope,
             query
                 .id
@@ -495,21 +546,20 @@ pub async fn upload_attachment(
                 .filter(|id| !id.is_empty()),
             &query.name,
             &mime,
-            &bytes,
+            &temp_path,
         ) {
             Ok(upload) => upload,
             Err(error) => return Ok(write_error(error)),
         };
         if record_metadata && let Some(metadata) = &metadata {
-            use sha2::{Digest, Sha256};
             metadata
                 .record_attachment(
                     &query.uid,
                     crate::metadata::Attachment {
                         path: upload["path"].as_str().unwrap_or("").to_owned(),
                         name: upload["name"].as_str().unwrap_or("").to_owned(),
-                        size: bytes.len() as u64,
-                        sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
+                        size: total as u64,
+                        sha256: Some(sha256_hex),
                         agent: scope.agent.map(str::to_owned),
                         at: std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)

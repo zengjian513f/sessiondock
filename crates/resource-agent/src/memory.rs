@@ -132,8 +132,9 @@ pub fn observation(root: &Path, process: &Process) -> Observation {
             let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
             stream.set_read_timeout(Some(Duration::from_millis(200)))?;
             stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-            serde_json::to_writer(&mut stream, process)?;
-            stream.write_all(b"\n")?;
+            let mut frame = serde_json::to_vec(process)?;
+            frame.push(b'\n');
+            stream.write_all(&frame)?;
             let until = std::time::Instant::now() + Duration::from_secs(90);
             let mut line = Vec::new();
             let mut buffer = [0u8; 1024];
@@ -249,15 +250,14 @@ pub fn worker_main() -> std::io::Result<()> {
             .filter(|meta| meta.uid() == uid)
             .and_then(|_| pss_bytes(&root, &process));
         let cpu_ms = thread_cpu_time().saturating_sub(cpu_started).as_secs_f64() * 1000.0;
-        let _ = serde_json::to_writer(
-            &mut stream,
-            &Observation {
-                value,
-                sampled_at,
-                cpu_ms,
-            },
-        );
-        let _ = stream.write_all(b"\n");
+        if let Ok(mut frame) = serde_json::to_vec(&Observation {
+            value,
+            sampled_at,
+            cpu_ms,
+        }) {
+            frame.push(b'\n');
+            let _ = stream.write_all(&frame);
+        }
     }
     Ok(())
 }

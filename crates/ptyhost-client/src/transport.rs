@@ -63,9 +63,9 @@ impl AsyncWrite for LocalStream {
 pub(crate) async fn connect_loopback(port: u16) -> std::io::Result<TcpStream> {
     let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
     #[cfg(not(windows))]
-    return TcpStream::connect(address).await;
+    let stream = TcpStream::connect(address).await?;
     #[cfg(windows)]
-    {
+    let stream = {
         use std::os::windows::io::AsRawSocket;
         use windows_sys::Win32::Networking::WinSock::{
             SIO_TCP_INITIAL_RTO, TCP_INITIAL_RTO_DEFAULT_RTT,
@@ -93,6 +93,8 @@ pub(crate) async fn connect_loopback(port: u16) -> std::io::Result<TcpStream> {
                 None,
             );
         }
-        socket.connect(address).await
-    }
+        socket.connect(address).await?
+    };
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }

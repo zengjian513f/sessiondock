@@ -13,6 +13,7 @@ CLI: check_docs_links.py [PATHS…] [--json] [--quiet]
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import sys
@@ -67,11 +68,7 @@ def slugify(text: str) -> str:
     return text.replace(" ", "-")
 
 
-def headings_in(path: Path) -> set[str]:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return set()
+def headings_from_text(text: str) -> set[str]:
     used: set[str] = set()
     for _, line in visible_lines(text):
         match = HEADING_RE.match(line)
@@ -89,6 +86,14 @@ def headings_in(path: Path) -> set[str]:
     return used
 
 
+def headings_in(path: Path) -> set[str]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return set()
+    return headings_from_text(text)
+
+
 def relpath(path: Path, root: Path) -> str:
     try:
         return path.resolve().relative_to(root.resolve()).as_posix()
@@ -96,9 +101,14 @@ def relpath(path: Path, root: Path) -> str:
         return str(path)
 
 
-def check_file(path: Path, root: Path, slug_cache: dict) -> tuple[int, list[dict]]:
+def check_file(path: Path, root: Path, slug_cache: dict, text: str | None = None) -> tuple[int, list[dict]]:
     broken, checked = [], 0
-    for number, line in visible_lines(path.read_text(encoding="utf-8")):
+    resolved_path = path.resolve()
+    if text is None:
+        text = path.read_text(encoding="utf-8")
+    if resolved_path not in slug_cache:
+        slug_cache[resolved_path] = headings_from_text(text)
+    for number, line in visible_lines(text):
         for match in LINK_RE.finditer(INLINE_CODE_RE.sub("inline-code", line)):
             raw = match.group(1)
             href = raw[1:-1].strip() if raw.startswith("<") and raw.endswith(">") else raw
@@ -110,7 +120,7 @@ def check_file(path: Path, root: Path, slug_cache: dict) -> tuple[int, list[dict
                 dest_raw, anchor = href_u.split("#", 1)
             else:
                 dest_raw, anchor = href_u, None
-            dest = path.resolve() if not dest_raw else (path.parent / dest_raw).resolve()
+            dest = resolved_path if not dest_raw else (path.parent / dest_raw).resolve()
             reason = None
             if dest_raw == "" and not anchor:
                 reason = "empty target"
@@ -120,7 +130,10 @@ def check_file(path: Path, root: Path, slug_cache: dict) -> tuple[int, list[dict
                 if not dest.is_file():
                     reason = "target is not a file"
                 else:
-                    slugs = slug_cache.setdefault(dest, headings_in(dest))
+                    slugs = slug_cache.get(dest)
+                    if slugs is None:
+                        slugs = headings_in(dest)
+                        slug_cache[dest] = slugs
                     if anchor not in slugs:
                         reason = f"unknown anchor #{anchor}"
             if reason:
@@ -149,14 +162,20 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     slug_cache: dict[Path, set[str]] = {}
     checked, broken = 0, []
-    for path in resolve_inputs(args.paths, ROOT):
-        if not path.is_file():
+    inputs = resolve_inputs(args.paths, ROOT)
+    existing = [p for p in inputs if p.is_file()]
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        preloaded = dict(zip(existing, pool.map(lambda p: p.read_text(encoding="utf-8"), existing)))
+    for p, text in preloaded.items():
+        slug_cache[p.resolve()] = headings_from_text(text)
+    for path in inputs:
+        if path not in preloaded:
             broken.append({
                 "file": relpath(path, ROOT), "line": 0,
                 "target": str(path), "reason": "scan target is not a file",
             })
             continue
-        count, items = check_file(path, ROOT, slug_cache)
+        count, items = check_file(path, ROOT, slug_cache, text=preloaded[path])
         checked += count
         broken.extend(items)
     if args.json:

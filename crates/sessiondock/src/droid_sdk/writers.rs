@@ -1,7 +1,22 @@
 //! Cross-platform Droid writer evidence. Native process identity, explicit
 //! resume arguments and timestamped TUI logs remain separate from mere cwd.
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
+
+static RESUME_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?:^|\s)(?:(?:--resume|-r|--session-id|-s)(?:=|\s+)|resume\s+)["']?([^\s"']+)"#,
+    )
+    .expect("static regex")
+});
+
+static UUID_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+        .expect("static uuid regex")
+});
 
 #[derive(serde::Deserialize)]
 struct Candidate {
@@ -155,13 +170,6 @@ impl Bridge {
                 latest.insert(pid, (time, sid.to_ascii_lowercase()));
             }
         }
-        let resume = regex::Regex::new(
-            r#"(?:^|\s)(?:(?:--resume|-r|--session-id|-s)(?:=|\s+)|resume\s+)["']?([^\s"']+)"#,
-        )
-        .expect("static regex");
-        let uuid =
-            regex::Regex::new(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-                .expect("static uuid regex");
         for process in candidates {
             if process.command.trim_end().ends_with(" --help")
                 || process.command.trim_end().ends_with(" --version")
@@ -172,9 +180,11 @@ impl Bridge {
             if ours(process.pid) {
                 continue;
             }
-            let explicit = resume
-                .captures(&process.command)
-                .and_then(|c| uuid.find(&c[1]).map(|id| id.as_str().to_ascii_lowercase()));
+            let explicit = RESUME_RE.captures(&process.command).and_then(|c| {
+                UUID_RE
+                    .find(&c[1])
+                    .map(|id| id.as_str().to_ascii_lowercase())
+            });
             let sid = latest
                 .get(&process.pid)
                 .map(|(_, sid)| sid.as_str())

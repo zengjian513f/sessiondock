@@ -149,7 +149,18 @@ fn run() -> Result<serde_json::Value, TransferError> {
     })
 }
 
+const USAGE: &str = "sessiondock-transfer [--help | -h]\nOffline transfer inspection/staging helper. Reads one JSON request from stdin and writes one JSON result to stdout; all session roots are explicit in the request.";
+
 fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!("{USAGE}");
+        return;
+    }
+    if !args.is_empty() {
+        eprintln!("unknown arguments; run `sessiondock-transfer --help` for usage");
+        std::process::exit(2);
+    }
     match run() {
         Ok(value) => println!("{}", value),
         Err(error) => {

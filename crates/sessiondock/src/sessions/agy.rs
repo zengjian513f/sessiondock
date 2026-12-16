@@ -529,6 +529,23 @@ fn catalog_session_matches(
             .all(|(key, value)| last_map.get(key) == Some(value))
 }
 
+/// Tiered mirror polling cadence for cold historical sessions and mirror file
+/// existence recovery. Hot/active/recent sessions continue polling every 1 s.
+const AGY_COLD_POLL_STRIDE: usize = 30;
+const AGY_HOT_RECENT_TOP: usize = 16;
+const AGY_ALWAYS_FULL_LIMIT: usize = 32;
+const AGY_HOT_WINDOW: Duration = Duration::from_secs(60);
+
+fn is_active_status(session: &Value) -> bool {
+    let status = session["status"].as_str().unwrap_or("");
+    !status.is_empty()
+        && !status.eq_ignore_ascii_case("IDLE")
+        && !status.eq_ignore_ascii_case("DONE")
+        && !status.eq_ignore_ascii_case("COMPLETED")
+        && !status.eq_ignore_ascii_case("CONVERSATION_STATUS_IDLE")
+        && !status.eq_ignore_ascii_case("CONVERSATION_STATUS_COMPLETED")
+}
+
 pub struct Mirror {
     home: PathBuf,
     transcript_home: Option<PathBuf>,
@@ -540,6 +557,8 @@ pub struct Mirror {
     exported: Exports,
     projections: projection::Cache,
     deleted: DeletedReceipts,
+    polls: u64,
+    hot_until: BTreeMap<String, std::time::Instant>,
 }
 
 impl Mirror {
@@ -555,6 +574,8 @@ impl Mirror {
             exported: BTreeMap::new(),
             projections: projection::Cache::default(),
             deleted: DeletedReceipts::default(),
+            polls: 0,
+            hot_until: BTreeMap::new(),
         }
     }
 
@@ -669,20 +690,61 @@ impl Mirror {
         } else {
             None
         };
+        self.polls = self.polls.wrapping_add(1);
+        let now_instant = std::time::Instant::now();
+        self.hot_until.retain(|_, until| *until > now_instant);
         self.deleted.refresh(&self.root)?;
         let sessions = fresh.as_ref().unwrap_or(&self.sessions);
+        // For small session sets (<= 32) or on catalog changes, check all
+        // changed/active/recent sessions immediately; for large idle histories
+        // check hot/active/top-16-recent sessions every 1 s and spread cold
+        // historical sessions across a 30 s rotating window.
+        let check_all = sessions.len() <= AGY_ALWAYS_FULL_LIMIT;
+        let recovery_tick = self.polls.is_multiple_of(AGY_COLD_POLL_STRIDE as u64);
+        let recent_top: BTreeSet<&str> = if check_all {
+            BTreeSet::new()
+        } else {
+            let mut ranked: Vec<(&str, &str)> = sessions
+                .iter()
+                .map(|(sid, s)| (s["time_updated"].as_str().unwrap_or(""), sid.as_str()))
+                .collect();
+            ranked.sort_unstable_by(|a, b| b.cmp(a));
+            ranked
+                .into_iter()
+                .take(AGY_HOT_RECENT_TOP)
+                .map(|(_, sid)| sid)
+                .collect()
+        };
+        let cold_bucket = (self.polls as usize) % AGY_COLD_POLL_STRIDE;
         let mut known = BTreeSet::new();
-        for (sid, session) in sessions {
+        for (slot, (sid, session)) in sessions.iter().enumerate() {
             if !self.deleted.contains(&self.home, &self.root, sid)? {
-                Self::export(
-                    &self.home,
-                    self.transcript_home.as_deref(),
-                    &self.root,
-                    &mut self.exported,
-                    &mut self.projections,
-                    sid,
-                    session,
-                )?;
+                let catalog_changed = changed && self.sessions.get(sid) != Some(session);
+                let is_hot = check_all
+                    || catalog_changed
+                    || !self.exported.contains_key(sid)
+                    || self.hot_until.contains_key(sid)
+                    || is_active_status(session)
+                    || recent_top.contains(sid.as_str())
+                    || (slot % AGY_COLD_POLL_STRIDE == cold_bucket);
+                if is_hot {
+                    let verify_mirror_files =
+                        recovery_tick || catalog_changed || !self.exported.contains_key(sid);
+                    let updated = Self::export(
+                        &self.home,
+                        self.transcript_home.as_deref(),
+                        &self.root,
+                        &mut self.exported,
+                        &mut self.projections,
+                        sid,
+                        session,
+                        verify_mirror_files,
+                    )?;
+                    if updated || catalog_changed {
+                        self.hot_until
+                            .insert(sid.clone(), now_instant + AGY_HOT_WINDOW);
+                    }
+                }
                 known.insert(sid.clone());
             }
         }
@@ -728,7 +790,8 @@ impl Mirror {
         projections: &mut projection::Cache,
         sid: &str,
         session: &Value,
-    ) -> io::Result<()> {
+        verify_mirror_files: bool,
+    ) -> io::Result<bool> {
         let database = home.join("conversations").join(format!("{sid}.db"));
         let database_stamps = projection::database_version(&database);
         let database_version = json!(database_stamps);
@@ -793,10 +856,9 @@ impl Mirror {
             catalog_session_matches(last_session, session, &database_version)
                 && *last_stamp == current
                 && *last_path == native
-        }) && messages.is_file()
-            && summary.is_file()
+        }) && (!verify_mirror_files || (messages.is_file() && summary.is_file()))
         {
-            return Ok(());
+            return Ok(false);
         }
         super::kiro::private_dir(&directory)?;
         let mut cache_session = session.clone();
@@ -880,7 +942,7 @@ impl Mirror {
                 };
                 // Never acknowledge a concurrently replaced or appended transcript as this version.
                 if current.is_some() && stamp(&native).ok() != current {
-                    return Ok(());
+                    return Ok(false);
                 }
                 // created_at comes only from the first complete line. Empty, invalid
                 // and later lines do not supply it. The exported prefix stops at the
@@ -935,7 +997,7 @@ impl Mirror {
             .map_err(io::Error::other)?,
         )?;
         exported.insert(sid.to_owned(), (cache_session, current, native));
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -947,7 +1009,10 @@ pub(crate) fn active_transcript(database: &Path, bytes: &[u8]) -> Vec<u8> {
 }
 
 fn project_transcript(database: &Path, bytes: &[u8], annotate_tools: bool) -> Vec<u8> {
-    let Ok(current) = steps::current(database) else {
+    let Ok(tools_conn) = steps::ToolRows::open(database) else {
+        return bytes.to_vec();
+    };
+    let Ok(current) = tools_conn.current_steps() else {
         return bytes.to_vec();
     };
     if current.is_empty() {
@@ -956,9 +1021,7 @@ fn project_transcript(database: &Path, bytes: &[u8], annotate_tools: bool) -> Ve
     let mut steps = BTreeMap::new();
     let mut other = Vec::new();
     let mut inputs = steps::InputRevisions::default();
-    let tools = annotate_tools
-        .then(|| steps::ToolRows::open(database).ok())
-        .flatten();
+    let tools = annotate_tools.then_some(&tools_conn);
     for line in bytes
         .split_inclusive(|byte| *byte == b'\n')
         .filter(|line| line.ends_with(b"\n"))

@@ -1,13 +1,24 @@
 // Canvas 2D grid renderer. The page injects a model; this module does not import it.
 // Pixel math is in CSS pixels unless noted; the backing store is CSS × devicePixelRatio × effective CSS zoom.
 
+import {segmentText} from './wire.js?v=__SESSIONDOCK_ASSET_VERSION__';
+
 const FLAG_BOLD = 1;
 const FLAG_DIM = 2;
 const FLAG_ITALIC = 4;
 const FLAG_UNDERLINE = 8;
 const FLAG_INVERSE = 16;
+const FLAG_WIDE = 32;
 const FLAG_STRIKE = 64;
 const FLAG_HIDDEN = 128;
+
+function isPrintableAscii(text) {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code > 0x7e) return false;
+  }
+  return true;
+}
 
 const TRUECOLOR_BASE = 0x1000000;
 
@@ -483,18 +494,34 @@ export class GridRenderer {
         prev.cursorMode !== cursorHere;
       if (!dirty) continue;
 
-      const cells = row && typeof model.cellsOf === 'function'
-        ? (model.cellsOf(row) || [])
-        : [];
-      this._paintSlot(ctx, i, cols, cells, sel, cursorCol, cursorHere);
-      this._slots[i] = {
-        line: absLine,
-        version,
-        sel0,
-        sel1,
-        cursorCol,
-        cursorMode: cursorHere,
-      };
+      if (row && !row.cells && Array.isArray(row.spans)) {
+        const spanLimit = typeof model.rowCols === 'function'
+          ? Math.min(cols, model.rowCols(row))
+          : cols;
+        this._paintSlot(ctx, i, cols, row.spans, true, spanLimit, sel, cursorCol, cursorHere);
+      } else {
+        const cells = row && typeof model.cellsOf === 'function'
+          ? (model.cellsOf(row) || [])
+          : [];
+        this._paintSlot(ctx, i, cols, cells, false, cols, sel, cursorCol, cursorHere);
+      }
+      if (prev) {
+        prev.line = absLine;
+        prev.version = version;
+        prev.sel0 = sel0;
+        prev.sel1 = sel1;
+        prev.cursorCol = cursorCol;
+        prev.cursorMode = cursorHere;
+      } else {
+        this._slots[i] = {
+          line: absLine,
+          version,
+          sel0,
+          sel1,
+          cursorCol,
+          cursorMode: cursorHere,
+        };
+      }
       painted++;
     }
 
@@ -502,7 +529,7 @@ export class GridRenderer {
     this.lastPaintedLines = painted;
   }
 
-  _paintSlot(ctx, slot, cols, cells, sel, cursorCol, cursorMode) {
+  _paintSlot(ctx, slot, cols, source, fromSpans, spanLimit, sel, cursorCol, cursorMode) {
     // Everything a row draws stays inside its own box. Glyphs taller than the
     // em box (block elements, ❯, emoji, accented capitals, CJK fallbacks) would
     // otherwise spill into the neighbouring rows, and since a repaint clears
@@ -513,13 +540,13 @@ export class GridRenderer {
       ctx.beginPath();
       ctx.rect(0, slot * this.cellHeight, cols * this.cellWidth, this.cellHeight);
       ctx.clip();
-      this._paintSlotClipped(ctx, slot, cols, cells, sel, cursorCol, cursorMode);
+      this._paintSlotClipped(ctx, slot, cols, source, fromSpans, spanLimit, sel, cursorCol, cursorMode);
     } finally {
       ctx.restore();
     }
   }
 
-  _paintSlotClipped(ctx, slot, cols, cells, sel, cursorCol, cursorMode) {
+  _paintSlotClipped(ctx, slot, cols, source, fromSpans, spanLimit, sel, cursorCol, cursorMode) {
     const y = slot * this.cellHeight;
     const cw = this.cellWidth;
     const ch = this.cellHeight;
@@ -542,8 +569,9 @@ export class GridRenderer {
     const prepLink = this._prepLink;
     const prepUl = this._prepUl;
 
-    // Walk cells once into flat reusable row buffers, memoizing contiguous SGR
-    // (fg, bg, flags) runs across the row, then draw background runs and glyphs.
+    // Walk spans (directly, without materializing cell objects) or cells once into
+    // flat reusable row buffers, memoizing contiguous SGR (fg, bg, flags) runs
+    // across the row, then draw background runs and glyphs.
     let count = 0;
     let col = 0;
     let hasPrevSgr = false;
@@ -553,49 +581,123 @@ export class GridRenderer {
     let prevFg = '';
     let prevBg = '';
     const isLight = !!theme.light;
-    const list = Array.isArray(cells) ? cells : [];
-    for (let i = 0; i < list.length && col < cols; i++) {
-      const cell = list[i] || {};
-      const width = cell.width === 2 ? 2 : 1;
-      const span = Math.min(width, cols - col);
-      const flags = cell.flags | 0;
-      const cellFg = cell.fg;
-      const cellBg = cell.bg;
-      let fg, bg;
-      if (hasPrevSgr && cellFg === prevRawFg && cellBg === prevRawBg && flags === prevFlags) {
-        fg = prevFg;
-        bg = prevBg;
-      } else {
-        fg = resolveColor(cellFg, theme, true, !!(flags & FLAG_BOLD));
-        bg = resolveColor(cellBg, theme, false, false);
-        if (flags & FLAG_INVERSE) {
-          const swapped = fg;
-          fg = bg;
-          bg = swapped;
+    const list = Array.isArray(source) ? source : [];
+    if (fromSpans) {
+      const limit = Math.max(0, Math.min(cols, spanLimit | 0));
+      for (let s = 0; s < list.length && col < limit; s++) {
+        const span = list[s];
+        const rawText = span && span[0] != null ? String(span[0]) : '';
+        if (!rawText) continue;
+        const cellFg = span && span[1] != null ? span[1] : -1;
+        const cellBg = span && span[2] != null ? span[2] : -1;
+        const flags = span && span[3] != null ? span[3] | 0 : 0;
+        const extra = span && span[4] && typeof span[4] === 'object' ? span[4] : null;
+        const link = extra && typeof extra.link === 'string' && extra.link ? extra.link : null;
+        const ul = extra && typeof extra.ul === 'number' ? extra.ul : null;
+        const width = flags & FLAG_WIDE ? 2 : 1;
+        let fg, bg;
+        if (hasPrevSgr && cellFg === prevRawFg && cellBg === prevRawBg && flags === prevFlags) {
+          fg = prevFg;
+          bg = prevBg;
+        } else {
+          fg = resolveColor(cellFg, theme, true, !!(flags & FLAG_BOLD));
+          bg = resolveColor(cellBg, theme, false, false);
+          if (flags & FLAG_INVERSE) {
+            const swapped = fg;
+            fg = bg;
+            bg = swapped;
+          }
+          if (isLight) fg = readableForeground(fg, bg, flags & FLAG_DIM ? .7 : 1);
+          hasPrevSgr = true;
+          prevRawFg = cellFg;
+          prevRawBg = cellBg;
+          prevFlags = flags;
+          prevFg = fg;
+          prevBg = bg;
         }
-        if (isLight) fg = readableForeground(fg, bg, flags & FLAG_DIM ? .7 : 1);
-        hasPrevSgr = true;
-        prevRawFg = cellFg;
-        prevRawBg = cellBg;
-        prevFlags = flags;
-        prevFg = fg;
-        prevBg = bg;
+        if (isPrintableAscii(rawText)) {
+          const len = rawText.length;
+          for (let j = 0; j < len; j++) {
+            if (col + width > limit) {
+              col = limit;
+              break;
+            }
+            prepCol[count] = col;
+            prepWidth[count] = width;
+            prepFlags[count] = flags;
+            prepText[count] = rawText[j];
+            prepFg[count] = fg;
+            prepBg[count] = bg;
+            prepLink[count] = link;
+            prepUl[count] = ul;
+            count++;
+            col += width;
+          }
+        } else {
+          const segs = segmentText(rawText);
+          for (let j = 0; j < segs.length; j++) {
+            if (col + width > limit) {
+              col = limit;
+              break;
+            }
+            prepCol[count] = col;
+            prepWidth[count] = width;
+            prepFlags[count] = flags;
+            prepText[count] = segs[j];
+            prepFg[count] = fg;
+            prepBg[count] = bg;
+            prepLink[count] = link;
+            prepUl[count] = ul;
+            count++;
+            col += width;
+          }
+        }
       }
-      const rawText = cell.text;
-      prepCol[count] = col;
-      prepWidth[count] = span;
-      prepFlags[count] = flags;
-      prepText[count] = typeof rawText === 'string' ? rawText : (rawText == null ? '' : String(rawText));
-      prepFg[count] = fg;
-      prepBg[count] = bg;
-      prepLink[count] = cell.link || null;
-      prepUl[count] = cell.ul == null ? null : cell.ul;
-      count++;
-      col += span;
+    } else {
+      for (let i = 0; i < list.length && col < cols; i++) {
+        const cell = list[i] || {};
+        const width = cell.width === 2 ? 2 : 1;
+        const span = Math.min(width, cols - col);
+        const flags = cell.flags | 0;
+        const cellFg = cell.fg;
+        const cellBg = cell.bg;
+        let fg, bg;
+        if (hasPrevSgr && cellFg === prevRawFg && cellBg === prevRawBg && flags === prevFlags) {
+          fg = prevFg;
+          bg = prevBg;
+        } else {
+          fg = resolveColor(cellFg, theme, true, !!(flags & FLAG_BOLD));
+          bg = resolveColor(cellBg, theme, false, false);
+          if (flags & FLAG_INVERSE) {
+            const swapped = fg;
+            fg = bg;
+            bg = swapped;
+          }
+          if (isLight) fg = readableForeground(fg, bg, flags & FLAG_DIM ? .7 : 1);
+          hasPrevSgr = true;
+          prevRawFg = cellFg;
+          prevRawBg = cellBg;
+          prevFlags = flags;
+          prevFg = fg;
+          prevBg = bg;
+        }
+        const rawText = cell.text;
+        prepCol[count] = col;
+        prepWidth[count] = span;
+        prepFlags[count] = flags;
+        prepText[count] = typeof rawText === 'string' ? rawText : (rawText == null ? '' : String(rawText));
+        prepFg[count] = fg;
+        prepBg[count] = bg;
+        prepLink[count] = cell.link || null;
+        prepUl[count] = cell.ul == null ? null : cell.ul;
+        count++;
+        col += span;
+      }
     }
 
     // Background runs: consecutive cells sharing a fill (skip default, already cleared).
     const themeBg = theme.background;
+    let lastFillStyle = themeBg;
     let runBg = null;
     let runX = 0;
     let runW = 0;
@@ -606,7 +708,10 @@ export class GridRenderer {
         runW += w;
       } else {
         if (runW > 0 && runBg && runBg !== themeBg) {
-          ctx.fillStyle = runBg;
+          if (lastFillStyle !== runBg) {
+            ctx.fillStyle = runBg;
+            lastFillStyle = runBg;
+          }
           ctx.fillRect(runX, y, runW, ch);
         }
         runBg = bg;
@@ -615,17 +720,26 @@ export class GridRenderer {
       }
     }
     if (runW > 0 && runBg && runBg !== themeBg) {
-      ctx.fillStyle = runBg;
+      if (lastFillStyle !== runBg) {
+        ctx.fillStyle = runBg;
+        lastFillStyle = runBg;
+      }
       ctx.fillRect(runX, y, runW, ch);
     }
 
     if (sel) {
-      ctx.fillStyle = theme.selection;
+      if (lastFillStyle !== theme.selection) {
+        ctx.fillStyle = theme.selection;
+        lastFillStyle = theme.selection;
+      }
       ctx.fillRect(sel.c0 * cw, y, (sel.c1 - sel.c0) * cw, ch);
     }
 
     if (cursorMode === 1 && cursorCol >= 0) {
-      ctx.fillStyle = theme.cursor;
+      if (lastFillStyle !== theme.cursor) {
+        ctx.fillStyle = theme.cursor;
+        lastFillStyle = theme.cursor;
+      }
       ctx.fillRect(cursorCol * cw, y, cw, ch);
     }
 
@@ -635,15 +749,51 @@ export class GridRenderer {
     const strikeY = y + ch / 2;
     const dimAlpha = isLight ? 0.7 : 0.5;
     let lastFontIdx = -1;
+    let lastDim = false;
+    let ulColor = null;
+    let ulDim = false;
+    let ulStartCol = 0;
+    let ulEndCol = 0;
+    let stColor = null;
+    let stDim = false;
+    let stStartCol = 0;
+    let stEndCol = 0;
+    const setFill = color => {
+      if (lastFillStyle !== color) {
+        ctx.fillStyle = color;
+        lastFillStyle = color;
+      }
+    };
+    const setDim = dim => {
+      if (lastDim !== dim) {
+        ctx.globalAlpha = dim ? dimAlpha : 1;
+        lastDim = dim;
+      }
+    };
+    const flushUnderline = () => {
+      if (ulColor === null) return;
+      setDim(ulDim);
+      setFill(ulColor);
+      ctx.fillRect(ulStartCol * cw, underlineY, (ulEndCol - ulStartCol) * cw, 1);
+      ulColor = null;
+    };
+    const flushStrike = () => {
+      if (stColor === null) return;
+      setDim(stDim);
+      setFill(stColor);
+      ctx.fillRect(stStartCol * cw, strikeY, (stEndCol - stStartCol) * cw, 1);
+      stColor = null;
+    };
     for (let k = 0; k < count; k++) {
       const flags = prepFlags[k];
       if (flags & FLAG_HIDDEN) continue;
       const text = prepText[k];
       const link = prepLink[k];
       const hasGlyph = text.length > 0 && text !== ' ';
-      const hasUnderline = !!(flags & FLAG_UNDERLINE) || link !== null;
+      const hasSolidUnderline = !!(flags & FLAG_UNDERLINE);
+      const hasDottedUnderline = !hasSolidUnderline && link !== null;
       const hasStrike = !!(flags & FLAG_STRIKE);
-      if (!hasGlyph && !hasUnderline && !hasStrike) continue;
+      if (!hasGlyph && !hasSolidUnderline && !hasDottedUnderline && !hasStrike) continue;
 
       const cCol = prepCol[k];
       const cWidth = prepWidth[k];
@@ -652,40 +802,61 @@ export class GridRenderer {
       const fg = onCursor ? themeBg : prepFg[k];
       const dim = !!(flags & FLAG_DIM);
 
-      if (dim) ctx.globalAlpha = dimAlpha;
       if (hasGlyph) {
+        setDim(dim);
         const fontIdx = ((flags & FLAG_BOLD) ? 1 : 0) | ((flags & FLAG_ITALIC) ? 2 : 0);
         if (fontIdx !== lastFontIdx) {
           ctx.font = fonts[fontIdx];
           lastFontIdx = fontIdx;
         }
-        ctx.fillStyle = fg;
+        setFill(fg);
         // Glyph origin is the cell's left edge (wide cells are not centered).
         ctx.fillText(text, x, baselineY);
       }
-      if (hasUnderline) {
-        // 下划线颜色（SGR 58）优先；超链接没有下划线属性时也画一条，便于识别。
+      if (hasSolidUnderline) {
+        // 下划线颜色（SGR 58）优先。
         const rawUl = prepUl[k];
         const ul = rawUl !== null ? resolveColor(rawUl, theme, true, false) : fg;
-        ctx.fillStyle = isLight ? readableForeground(ul, prepBg[k], dim ? .7 : 1) : ul;
-        const cellW = cWidth * cw;
-        if (link !== null && !(flags & FLAG_UNDERLINE)) {
-          for (let dx = 0; dx < cellW; dx += 3) ctx.fillRect(x + dx, underlineY, 1, 1);
+        const color = isLight ? readableForeground(ul, prepBg[k], dim ? .7 : 1) : ul;
+        if (ulColor === color && ulDim === dim && ulEndCol === cCol) {
+          ulEndCol = cCol + cWidth;
         } else {
-          ctx.fillRect(x, underlineY, cellW, 1);
+          flushUnderline();
+          ulColor = color;
+          ulDim = dim;
+          ulStartCol = cCol;
+          ulEndCol = cCol + cWidth;
         }
+      } else if (hasDottedUnderline) {
+        flushUnderline();
+        // 超链接没有下划线属性时也画一条虚线，便于识别。
+        const rawUl = prepUl[k];
+        const ul = rawUl !== null ? resolveColor(rawUl, theme, true, false) : fg;
+        setDim(dim);
+        setFill(isLight ? readableForeground(ul, prepBg[k], dim ? .7 : 1) : ul);
+        const cellW = cWidth * cw;
+        for (let dx = 0; dx < cellW; dx += 3) ctx.fillRect(x + dx, underlineY, 1, 1);
       }
       if (hasStrike) {
-        ctx.fillStyle = fg;
-        ctx.fillRect(x, strikeY, cWidth * cw, 1);
+        if (stColor === fg && stDim === dim && stEndCol === cCol) {
+          stEndCol = cCol + cWidth;
+        } else {
+          flushStrike();
+          stColor = fg;
+          stDim = dim;
+          stStartCol = cCol;
+          stEndCol = cCol + cWidth;
+        }
       }
-      if (dim) ctx.globalAlpha = 1;
     }
+    flushUnderline();
+    flushStrike();
+    if (lastDim) ctx.globalAlpha = 1;
 
     if (cursorMode === 2 && cursorCol >= 0) {
       // 1px outline inside the cell; fillRect stays on device pixels after dpr scale.
       const x = cursorCol * cw;
-      ctx.fillStyle = theme.cursor;
+      setFill(theme.cursor);
       ctx.fillRect(x, y, cw, 1);
       ctx.fillRect(x, y + ch - 1, cw, 1);
       ctx.fillRect(x, y, 1, ch);

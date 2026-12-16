@@ -156,9 +156,19 @@ pub(in crate::sessions) fn scan_native_records(
         );
         // Skipping AST decode is not skipping the raw index/hash. A stale skip
         // boundary is never accepted until the full old-prefix probe matches.
-        let skipped =
-            io::copy(&mut reader.by_ref().take(decoder.skip), &mut io::sink()).map_err(io_error)?;
-        decoder.offset = skipped;
+        // Consume directly from the 64 KiB BufReader window instead of copying
+        // through `io::copy`'s 8 KiB stack buffer.
+        let mut remaining = decoder.skip;
+        while remaining > 0 {
+            let available = reader.fill_buf().map_err(io_error)?;
+            if available.is_empty() {
+                break;
+            }
+            let take = (available.len() as u64).min(remaining) as usize;
+            reader.consume(take);
+            remaining -= take as u64;
+        }
+        decoder.offset = decoder.skip - remaining;
         let mut prefix = Vec::with_capacity(SMALL);
         loop {
             if reader.fill_buf().map_err(io_error)?.is_empty() {

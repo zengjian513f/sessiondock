@@ -77,22 +77,24 @@ fn print_effective_config(config: &HubConfig) {
     println!("hostname=SessionDock");
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    sessiondock::config::Pools::build_runtime()?.block_on(run())
+fn current_thread_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 
-async fn run() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if arguments.len() == 1 && arguments[0] == "--help" {
+    if arguments.len() == 1 && (arguments[0] == "--help" || arguments[0] == "-h") {
         println!("{USAGE}");
         return Ok(());
     }
     if arguments.first().is_some_and(|arg| arg == "operator") {
-        return sessiondock::operator_cli::run(&arguments[1..]).await;
+        return current_thread_runtime()?.block_on(sessiondock::operator_cli::run(&arguments[1..]));
     }
     let config = HubConfig::from_env()?;
     match arguments.first().and_then(|first| first.to_str()) {
-        None => serve(config).await,
+        None => sessiondock::config::Pools::build_runtime()?.block_on(serve(config)),
         Some("--check-config") if arguments.len() == 1 => {
             print_effective_config(&config);
             Ok(())
@@ -100,21 +102,23 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Some("register") => {
             let registration = parse_registration(&arguments[1..])?;
             let registry = hub_api::open_registry(&config)?;
-            let row = registry
-                .register(&Client::default(), registration)
-                .await
-                .map_err(|error| error.to_string())?;
-            println!(
-                "registered {} {} color={}",
-                row.id,
-                row.name,
-                if row.color.is_empty() {
-                    "-"
-                } else {
-                    &row.color
-                }
-            );
-            Ok(())
+            current_thread_runtime()?.block_on(async {
+                let row = registry
+                    .register(&Client::default(), registration)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                println!(
+                    "registered {} {} color={}",
+                    row.id,
+                    row.name,
+                    if row.color.is_empty() {
+                        "-"
+                    } else {
+                        &row.color
+                    }
+                );
+                Ok(())
+            })
         }
         Some("remove") if arguments.len() == 2 => {
             let nid = arguments[1].to_string_lossy().into_owned();

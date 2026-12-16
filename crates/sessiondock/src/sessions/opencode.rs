@@ -75,9 +75,21 @@ struct Exported {
     settled_all: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MessageDigest {
+    count: i64,
+    min_seq: i64,
+    max_seq: i64,
+    sum_low: i64,
+    sum_mid: i64,
+    sum_high: i64,
+}
+
 struct Mirrored {
     dir: PathBuf,
     summary: String,
+    time_updated: i64,
+    digest: Option<MessageDigest>,
     exported: Exported,
 }
 
@@ -89,6 +101,7 @@ type DatabaseIdentity = String;
 pub struct Mirror {
     database: PathBuf,
     root: PathBuf,
+    root_ready: bool,
     connection: Option<Connection>,
     database_identity: Option<DatabaseIdentity>,
     data_version: Option<i64>,
@@ -103,6 +116,7 @@ impl Mirror {
         Self {
             database,
             root,
+            root_ready: false,
             connection: None,
             database_identity: None,
             data_version: None,
@@ -190,8 +204,11 @@ impl Mirror {
 
     /// One pass: mirror new and changed sessions, remove deleted ones.
     pub fn sync(&mut self) -> io::Result<()> {
-        fs::create_dir_all(&self.root)?;
         self.polls = self.polls.wrapping_add(1);
+        if !self.root_ready || self.polls.is_multiple_of(RECOVERY_EVERY) {
+            fs::create_dir_all(&self.root)?;
+            self.root_ready = true;
+        }
         if !self.connect()? {
             return self.retain(&HashSet::new(), true);
         }
@@ -199,6 +216,8 @@ impl Mirror {
         let result = self.sync_connected(&connection);
         if result.is_ok() {
             self.connection = Some(connection);
+        } else {
+            self.root_ready = false;
         }
         // On failure discard the connection and its version baseline; the next
         // pass reconciles any files already written before the error.
@@ -218,6 +237,7 @@ impl Mirror {
                     || !known.dir.join(MESSAGES_FILE).is_file()
                 {
                     known.summary.clear();
+                    known.digest = None;
                     known.exported = Exported::default();
                     missing = true;
                 }
@@ -267,22 +287,23 @@ impl Mirror {
                 remove_session_dir(&self.root, &known.dir);
                 known.dir = dir.clone();
                 known.summary.clear();
+                known.digest = None;
                 known.exported = Exported::default();
             }
             seen.insert(row.id.clone());
             valid.push((row, dir));
         }
-        let (mut plans, with_messages) = if valid.is_empty() {
-            (HashMap::new(), HashSet::new())
+        let mut digests = if valid.is_empty() {
+            HashMap::new()
         } else {
-            scan_message_deltas(connection, &seen, &self.sessions)?
+            scan_message_digests(connection, &seen)?
         };
         for (row, dir) in valid {
             let id = row.id.clone();
+            let updated = row.time_updated;
             let summary = summary_json(&row, projects.get(&row.project), self.background.get(&id));
-            let plan = plans.remove(&id);
-            let has_messages = with_messages.contains(&id);
-            self.mirror_session(connection, &id, dir, summary, plan, has_messages)?;
+            let digest = digests.remove(&id);
+            self.mirror_session(connection, &id, dir, summary, updated, digest)?;
         }
         self.retain(&seen, self.data_version.is_none())
     }
@@ -293,12 +314,14 @@ impl Mirror {
         id: &str,
         dir: PathBuf,
         summary: String,
-        plan: Option<MessagePlan>,
-        has_messages: bool,
+        time_updated: i64,
+        digest: Option<MessageDigest>,
     ) -> io::Result<()> {
         let mut known = self.sessions.remove(id).unwrap_or_else(|| Mirrored {
             dir: dir.clone(),
             summary: String::new(),
+            time_updated: i64::MIN,
+            digest: None,
             exported: Exported::default(),
         });
         if known.dir != dir {
@@ -306,60 +329,27 @@ impl Mirror {
             remove_session_dir(&self.root, &known.dir);
             known.dir = dir.clone();
             known.summary.clear();
+            known.digest = None;
             known.exported = Exported::default();
         }
-        let plan = match plan {
-            Some(plan) => plan,
-            None if !has_messages => {
-                if known.exported.initialized
-                    && known.exported.settled_all
-                    && known.exported.rows.is_empty()
-                {
-                    MessagePlan::Unchanged
-                } else {
-                    MessagePlan::Full(Vec::new())
-                }
-            }
-            None => MessagePlan::Reload,
-        };
-        match plan {
-            MessagePlan::Unchanged => {
-                if known.summary != summary {
-                    fs::create_dir_all(&dir)?;
-                    write_if_changed(&dir.join(SUMMARY_FILE), summary.as_bytes())?;
-                    known.summary = summary;
-                }
-            }
-            MessagePlan::Append(tail) => {
-                let path = dir.join(MESSAGES_FILE);
-                if !path.is_file() {
-                    fs::create_dir_all(&dir)?;
-                    sync_messages(connection, id, &dir, &mut known.exported)?;
-                } else {
-                    append_messages(connection, &path, &mut known.exported, &tail)?;
-                }
-                if known.summary != summary {
-                    fs::create_dir_all(&dir)?;
-                    write_if_changed(&dir.join(SUMMARY_FILE), summary.as_bytes())?;
-                    known.summary = summary;
-                }
-            }
-            MessagePlan::Full(metas) => {
-                fs::create_dir_all(&dir)?;
-                sync_messages_with_metas(connection, &dir, &mut known.exported, &metas)?;
-                if known.summary != summary {
-                    write_if_changed(&dir.join(SUMMARY_FILE), summary.as_bytes())?;
-                    known.summary = summary;
-                }
-            }
-            MessagePlan::Reload => {
-                fs::create_dir_all(&dir)?;
+        let messages_unchanged = known.exported.initialized
+            && known.exported.settled_all
+            && known.digest == digest
+            && known.time_updated == time_updated;
+        if !messages_unchanged {
+            fs::create_dir_all(&dir)?;
+            if digest.is_none() {
+                sync_messages_with_metas(connection, &dir, &mut known.exported, &[])?;
+            } else {
                 sync_messages(connection, id, &dir, &mut known.exported)?;
-                if known.summary != summary {
-                    write_if_changed(&dir.join(SUMMARY_FILE), summary.as_bytes())?;
-                    known.summary = summary;
-                }
             }
+            known.digest = digest;
+            known.time_updated = time_updated;
+        }
+        if known.summary != summary {
+            fs::create_dir_all(&dir)?;
+            write_if_changed(&dir.join(SUMMARY_FILE), summary.as_bytes())?;
+            known.summary = summary;
         }
         self.sessions.insert(id.to_owned(), known);
         Ok(())
@@ -414,6 +404,7 @@ fn sql(error: rusqlite::Error) -> io::Error {
 struct SessionRow {
     id: String,
     project: String,
+    time_updated: i64,
     fields: Value,
 }
 
@@ -516,7 +507,7 @@ fn read_sessions(connection: &Connection) -> io::Result<Vec<SessionRow>> {
     let mut sessions = Vec::new();
     for fields in rows {
         let fields = fields.map_err(sql)?;
-        let (Some(id), Some(project), Some(_updated)) = (
+        let (Some(id), Some(project), Some(time_updated)) = (
             fields.get("id").and_then(Value::as_str).map(str::to_owned),
             fields
                 .get("project_id")
@@ -529,6 +520,7 @@ fn read_sessions(connection: &Connection) -> io::Result<Vec<SessionRow>> {
         sessions.push(SessionRow {
             id,
             project,
+            time_updated,
             fields: Value::Object(fields),
         });
     }
@@ -563,44 +555,6 @@ struct MessageMeta {
     updated: i64,
 }
 
-enum MessagePlan {
-    Unchanged,
-    Append(Vec<MessageMeta>),
-    Full(Vec<MessageMeta>),
-    Reload,
-}
-
-enum ScanCursor<'a> {
-    Prefix {
-        expected: &'a [(String, i64)],
-        matched: usize,
-    },
-    Appending(Vec<MessageMeta>),
-    Full(Vec<MessageMeta>),
-    Reload,
-}
-
-fn finish_scan_cursor(
-    plans: &mut HashMap<String, MessagePlan>,
-    current: Option<(String, ScanCursor<'_>)>,
-) {
-    if let Some((sid, state)) = current {
-        let plan = match state {
-            ScanCursor::Prefix { expected, matched } => {
-                if matched == expected.len() {
-                    MessagePlan::Unchanged
-                } else {
-                    MessagePlan::Reload
-                }
-            }
-            ScanCursor::Appending(tail) => MessagePlan::Append(tail),
-            ScanCursor::Full(metas) => MessagePlan::Full(metas),
-            ScanCursor::Reload => MessagePlan::Reload,
-        };
-        plans.insert(sid, plan);
-    }
-}
-
 fn column_str<'a>(row: &'a rusqlite::Row<'_>, index: usize) -> io::Result<&'a str> {
     match row.get_ref(index).map_err(sql)? {
         rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
@@ -612,149 +566,130 @@ fn column_str<'a>(row: &'a rusqlite::Row<'_>, index: usize) -> io::Result<&'a st
     }
 }
 
-fn scan_message_deltas(
+/// Per-session message aggregate digest. Avoids sorting and streaming every
+/// historical `session_message` row across FFI on every active 1 s commit while
+/// still catching older-row updates, inserts, and deletes even when
+/// `session_v2.time_updated` did not change. Splitting `time_updated` into
+/// three 21/22-bit lanes prevents SQLite `SUM` integer overflow on arbitrary
+/// 64-bit timestamps.
+fn scan_message_digests(
     connection: &Connection,
     valid_ids: &HashSet<String>,
-    known_sessions: &HashMap<String, Mirrored>,
-) -> io::Result<(HashMap<String, MessagePlan>, HashSet<String>)> {
+) -> io::Result<HashMap<String, MessageDigest>> {
     let mut statement = connection
         .prepare_cached(
-            "SELECT session_id, id, type, seq, time_created, time_updated \
-             FROM session_message ORDER BY session_id, seq, id",
+            "SELECT session_id, COUNT(*), COALESCE(MIN(seq), 0), COALESCE(MAX(seq), 0), \
+             COALESCE(SUM(time_updated & 2097151), 0), \
+             COALESCE(SUM((time_updated >> 21) & 2097151), 0), \
+             COALESCE(SUM((time_updated >> 42) & 4194303), 0) \
+             FROM session_message GROUP BY session_id",
         )
         .map_err(sql)?;
     let mut rows = statement.query([]).map_err(sql)?;
-    let mut plans = HashMap::new();
-    let mut with_messages = HashSet::new();
-    let mut current: Option<(String, ScanCursor<'_>)> = None;
+    let mut digests = HashMap::new();
     while let Some(row) = rows.next().map_err(sql)? {
         let sid = column_str(row, 0)?;
         if !valid_ids.contains(sid) {
-            if current.as_ref().is_some_and(|(cur, _)| cur != sid) {
-                finish_scan_cursor(&mut plans, current.take());
-            }
             continue;
         }
-        if current.as_ref().is_none_or(|(cur, _)| cur != sid) {
-            finish_scan_cursor(&mut plans, current.take());
-            with_messages.insert(sid.to_owned());
-            let cursor = match known_sessions.get(sid) {
-                Some(known) if known.exported.initialized && known.exported.settled_all => {
-                    ScanCursor::Prefix {
-                        expected: &known.exported.rows,
-                        matched: 0,
-                    }
-                }
-                _ => ScanCursor::Full(Vec::new()),
-            };
-            current = Some((sid.to_owned(), cursor));
-        }
-        let state = &mut current.as_mut().expect("initialized above").1;
-        if matches!(state, ScanCursor::Reload) {
-            continue;
-        }
-        let id = column_str(row, 1)?;
-        let kind = column_str(row, 2)?;
-        let seq: i64 = row.get(3).map_err(sql)?;
-        let created: i64 = row.get(4).map_err(sql)?;
-        let updated: i64 = row.get(5).map_err(sql)?;
-        match state {
-            ScanCursor::Prefix { expected, matched } => {
-                if *matched < expected.len() {
-                    if expected[*matched].0 == id && expected[*matched].1 == updated {
-                        *matched += 1;
-                    } else {
-                        *state = ScanCursor::Reload;
-                    }
-                } else {
-                    *state = ScanCursor::Appending(vec![MessageMeta {
-                        id: id.to_owned(),
-                        kind: kind.to_owned(),
-                        seq,
-                        created,
-                        updated,
-                    }]);
-                }
-            }
-            ScanCursor::Appending(tail) => tail.push(MessageMeta {
-                id: id.to_owned(),
-                kind: kind.to_owned(),
-                seq,
-                created,
-                updated,
-            }),
-            ScanCursor::Full(metas) => metas.push(MessageMeta {
-                id: id.to_owned(),
-                kind: kind.to_owned(),
-                seq,
-                created,
-                updated,
-            }),
-            ScanCursor::Reload => {}
-        }
+        digests.insert(
+            sid.to_owned(),
+            MessageDigest {
+                count: row.get(1).map_err(sql)?,
+                min_seq: row.get(2).map_err(sql)?,
+                max_seq: row.get(3).map_err(sql)?,
+                sum_low: row.get(4).map_err(sql)?,
+                sum_mid: row.get(5).map_err(sql)?,
+                sum_high: row.get(6).map_err(sql)?,
+            },
+        );
     }
-    finish_scan_cursor(&mut plans, current.take());
-    Ok((plans, with_messages))
+    Ok(digests)
+}
+
+fn fetch_message_data_batch(
+    connection: &Connection,
+    chunk: &[MessageMeta],
+) -> io::Result<HashMap<String, String>> {
+    let mut out = HashMap::with_capacity(chunk.len());
+    if chunk.len() == 1 {
+        let mut stmt = connection
+            .prepare_cached("SELECT data FROM session_message WHERE id = ?1")
+            .map_err(sql)?;
+        let data: String = stmt
+            .query_row([&chunk[0].id], |row| row.get(0))
+            .map_err(sql)?;
+        out.insert(chunk[0].id.clone(), data);
+        return Ok(out);
+    }
+    let placeholders = (1..=chunk.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let query = format!("SELECT id, data FROM session_message WHERE id IN ({placeholders})");
+    let mut stmt = connection.prepare(&query).map_err(sql)?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(
+            chunk.iter().map(|meta| meta.id.as_str()),
+        ))
+        .map_err(sql)?;
+    while let Some(row) = rows.next().map_err(sql)? {
+        out.insert(row.get(0).map_err(sql)?, row.get(1).map_err(sql)?);
+    }
+    Ok(out)
 }
 
 fn export_suffix(
     connection: &Connection,
     slice: &[MessageMeta],
 ) -> io::Result<(Vec<String>, ExportedRows)> {
+    const DATA_BATCH_SIZE: usize = 64;
     let mut lines = Vec::new();
     let mut rows = Vec::new();
     if slice.is_empty() {
         return Ok((lines, rows));
     }
-    let mut data_statement = connection
-        .prepare_cached("SELECT data FROM session_message WHERE id = ?1")
-        .map_err(sql)?;
-    for (index, meta) in slice.iter().enumerate() {
-        let data: String = data_statement
-            .query_row([&meta.id], |row| row.get(0))
-            .map_err(sql)?;
-        let parsed: Value = match serde_json::from_str(&data) {
-            Ok(value) => value,
-            Err(_) => break,
-        };
-        if !settled(&meta.kind, &parsed, &slice[index + 1..]) {
+    for (chunk_idx, chunk) in slice.chunks(DATA_BATCH_SIZE).enumerate() {
+        let batch_data = fetch_message_data_batch(connection, chunk)?;
+        let base = chunk_idx * DATA_BATCH_SIZE;
+        let mut stopped = false;
+        for (offset, meta) in chunk.iter().enumerate() {
+            let Some(data) = batch_data.get(&meta.id) else {
+                stopped = true;
+                break;
+            };
+            let parsed: Value = match serde_json::from_str(data) {
+                Ok(value) => value,
+                Err(_) => {
+                    stopped = true;
+                    break;
+                }
+            };
+            if !settled(&meta.kind, &parsed, &slice[base + offset + 1..]) {
+                stopped = true;
+                break;
+            }
+            let mut line = json!({
+                "id": meta.id,
+                "type": meta.kind,
+                "seq": meta.seq,
+                "time_created": meta.created,
+                "time_updated": meta.updated,
+                "data": parsed,
+            });
+            if meta.kind == "user" {
+                line["content"] = user_content(&mut line["data"]);
+            }
+            let mut text = serde_json::to_string(&line).map_err(io::Error::other)?;
+            text.push('\n');
+            lines.push(text);
+            rows.push((meta.id.clone(), meta.updated));
+        }
+        if stopped {
             break;
         }
-        let mut line = json!({
-            "id": meta.id,
-            "type": meta.kind,
-            "seq": meta.seq,
-            "time_created": meta.created,
-            "time_updated": meta.updated,
-            "data": parsed,
-        });
-        if meta.kind == "user" {
-            line["content"] = user_content(&mut line["data"]);
-        }
-        let mut text = serde_json::to_string(&line).map_err(io::Error::other)?;
-        text.push('\n');
-        lines.push(text);
-        rows.push((meta.id.clone(), meta.updated));
     }
     Ok((lines, rows))
-}
-
-fn append_messages(
-    connection: &Connection,
-    path: &Path,
-    exported: &mut Exported,
-    tail: &[MessageMeta],
-) -> io::Result<()> {
-    let (lines, rows) = export_suffix(connection, tail)?;
-    let settled_all = rows.len() == tail.len();
-    if !lines.is_empty() {
-        let mut file = fs::OpenOptions::new().append(true).open(path)?;
-        file.write_all(lines.concat().as_bytes())?;
-        exported.rows.extend(rows);
-    }
-    exported.initialized = true;
-    exported.settled_all = settled_all;
-    Ok(())
 }
 
 fn sync_messages_with_metas(

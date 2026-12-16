@@ -55,14 +55,12 @@ pub fn collect(
         if let Ok(text) = query_command(&mut command, timeout) {
             for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
                 let f: Vec<_> = line.split_whitespace().collect();
-                if f.len() >= 4 {
-                    if let (Some(uuid), Ok(pid), Ok(sm)) =
+                if f.len() >= 4
+                    && let (Some(uuid), Ok(pid), Ok(sm)) =
                         (devices.get(f[0]), f[1].parse::<u32>(), f[3].parse::<f64>())
-                    {
-                        if (0. ..=100.).contains(&sm) {
-                            utilization.insert((pid, uuid.clone()), sm);
-                        }
-                    }
+                    && (0. ..=100.).contains(&sm)
+                {
+                    utilization.insert((pid, uuid.clone()), sm);
                 }
             }
         }

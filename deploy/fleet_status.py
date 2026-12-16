@@ -19,54 +19,15 @@ import shlex
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sdtargets.base import SSH_BASE_OPTS, Target, load_targets  # noqa: E402
 
 DASH = "-"
 FIELDS = ("target", "kind", "reach", "active", "build", "hostname",
           "version", "web", "ptyhost", "hosts", "backups", "commit", "age")
-
-
-@dataclass
-class Target:
-    """One machine from the targets JSON. Mirrors deploy/targets.example.json."""
-    name: str
-    kind: str
-    prefix: str
-    ssh: str | None = None
-    ssh_port: int | None = None
-    ssh_opts: list[str] = field(default_factory=list)
-    health_url: str = "http://127.0.0.1:8741/api/meta"
-    service: dict = field(default_factory=dict)
-    binaries: list[str] = field(default_factory=lambda: ["sessiondock"])
-    enabled: bool = True
-    extra: dict = field(default_factory=dict)
-
-
-def load_targets(path: Path) -> list[Target]:
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(doc, dict) or not isinstance(doc.get("targets"), list):
-        raise ValueError("missing 'targets' list")
-    out: list[Target] = []
-    for raw in doc["targets"]:
-        if not isinstance(raw, dict):
-            raise ValueError("target is not an object")
-        name, kind, prefix = raw.get("name"), raw.get("kind"), raw.get("prefix")
-        if not name or not kind or prefix is None:
-            raise ValueError("target requires name, kind, prefix")
-        port = raw.get("ssh_port")
-        out.append(Target(
-            name=str(name), kind=str(kind), prefix=str(prefix),
-            ssh=str(raw["ssh"]) if raw.get("ssh") else None,
-            ssh_port=int(port) if port is not None else None,
-            ssh_opts=list(raw.get("ssh_opts") or []),
-            health_url=str(raw.get("health_url") or "http://127.0.0.1:8741/api/meta"),
-            service=dict(raw.get("service") or {}),
-            binaries=list(raw.get("binaries") or ["sessiondock"]),
-            enabled=bool(raw.get("enabled", True)), extra=dict(raw.get("extra") or {}),
-        ))
-    return out
 
 
 def posix_inner(t: Target) -> str:
@@ -78,7 +39,8 @@ def posix_inner(t: Target) -> str:
                      f"{spec} 2>/dev/null | grep -m1 'state =' | sed 's/.*= //')\"")
     else:
         unit = q(str(t.service.get("unit", "sessiondock.service")))
-        parts.append(f"printf 'active=%s\\n' \"$(systemctl --user is-active {unit})\"")
+        systemctl = "systemctl --user" if t.service.get("scope", "user") == "user" else "systemctl"
+        parts.append(f"printf 'active=%s\\n' \"$({systemctl} is-active {unit})\"")
     for name in t.binaries:
         parts.append(f"printf 'version_{name}=%s\\n' "
                      f"\"$(cat {q(f'{pfx}/bin/{name}.version')} 2>/dev/null)\"")
@@ -121,11 +83,11 @@ def inner_command(t: Target) -> str:
 def argv_for(t: Target, inner: str) -> list[str]:
     if t.ssh is None:
         return ["bash", "-c", inner]
-    argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
+    argv = ["ssh", *t.ssh_opts, *SSH_BASE_OPTS]
     if t.ssh_port is not None:
         argv += ["-p", str(t.ssh_port)]
     remote = inner if t.kind == "windows-node" else "sh -c " + shlex.quote(inner)
-    return argv + list(t.ssh_opts) + [t.ssh, remote]
+    return argv + [t.ssh, remote]
 
 
 def _nz(v: object | None) -> str:

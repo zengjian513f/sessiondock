@@ -39,6 +39,7 @@ from claude_browser_plan import OPERATIONS as CLAUDE_OPERATIONS, SUITE_ARGS as C
 ROOT = Path(__file__).resolve().parents[1]
 SKIP_PY = {"run_validation.py"}
 MAIN_RE = re.compile(r"""if\s+__name__\s*==\s*['"]__main__['"]""")
+SCREENSHOTS_REQUIRED_RE = re.compile(r"""add_argument\([^)]*['"]--screenshots['"][^)]*required\s*=\s*True""", re.S)
 # Report/utility scripts opt out with this exact comment line near their top.
 SKIP_MARK = "# run_validation: skip"
 # Suites that must not share the machine with other suites (timing assertions).
@@ -107,9 +108,11 @@ def suites(binary):
         item = {"name": path.stem, "argv": argv, "kind": "python", "timeout": 900,
                 "tags": ("python",), "serial": serial, "browser": browser,
                 "screenshots": has_flag(text, "--screenshots"),
+                "screenshots_required": bool(SCREENSHOTS_REQUIRED_RE.search(text)),
                 "host_binary": has_flag(text, "--host-binary"),
                 "hub_binary": has_flag(text, "--hub-binary"),
-                "real": real, "binary": binary, "output_dir": has_flag(text, "--output") and path.stem != "terminal_rtt_browser"}
+                "real": real, "binary": binary, "size": len(text),
+                "output_dir": has_flag(text, "--output") and path.stem != "terminal_rtt_browser"}
         items.append(item)
         if path.name == "lifecycle_browser.py":
             # Same binary and environment as the ordinary entry, plus the mode flag.
@@ -122,12 +125,21 @@ def index_label(i, n):
     return f"[{i:{max(3, len(str(n)))}d}/{n}]"
 
 
-def tail(path, n=3):
+def tail(path, n=15):
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
     return lines[-n:]
+
+
+def load_durations(path):
+    try:
+        rows = json.loads(Path(path).read_text(encoding="utf-8")).get("results") or []
+    except (OSError, ValueError):
+        return {}
+    return {row["name"]: float(row["elapsed_s"]) for row in rows
+            if row.get("name") and isinstance(row.get("elapsed_s"), (int, float))}
 
 
 def run_one(suite, env, log_dir, scale):
@@ -206,6 +218,8 @@ def main(argv=None):
                         help="validate this already-built frontend without rebuilding workspace assets")
     parser.add_argument("--json", type=Path, metavar="PATH")
     parser.add_argument("--rerun-failed", type=Path, metavar="PATH")
+    parser.add_argument("--order-from", type=Path, metavar="PATH",
+                        help="schedule browser suites longest-first using elapsed_s from a prior JSON report")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--jobs", type=int, default=8,
                         help="parallel non-browser suites (Rust lanes + Python pool); 1 = serial")
@@ -266,10 +280,10 @@ def main(argv=None):
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     log_dir = args.log_dir or (ROOT / "target/validation" / stamp)
     for suite in plan:
-        if args.claude_code and suite["screenshots"]:
-            suite["argv"] += ["--screenshots", str((log_dir / (suite["name"] + "-screenshots")).resolve())]
         if suite.get("output_dir"):
             suite["argv"] += ["--output", str((log_dir / (suite["name"] + "-artifacts")).resolve())]
+        elif suite.get("screenshots_required") or (args.claude_code and suite.get("screenshots")):
+            suite["argv"] += ["--screenshots", str((log_dir / (suite["name"] + "-screenshots")).resolve())]
 
     if args.list:
         print(f"frontend: {selected_web}")
@@ -347,6 +361,12 @@ def main(argv=None):
             list(pool.map(lane, lanes))
         headless = [suite for suite in pooled if not suite.get("browser")]
         browsers = [suite for suite in pooled if suite.get("browser")]
+        durations = load_durations(args.order_from) if args.order_from else {}
+        if len(browsers) > 1 and args.browser_jobs > 1:
+            if durations:
+                browsers.sort(key=lambda s: (-durations.get(s["name"], -1.0), -s.get("size", 0), s["name"]))
+            else:
+                browsers.sort(key=lambda s: (-s.get("size", 0), s["name"]))
         with ThreadPoolExecutor(max_workers=jobs + args.browser_jobs) as pool:
             futures = [pool.submit(execute, suite) for suite in headless]
             # A separate, smaller lane keeps at most browser_jobs Chromiums up:

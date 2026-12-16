@@ -99,7 +99,7 @@ def main():
         name_input.fill('Sink failure survivor'); name_input.press('Enter')
         until(page, lambda:'Sink failure survivor' in (hubroot/'hub-nodes.json').read_text())
         page.close();hub.stop()
-        assert 'hub.audit.unavailable' in hub.process.stderr.read()
+        assert 'hub.audit.unavailable' in hub.stderr_text()
         assert not errors, errors
         (args.output/'result.json').write_text(json.dumps({'passed':['settings rename persisted','page/trace/duration correlation','keyboard reorder persisted after reload','legacy ts and numbered mixed-age retention','idle cleanup','shutdown flush','protected evidence','failed save preserves registry and explicit retry succeeds','unavailable startup sink isolates business writes'], 'events':len(events)},indent=2))
         print('PASS Hub settings persistence, correlation, rolling retention, idle, shutdown flush',flush=True)

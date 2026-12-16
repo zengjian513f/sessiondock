@@ -76,7 +76,7 @@ pub struct Launch {
     pub session: Session,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Binding {
     pub process: Process,
     /// The local CLI owner, or the remote initiator for a plain remote command.

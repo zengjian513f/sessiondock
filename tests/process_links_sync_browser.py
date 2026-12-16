@@ -241,7 +241,7 @@ def main():
                 wait(page, lambda: counts.reports[-1]['base'])
                 before = len(counts.reports)
                 hub.stop()
-                _, stderr = hub.process.communicate(timeout=10)
+                stderr = hub.stderr_text()
                 events = [json.loads(line) for line in stderr.splitlines() if line.startswith('{')]
                 resyncs = [e for e in events if e.get('event') == 'hub.process_links.resync']
                 assert len(resyncs) == 2 and all(e['reason'] == 'initial' and not e['had_baseline'] for e in resyncs), resyncs

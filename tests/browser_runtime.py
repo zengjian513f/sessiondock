@@ -1,7 +1,17 @@
 """Browser helpers shared by the Chromium suites."""
+import os
 import time
 
 from frontend_paths import entry_asset, frontend_dir
+
+
+def launch_chromium(pw, *, headless=True, **kwargs):
+    """Launch Chromium honoring PLAYWRIGHT_CHROMIUM_EXECUTABLE when set."""
+    options = {"headless": headless, **kwargs}
+    executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
+    if executable and not options.get("executable_path"):
+        options["executable_path"] = executable
+    return pw.chromium.launch(**options)
 
 
 def entry_pattern() -> str:

@@ -131,14 +131,15 @@ fn response_versioned<T: serde::de::DeserializeOwned>(
     stream.set_write_timeout(timeout)?;
     if let Some(cursor) = cursor {
         // Keep the pre-encoded catalog shared; only the small cursor varies.
-        stream.write_all(br#"{"connection_cursor":"#)?;
-        serde_json::to_writer(&mut stream, cursor)?;
-        stream.write_all(b",")?;
-        stream.write_all(
-            encoded
-                .strip_prefix(b"{")
-                .ok_or_else(|| std::io::Error::other("invalid catalog frame"))?,
-        )?;
+        let rest = encoded
+            .strip_prefix(b"{")
+            .ok_or_else(|| std::io::Error::other("invalid catalog frame"))?;
+        let mut frame = Vec::with_capacity(24 + cursor.len() + rest.len());
+        frame.extend_from_slice(br#"{"connection_cursor":"#);
+        serde_json::to_writer(&mut frame, cursor)?;
+        frame.push(b',');
+        frame.extend_from_slice(rest);
+        stream.write_all(&frame)?;
     } else {
         stream.write_all(encoded)?;
     }

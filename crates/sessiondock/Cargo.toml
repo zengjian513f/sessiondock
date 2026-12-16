@@ -11,9 +11,9 @@ name = "sessiondock-hub"
 path = "src/bin/sessiondock-hub.rs"
 
 [dependencies]
-im = { version = "15.1", features = ["serde"] }
-flate2 = "1.1"
-base64 = "0.22"
+im = { workspace = true, features = ["serde"] }
+flate2.workspace = true
+base64.workspace = true
 aes-gcm = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 tar = "0.4"
@@ -21,7 +21,6 @@ tar = "0.4"
 # both are already in the lock file through axum.
 hyper = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
-avif-parse = { version = "2", default-features = false }
 html-escape = "0.2"
 regex = "1"
 # Embed the existing highlight.js grammars in node and Hub binaries.
@@ -35,23 +34,23 @@ regex-syntax = "0.8"
 memchr = "2"
 getrandom = "0.3"
 subtle = "2"
-futures-util = { version = "0.3", features = ["sink"] }
+futures-util.workspace = true
 # Codex SDK mode: WebSocket client over the app-server Unix control socket;
 # the same tungstenite build axum's `ws` feature already locks.
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+tokio-tungstenite.workspace = true
 ptyhost-client = { path = "../ptyhost-client" }
 sdkhost-client = { path = "../sdkhost-client" }
 process-links = { path = "../process-links" }
 cap-std = "4"
 cap-fs-ext = "4"
 # Glibc arena cap and trim so evicted views really leave RSS.
-libc = "0.2"
+libc.workspace = true
 # Atomic no-clobber file/directory/symlink rename through checked parent handles.
 rustix = { version = "1", features = ["fs"] }
 axum.workspace = true
 serde = { workspace = true, features = ["rc"] }
-tokio = { workspace = true, features = ["process", "fs"] }
-serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util", "process", "fs"] }
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 indexmap.workspace = true
 sha1.workspace = true
 sha2.workspace = true
@@ -62,7 +61,7 @@ tokio-util.workspace = true
 native-tls = "0.2"
 # Read-only access to the OpenCode session store (`sessions::opencode`); the
 # bundled SQLite builds with the C toolchain every node already has.
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite.workspace = true
 tokio-native-tls = "0.3"
 prost = "0.13.5"
 tempfile = "3"
@@ -70,7 +69,7 @@ tempfile = "3"
 # Process identity on Windows (OpenProcess + GetProcessTimes,
 # token user SID for the owner check), plus retained-handle file renames.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { workspace = true, features = [
     "Wdk_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Console",

@@ -87,7 +87,7 @@ def main():
                     hub_page.close()
                 finally:
                     hub.stop()
-                hub_text = hub.process.stderr.read()
+                hub_text = hub.stderr_text()
                 rows = lines(log.read_text())
             assert status == 501, status
             assert rows[0]['event'] == 'server.listening' and rows[0]['requests'] == 'all', rows[0]

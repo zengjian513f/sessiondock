@@ -144,7 +144,7 @@ impl Ledger {
         let db = Connection::open(database).map_err(io::Error::other)?;
         db.busy_timeout(std::time::Duration::from_secs(10))
             .map_err(io::Error::other)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
           CREATE TABLE IF NOT EXISTS usage_meta(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS usage_rows(key TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
           CREATE TABLE IF NOT EXISTS usage_gaps(id INTEGER PRIMARY KEY,start REAL NOT NULL,end REAL NOT NULL);").map_err(io::Error::other)?;
@@ -241,8 +241,15 @@ impl Ledger {
         }
         let bindings: BTreeMap<_, _> = report.bindings.iter().map(|b| (&b.process, b)).collect();
         let mut previous = BTreeMap::new();
-        let mut groups: BTreeMap<String, (Session, String, f64, BTreeSet<String>, f64, bool)> =
-            BTreeMap::new();
+        struct GroupAccum {
+            session: Session,
+            scope: String,
+            cpu: f64,
+            uuids: BTreeSet<String>,
+            writes: f64,
+            writes_known: bool,
+        }
+        let mut groups: BTreeMap<String, GroupAccum> = BTreeMap::new();
         let mut gpu_known = BTreeSet::new();
         let mut utilization: BTreeMap<String, BTreeMap<String, Option<f64>>> = BTreeMap::new();
         for sample in &resources.samples {
@@ -319,18 +326,18 @@ impl Ledger {
                     gpu_known.insert(key.clone());
                 }
                 let compute = utilization.entry(key.clone()).or_default();
-                let group = groups.entry(key).or_insert((
+                let group = groups.entry(key).or_insert_with(|| GroupAccum {
                     session,
-                    scope.into(),
-                    0.,
-                    BTreeSet::new(),
-                    0.,
-                    false,
-                ));
-                group.2 += delta;
+                    scope: scope.into(),
+                    cpu: 0.,
+                    uuids: BTreeSet::new(),
+                    writes: 0.,
+                    writes_known: false,
+                });
+                group.cpu += delta;
                 if let Some(bytes) = write_delta {
-                    group.4 += bytes as f64;
-                    group.5 = true;
+                    group.writes += bytes as f64;
+                    group.writes_known = true;
                 }
                 if fresh {
                     for uuid in gpu.unwrap()["value"]
@@ -339,7 +346,7 @@ impl Ledger {
                         .flatten()
                         .filter_map(Value::as_str)
                     {
-                        group.3.insert(uuid.into());
+                        group.uuids.insert(uuid.into());
                         let value = sample
                             .metrics
                             .get("gpu_utilization_by_device")
@@ -353,7 +360,18 @@ impl Ledger {
             }
         }
         let mut devices = BTreeMap::new();
-        for (key, (session, scope, cpu, uuids, writes, writes_known)) in groups {
+        for (
+            key,
+            GroupAccum {
+                session,
+                scope,
+                cpu,
+                uuids,
+                writes,
+                writes_known,
+            },
+        ) in groups
+        {
             if continuous {
                 // Split at Beijing day boundaries; callers select local date ranges explicitly.
                 let mut start = self.at;

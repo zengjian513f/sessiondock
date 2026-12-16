@@ -7,37 +7,26 @@ web.rollback-* directly under prefix. C: files bin/sessiondock.before-* and
 bin/sessiondock.bak-*. Age is the last YYYYMMDD-HHMMSS, YYYYMMDD-HHMM, or
 YYYYMMDD token in the name; no token means kept (no stamp). Symlinks are never
 followed or deleted. Without --yes this is a dry run. Targets JSON is parsed
-here (not via deploy/sdtargets). windows-node is skipped (windows) and never
+via deploy/sdtargets/base.py; disabled targets and windows-node are skipped and never
 touched. Listing is one portable POSIX sh loop (macOS find has no -printf).
 Deletion is one command of exact, Python-validated paths.
 """
 from __future__ import annotations
 
 import argparse
-import json
+from concurrent.futures import ThreadPoolExecutor
 import re
 import shlex
-import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sdtargets.base import Shell, ShellError, Target, load_targets as _load_targets  # noqa: E402
 
 HANDLED = {"linux-node", "hub", "macos-node"}
 STAMP_RE = re.compile(r"\d{8}-\d{6}|\d{8}-\d{4}|\d{8}")
 GLOB_CHARS = frozenset("*?[]")
-
-
-@dataclass
-class Target:
-    """One machine from the targets JSON (fields as in deploy/targets.example.json)."""
-    name: str
-    kind: str
-    prefix: str
-    ssh: str | None = None
-    ssh_port: int | None = None
-    ssh_opts: list[str] = field(default_factory=list)
-    service: dict = field(default_factory=dict)
-    enabled: bool = True
 
 
 @dataclass
@@ -51,32 +40,14 @@ class Entry:
 
 
 def load_targets(path: Path) -> list[Target]:
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(doc, list):
-        raw = doc
-    elif isinstance(doc, dict) and isinstance(doc.get("targets"), list):
-        raw = doc["targets"]
-    elif isinstance(doc, dict) and "name" in doc:
-        raw = [doc]
-    else:
-        raise SystemExit(f"cannot parse targets in {path}")
-    out: list[Target] = []
-    for item in raw:
-        opts = item.get("ssh_opts") or []
-        if isinstance(opts, str):
-            opts = shlex.split(opts)
-        port = item.get("ssh_port")
-        prefix = str(item.get("prefix") or "")
-        if prefix != "/":
-            prefix = prefix.rstrip("/")
-        out.append(Target(
-            name=item["name"], kind=item["kind"], prefix=prefix,
-            ssh=item.get("ssh"),
-            ssh_port=int(port) if port is not None else None,
-            ssh_opts=list(opts), service=dict(item.get("service") or {}),
-            enabled=bool(item.get("enabled", True)),
-        ))
-    return out
+    try:
+        targets = _load_targets(path, allow_list=True)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(f"cannot parse targets in {path}: {exc}") from exc
+    for t in targets:
+        if t.prefix != "/":
+            t.prefix = t.prefix.rstrip("/")
+    return targets
 
 
 def stamp_key(stamp: str) -> tuple[int, int]:
@@ -115,21 +86,12 @@ def listing_cmd(prefix: str) -> str:
     )
 
 
-def run_on_target(t: Target, cmd: str, timeout: float) -> tuple[int, str]:
-    if t.ssh is None:
-        argv = ["bash", "-c", cmd]
-    else:
-        argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
-        if t.ssh_port is not None:
-            argv += ["-p", str(t.ssh_port)]
-        # The login shell may be zsh (nomatch aborts on unmatched globs): force sh.
-        argv += list(t.ssh_opts) + [t.ssh, "sh -c " + shlex.quote(cmd)]
+def run_on_target(t: Target, cmd: str, timeout: float, shell: Shell | None = None) -> tuple[int, str]:
+    sh = shell or Shell(t)
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        extra = (e.stdout or "") + (e.stderr or "")
-        return 124, f"timeout after {timeout}s\n{extra}"
-    return p.returncode, (p.stdout or "") + (p.stderr or "")
+        return sh.run(cmd, timeout=timeout, posix=True)
+    except ShellError as exc:
+        return exc.rc, exc.out
 
 
 def parse_listing(prefix: str, text: str) -> list[Entry]:
@@ -201,54 +163,58 @@ def delete_cmd(entries: list[Entry]) -> str:
     return " && ".join(parts)
 
 
-def process_target(t: Target, keep: int, yes: bool, timeout: float) -> bool:
+def process_target(t: Target, keep: int, yes: bool, timeout: float, emit=print) -> bool:
+    if not t.enabled:
+        emit(f"== {t.name} ({t.kind}) prefix={t.prefix} skipped (disabled)")
+        return True
     if t.kind == "windows-node":
-        print(f"== {t.name} ({t.kind}) prefix={t.prefix} skipped (windows)")
+        emit(f"== {t.name} ({t.kind}) prefix={t.prefix} skipped (windows)")
         return True
     if t.kind not in HANDLED:
-        print(f"== {t.name} ({t.kind}) prefix={t.prefix} skipped ({t.kind})")
+        emit(f"== {t.name} ({t.kind}) prefix={t.prefix} skipped ({t.kind})")
         return True
     mode = "DELETING" if yes else "dry-run"
-    print(f"== {t.name} ({t.kind}) prefix={t.prefix} {mode}")
+    emit(f"== {t.name} ({t.kind}) prefix={t.prefix} {mode}")
     if not t.prefix or t.prefix == "/" or "sessiondock" not in t.prefix:
-        print("error: refusing prefix (empty, /, or missing sessiondock)")
+        emit("error: refusing prefix (empty, /, or missing sessiondock)")
         return False
-    rc, out = run_on_target(t, listing_cmd(t.prefix), timeout)
-    if rc != 0:
-        print(f"unreachable: rc={rc}")
-        if out.strip():
-            print(out.rstrip())
-        return False
-    decided = decide(parse_listing(t.prefix, out), keep)
-    n_keep = n_del = n_ns = n_sy = 0
-    to_delete: list[Entry] = []
-    for e in decided:
-        print(f"{e.action:<16} {e.family} {e.rel}")
-        if e.action == "keep":
-            n_keep += 1
-        elif e.action == "DELETE":
-            n_del += 1
-            to_delete.append(e)
-        elif e.action == "kept (no stamp)":
-            n_ns += 1
-        else:
-            n_sy += 1
-    print(
-        f"summary keep={n_keep} DELETE={n_del} "
-        f"kept (no stamp)={n_ns} kept (symlink)={n_sy}"
-    )
-    if not yes or not to_delete:
-        return True
-    for e in to_delete:
-        err = validate_delete(t.prefix, e)
-        if err:
-            print(f"error: refusing to delete {e.path}: {err}")
+    with Shell(t) as sh:
+        rc, out = run_on_target(t, listing_cmd(t.prefix), timeout, sh)
+        if rc != 0:
+            emit(f"unreachable: rc={rc}")
+            if out.strip():
+                emit(out.rstrip())
             return False
-    drc, dout = run_on_target(t, delete_cmd(to_delete), timeout)
-    print(f"delete rc={drc}")
-    if drc != 0 and dout.strip():
-        print(dout.rstrip())
-    return drc == 0
+        decided = decide(parse_listing(t.prefix, out), keep)
+        n_keep = n_del = n_ns = n_sy = 0
+        to_delete: list[Entry] = []
+        for e in decided:
+            emit(f"{e.action:<16} {e.family} {e.rel}")
+            if e.action == "keep":
+                n_keep += 1
+            elif e.action == "DELETE":
+                n_del += 1
+                to_delete.append(e)
+            elif e.action == "kept (no stamp)":
+                n_ns += 1
+            else:
+                n_sy += 1
+        emit(
+            f"summary keep={n_keep} DELETE={n_del} "
+            f"kept (no stamp)={n_ns} kept (symlink)={n_sy}"
+        )
+        if not yes or not to_delete:
+            return True
+        for e in to_delete:
+            err = validate_delete(t.prefix, e)
+            if err:
+                emit(f"error: refusing to delete {e.path}: {err}")
+                return False
+        drc, dout = run_on_target(t, delete_cmd(to_delete), timeout, sh)
+        emit(f"delete rc={drc}")
+        if drc != 0 and dout.strip():
+            emit(dout.rstrip())
+        return drc == 0
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -258,9 +224,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--keep", type=int, default=3, metavar="N")
     p.add_argument("--yes", action="store_true", help="actually delete (otherwise dry run)")
     p.add_argument("--timeout", type=float, default=60, metavar="SECONDS")
+    p.add_argument("--parallel", type=int, default=8, metavar="N")
     args = p.parse_args(argv)
     if args.keep < 0:
         p.error("--keep must be >= 0")
+    if args.parallel < 1:
+        p.error("--parallel must be >= 1")
     return args
 
 
@@ -279,10 +248,24 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         allow = set(wanted)
         targets = [t for t in targets if t.name in allow]
+
+    def run_one(target: Target) -> tuple[bool, list[str]]:
+        lines: list[str] = []
+        ok_one = process_target(target, args.keep, args.yes, args.timeout, emit=lines.append)
+        return ok_one, lines
+
     ok = True
-    for t in targets:
-        if not process_target(t, args.keep, args.yes, args.timeout):
-            ok = False
+    if len(targets) <= 1 or args.parallel == 1:
+        for t in targets:
+            if not process_target(t, args.keep, args.yes, args.timeout):
+                ok = False
+    else:
+        with ThreadPoolExecutor(max_workers=min(args.parallel, len(targets))) as pool:
+            for ok_one, lines in pool.map(run_one, targets):
+                for line in lines:
+                    print(line)
+                if not ok_one:
+                    ok = False
     return 0 if ok else 1
 
 

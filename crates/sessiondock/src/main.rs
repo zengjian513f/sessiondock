@@ -16,18 +16,20 @@ use sessiondock::config::Config;
 
 use sessiondock::operator_cli;
 
-/// The reactor's thread count comes from `SESSIONDOCK_ASYNC_WORKERS`,
-/// so the runtime is built after the environment is read.
-fn main() -> Result<(), Box<dyn Error>> {
-    sessiondock::config::Pools::build_runtime()?.block_on(run())
+const HELP: &str = "sessiondock [--check-config | --initialize-lifecycle DIRECTORY | --write-bridge-settings ABSOLUTE_FILE | claude-hook [--state-dir ABSOLUTE_DIRECTORY]]\nNo option starts the loopback development Web service.\n--check-config validates SESSIONDOCK_* like startup, prints the effective paths and exits.\nInitialization creates the requested state directory as needed and exits without starting Web or any CLI.\n--write-bridge-settings writes the Claude `--settings` hooks file (0600) that runs this binary as `claude-hook --state-dir $SESSIONDOCK_STATE_DIR`.\nclaude-hook reads one Claude Code hook payload from stdin and records an AskUserQuestion card under <state dir>/claude-prompts; it never prints and always exits 0.";
+
+fn current_thread_runtime() -> Result<tokio::runtime::Runtime, std::io::Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 
-async fn run() -> Result<(), Box<dyn Error>> {
+/// The reactor's thread count comes from `SESSIONDOCK_ASYNC_WORKERS`,
+/// so the runtime is built after the environment is read. Pure synchronous
+/// subcommands avoid starting a Tokio runtime; short-lived CLI commands use a
+/// lightweight single-thread runtime.
+fn main() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    if arguments.len() == 2 && arguments[0] == "quota-statusline" {
-        sessiondock::quota_statusline::run(std::path::Path::new(&arguments[1])).await;
-        return Ok(());
-    }
     if arguments.len() == 3 && arguments[0] == "quota-install" {
         sessiondock::quota_statusline::install(
             std::path::Path::new(&arguments[1]),
@@ -35,10 +37,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
         )?;
         return Ok(());
     }
-    if arguments.len() == 1 && arguments[0] == "--help" {
-        println!(
-            "sessiondock [--check-config | --initialize-lifecycle DIRECTORY | --write-bridge-settings ABSOLUTE_FILE | claude-hook [--state-dir ABSOLUTE_DIRECTORY]]\nNo option starts the loopback development Web service.\n--check-config validates SESSIONDOCK_* like startup, prints the effective paths and exits.\nInitialization creates the requested state directory as needed and exits without starting Web or any CLI.\n--write-bridge-settings writes the Claude `--settings` hooks file (0600) that runs this binary as `claude-hook --state-dir $SESSIONDOCK_STATE_DIR`.\nclaude-hook reads one Claude Code hook payload from stdin and records an AskUserQuestion card under <state dir>/claude-prompts; it never prints and always exits 0."
-        );
+    if arguments.len() == 1 && (arguments[0] == "--help" || arguments[0] == "-h") {
+        println!("{HELP}");
         println!("{}", operator_cli::HELP);
         return Ok(());
     }
@@ -51,52 +51,68 @@ async fn run() -> Result<(), Box<dyn Error>> {
     if arguments.len() == 2 && arguments[0] == "--write-bridge-settings" {
         return write_bridge_settings(PathBuf::from(&arguments[1]));
     }
-    let check_config = arguments.len() == 1 && arguments[0] == "--check-config";
-    let initialize_lifecycle = arguments.len() == 2 && arguments[0] == "--initialize-lifecycle";
-    if !arguments.is_empty() && !check_config && !initialize_lifecycle {
-        return operator_cli::run(&arguments).await;
+    if arguments.len() == 1 && arguments[0] == "--check-config" {
+        return check_config();
     }
-    let mut config = Config::from_env()?;
-    if check_config {
-        // Same validation as startup (from_env already validated); nothing is
-        // bound or spawned, so this is safe against production paths. The
-        // The launcher file is read and its host directory cross-checked
-        // exactly like `prepare_app`; legacy cwd-root fields grant nothing.
-        match (&config.lifecycle_dir, &config.launcher_config) {
-            (Some(_), Some(path)) => {
-                let launcher = sessiondock::lifecycle::launcher::read_config(path)
-                    .map_err(std::io::Error::other)?;
-                config.validate_launcher(&launcher)?;
-                sessiondock::lifecycle::launcher::Launcher::new(launcher)
-                    .map_err(std::io::Error::other)?;
-                println!("launcher=ok");
-            }
-            (None, None) => {}
-            _ => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "lifecycle startup requires both an initialized lifecycle directory and an explicit launcher configuration",
-                )
-                .into());
-            }
+    if arguments.len() == 2 && arguments[0] == "--initialize-lifecycle" {
+        return initialize_lifecycle(&arguments[1]);
+    }
+    if arguments.len() == 2 && arguments[0] == "quota-statusline" {
+        let path = arguments[1].clone();
+        current_thread_runtime()?.block_on(sessiondock::quota_statusline::run(
+            std::path::Path::new(&path),
+        ));
+        return Ok(());
+    }
+    if !arguments.is_empty() {
+        return current_thread_runtime()?.block_on(operator_cli::run(&arguments));
+    }
+    sessiondock::config::Pools::build_runtime()?.block_on(serve_server())
+}
+
+fn check_config() -> Result<(), Box<dyn Error>> {
+    let config = Config::from_env()?;
+    // Same validation as startup (from_env already validated); nothing is
+    // bound or spawned, so this is safe against production paths. The
+    // launcher file is read and its host directory cross-checked
+    // exactly like `prepare_app`; legacy cwd-root fields grant nothing.
+    match (&config.lifecycle_dir, &config.launcher_config) {
+        (Some(_), Some(path)) => {
+            let launcher = sessiondock::lifecycle::launcher::read_config(path)
+                .map_err(std::io::Error::other)?;
+            config.validate_launcher(&launcher)?;
+            sessiondock::lifecycle::launcher::Launcher::new(launcher)
+                .map_err(std::io::Error::other)?;
+            println!("launcher=ok");
         }
-        print_effective_config(&config);
-        return Ok(());
+        (None, None) => {}
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lifecycle startup requires both an initialized lifecycle directory and an explicit launcher configuration",
+            )
+            .into());
+        }
     }
-    if initialize_lifecycle {
-        config.lifecycle_dir = Some(arguments[1].clone().into());
-        config.validate()?;
-        let directory = config
-            .lifecycle_dir
-            .take()
-            .expect("explicit initialization path");
-        tokio::task::spawn_blocking(move || {
-            sessiondock::lifecycle::store::LifecycleStore::initialize(&directory).map(drop)
-        })
-        .await??;
-        println!("Lifecycle ledger initialized. No Web service or CLI was started.");
-        return Ok(());
-    }
+    print_effective_config(&config);
+    Ok(())
+}
+
+fn initialize_lifecycle(dir: &std::ffi::OsStr) -> Result<(), Box<dyn Error>> {
+    let mut config = Config::from_env()?;
+    config.lifecycle_dir = Some(dir.into());
+    config.validate()?;
+    let directory = config
+        .lifecycle_dir
+        .take()
+        .expect("explicit initialization path");
+    sessiondock::lifecycle::store::LifecycleStore::initialize(&directory)?;
+    println!("Lifecycle ledger initialized. No Web service or CLI was started.");
+    Ok(())
+}
+
+async fn serve_server() -> Result<(), Box<dyn Error>> {
+    let config = Config::from_env()?;
     let bind = config.bind;
     let node_bind = config.node_bind;
     let shutdown = tokio_util::sync::CancellationToken::new();

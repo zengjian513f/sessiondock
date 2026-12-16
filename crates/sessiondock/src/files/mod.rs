@@ -29,7 +29,7 @@ pub(crate) use write::move_recycle_entry;
 
 pub const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
 pub const MAX_RAW_BYTES: u64 = 32 * 1024 * 1024;
-pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct FileError {

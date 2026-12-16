@@ -20,6 +20,7 @@ use crate::guard;
 use crate::output::{Client, DRAIN_TIMEOUT};
 use crate::protocol::{
     FRAME_DATA, FRAME_EXIT, FRAME_RESIZE, key_bytes, pack_frame, read_frames, recv_json, send_json,
+    send_raw_line,
 };
 use crate::transport::{Listener, Stream};
 use ptyhost_screen::Screen;
@@ -159,7 +160,7 @@ fn apply_screen_piece(
     screen: &Mutex<Screen>,
     backlog: &Mutex<Backlog>,
     piece: &Piece,
-) -> Option<Vec<u8>> {
+) -> (Option<Vec<u8>>, Vec<u8>) {
     let mut screen = lock(screen);
     let answer = match piece {
         Piece::Data(bytes) => {
@@ -171,11 +172,12 @@ fn apply_screen_piece(
             dsr::reply(query, col, row)
         }
     };
+    let responses = screen.take_responses();
     let mut backlog = lock(backlog);
     backlog.inflight = None;
     backlog.pending -= piece.data_len().min(backlog.pending);
     backlog.applied += piece.data_len() as u64;
-    answer
+    (answer, responses)
 }
 
 fn with_replay_boundary<T>(
@@ -487,8 +489,7 @@ impl Session {
 
     pub fn info(&self) -> Value {
         let (cols, rows) = *lock(&self.size);
-        let attached = lock(&self.clients).iter().any(|c| !c.is_dead())
-            || lock(&self.grid_clients).iter().any(|c| !c.is_dead());
+        let attached = self.has_live_clients() || self.has_live_grid_clients();
         let mut info = json!({
             "name": self.name_now(),
             "host_pid": std::process::id(),
@@ -586,8 +587,11 @@ impl Session {
                 // These sends only enqueue; no socket IO runs under backlog.
                 if let Some(frame) = frame {
                     let frame: Arc<[u8]> = frame.into();
-                    for client in self.live_clients() {
-                        client.send(frame.clone());
+                    let clients = lock(&self.clients);
+                    for client in clients.iter() {
+                        if !client.is_dead() {
+                            client.send(frame.clone());
+                        }
                     }
                 }
             }
@@ -595,12 +599,8 @@ impl Session {
         self.finish(reason);
     }
 
-    fn live_clients(&self) -> Vec<Arc<Client>> {
-        lock(&self.clients)
-            .iter()
-            .filter(|c| !c.is_dead())
-            .cloned()
-            .collect()
+    fn has_live_clients(&self) -> bool {
+        lock(&self.clients).iter().any(|c| !c.is_dead())
     }
 
     fn screen_loop(self: Arc<Self>) {
@@ -666,15 +666,14 @@ impl Session {
                 self.maybe_grid_flush(&mut sync);
                 continue;
             };
-            let answer = apply_screen_piece(&self.screen, &self.backlog, &piece);
+            let (answer, responses) = apply_screen_piece(&self.screen, &self.backlog, &piece);
             self.backlog_cv.notify_all();
             if let Some(answer) = answer {
                 self.write_pty(&answer);
             }
             // 模型自己应答的查询（DA、DECRQM、颜色……）：有 xterm.js 连着时由它答，
             // 否则（只有网格客户端或无人连接）由模型答，应用才不会等到超时。
-            let responses = lock(&self.screen).take_responses();
-            if !responses.is_empty() && self.live_clients().is_empty() {
+            if !responses.is_empty() && !self.has_live_clients() {
                 self.write_pty(&responses);
             }
             if self.has_grid_audience() {
@@ -959,6 +958,11 @@ impl Session {
             self.attach(reader, writer, buffer, prepared);
             return;
         }
+        if op == "grid_rows" {
+            let line = self.grid_rows_line(req, &prepared);
+            let _ = send_raw_line(&mut writer, &line);
+            return;
+        }
         let mut reply = match self.dispatch(&op, req) {
             Ok(value) => value,
             Err(message) => json!({"ok": false, "error": message}),
@@ -1023,24 +1027,6 @@ impl Session {
                 Ok(json!({"ok": true}))
             }
             "capture" => self.capture(req),
-            "grid_rows" => {
-                // 网格历史分页：绝对历史行 [from, to)，0 = 最旧；一次最多 2000 行。
-                let from = req.get("from").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let to = req.get("to").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let lag = self.wait_applied(SCREEN_SYNC_TIMEOUT);
-                let screen = lock(&self.screen);
-                let total = screen.history_len();
-                let to = to
-                    .min(total)
-                    .min(from.saturating_add(grid::SNAPSHOT_HISTORY_ROWS));
-                let rows: Vec<Value> = grid::history_rows(&screen, from, to)
-                    .iter()
-                    .map(|row| serde_json::from_str(row).unwrap_or(Value::Null))
-                    .collect();
-                Ok(json!({
-                    "ok": true, "rows": rows, "from": from, "to": to, "total": total, "lag": lag
-                }))
-            }
             "cursor" => {
                 let lag = self.wait_applied(SCREEN_SYNC_TIMEOUT);
                 let dropped = lock(&self.backlog).dropped;
@@ -1059,6 +1045,52 @@ impl Session {
             }
             other => Err(format!("未知操作: {other}")),
         }
+    }
+
+    fn grid_rows_line(&self, req: &Value, prepared: &guard::Prepared<'_>) -> Vec<u8> {
+        // 网格历史分页：绝对历史行 [from, to)，0 = 最旧；一次最多 2000 行。
+        let from = req.get("from").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let to = req.get("to").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let lag = self.wait_applied(SCREEN_SYNC_TIMEOUT);
+        let (total, to, rows) = {
+            let screen = lock(&self.screen);
+            let total = screen.history_len();
+            let to = to
+                .min(total)
+                .min(from.saturating_add(grid::SNAPSHOT_HISTORY_ROWS));
+            (total, to, grid::history_rows(&screen, from, to))
+        };
+        let mut meta = json!({
+            "ok": true,
+            "from": from,
+            "to": to,
+            "total": total,
+            "lag": lag,
+        });
+        prepared.acknowledge(&mut meta);
+        let prefix = serde_json::to_vec(&meta).unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+        let rows_bytes: usize = rows.iter().map(|r| r.len() + 1).sum();
+        let mut out = Vec::with_capacity(prefix.len() + rows_bytes + 16);
+        let body = prefix.strip_suffix(b"}").unwrap_or(&prefix);
+        out.extend_from_slice(body);
+        out.extend_from_slice(b",\"rows\":[");
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            if row.starts_with('{') && row.ends_with('}') {
+                out.extend_from_slice(row.as_bytes());
+            } else {
+                match serde_json::from_str::<Value>(row) {
+                    Ok(v) => {
+                        let _ = serde_json::to_writer(&mut out, &v);
+                    }
+                    Err(_) => out.extend_from_slice(b"null"),
+                }
+            }
+        }
+        out.extend_from_slice(b"]}\n");
+        out
     }
 
     fn capture(&self, req: &Value) -> Result<Value, String> {
@@ -1273,6 +1305,10 @@ impl Session {
         lock(&self.grid_pending).retain(|c| c.id != client.id);
     }
 
+    fn has_live_grid_clients(&self) -> bool {
+        lock(&self.grid_clients).iter().any(|c| !c.is_dead())
+    }
+
     fn live_grid_clients(&self) -> Vec<Arc<Client>> {
         lock(&self.grid_clients)
             .iter()
@@ -1282,7 +1318,7 @@ impl Session {
     }
 
     fn has_grid_audience(&self) -> bool {
-        !lock(&self.grid_pending).is_empty() || !self.live_grid_clients().is_empty()
+        !lock(&self.grid_pending).is_empty() || self.has_live_grid_clients()
     }
 
     /// 把一行网格 JSON 打成帧广播给一组客户端。
@@ -1300,15 +1336,18 @@ impl Session {
     /// 新客户端收 reset:true 的快照并转正。只在屏幕线程调用。
     fn grid_flush(&self, state: &mut GridSync) {
         let pending: Vec<Arc<Client>> = std::mem::take(&mut *lock(&self.grid_pending));
-        let live = self.live_grid_clients();
-        lock(&self.grid_clients).retain(|c| !c.is_dead());
+        let live = {
+            let mut clients = lock(&self.grid_clients);
+            clients.retain(|c| !c.is_dead());
+            clients.clone()
+        };
         if pending.is_empty() && live.is_empty() {
             state.last = None;
             state.policy.reset();
             state.need_snapshot = false;
             return;
         }
-        let (next, scrolled, history, title, moved) = {
+        let (next, scrolled, history, title, moved, clipboard) = {
             let mut screen = lock(&self.screen);
             let next = grid::capture(&screen);
             // 每次捕获都消耗滚动计数；resize 快照、刚离开备用屏幕或没有上一帧时丢弃。
@@ -1331,10 +1370,10 @@ impl Session {
                 let from = next.history.saturating_sub(grid::SNAPSHOT_HISTORY_ROWS);
                 grid::history_rows(&screen, from, next.history)
             };
-            (next, scrolled, history, screen.title(), moved)
+            // OSC 52：xterm.js 客户端自己处理该序列；网格客户端收到解码后的文本。
+            let clipboard = screen.take_clipboard();
+            (next, scrolled, history, screen.title(), moved, clipboard)
         };
-        // OSC 52：xterm.js 客户端自己处理该序列；网格客户端收到解码后的文本。
-        let clipboard = lock(&self.screen).take_clipboard();
         let title_changed = state.last_title.as_deref() != Some(title.as_str());
         if !live.is_empty() {
             if state.need_snapshot || state.last.is_none() {

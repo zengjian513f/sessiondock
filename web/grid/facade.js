@@ -150,6 +150,8 @@ export class GridTerm {
     this._blinkTimer = 0;
     this._lastWriteAt = 0;
     this._scrollState = null;
+    this._scrollbarHeight = 0;
+    this._canvasVisible = null;
     this._renderPending = false;
     this._rafId = 0;
     this._renderCallbacks = [];
@@ -296,7 +298,30 @@ export class GridTerm {
     this._canvas = canvas;
     this._textarea = textarea;
     this.renderer.canvas = canvas;
+    this._canvasVisible = null;
+    this._scrollbarHeight = 0;
     this._openScrollbar(hostElement);
+    const ResizeObs = (doc.defaultView || globalThis).ResizeObserver;
+    if (typeof ResizeObs === 'function') {
+      const ro = new ResizeObs(entries => {
+        for (const entry of entries) {
+          if (entry.target === canvas) {
+            const visible = entry.contentRect.width > 0 && entry.contentRect.height > 0;
+            if (!visible && this._canvasVisible !== false) this.renderer.invalidate();
+            this._canvasVisible = visible;
+          } else if (entry.target === this._scrollbar) {
+            const nextH = Math.round(entry.contentRect.height);
+            if (nextH !== this._scrollbarHeight) {
+              this._scrollbarHeight = nextH;
+              if (nextH > 0) this._syncScrollbar();
+            }
+          }
+        }
+      });
+      ro.observe(canvas);
+      if (this._scrollbar) ro.observe(this._scrollbar);
+      this._disposers.push(() => ro.disconnect());
+    }
 
     this._keyCapture = new KeyCapture(textarea, {
       encoder: this._encoder,
@@ -495,7 +520,7 @@ export class GridTerm {
     const ch = this.renderer.cellHeight > 0 ? this.renderer.cellHeight : 1;
     this.renderer.fit(cols * cw, rows * ch);
     this._stickFollow();
-    this._paint();
+    this._paint(true);
   }
 
   reset() {
@@ -518,12 +543,12 @@ export class GridTerm {
     this._viewportTop = 0;
     this._following = true;
     this._clearSelection();
-    this._paint();
+    this._paint(true);
   }
 
   refresh() {
     this.renderer.invalidate();
-    this._paint();
+    this._paint(true);
   }
 
   onData(listener) {
@@ -713,6 +738,8 @@ export class GridTerm {
     this._scrollbar = null;
     this._scrollThumb = null;
     this._scrollState = null;
+    this._scrollbarHeight = 0;
+    this._canvasVisible = null;
     for (const drop of this._disposers.splice(0)) {
       try { drop(); } catch { /* already removed */ }
     }
@@ -849,7 +876,7 @@ export class GridTerm {
     });
   }
 
-  _syncScrollbar() {
+  _syncScrollbar(measure = false) {
     const bar = this._scrollbar;
     if (!bar) return;
     const hidden = !!this.model.modes.alt;
@@ -879,7 +906,9 @@ export class GridTerm {
       bar.setAttribute('aria-disabled', String(disabled));
     }
     if (hidden) return;
-    const height = bar.clientHeight;
+    const height = (measure || this._scrollbarHeight <= 0)
+      ? (this._scrollbarHeight = bar.clientHeight)
+      : this._scrollbarHeight;
     const rows = this.rows;
     const thumbHeight = Math.min(height, Math.max(24, height * rows / (max + rows)));
     const top = max ? (height - thumbHeight) * now / max : 0;
@@ -915,15 +944,25 @@ export class GridTerm {
     try { this._onDiagnostic?.(event, data); } catch { /* diagnostics cannot interrupt output */ }
   }
 
-  _paint() {
+  _paint(checkLayout = false) {
     if (this._disposed) return;
-    if (this._host?.hidden || (this._canvas && !this._canvas.getClientRects().length)) {
+    if (this._host?.hidden) {
       this.renderer.invalidate();
       return;
     }
+    if (this._canvas) {
+      if (checkLayout || this._canvasVisible !== true || !this._canvas.isConnected) {
+        const visible = this._canvas.isConnected && this._canvas.getClientRects().length > 0;
+        this._canvasVisible = visible;
+        if (!visible) {
+          this.renderer.invalidate();
+          return;
+        }
+      }
+    }
     this._reflowVisible();
     this._stickFollow();
-    this._syncScrollbar();
+    this._syncScrollbar(checkLayout);
     this.renderer.render(this.model, {
       viewportTop: this._viewportTop,
       selection: this._orderedSelection(),
@@ -971,7 +1010,8 @@ export class GridTerm {
     this._lastWriteAt = this._nowMs();
     if (this._blinkTimer) return;
     this._blinkTimer = setInterval(() => {
-      if (!this._focused) return;
+      const doc = this._host?.ownerDocument || globalThis.document;
+      if (!this._focused || doc?.hidden || globalThis.SessionDockSleep?.sleeping) return;
       if (this._blinkOn && this._nowMs() - this._lastWriteAt < BLINK_MS) return;
       this._blinkOn = !this._blinkOn;
       this._scheduleRender();

@@ -15,6 +15,8 @@ because the node's login shell is zsh, which aborts on an unmatched glob.
 """
 from __future__ import annotations
 
+import json
+import re
 import shlex
 import tarfile
 import time
@@ -148,29 +150,67 @@ class MacOSNode(TargetHandler):
                              timeout=20)
         return int(out.split()[0]) if out.split() and out.split()[0].isdigit() else 0
 
+    def _probe_script(self) -> str:
+        say = "printf '%s\\n'"
+        lines = [
+            f"P={_q(self.prefix)}",
+            f'{say} "os=$(uname -s 2>/dev/null || true)"',
+            f'svc=$(launchctl print {_q(self.domain)} 2>/dev/null | grep -E "^[[:space:]]*(state|pid) =" || true)',
+            f'{say} "state=$(printf \'%s\\n\' "$svc" | awk -F= \'$1 ~ /state/ {{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit}}\')"',
+            f'{say} "pid=$(printf \'%s\\n\' "$svc" | awk -F= \'$1 ~ /pid/ {{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit}}\')"',
+            f'{say} "meta=$(curl -sS --max-time 8 {_q(self.t.health_url)} 2>/dev/null || true)"',
+        ]
+        for name in self.bins:
+            lines.append(f'{say} "version:{name}=$(cat "$P/bin/{name}.version" 2>/dev/null || true)"')
+        lines += [
+            f'{say} "pids=$(pgrep -x ptyhost 2>/dev/null | tr "\\n" " " || true)"',
+            f'{say} "hosts=$(ls "$P/host" 2>/dev/null | grep -c \'\\.json$\' || true)"',
+            f'{say} "marker=$(cat "$P/etc/deployed-commit" 2>/dev/null || true)"',
+            "exit 0",
+        ]
+        return "\n".join(lines)
+
+    def _snapshot(self) -> tuple[ProbeResult, int | None]:
+        try:
+            rc, out = self.sh.run(self._probe_script(), timeout=60)
+        except ShellError as e:
+            return failed_probe(self.t, e.rc, e.out or str(e)), None
+        if rc != 0 or "os=" not in out:
+            tail = out.strip().splitlines()[-1] if out.strip() else f"rc={rc}"
+            return failed_probe(self.t, rc, f"probe failed: {tail}"), None
+        facts: dict[str, str] = {}
+        for line in out.splitlines():
+            key, sep, value = line.partition("=")
+            if sep and re.fullmatch(r"[a-z]+(:[A-Za-z0-9_.-]+)?", key):
+                facts[key] = value.strip()
+        if "Darwin" not in facts.get("os", ""):
+            return ProbeResult(reachable=False, detail=f"not a macOS host: {facts.get('os', '')[:120]}"), None
+        pid = int(facts["pid"]) if facts.get("pid", "").isdigit() else None
+        meta = None
+        if facts.get("meta"):
+            try:
+                parsed = json.loads(facts["meta"])
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except ValueError:
+                meta = None
+        hosts_tok = facts.get("hosts", "").split()
+        res = ProbeResult(
+            reachable=True,
+            active=facts.get("state") == "running",
+            build=meta.get("build") if meta else None,
+            detail=f"launchd pid={pid}",
+            binary_versions={k.split(":", 1)[1]: v for k, v in facts.items() if k.startswith("version:") and v},
+            ptyhost_pids=_pids(facts.get("pids", "")),
+            host_records=int(hosts_tok[0]) if hosts_tok and hosts_tok[0].isdigit() else 0,
+            deployed_commit=facts.get("marker") or None,
+        )
+        return res, pid
+
     # -- steps ----------------------------------------------------------------------
     def probe(self) -> ProbeResult:
-        try:
-            rc, out = self.sh.run("uname -s", timeout=20)
-        except ShellError as e:
-            return failed_probe(self.t, e.rc, e.out or str(e))
-        if rc != 0:
-            return failed_probe(self.t, rc, out.strip() or f"probe failed: rc={rc}")
-        if rc != 0 or "Darwin" not in out:
-            return ProbeResult(reachable=False, detail=f"not a macOS host: rc={rc} {out.strip()[:120]}")
-        active, pid = self._service()
-        meta = self.sh.http_json(self.t.health_url)
-        res = ProbeResult(reachable=True, active=active, build=meta.get("build") if meta else None)
-        res.detail = f"launchd pid={pid}"
+        res, pid = self._snapshot()
         self.service_pid_before = pid
-        for name in self.bins:
-            version = self._version(f"{self.prefix}/bin/{name}")
-            if version:
-                res.binary_versions[name] = version
-        res.ptyhost_pids = self._ptyhost_pids()
-        res.host_records = self._host_records()
-        _, out = self.sh.run(f"cat {_q(self.prefix + '/etc/deployed-commit')} 2>/dev/null || true", timeout=20)
-        res.deployed_commit = out.strip() or None
         self.before = res
         return res
 
@@ -233,10 +273,15 @@ class MacOSNode(TargetHandler):
             if rc != 0 or "Finished" not in out:
                 raise ShellError("cargo build", rc, out)
             self.log(f"build finished in {time.monotonic() - t0:.0f}s")
+            stage_cmds = ["set -e"]
             for name in self.bins:
                 built = f"{src}/target/release/{name}"
-                self.sh.run(f"cp -f {_q(built)} {_q(f'{p}/bin/{name}.new')}", timeout=60, check=True)
-                self.sh.run(f"printf '%s\\n' {_q(self.a.version)} > {_q(f'{p}/bin/{name}.new.version')}", check=True)
+                stage_cmds.append(
+                    f"cp -f {_q(built)} {_q(f'{p}/bin/{name}.new')} && "
+                    f"printf '%s\\n' {_q(self.a.version)} > {_q(f'{p}/bin/{name}.new.version')}"
+                )
+            self.sh.run("\n".join(stage_cmds), timeout=120, check=True)
+            for name in self.bins:
                 self.expected_versions[name] = self.a.version
                 self.staged.append(name)
                 self.log(f"staged {name}.new version={self.a.version}")
@@ -249,7 +294,8 @@ class MacOSNode(TargetHandler):
             staging = f"{p}/{WEB_STAGING}"
             self.sh.run(f"mkdir -p {_q(staging)}", timeout=20, check=True)
             # a trailing slash selects directory-content semantics, so this must stay a str
-            self.sh.upload(str(self.a.web_dir).rstrip("/") + "/", staging + "/", delete=True)
+            self.sh.upload(str(self.a.web_dir).rstrip("/") + "/", staging + "/",
+                           delete=True, copy_dest=f"{p}/web", checksum=True)
 
     def discard_staging(self) -> None:
         """Remove bin/<name>.new{,.version} and web.staging/; source_dir stays as the warm build tree."""
@@ -266,23 +312,36 @@ class MacOSNode(TargetHandler):
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         d = f"{self.prefix}/backup-deploy-{self.a.short}-{stamp}"
         # bin/ is copied file by file so the `.new` files staged a moment ago stay out of the backup
+        marker_src = _q(self.prefix + "/etc/deployed-commit")
+        marker_dst = _q(d + "/deployed-commit")
         self.sh.run(f"mkdir -p {_q(d + '/bin')} && cd {_q(self.prefix + '/bin')} && "
                     f"find . -maxdepth 1 -type f ! -name '*.new' ! -name '*.new.version' -exec cp -p {{}} {_q(d + '/bin/')} \\; && "
-                    f"cp -Rp {_q(self.prefix + '/web')} {_q(d + '/web')}", timeout=120, check=True)
-        self.backup_marker(d)
+                    f"cp -Rp {_q(self.prefix + '/web')} {_q(d + '/web')} && "
+                    f"if [ -f {marker_src} ]; then cp -p {marker_src} {marker_dst}; fi", timeout=120, check=True)
         self.backup_dir = d
         return d
 
     def swap(self) -> None:
         p = self.prefix
+        cmds = ["set -e"]
         for name in self.staged:
-            self.sh.run(f"mv -f {_q(f'{p}/bin/{name}.new')} {_q(f'{p}/bin/{name}')}", timeout=20, check=True)
-            self.sh.run(f"mv -f {_q(f'{p}/bin/{name}.new.version')} {_q(f'{p}/bin/{name}.version')}", check=True)
+            cmds.append(
+                f"mv -f {_q(f'{p}/bin/{name}.new')} {_q(f'{p}/bin/{name}')} && "
+                f"mv -f {_q(f'{p}/bin/{name}.new.version')} {_q(f'{p}/bin/{name}.version')}"
+            )
         if self.ship_voice_config:
-            self.sh.run(f"test -f {_q(p + '/etc/voice.json.new')} && mv -f {_q(p + '/etc/voice.json.new')} {_q(p + '/etc/voice.json')} && chmod 0600 {_q(p + '/etc/voice.json')}", timeout=20, check=True)
+            cmds.append(
+                f"test -f {_q(p + '/etc/voice.json.new')} && "
+                f"mv -f {_q(p + '/etc/voice.json.new')} {_q(p + '/etc/voice.json')} && "
+                f"chmod 0600 {_q(p + '/etc/voice.json')}"
+            )
         if self.ship_web:
-            self.sh.run(f"rsync -a --ignore-times --delete {_q(p + '/' + WEB_STAGING + '/')} {_q(p + '/web/')} && "
-                        f"rm -rf {_q(p + '/' + WEB_STAGING)}", timeout=120, check=True)
+            cmds.append(
+                f"rsync -a --ignore-times --delete {_q(p + '/' + WEB_STAGING + '/')} {_q(p + '/web/')} && "
+                f"rm -rf {_q(p + '/' + WEB_STAGING)}"
+            )
+        if len(cmds) > 1:
+            self.sh.run("\n".join(cmds), timeout=120, check=True)
 
     def restart(self) -> None:
         self.sh.run(f"launchctl kickstart -k {self.domain}", timeout=30, check=True)
@@ -302,9 +361,13 @@ class MacOSNode(TargetHandler):
             if time.monotonic() >= deadline:
                 break
             time.sleep(1.0)
-        res = VerifyResult(ok=True, build=meta.get("build") if meta else None, active=active)
+        after, snap_pid = self._snapshot()
+        if snap_pid is not None:
+            pid = snap_pid
+        res = VerifyResult(ok=True, build=after.build or (meta.get("build") if meta else None),
+                           active=after.active if after.reachable else active)
         problems: list[str] = []
-        if not active:
+        if not res.active:
             problems.append("launchd state is not running")
         if meta is None:
             problems.append(f"{self.t.health_url} did not answer within {self.o.health_timeout:.0f}s")
@@ -313,18 +376,18 @@ class MacOSNode(TargetHandler):
         expected = dict(before.binary_versions)
         expected.update(self.expected_versions)
         for name in self.bins:
-            version = self._version(f"{self.prefix}/bin/{name}")
+            version = after.binary_versions.get(name)
             if version:
                 res.binary_versions[name] = version
             if name in expected and version != expected[name]:
                 problems.append(f"{name}: version {version} != expected {expected[name]}")
         if self.ship_web and res.build != self.a.version:
             problems.append(f"served build {res.build} != release {self.a.version}")
-        res.ptyhost_pids = self._ptyhost_pids()
+        res.ptyhost_pids = after.ptyhost_pids
         lost = sorted(set(before.ptyhost_pids) - set(res.ptyhost_pids))
         if lost:
             problems.append(f"ptyhost pids lost: {lost}")
-        res.host_records = self._host_records()
+        res.host_records = after.host_records or 0
         if before.host_records is not None and res.host_records < before.host_records:
             problems.append(f"host records {before.host_records} -> {res.host_records}")
         res.ok = not problems
@@ -366,6 +429,6 @@ class MacOSNode(TargetHandler):
         names = sorted((n.strip() for n in out.splitlines() if n.strip()), key=_backup_stamp)
         doomed = names[:-keep] if keep > 0 else names
         doomed = [name for name in doomed if f"{self.prefix}/{name}" != getattr(self, "rollback_backup", None)]
-        for n in doomed:
-            self.sh.run(f"rm -rf {_q(self.prefix + '/' + n)}", timeout=120, check=True)
+        if doomed:
+            self.sh.run("rm -rf -- " + " ".join(_q(self.prefix + "/" + n) for n in doomed), timeout=180, check=True)
         return [f"{self.prefix}/{n}" for n in doomed]

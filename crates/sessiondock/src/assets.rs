@@ -7,7 +7,13 @@
 //! redirects to `file.html`. This is not a dynamic static-file server.
 //! The hub binary serves the same snapshot in `Mode::Hub` (`__SESSIONDOCK_MODE__`
 //! `hub`, hostname `SessionDock`, storage namespace `sessiondock.hub.<path>.`).
-use std::{collections::BTreeMap, fs, io, path::Path, time::SystemTime};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write},
+    path::Path,
+    time::SystemTime,
+};
 
 use axum::{
     body::{Body, Bytes},
@@ -37,10 +43,69 @@ pub const HUB_HOSTNAME: &str = "SessionDock";
 /// `sessiondock.hub.<path>.` distinguishes hubs mounted at different paths.
 pub const HUB_STORAGE_NAMESPACE: &str = "sessiondock.hub.";
 
+const GZIP_MIN_BYTES: usize = 1024;
+
 struct Asset {
     body: Bytes,
+    gzip: Option<Bytes>,
     content_type: String,
     html: bool,
+}
+
+fn is_compressible_type(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    mime.starts_with("text/")
+        || matches!(
+            mime.as_str(),
+            "application/javascript"
+                | "text/javascript"
+                | "application/json"
+                | "application/x-ndjson"
+                | "image/svg+xml"
+        )
+}
+
+fn precompress_gzip(data: &[u8], content_type: &str) -> Option<Bytes> {
+    if data.len() <= GZIP_MIN_BYTES || !is_compressible_type(content_type) {
+        return None;
+    }
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(data.len() / 2),
+        flate2::Compression::default(),
+    );
+    encoder.write_all(data).ok()?;
+    let compressed = encoder.finish().ok()?;
+    (compressed.len() < data.len()).then(|| compressed.into())
+}
+
+/// True when the request's `Accept-Encoding` permits `gzip` (`q > 0`).
+pub(crate) fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| {
+            value.split(',').any(|item| {
+                let mut parts = item.split(';');
+                let coding = parts.next().unwrap_or("").trim();
+                if !coding.eq_ignore_ascii_case("gzip") && !coding.eq_ignore_ascii_case("x-gzip") {
+                    return false;
+                }
+                !parts.any(|param| {
+                    param
+                        .trim()
+                        .strip_prefix("q=")
+                        .or_else(|| param.trim().strip_prefix("Q="))
+                        .and_then(|q| q.trim().parse::<f32>().ok())
+                        .is_some_and(|q| q <= 0.0)
+                })
+            })
+        })
 }
 
 fn escape_html(value: &str) -> String {
@@ -183,10 +248,12 @@ impl Assets {
                 if content_type.starts_with("text/") || content_type == "application/javascript" {
                     content_type.push_str("; charset=utf-8");
                 }
+                let gzip = precompress_gzip(&data, &content_type);
                 (
                     path,
                     Asset {
                         body: data.into(),
+                        gzip,
                         content_type,
                         html,
                     },
@@ -264,23 +331,39 @@ pub fn serve_asset(
                     candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == etag
                 })
             });
+    let use_gzip = asset.gzip.is_some() && accepts_gzip(headers);
     let mut response = if cached {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
+        let selected = if use_gzip {
+            asset.gzip.as_ref().unwrap()
+        } else {
+            &asset.body
+        };
         let mut response = Body::from(if *method == Method::HEAD {
             Bytes::new()
         } else {
-            asset.body.clone()
+            selected.clone()
         })
         .into_response();
         response
             .headers_mut()
-            .insert(header::CONTENT_LENGTH, asset.body.len().into());
+            .insert(header::CONTENT_LENGTH, selected.len().into());
         response
             .headers_mut()
             .insert(header::CONTENT_TYPE, asset.content_type.parse().unwrap());
+        if use_gzip {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+        }
         response
     };
+    if asset.gzip.is_some() {
+        response
+            .headers_mut()
+            .insert(header::VARY, "Accept-Encoding".parse().unwrap());
+    }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         if asset.html {
@@ -293,8 +376,9 @@ pub fn serve_asset(
         .parse()
         .unwrap(),
     );
+    let response_etag = if use_gzip { format!("W/{etag}") } else { etag };
     response
         .headers_mut()
-        .insert(header::ETAG, etag.parse().unwrap());
+        .insert(header::ETAG, response_etag.parse().unwrap());
     response
 }

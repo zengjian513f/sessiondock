@@ -274,8 +274,7 @@ export class GridModel {
     if (this.reflowPending) this._reflowCursor += at;
     this.historyOlder = req.from;
     // 请求发出后又滚进了新行时，超出上限的部分照常从最旧一端裁掉。
-    const trimmed = Math.max(0, this.scrollback.length - this.scrollbackLimit);
-    this._capScrollback();
+    const trimmed = this._capScrollback(true);
     return {status: 'applied', added: at - trimmed};
   }
 
@@ -466,7 +465,7 @@ export class GridModel {
       this.tailSync = null;
       this.tailEpoch++;
       this._historyBaseStale = !!msg.modes?.alt;
-      this._capScrollback();
+      this._capScrollback(true);
       // 服务端还留着多少更早的历史：history_total - 快照随附的行数。
       const total = typeof msg.history_total === 'number' ? msg.history_total : this.scrollback.length;
       this.historyOlder = Math.max(0, total - this.scrollback.length);
@@ -548,14 +547,17 @@ export class GridModel {
     return {spans: [], wrapped: false, cells: null, version: this.version};
   }
 
-  _capScrollback() {
+  _capScrollback(exact = false) {
+    const slack = exact || this.scrollbackLimit < 4096
+      ? 0
+      : Math.min(1024, this.scrollbackLimit >> 4);
+    if (this.scrollback.length <= this.scrollbackLimit + slack) return 0;
     const extra = this.scrollback.length - this.scrollbackLimit;
-    if (extra > 0) {
-      this.scrollback.splice(0, extra);
-      if (this.reflowPending) this._reflowCursor = Math.max(0, this._reflowCursor - extra);
-      // 本地最旧一端前移了；它在宿主里仍是连续的，只是更早的行不再留着。
-      this.historyOlder += extra;
-    }
+    this.scrollback.splice(0, extra);
+    if (this.reflowPending) this._reflowCursor = Math.max(0, this._reflowCursor - extra);
+    // 本地最旧一端前移了；它在宿主里仍是连续的，只是更早的行不再留着。
+    this.historyOlder += extra;
+    return extra;
   }
 
   _haltHistory() {
@@ -575,6 +577,26 @@ export class GridModel {
       const flags = span && span[3] != null ? span[3] | 0 : 0;
       const extra = extraOf(span);
       const width = flags & FLAG_WIDE ? 2 : 1;
+      if (isPrintableAscii(text)) {
+        for (let i = 0; i < text.length; i++) {
+          if (used + width > cols) {
+            while (used < cols) {
+              cells.push(blankCell());
+              used++;
+            }
+            return cells;
+          }
+          const cell = {text: text[i], fg, bg, flags, width};
+          if (extra) {
+            if (extra.link) cell.link = extra.link;
+            if (extra.ul != null) cell.ul = extra.ul;
+          }
+          cells.push(cell);
+          used += width;
+          if (used >= cols) return cells;
+        }
+        continue;
+      }
       for (const g of segmentText(text)) {
         if (used + width > cols) {
           while (used < cols) {

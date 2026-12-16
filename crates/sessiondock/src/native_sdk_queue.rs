@@ -106,6 +106,18 @@ fn compact(input: &mut Input) {
         raw.remove("subtasks");
     }
 }
+const UPSERT_INPUT: &str = "INSERT INTO inputs VALUES (?1,?2,?3,?4) ON CONFLICT(scope,id) DO UPDATE SET active=excluded.active,row=excluded.row";
+
+fn blocking_io<T>(f: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 fn hot(input: &Input) -> bool {
     !terminal(input) || !input.runtime_state.is_empty()
 }
@@ -274,9 +286,22 @@ impl Journal {
             revision: AtomicU64::new(1),
             events,
         };
-        for (key, entries) in journal.rows.lock().expect("SDK input journal").iter() {
-            for row in entries {
-                journal.save(key, row).map_err(io::Error::other)?;
+        {
+            let rows_guard = journal.rows.lock().expect("SDK input journal");
+            if !rows_guard.is_empty() {
+                let mut db = journal.database.lock().expect("SDK input database");
+                let tx = db.transaction().map_err(io::Error::other)?;
+                {
+                    let mut stmt = tx.prepare_cached(UPSERT_INPUT).map_err(io::Error::other)?;
+                    for (key, entries) in rows_guard.iter() {
+                        for row in entries {
+                            let encoded = serde_json::to_string(row)?;
+                            stmt.execute(params![key, row.id, hot(row), encoded])
+                                .map_err(io::Error::other)?;
+                        }
+                    }
+                }
+                tx.commit().map_err(io::Error::other)?;
             }
         }
         journal
@@ -294,25 +319,76 @@ impl Journal {
     }
 
     fn save(&self, key: &str, row: &Input) -> Result<(), String> {
-        self.database.lock().map_err(|_| "SDK input database poisoned")?
-            .execute("INSERT INTO inputs VALUES (?1,?2,?3,?4) ON CONFLICT(scope,id) DO UPDATE SET active=excluded.active,row=excluded.row",
-                rusqlite::params![key,row.id,hot(row),serde_json::to_string(row).map_err(|e|e.to_string())?])
-            .map(|_|()).map_err(|e|format!("SDK 输入队列保存失败：{e}"))
+        let encoded = serde_json::to_string(row).map_err(|e| e.to_string())?;
+        let active = hot(row);
+        blocking_io(|| {
+            let db = self
+                .database
+                .lock()
+                .map_err(|_| "SDK input database poisoned")?;
+            let mut stmt = db
+                .prepare_cached(UPSERT_INPUT)
+                .map_err(|e| format!("SDK 输入队列保存失败：{e}"))?;
+            stmt.execute(rusqlite::params![key, row.id, active, encoded])
+                .map(|_| ())
+                .map_err(|e| format!("SDK 输入队列保存失败：{e}"))
+        })
+    }
+
+    fn save_batch<'a>(
+        &self,
+        key: &str,
+        rows: impl IntoIterator<Item = &'a Input>,
+    ) -> Result<(), String> {
+        let encoded: Vec<(&str, bool, String)> = rows
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    row.id.as_str(),
+                    hot(row),
+                    serde_json::to_string(row).map_err(|e| e.to_string())?,
+                ))
+            })
+            .collect::<Result<_, String>>()?;
+        if encoded.is_empty() {
+            return Ok(());
+        }
+        blocking_io(|| {
+            let mut db = self
+                .database
+                .lock()
+                .map_err(|_| "SDK input database poisoned")?;
+            let tx = db
+                .transaction()
+                .map_err(|e| format!("SDK 输入队列保存失败：{e}"))?;
+            {
+                let mut stmt = tx
+                    .prepare_cached(UPSERT_INPUT)
+                    .map_err(|e| format!("SDK 输入队列保存失败：{e}"))?;
+                for (id, active, json_row) in &encoded {
+                    stmt.execute(rusqlite::params![key, *id, *active, json_row])
+                        .map_err(|e| format!("SDK 输入队列保存失败：{e}"))?;
+                }
+            }
+            tx.commit()
+                .map_err(|e| format!("SDK 输入队列保存失败：{e}"))
+        })
     }
 
     fn stored(&self, key: &str, id: &str) -> Result<Option<Input>, String> {
         use rusqlite::OptionalExtension;
-        let value: Option<String> = self
-            .database
-            .lock()
-            .map_err(|_| "SDK input database poisoned")?
-            .query_row(
-                "SELECT row FROM inputs WHERE scope=?1 AND id=?2",
-                [key, id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
+        let value: Option<String> = blocking_io(|| {
+            let db = self
+                .database
+                .lock()
+                .map_err(|_| "SDK input database poisoned")?;
+            let mut stmt = db
+                .prepare_cached("SELECT row FROM inputs WHERE scope=?1 AND id=?2")
+                .map_err(|e| e.to_string())?;
+            stmt.query_row([key, id], |row| row.get(0))
+                .optional()
+                .map_err(|e| e.to_string())
+        })?;
         value
             .map(|value| serde_json::from_str(&value).map_err(|e| e.to_string()))
             .transpose()
@@ -344,58 +420,68 @@ impl Journal {
         intent: &super::rewinds::Intent,
         projected: bool,
     ) -> Result<(), String> {
-        let db = self.database.lock().expect("SDK journal");
         let key = serde_json::to_string(intent).map_err(|e| e.to_string())?;
         let sql = if projected {
             "UPDATE rewinds SET projected=1 WHERE intent=?1"
         } else {
             "INSERT OR IGNORE INTO rewinds(intent,projected) VALUES (?1,0)"
         };
-        db.execute(sql, [key])
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        blocking_io(|| {
+            let db = self.database.lock().expect("SDK journal");
+            let mut stmt = db.prepare_cached(sql).map_err(|e| e.to_string())?;
+            stmt.execute([key]).map(|_| ()).map_err(|e| e.to_string())
+        })
     }
 
     pub(super) fn pending_rewinds(&self) -> Result<Vec<super::rewinds::Intent>, String> {
-        let db = self.database.lock().expect("SDK journal");
-        let mut query = db
-            .prepare("SELECT intent FROM rewinds WHERE projected=0 ORDER BY rowid")
-            .map_err(|e| e.to_string())?;
-        query
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?
-            .map(|row| {
-                serde_json::from_str(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
-            })
+        let raw: Vec<String> = blocking_io(|| {
+            let db = self.database.lock().expect("SDK journal");
+            let mut query = db
+                .prepare_cached("SELECT intent FROM rewinds WHERE projected=0 ORDER BY rowid")
+                .map_err(|e| e.to_string())?;
+            query
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())
+        })?;
+        raw.iter()
+            .map(|row| serde_json::from_str(row).map_err(|e| e.to_string()))
             .collect()
     }
 
     pub(super) fn needs_rewind(&self, intent: &super::rewinds::Intent) -> Result<bool, String> {
         let key = serde_json::to_string(intent).map_err(|e| e.to_string())?;
-        self.database
-            .lock()
-            .expect("SDK journal")
-            .query_row(
-                "SELECT projected=0 FROM rewinds WHERE intent=?1",
-                [key],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())
+        blocking_io(|| {
+            let db = self.database.lock().expect("SDK journal");
+            let mut stmt = db
+                .prepare_cached("SELECT projected=0 FROM rewinds WHERE intent=?1")
+                .map_err(|e| e.to_string())?;
+            stmt.query_row([key], |r| r.get(0))
+                .map_err(|e| e.to_string())
+        })
     }
 
     pub fn stop(&self, key: &str) -> Result<(), String> {
         let mut rows = self.rows.lock().map_err(|_| "SDK input journal poisoned")?;
-        for mut row in rows.get(key).cloned().unwrap_or_default() {
-            let before = row.clone();
-            row.runtime_state.clear();
-            if !terminal(&row) {
-                row.state = "cancelled".into();
-                row.stop_requested = true;
+        let current = rows.get(key).cloned().unwrap_or_default();
+        if !current.is_empty() {
+            let mut updated = Vec::with_capacity(current.len());
+            for mut row in current {
+                let before = row.clone();
+                row.runtime_state.clear();
+                if !terminal(&row) {
+                    row.state = "cancelled".into();
+                    row.stop_requested = true;
+                }
+                compact(&mut row);
+                updated.push((before, row));
             }
-            compact(&mut row);
-            self.save(key, &row)?;
-            log_transition(Some(&before), &row, "stop");
-            self.install(&mut rows, key, row);
+            self.save_batch(key, updated.iter().map(|(_, row)| row))?;
+            for (before, row) in updated {
+                log_transition(Some(&before), &row, "stop");
+                self.install(&mut rows, key, row);
+            }
         }
         self.publish(key, &rows);
         Ok(())
@@ -631,15 +717,15 @@ impl super::NativeSdks {
         key: &str,
     ) -> Result<Option<crate::runtime::sdk_spawn::CreateContext>, String> {
         use rusqlite::OptionalExtension;
-        let db = self.input_queue.database.lock().expect("SDK journal");
-        let value: Option<String> = db
-            .query_row(
-                "SELECT context FROM create_origins WHERE key=?1",
-                [key],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
+        let value: Option<String> = blocking_io(|| {
+            let db = self.input_queue.database.lock().expect("SDK journal");
+            let mut stmt = db
+                .prepare_cached("SELECT context FROM create_origins WHERE key=?1")
+                .map_err(|e| e.to_string())?;
+            stmt.query_row([key], |row| row.get(0))
+                .optional()
+                .map_err(|e| e.to_string())
+        })?;
         value
             .map(|v| serde_json::from_str(&v))
             .transpose()
@@ -651,29 +737,26 @@ impl super::NativeSdks {
         key: &str,
         context: &crate::runtime::sdk_spawn::CreateContext,
     ) -> Result<(), String> {
-        self.input_queue
-            .database
-            .lock()
-            .expect("SDK journal")
-            .execute(
-                "INSERT INTO create_origins(key,context) VALUES (?1,?2)",
-                rusqlite::params![
-                    key,
-                    serde_json::to_string(context).map_err(|e| e.to_string())?
-                ],
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let encoded = serde_json::to_string(context).map_err(|e| e.to_string())?;
+        blocking_io(|| {
+            let db = self.input_queue.database.lock().expect("SDK journal");
+            let mut stmt = db
+                .prepare_cached("INSERT INTO create_origins(key,context) VALUES (?1,?2)")
+                .map_err(|e| e.to_string())?;
+            stmt.execute(rusqlite::params![key, encoded])
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
     }
 
     pub(crate) fn finish_create_origin(&self, key: &str) -> Result<(), String> {
-        self.input_queue
-            .database
-            .lock()
-            .expect("SDK journal")
-            .execute("DELETE FROM create_origins WHERE key=?1", [key])
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        blocking_io(|| {
+            let db = self.input_queue.database.lock().expect("SDK journal");
+            let mut stmt = db
+                .prepare_cached("DELETE FROM create_origins WHERE key=?1")
+                .map_err(|e| e.to_string())?;
+            stmt.execute([key]).map(|_| ()).map_err(|e| e.to_string())
+        })
     }
 
     // Only join an interrupted metadata write to the provider's durable receipt.

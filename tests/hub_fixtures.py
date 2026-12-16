@@ -8,6 +8,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from frontend_paths import frontend_dir
@@ -60,6 +61,8 @@ class FakeNode:
     def stop(self):
         self.process.kill()
         self.process.wait()
+        if self.process.stdout is not None:
+            self.process.stdout.close()
 
 
 class Hub:
@@ -84,6 +87,39 @@ class Hub:
             self.command("register", "--name", node.name, "--url", f"http://127.0.0.1:{node.port}",
                          "--token-file", str(token))
         self.process = None
+        self._stdout_log = None
+        self._stderr_log = None
+        self._last_stdout = ""
+        self._last_stderr = ""
+
+    @staticmethod
+    def _read_temp(handle, limit=None):
+        if handle is None:
+            return b""
+        handle.flush()
+        if limit is None:
+            handle.seek(0)
+            return handle.read()
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        handle.seek(max(0, size - limit))
+        return handle.read()
+
+    def _log_tail(self, limit=8192):
+        err = self._read_temp(self._stderr_log, limit)
+        if err:
+            return err
+        return self._read_temp(self._stdout_log, limit)
+
+    def stderr_text(self):
+        if self._stderr_log is not None:
+            return self._read_temp(self._stderr_log).decode("utf-8", "replace")
+        return self._last_stderr
+
+    def stdout_text(self):
+        if self._stdout_log is not None:
+            return self._read_temp(self._stdout_log).decode("utf-8", "replace")
+        return self._last_stdout
 
     def command(self, *args, env=None, check=True):
         result = subprocess.run([str(self.binary), *args], env=env or self.env, capture_output=True, text=True,
@@ -93,11 +129,20 @@ class Hub:
         return result
 
     def start(self):
+        for attr in ("_stdout_log", "_stderr_log"):
+            handle = getattr(self, attr)
+            if handle is not None:
+                handle.close()
+                setattr(self, attr, None)
+        self._last_stdout = ""
+        self._last_stderr = ""
+        self._stdout_log = tempfile.TemporaryFile(mode="w+b")
+        self._stderr_log = tempfile.TemporaryFile(mode="w+b")
         self.process = subprocess.Popen([str(self.binary)], env=self.env, cwd=REPO,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                        stdout=self._stdout_log, stderr=self._stderr_log)
         for _ in range(200):
             if self.process.poll() is not None:
-                fail("hub start", self.process.stderr.read())
+                fail("hub start", f"exit {self.process.returncode}", self._log_tail())
             try:
                 status, _, _ = self.request("GET", "/api/meta")
                 if status == 200:
@@ -105,15 +150,26 @@ class Hub:
             except OSError:
                 pass
             time.sleep(0.05)
-        fail("hub start", "no /api/meta within 10 s")
+        fail("hub start", "no /api/meta within 10 s", self._log_tail())
 
     def stop(self):
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
+        try:
+            if self.process and self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=5)
+        finally:
+            if self._stdout_log is not None:
+                self._last_stdout = self._read_temp(self._stdout_log).decode("utf-8", "replace")
+                self._stdout_log.close()
+                self._stdout_log = None
+            if self._stderr_log is not None:
+                self._last_stderr = self._read_temp(self._stderr_log).decode("utf-8", "replace")
+                self._stderr_log.close()
+                self._stderr_log = None
 
     def request(self, method, path, body=None, headers=None, raw=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)

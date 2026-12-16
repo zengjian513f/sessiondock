@@ -49,6 +49,11 @@ pub fn send_json<W: Write>(out: &mut W, value: &serde_json::Value) -> io::Result
     out.flush()
 }
 
+pub fn send_raw_line<W: Write>(out: &mut W, line: &[u8]) -> io::Result<()> {
+    out.write_all(line)?;
+    out.flush()
+}
+
 /// 读到一行 JSON 为止；buffer 保留多读的字节（帧模式紧随其后）。
 pub fn recv_json<R: Read>(reader: &mut R, buffer: &mut Vec<u8>) -> io::Result<serde_json::Value> {
     loop {

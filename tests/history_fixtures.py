@@ -548,7 +548,12 @@ def isolated_server(corpus: Corpus, executable: Path = BINARY, *, state_dir: Pat
                 except (OSError, URLError):
                     time.sleep(0.05)
             else:
-                raise AssertionError("isolated Rust health check timed out")
+                log.flush()
+                log.seek(0, os.SEEK_END)
+                size = log.tell()
+                log.seek(max(0, size - 8192))
+                details = log.read().decode("utf-8", "replace")
+                raise AssertionError(f"isolated Rust health check timed out: {details}")
             opener.sessiondock_pid = process.pid
             yield base, opener
         finally:

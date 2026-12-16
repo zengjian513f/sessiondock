@@ -23,7 +23,7 @@ fn convert(input: &Path, output: &Path, decode: bool) -> io::Result<()> {
             .mode(0o600)
             .open(&temp)?;
         if decode {
-            let mut source = flate2::read::GzDecoder::new(File::open(input)?);
+            let mut source = flate2::read::MultiGzDecoder::new(File::open(input)?);
             io::copy(&mut source, &mut file.try_clone()?)?;
         } else {
             let mut encoder =

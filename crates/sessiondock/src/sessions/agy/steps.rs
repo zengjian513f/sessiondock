@@ -73,9 +73,24 @@ pub(crate) struct ToolRows(Connection);
 
 impl ToolRows {
     pub(crate) fn open(path: &Path) -> rusqlite::Result<Self> {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         db.busy_timeout(std::time::Duration::ZERO)?;
         Ok(Self(db))
+    }
+
+    pub(super) fn current_steps(&self) -> rusqlite::Result<BTreeMap<i64, Option<i64>>> {
+        let mut query = self
+            .0
+            .prepare_cached("SELECT idx, metadata FROM steps")
+            .or_else(|_| self.0.prepare_cached("SELECT idx, NULL FROM steps"))?;
+        query
+            .query_map([], |row| {
+                Ok((row.get(0)?, created_second(row.get_ref(1)?.as_blob().ok())))
+            })?
+            .collect()
     }
 
     /// CascadeStepMetadata.tool_call is field 4; its ToolCall ID is field 1.
@@ -189,18 +204,6 @@ impl InputRevisions {
         }
         boundaries
     }
-}
-
-pub(super) fn current(path: &Path) -> rusqlite::Result<BTreeMap<i64, Option<i64>>> {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut query = db
-        .prepare("SELECT idx, metadata FROM steps")
-        .or_else(|_| db.prepare("SELECT idx, NULL FROM steps"))?;
-    query
-        .query_map([], |row| {
-            Ok((row.get(0)?, created_second(row.get_ref(1)?.as_blob().ok())))
-        })?
-        .collect()
 }
 
 pub(crate) fn created_seconds(

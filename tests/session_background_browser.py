@@ -1,4 +1,5 @@
 """Accepted moves survive closed browsers/restarts and freeze both nodes."""
+# run_validation: skip
 import argparse
 from contextlib import ExitStack
 import json

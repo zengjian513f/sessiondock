@@ -39,6 +39,7 @@ pub(super) struct CheckedNative {
     expected: FileStamp,
     read_end: u64,
     consumed: u64,
+    verified_eof: bool,
     failed: bool,
 }
 impl CheckedNative {
@@ -93,18 +94,22 @@ impl CheckedNative {
             expected: expected.clone(),
             read_end: end,
             consumed: start,
+            verified_eof: false,
             failed: false,
         };
-        result.verify()?;
-        if result
-            .file
-            .seek(SeekFrom::Start(start))
-            .map_err(|_| read_error())?
-            != start
-        {
-            return Err(read_error());
+        if start > 0 {
+            if result
+                .file
+                .seek(SeekFrom::Start(start))
+                .map_err(|_| read_error())?
+                != start
+            {
+                return Err(read_error());
+            }
+            result.verify()?;
+        } else if stamp(&result.path)? != result.expected {
+            return Err(changed());
         }
-        result.verify()?;
         Ok(result)
     }
     pub(super) fn verify(&self) -> Result<(), SessionError> {
@@ -126,6 +131,9 @@ impl CheckedNative {
         if self.consumed != self.read_end {
             return Err(read_error());
         }
+        if self.verified_eof {
+            return Ok(());
+        }
         self.verify()
     }
 }
@@ -139,8 +147,14 @@ impl Read for CheckedNative {
         }
         let remaining = self.read_end - self.consumed;
         if remaining == 0 {
+            if self.verified_eof {
+                return Ok(0);
+            }
             return match self.verify() {
-                Ok(()) => Ok(0),
+                Ok(()) => {
+                    self.verified_eof = true;
+                    Ok(0)
+                }
                 Err(error) => {
                     self.failed = true;
                     Err(io::Error::other(error))

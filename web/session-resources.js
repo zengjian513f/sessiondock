@@ -35,15 +35,22 @@
   };
   const reasons = {not_sampled:'未查看，未采样', queued:'排队采样', unsupported: '采集端不支持', unavailable: '暂无采样', offline: '机器离线', stale: '采样已过期', partial: '部分覆盖', warming_up: '等待下一次采样'};
   const {esc} = SessionDockCard;
+  const zhTimeFmt = new Intl.DateTimeFormat('zh-CN', {hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit'});
+  const zhIntFmt = new Intl.NumberFormat('zh-CN');
+  const zhDec1Fmt = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 1});
+  const zhDec2Fmt = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 2});
+  function formatZhTime(seconds) {
+    return zhTimeFmt.format(new Date(seconds * 1000));
+  }
   function number(value, unit) {
-    if (unit === 'count') return `${value.toLocaleString('zh-CN')}<small> 个</small>`;
-    if (unit === 'ops') return `${value.toLocaleString('zh-CN', {maximumFractionDigits: 1})}<small> 次/s</small>`;
-    if (unit === 'core') return `${value.toLocaleString('zh-CN', {maximumFractionDigits: 2})}<small> 核</small>`;
-    if (unit === 'gpu') return `${value.toLocaleString('zh-CN')}<small> 张</small>`;
+    if (unit === 'count') return `${zhIntFmt.format(value)}<small> 个</small>`;
+    if (unit === 'ops') return `${zhDec1Fmt.format(value)}<small> 次/s</small>`;
+    if (unit === 'core') return `${zhDec2Fmt.format(value)}<small> 核</small>`;
+    if (unit === 'gpu') return `${zhIntFmt.format(value)}<small> 张</small>`;
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
     let i = 0;
     while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
-    return `${value.toLocaleString('zh-CN', {maximumFractionDigits: i ? 1 : 0})}<small> ${units[i]}${unit === 'rate' ? '/s' : ''}</small>`;
+    return `${(i ? zhDec1Fmt : zhIntFmt).format(value)}<small> ${units[i]}${unit === 'rate' ? '/s' : ''}</small>`;
   }
   function metricCell(values, fallback, key, unit) {
     const raw = values?.[key];
@@ -51,9 +58,9 @@
     const usable = Number.isFinite(item.value) && !['unsupported', 'unavailable', 'offline', 'stale', 'warming_up', 'not_sampled', 'queued'].includes(item.status);
     const detail = /[\u3400-\u9fff]/.test(item.reason || '') ? item.reason : '';
     const status = reasons[item.status] || (!usable ? reasons[fallback] || '暂无采样' : '');
-    const stamp = Number.isFinite(item.sampled_at) ? `采样 ${new Date(item.sampled_at * 1000).toLocaleTimeString('zh-CN', {hour12:false})}` : '';
+    const stamp = Number.isFinite(item.sampled_at) ? `采样 ${formatZhTime(item.sampled_at)}` : '';
     const cadence = key === 'memory_pss_bytes' && item.refresh_interval_seconds > 0
-      ? `目标约 ${item.refresh_interval_seconds.toLocaleString('zh-CN')} 秒更新` : '';
+      ? `目标约 ${zhIntFmt.format(item.refresh_interval_seconds)} 秒更新` : '';
     const tip = [descriptions[key], status, detail, cadence, stamp].filter(Boolean).join(' · ');
     const coverage = key === 'memory_pss_bytes' && Number.isFinite(item.coverage_total)
       && item.coverage_observed < item.coverage_total
@@ -85,7 +92,7 @@
   }
   function render(data) {
     const nodes = data.nodes || [];
-    const stamp = data.sampled_at ? new Date(data.sampled_at * 1000).toLocaleTimeString('zh-CN', {hour12: false}) : '';
+    const stamp = data.sampled_at ? formatZhTime(data.sampled_at) : '';
     return `<div class="sr-summary-head"><span title="仅合计当前会话相关机器的已知数据；缺失值不代表零。同一进程只计一次。">${nodes.length > 1 ? '跨机器合计' : '合计'}</span><span>${stamp ? `采样 ${esc(stamp)}` : '实时采样'}</span></div>
       <dl class="sr-metrics sr-totals">${metrics(data.totals?.metrics || data.totals)}</dl>
       <div class="sr-section-heading">执行机器 <span>${nodes.length}</span></div>
@@ -121,7 +128,7 @@
     subtitle = dialog.querySelector('.sr-subtitle');
     dialog.querySelector('.sr-close').onclick = () => dialog.classList.contains('sr-embedded') ? SessionContentView.close() : dialog.close();
     dialog.addEventListener('click', event => { if (event.target === dialog && !dialog.classList.contains('sr-embedded')) dialog.close(); });
-    dialog.addEventListener('close', () => { if (!dialog.open) { generation++; pending = false; void reconcileProbe(); } });
+    dialog.addEventListener('close', () => { if (!dialog.open) { generation++; pending = false; syncTimers(); void reconcileProbe(); } });
     dialog.querySelectorAll('[data-scope]').forEach(button => {
       button.onclick = () => {
         scope = button.dataset.scope;
@@ -134,6 +141,15 @@
   }
 
   let lease = null, leaseId = '', lastSentActivity = 0, lastProbeRequest = 0, pageGone = false;
+  let probeTimer = 0, refreshTimer = 0;
+  function syncTimers() {
+    const needProbe = Boolean(dialog?.open || lease || probePending);
+    if (needProbe && !probeTimer) probeTimer = setInterval(() => { void reconcileProbe(); }, 1000);
+    else if (!needProbe && probeTimer) { clearInterval(probeTimer); probeTimer = 0; }
+    const needRefresh = Boolean(dialog?.open);
+    if (needRefresh && !refreshTimer) refreshTimer = setInterval(() => { if (dialog?.open && !document.hidden) refresh(); }, 5000);
+    else if (!needRefresh && refreshTimer) { clearInterval(refreshTimer); refreshTimer = 0; }
+  }
   function lastActivity() { return globalThis.SessionDockSleep?.lastActivity || 0; }
   function wantsProbe() {
     return !!dialog?.open && !pageGone && !globalThis.SessionDockSleep?.sleeping
@@ -154,6 +170,7 @@
     // hidden label only needs one repaint to 'off' (wantsProbe() needs open).
     if (!lease && !probePending && !dialog?.open) {
       if (dialog && dialog.querySelector('.sr-probe').dataset.state !== 'off') paintProbeStatus();
+      syncTimers();
       return;
     }
     paintProbeStatus();
@@ -191,6 +208,7 @@
       if (!enabled) { lease = null; lastProbeRequest = 0; }
       probePending = false;
       paintProbeStatus();
+      syncTimers();
       if (dialog?.open) void refresh();
       if (!wantsProbe() || changed) void reconcileProbe();
     }
@@ -229,7 +247,7 @@
 
     const summaryLabel = nodes.length > 1 ? '跨机器合计' : '合计';
     if (summarySpans[0].textContent !== summaryLabel) summarySpans[0].textContent = summaryLabel;
-    const stamp = data.sampled_at ? new Date(data.sampled_at * 1000).toLocaleTimeString('zh-CN', {hour12: false}) : '';
+    const stamp = data.sampled_at ? formatZhTime(data.sampled_at) : '';
     const stampLabel = stamp ? `采样 ${stamp}` : '实时采样';
     if (summarySpans[1].textContent !== stampLabel) summarySpans[1].textContent = stampLabel;
 
@@ -341,16 +359,16 @@
     (host || document.body).append(dialog);
     if (host) dialog.setAttribute('open', '');
     else dialog.showModal();
+    syncTimers();
     refresh(true);
   }
-  setInterval(() => { void reconcileProbe(); }, 1000);
-  setInterval(() => { if (dialog?.open && !document.hidden) refresh(); }, 5000);
   addEventListener('pagehide', () => { pageGone = true; void reconcileProbe(); });
-  addEventListener('pageshow', () => { pageGone = false; });
+  addEventListener('pageshow', () => { pageGone = false; syncTimers(); });
   window.SessionDockResources = {render, open, closeEmbedded: () => {
     if (!dialog?.classList.contains('sr-embedded')) return;
     dialog.removeAttribute('open');
     generation++; pending = false;
+    syncTimers();
     void reconcileProbe();
     dialog.classList.remove('sr-embedded');
     document.body.append(dialog);

@@ -261,8 +261,8 @@ if active:
                     raise RuntimeError(f"stage has no binary {name!r}; build it first")
                 dest = self.path("bin", name + ".new")
                 self.sh.upload(local, dest)
-                self.sh.run(f"chmod 0755 {q(dest)}", timeout=60, check=True)
-                self.sh.run(f"printf '%s\\n' {q(self.a.version)} > {q(dest + '.version')}", check=True)
+                self.sh.run(f"chmod 0755 {q(dest)} && printf '%s\\n' {q(self.a.version)} > {q(dest + '.version')}",
+                            timeout=60, check=True)
                 self.log(f"staged {dest} version={self.a.version}")
             if self.ship_voice_config():
                 vdest = self.path("etc", "voice.json.new")
@@ -271,7 +271,8 @@ if active:
                 self.sh.run(f"chmod 0600 {q(vdest)}", timeout=30, check=True)
                 self.log(f"staged {vdest} (0600)")
             if self.ship_web():
-                self.sh.upload(self.a.web_dir.as_posix() + "/", self.path("web.staging") + "/", delete=True)
+                self.sh.upload(self.a.web_dir.as_posix() + "/", self.path("web.staging") + "/",
+                               delete=True, copy_dest=self.path("web"), checksum=True)
                 self.log(f"staged web -> {self.path('web.staging')}/")
         except Exception:
             self._discard_staging()
@@ -303,28 +304,37 @@ if active:
         bdir = self.path(f"backup-deploy-{self.a.short}-{stamp}")
         copies = " && ".join(
             f'if [ -f "$P/bin/{n}" ]; then cp -p "$P/bin/{n}" "$B/bin/{n}"; fi' for name in self.backup_names() for n in (name, name + ".version"))
+        marker_cp = 'if [ -f "$P/etc/deployed-commit" ]; then cp -p "$P/etc/deployed-commit" "$B/deployed-commit"; fi'
         self.sh.run(f'P={q(self.prefix)}; B={q(bdir)}; mkdir -p "$B/bin" "$B/web" && {copies} '
-                    f'&& rsync -a --delete "$P/web/" "$B/web/"', timeout=300, check=True)
-        self.backup_marker(bdir)
+                    f'&& rsync -a --delete "$P/web/" "$B/web/" && {marker_cp}', timeout=300, check=True)
         self.backup_dir = bdir
         self.log(f"backup -> {bdir}")
         return bdir
 
     def swap(self) -> None:
-        for name in self.binaries():
+        cmds = ["set -e"]
+        swapped_bins = self.binaries()
+        for name in swapped_bins:
             new, cur = self.path("bin", name + ".new"), self.path("bin", name)
-            self.sh.run(f"test -f {q(new)} && mv -f {q(new)} {q(cur)}", timeout=60, check=True)
-            self.sh.run(f"mv -f {q(new + '.version')} {q(cur + '.version')}", check=True)
-            self.log(f"swapped bin/{name}")
+            cmds.append(f"test -f {q(new)} && mv -f {q(new)} {q(cur)} && mv -f {q(new + '.version')} {q(cur + '.version')}")
         if self.ship_voice_config():
             vnew, vcur = self.path("etc", "voice.json.new"), self.path("etc", "voice.json")
-            self.sh.run(f"test -f {q(vnew)} && mv -f {q(vnew)} {q(vcur)} && chmod 0600 {q(vcur)}", timeout=30, check=True)
-            self.log("swapped etc/voice.json")
+            cmds.append(f"test -f {q(vnew)} && mv -f {q(vnew)} {q(vcur)} && chmod 0600 {q(vcur)}")
         if self.ship_web():
             staging = self.path("web.staging")
             # Equal size/mtime does not imply equal release contents.
-            self.sh.run(f"test -f {q(staging + '/index.html')} && rsync -a --ignore-times --delete {q(staging + '/')} {q(self.path('web') + '/')} "
-                        f"&& rm -rf {q(staging)}", timeout=300, check=True)
+            cmds.append(
+                f"test -f {q(staging + '/index.html')} && "
+                f"rsync -a --ignore-times --delete {q(staging + '/')} {q(self.path('web') + '/')} && "
+                f"rm -rf {q(staging)}"
+            )
+        if len(cmds) > 1:
+            self.sh.run("\n".join(cmds), timeout=300, check=True)
+        for name in swapped_bins:
+            self.log(f"swapped bin/{name}")
+        if self.ship_voice_config():
+            self.log("swapped etc/voice.json")
+        if self.ship_web():
             self.log("swapped web/")
 
     def restart(self) -> None:
@@ -401,7 +411,8 @@ if active:
             return []
         doomed = [path for path in self.list_backups()[keep:]
                   if path != getattr(self, "rollback_backup", None)]
-        for path in doomed:
-            self.sh.run(f"rm -rf {q(path)}", timeout=120, check=True)
-            self.log(f"pruned {path}")
+        if doomed:
+            self.sh.run("rm -rf -- " + " ".join(q(path) for path in doomed), timeout=180, check=True)
+            for path in doomed:
+                self.log(f"pruned {path}")
         return doomed

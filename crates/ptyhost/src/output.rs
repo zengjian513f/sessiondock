@@ -70,24 +70,25 @@ impl Client {
     }
 
     pub fn send(&self, frame: Arc<[u8]>) -> bool {
-        self.enqueue(vec![frame], None)
+        self.enqueue(&[frame], None)
     }
 
     /// Admission is atomic: an oversized replay cannot leave a success ACK in
     /// the queue. Call before registration, under the session snapshot boundary.
     pub fn initialize(&self, acknowledgement: Vec<u8>, replay: Vec<u8>) -> bool {
-        let mut frames = vec![Arc::from(acknowledgement)];
-        if !replay.is_empty() {
-            frames.push(Arc::from(replay));
+        let ack: Arc<[u8]> = Arc::from(acknowledgement);
+        if replay.is_empty() {
+            self.enqueue(&[ack], None)
+        } else {
+            self.enqueue(&[ack, Arc::from(replay)], None)
         }
-        self.enqueue(frames, None)
     }
 
     pub fn finish(&self, frame: Arc<[u8]>, deadline: Instant) {
-        self.enqueue(vec![frame], Some(deadline));
+        self.enqueue(&[frame], Some(deadline));
     }
 
-    fn enqueue(&self, frames: Vec<Arc<[u8]>>, deadline: Option<Instant>) -> bool {
+    fn enqueue(&self, frames: &[Arc<[u8]>], deadline: Option<Instant>) -> bool {
         let mut queue = lock(&self.queue);
         if self.is_dead() || queue.drain_deadline.is_some() {
             return false;
@@ -110,7 +111,7 @@ impl Client {
         }
         queue.bytes += bytes;
         queue.count += frames.len();
-        queue.frames.extend(frames);
+        queue.frames.extend(frames.iter().cloned());
         queue.drain_deadline = deadline;
         self.changed.notify_all();
         true

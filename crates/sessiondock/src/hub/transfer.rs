@@ -12,7 +12,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -117,6 +120,10 @@ struct TaskIndex {
 }
 
 impl TaskIndex {
+    fn has_frozen(&self) -> bool {
+        self.unfinished.values().any(|j| j.execution_requested)
+    }
+
     fn update(&mut self, journal: Journal) {
         let id = journal.request.operation_id.clone();
         if !matches!(journal.phase.as_str(), "complete" | "aborted") {
@@ -166,6 +173,7 @@ pub struct Transfers {
     completed_moves: Arc<std::sync::Mutex<u64>>,
     gates: crate::transfer::coordination::Locks,
     tasks: Arc<std::sync::Mutex<TaskIndex>>,
+    frozen_active: Arc<AtomicBool>,
     // Move the guard into the blocking write: cancelling its async waiter must
     // not let a later save overtake it or reuse its temporary file.
     saves: crate::transfer::coordination::Locks,
@@ -216,6 +224,7 @@ impl Transfers {
             .filter_map(|record| record.move_seq)
             .max()
             .unwrap_or_default();
+        let frozen_active = Arc::new(AtomicBool::new(tasks.has_frozen()));
         Ok(Self {
             completed_moves: Arc::new(std::sync::Mutex::new(move_seq)),
             policy: Default::default(),
@@ -223,6 +232,7 @@ impl Transfers {
             work: Default::default(),
             links: Arc::new(std::sync::Mutex::new(links)),
             tasks: Arc::new(std::sync::Mutex::new(tasks)),
+            frozen_active,
             saves: Default::default(),
             gates: Default::default(),
             cancellations: Default::default(),
@@ -293,6 +303,7 @@ impl Transfers {
         let path = self.path(&journal.request.operation_id)?;
         let mut journal = journal.clone();
         let tasks = self.tasks.clone();
+        let frozen_active = self.frozen_active.clone();
         let links = self.links.clone();
         let completed_moves = self.completed_moves.clone();
         let save_guard = self
@@ -366,6 +377,7 @@ impl Transfers {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(record.id.clone(), record);
                 tasks.update(journal);
+                frozen_active.store(tasks.has_frozen(), Ordering::Release);
             }
             fs::File::open(path.parent().unwrap())?.sync_all()?;
             drop(completion);
@@ -536,7 +548,13 @@ impl Transfers {
         });
         Ok(Some(json!({"request":journal.request,"anchor":anchor})))
     }
+    pub fn has_frozen(&self) -> bool {
+        self.frozen_active.load(Ordering::Acquire)
+    }
     pub fn frozen(&self) -> Value {
+        if !self.has_frozen() {
+            return json!({"uids":[]});
+        }
         let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let mut uids = std::collections::BTreeSet::new();
         for journal in tasks.unfinished.values().filter(|j| j.execution_requested) {
