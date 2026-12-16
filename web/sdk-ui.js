@@ -63,6 +63,12 @@ const SdkUI = {
         && cache.get(viewKey(view.uid, view.agent))?.cli?.instance?.busy !== true) return 'incomplete';
     return '';
   },
+  evictHistoryView(key) {
+    const retained = this.historyViews.get(key);
+    if (!retained) return;
+    this.historyViews.delete(key);
+    if (typeof disposeMessageObservers === 'function') disposeMessageObservers(retained.node);
+  },
   retainHistory(view) {
     if (!view.history?._sdkPlan) return;
     const key = viewKey(view.uid, view.agent), entry = cache.get(key);
@@ -72,10 +78,20 @@ const SdkUI = {
     const state = searchExpansionStates.get(view.box);
     const searchExpansion = state && {key: state.key,
       opened: new Set([...state.opened].filter(node => view.history.contains(node)))};
-    this.historyViews.set(key, {entry, node: view.history, searchExpansion});
-    // Keep only a few recently viewed DOM trees; this is a rendering cache,
-    // not a live SDK connection or a second history/read-model authority.
-    while (this.historyViews.size > 4) this.historyViews.delete(this.historyViews.keys().next().value);
+    const bytes = +entry.bytes || 0;
+    this.historyViews.set(key, {entry, bytes, node: view.history, searchExpansion});
+    // Keep only a few recently viewed DOM trees, respecting CACHE_MAX_BYTES so
+    // detached DOM nodes do not pin evicted history entries in memory.
+    const maxBytes = Number.isFinite(CACHE_MAX_BYTES)
+      ? Math.min(CACHE_MAX_BYTES, 64 * 1024 * 1024) : 64 * 1024 * 1024;
+    let totalBytes = 0;
+    for (const item of this.historyViews.values()) totalBytes += item.bytes;
+    while (this.historyViews.size > 4 || (this.historyViews.size > 1 && totalBytes > maxBytes)) {
+      const oldestKey = this.historyViews.keys().next().value;
+      const oldest = this.historyViews.get(oldestKey);
+      this.evictHistoryView(oldestKey);
+      totalBytes -= oldest?.bytes || 0;
+    }
   },
   reconnectEvents(view) {
     if (!view.pane || view.readOnly || !view.es
@@ -1763,8 +1779,10 @@ const SdkUI = {
         // Keep the text nodes (and an ongoing native drag selection) intact.
         const activityChanged = data.activity !== entry.activity;
         data.activity = entry.activity;
-        const timersChanged = JSON.stringify(data.backgroundTimers) !== JSON.stringify(backgroundTimers)
-          || JSON.stringify(data.taskAgents) !== JSON.stringify(taskAgents);
+        const timersChanged = (data.backgroundTimers !== backgroundTimers
+            && JSON.stringify(data.backgroundTimers) !== JSON.stringify(backgroundTimers))
+          || (data.taskAgents !== taskAgents
+            && JSON.stringify(data.taskAgents) !== JSON.stringify(taskAgents));
         data.backgroundTimers = backgroundTimers;
         data.taskAgents = taskAgents;
         // CLI-only updates can close a native turn whose ending was never
@@ -1834,6 +1852,13 @@ const SdkUI = {
       this.openRead?.abort(); this.openRead = null;
       clearTimeout(this.historyTimer); clearTimeout(this.reconnectTimer); clearTimeout(this.streamWatchdog);
       disposeMessageObservers(this.box);
+      this.operationRecords?.clear();
+      this.toolGroupNodes?.clear();
+      this.toolGroupChoices?.clear();
+      this.messageTimes?.clear?.();
+      this.messageTextTimes?.clear?.();
+      this.messageTimes = this.messageTextTimes = this.messageTimeHistory = null;
+      this.processChoices = this.backgroundTasks = this.baseNotice = this.modelCatalogRequest = null;
       this.pane = this.box = this.history = this.live = this.notice = this.input = null;
       this.uid = ''; this.agent = null; this.historyData = this.historyEntry = this.historyReady = null;
       this.historyFailed = this.openFailed = false;
@@ -2059,16 +2084,25 @@ const SdkUI = {
     const zoom = row.currentCSSZoom || 1;
     const fits = () => row.scrollWidth <= row.clientWidth + 1 && gauges.scrollWidth <= gauges.clientWidth + 1;
     const rowSlack = () => {
-      const style = getComputedStyle(row);
-      const pad = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
-      const gap = parseFloat(style.columnGap) || 0;
-      let used = pad, count = 0;
+      const metricsKey = `${rowWidth}|${zoom}`;
+      let metrics = row._footerMetrics;
+      if (!metrics || metrics.key !== metricsKey) {
+        const style = getComputedStyle(row);
+        metrics = row._footerMetrics = {
+          key: metricsKey,
+          pad: (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0),
+          gap: parseFloat(style.columnGap) || 0,
+        };
+      }
+      let used = metrics.pad, count = 0;
       for (const child of row.children) {
-        if (getComputedStyle(child).display === 'none') continue;
-        used += child.getBoundingClientRect().width / zoom;
+        if (child.hidden || child.style.display === 'none') continue;
+        const rect = child.getBoundingClientRect();
+        if (!rect.width && !rect.height && getComputedStyle(child).display === 'none') continue;
+        used += rect.width / zoom;
         count++;
       }
-      if (count > 1) used += gap * (count - 1);
+      if (count > 1) used += metrics.gap * (count - 1);
       return row.clientWidth - used;
     };
     const prev = row._footerState;

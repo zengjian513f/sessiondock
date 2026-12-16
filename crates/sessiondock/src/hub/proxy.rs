@@ -84,6 +84,38 @@ const SSE_LINE_LIMIT: usize = JSON_LIMIT;
 /// SSE reads wait this long (`conn.sock.settimeout(45)`), whatever the path.
 const SSE_IDLE: Duration = Duration::from_secs(45);
 const UPLOAD_CHUNK: usize = 64 * 1024;
+/// Read-only POST endpoints where retrying once after a stale idle keep-alive
+/// socket closes before any response byte arrives is side-effect free.
+fn is_idempotent_proxy_post(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/sessions/unread"
+            | "/api/session/resolve-files"
+            | "/api/native-sdk/background_tasks"
+            | "/api/session/conversation/check"
+            | "/api/term/check-dirs"
+            | "/api/session/clone/plan"
+            | "/api/session/tree/plan"
+            | "/api/codex-sdk/turns"
+            | "/api/codex-sdk/goal/get"
+    )
+}
+
+/// Non-JSON raw file/media paths that should only request upstream gzip when
+/// the browser itself advertised gzip support.
+fn is_raw_non_json_path(path: &str) -> bool {
+    path.starts_with("/api/media/")
+        || matches!(
+            path,
+            "/api/session/file"
+                | "/api/session/export"
+                | "/api/media"
+                | "/api/session/attachment"
+                | "/api/session/conversation/attachment"
+                | "/api/session/transfer/archive"
+        )
+}
+
 /// Offload JSON/SSE `Value` decoding + namespace rewriting onto `client.work`
 /// at or above this threshold (scheduling boundary only; body limits stay 64 MiB).
 const WORK_OFFLOAD_BYTES: usize = 16 * 1024;
@@ -1160,6 +1192,7 @@ pub async fn proxy(
     } else {
         format!("{}?{encoded}", forward.path)
     };
+    let browser_accepts_gzip = crate::assets::accepts_gzip(forward.browser);
     let response = match forward.upload {
         Some(upload) => {
             let size = forward
@@ -1221,10 +1254,15 @@ pub async fn proxy(
                 forward.path,
                 "/api/watch" | "/api/events" | "/api/native-sdk/events" | "/api/codex-sdk/events"
             );
-            let use_pooled = !websocket
-                && !is_sse_path
-                && (forward.method.eq_ignore_ascii_case("GET")
-                    || forward.method.eq_ignore_ascii_case("HEAD"));
+            let use_pooled = !websocket && !is_sse_path;
+            let idempotent = forward.method.eq_ignore_ascii_case("GET")
+                || forward.method.eq_ignore_ascii_case("HEAD")
+                || (forward.method.eq_ignore_ascii_case("POST")
+                    && is_idempotent_proxy_post(forward.path));
+            let accept_gzip = use_pooled
+                && !forward.method.eq_ignore_ascii_case("HEAD")
+                && !forward.browser.contains_key(header::RANGE)
+                && (browser_accepts_gzip || !is_raw_non_json_path(forward.path));
             let req = Request {
                 method: forward.method,
                 target: &request_target,
@@ -1234,7 +1272,9 @@ pub async fn proxy(
                 idle,
             };
             if use_pooled {
-                client.open_pooled(target, req).await?
+                client
+                    .open_pooled_with(target, req, idempotent, accept_gzip)
+                    .await?
             } else {
                 client.open(target, req).await?
             }
@@ -1245,6 +1285,7 @@ pub async fn proxy(
         .header("Content-Type")
         .unwrap_or("application/octet-stream")
         .to_string();
+    let gzipped = response.is_gzip();
     if response.status == 101 && websocket {
         let mut reply = (StatusCode::SWITCHING_PROTOCOLS, Body::empty()).into_response();
         for name in [
@@ -1280,16 +1321,29 @@ pub async fn proxy(
         crate::log::phase("upstream_response_body");
         let raw = response.into_body().read_to_end(JSON_LIMIT).await?;
         crate::log::phase("rewrite_response");
-        if raw.len() >= WORK_OFFLOAD_BYTES {
+        let offload = raw.len() >= WORK_OFFLOAD_BYTES || (gzipped && raw.len() >= 4 * 1024);
+        if offload {
             let node = node.clone();
             let path = forward.path.to_owned();
             let nest_registry = forward.nest_registry;
             let bytes = client
-                .work(move || rewrite_json_payload(&raw, &node, &path, &nest_registry))
+                .work(move || {
+                    let decoded = if gzipped && !raw.is_empty() {
+                        super::client::decode_gzip_bounded(&raw, JSON_LIMIT)?
+                    } else {
+                        raw
+                    };
+                    rewrite_json_payload(&decoded, &node, &path, &nest_registry)
+                })
                 .await??;
             return Ok(json_bytes_response(status, bytes));
         }
-        let bytes = rewrite_json_payload(&raw, node, forward.path, &forward.nest_registry)?;
+        let decoded = if gzipped && !raw.is_empty() {
+            super::client::decode_gzip_bounded(&raw, JSON_LIMIT)?
+        } else {
+            raw
+        };
+        let bytes = rewrite_json_payload(&decoded, node, forward.path, &forward.nest_registry)?;
         return Ok(json_bytes_response(status, bytes));
     }
     // A node bouncing behind nginx answers HTML 502. Streaming that to the
@@ -1360,6 +1414,34 @@ pub async fn proxy(
         reply.headers_mut().extend(reply_headers);
         return Ok(reply);
     }
+    if gzipped && !browser_accepts_gzip {
+        for name in STREAMED_HEADERS {
+            if name.eq_ignore_ascii_case("Content-Length") {
+                continue;
+            }
+            if let Some(value) = response.header(name)
+                && let Ok(value) = HeaderValue::from_str(value)
+            {
+                reply_headers.insert(
+                    HeaderName::from_bytes(name.as_bytes()).expect("static header name"),
+                    value,
+                );
+            }
+        }
+        let raw = response.into_body().read_to_end(JSON_LIMIT).await?;
+        let decoded = if raw.is_empty() {
+            raw
+        } else if raw.len() >= super::client::GZIP_DECODE_WORK_THRESHOLD {
+            client
+                .work(move || super::client::decode_gzip_bounded(&raw, JSON_LIMIT))
+                .await??
+        } else {
+            super::client::decode_gzip_bounded(&raw, JSON_LIMIT)?
+        };
+        let mut reply = (status, decoded).into_response();
+        reply.headers_mut().extend(reply_headers);
+        return Ok(reply);
+    }
     for name in STREAMED_HEADERS {
         if let Some(value) = response.header(name)
             && let Ok(value) = HeaderValue::from_str(value)
@@ -1370,7 +1452,10 @@ pub async fn proxy(
             );
         }
     }
-    reply_headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    if gzipped {
+        reply_headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        reply_headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
     let mut body = response.into_body();
     let stream = async_stream::stream! {
         loop {

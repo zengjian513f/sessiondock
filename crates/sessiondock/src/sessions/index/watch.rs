@@ -14,10 +14,12 @@ use cap_fs_ext::DirExt;
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 
-use super::{
-    Discovered, SessionError, SessionRoots, Stamp, collect_jsonl_files, collect_subagents,
-    file_metadata, utf8_name,
+use super::walk::{
+    DirListing, Discovered, FileFilter, codex_history_subdir, collect_jsonl_files,
+    collect_omp_subagents, collect_subagents, discover_grok_dir, discover_walk, file_metadata,
+    list_dir,
 };
+use super::{SessionError, SessionRoots, Stamp};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -356,82 +358,29 @@ fn has_alias_risk(path: &Path) -> bool {
     false
 }
 
-/// Lists directory children. Returns `(sorted_ (name, is_symlink) pairs, saw_any_symlink)`.
-fn list_subdirs(dir: &Dir, path: &Path, follow_symlinks: bool) -> (Vec<(String, bool)>, bool) {
-    let mut names = Vec::new();
-    let mut saw_symlink = false;
-    let Ok(entries) = dir.entries() else {
-        return (names, true);
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            saw_symlink = true;
-            continue;
-        };
-        let Ok(kind) = entry.file_type() else {
-            saw_symlink = true;
-            continue;
-        };
-        let Some(name) = utf8_name(&entry) else {
-            continue;
-        };
-        if kind.is_dir() {
-            names.push((name, false));
-        } else if kind.is_symlink() {
-            saw_symlink = true;
-            if follow_symlinks
-                && std::fs::metadata(path.join(&name)).is_ok_and(|meta| meta.is_dir())
-            {
-                names.push((name, true));
-            }
-        }
+fn list_dir_for_node(
+    dir: &Dir,
+    path: &Path,
+    file_filter: FileFilter,
+    want_subdirs: bool,
+    follow_dir_symlinks: bool,
+    root_source: Option<&'static str>,
+) -> Result<DirListing, SessionError> {
+    match list_dir(dir, path, file_filter, want_subdirs, follow_dir_symlinks) {
+        Ok(listing) => Ok(listing),
+        Err(_) => match root_source {
+            Some(source) => Err(SessionError::new(
+                503,
+                format!("{source} 数据源目录暂时不可枚举"),
+            )),
+            None => Ok(DirListing {
+                files: Vec::new(),
+                subdirs: Vec::new(),
+                file_alias: true,
+                dir_symlink: true,
+            }),
+        },
     }
-    names.sort_by(|a, b| a.0.cmp(&b.0));
-    (names, saw_symlink)
-}
-
-/// Lists regular/symlinked files with their stamps, plus whether any symlink or hardlink (`nlink > 1`) exists.
-fn list_files(dir: &Dir, path: &Path) -> (Vec<(String, Stamp)>, bool) {
-    let mut found = Vec::new();
-    let mut alias_risk = false;
-    let Ok(entries) = dir.entries() else {
-        return (found, true);
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            alias_risk = true;
-            continue;
-        };
-        let Ok(kind) = entry.file_type() else {
-            alias_risk = true;
-            continue;
-        };
-        if kind.is_symlink() {
-            alias_risk = true;
-        } else if !kind.is_file() {
-            continue;
-        }
-        let Some(name) = utf8_name(&entry) else {
-            continue;
-        };
-        let full = path.join(&name);
-        let Ok(meta) = file_metadata(&full) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        #[cfg(unix)]
-        if !alias_risk {
-            use cap_fs_ext::MetadataExt;
-            if meta.nlink() > 1 {
-                alias_risk = true;
-            }
-        }
-        found.push((name, Stamp::of(&meta)));
-    }
-    found.sort_by(|a, b| a.0.cmp(&b.0));
-    (found, alias_risk)
 }
 
 fn root_kind(source: &'static str) -> NodeKind {
@@ -465,7 +414,7 @@ impl DiscoveryCache {
         &mut self,
         configured: &SessionRoots,
     ) -> Result<(Arc<[Discovered]>, u64), SessionError> {
-        let found = super::discover_walk(configured)?;
+        let found = discover_walk(configured)?;
         if !self.initialized || !same_discovered(&self.published, &found) {
             self.published = found.into();
             self.generation = self.generation.wrapping_add(1);
@@ -575,15 +524,6 @@ impl DiscoveryCache {
                         ));
                     }
                 };
-                if dir.entries().is_err() {
-                    if let Some(node) = &mut root.node {
-                        node.dirty = true;
-                    }
-                    return Err(SessionError::new(
-                        503,
-                        format!("{} 数据源目录暂时不可枚举", root.source),
-                    ));
-                }
                 root.missing = false;
                 let node = root.node.get_or_insert_with(|| {
                     DirNode::new(
@@ -595,14 +535,18 @@ impl DiscoveryCache {
                 if !watched_root {
                     node.always_recheck = true;
                 }
-                if node.needs_visit() {
-                    refresh_node(
+                if node.needs_visit()
+                    && let Err(error) = refresh_node(
                         node,
                         &root.root,
                         Some(&dir),
                         &mut self.inotify,
                         force_recheck,
-                    )?;
+                        Some(root.source),
+                    )
+                {
+                    node.dirty = true;
+                    return Err(error);
                 }
             }
 
@@ -697,7 +641,7 @@ fn refresh_children(
             removed_names.push(name.clone());
             continue;
         }
-        refresh_node(child, root, opened.as_ref(), inotify, child_recheck)?;
+        refresh_node(child, root, opened.as_ref(), inotify, child_recheck, None)?;
     }
     for name in removed_names {
         if let Some(removed) = node.children.remove(&name) {
@@ -718,6 +662,7 @@ fn refresh_node(
     preopened: Option<&Dir>,
     inotify: &mut Option<WatchBackend>,
     inherited_recheck: bool,
+    root_source: Option<&'static str>,
 ) -> Result<(), SessionError> {
     let need_self = node.dirty || node.always_recheck || inherited_recheck;
     if need_self {
@@ -731,30 +676,35 @@ fn refresh_node(
             | NodeKind::MirrorRoot(_)
             | NodeKind::MirrorProject(_)
             | NodeKind::KiroAgents => {
-                let (child_kind, follow_symlinks, propagate_local) = match node.kind {
-                    NodeKind::ProjectRoot(s) => (NodeKind::Project(s), true, true),
-                    NodeKind::OmpRoot => (NodeKind::OmpProject, true, false),
-                    NodeKind::GrokRoot => (NodeKind::GrokProject, false, false),
-                    NodeKind::GrokProject => (NodeKind::GrokSession, false, false),
-                    NodeKind::MirrorRoot(s) => (NodeKind::MirrorProject(s), false, false),
-                    NodeKind::MirrorProject(s) => (NodeKind::MirrorSession(s), true, false),
-                    NodeKind::KiroAgents => (NodeKind::KiroAgent, true, false),
+                let (child_kind, follow_symlinks) = match node.kind {
+                    NodeKind::ProjectRoot(s) => (NodeKind::Project(s), true),
+                    NodeKind::OmpRoot => (NodeKind::OmpProject, true),
+                    NodeKind::GrokRoot => (NodeKind::GrokProject, false),
+                    NodeKind::GrokProject => (NodeKind::GrokSession, false),
+                    NodeKind::MirrorRoot(s) => (NodeKind::MirrorProject(s), false),
+                    NodeKind::MirrorProject(s) => (NodeKind::MirrorSession(s), true),
+                    NodeKind::KiroAgents => (NodeKind::KiroAgent, true),
                     _ => unreachable!(),
                 };
                 let dir = preopened.expect("subdir node");
-                let (subs, sym) = list_subdirs(dir, &node.path, follow_symlinks);
+                let listing = list_dir_for_node(
+                    dir,
+                    &node.path,
+                    FileFilter::None,
+                    true,
+                    follow_symlinks,
+                    root_source,
+                )?;
                 if follow_symlinks {
-                    local_recheck |= sym;
+                    local_recheck |= listing.dir_symlink;
                 }
-                let base_recheck = if propagate_local {
-                    local_recheck
-                } else {
-                    inherited_recheck
-                };
                 node.items.clear();
-                let desired = subs
+                // Only symlink subdirectories themselves need `always_recheck`;
+                // sibling directories remain backed by inotify.
+                let desired = listing
+                    .subdirs
                     .into_iter()
-                    .map(|(n, is_sym)| (n, child_kind, base_recheck || is_sym))
+                    .map(|(n, is_sym)| (n, child_kind, inherited_recheck || is_sym))
                     .collect();
                 sync_children(node, desired, inotify);
                 refresh_children(
@@ -767,22 +717,20 @@ fn refresh_node(
                 )?;
             }
             NodeKind::Project(_) | NodeKind::DroidRoot | NodeKind::OmpProject => {
-                let (source, child_kind, skip_hidden) = match node.kind {
-                    NodeKind::Project(s) => (s, NodeKind::ProjectSession(s), false),
-                    NodeKind::DroidRoot => ("droid", NodeKind::DroidProject, false),
-                    NodeKind::OmpProject => ("omp", NodeKind::OmpSession, true),
+                let (source, child_kind, file_filter) = match node.kind {
+                    NodeKind::Project(s) => (s, NodeKind::ProjectSession(s), FileFilter::Jsonl),
+                    NodeKind::DroidRoot => ("droid", NodeKind::DroidProject, FileFilter::Jsonl),
+                    NodeKind::OmpProject => ("omp", NodeKind::OmpSession, FileFilter::OmpJsonl),
                     _ => unreachable!(),
                 };
                 let dir = preopened.expect("jsonl+subdir node");
-                let (mut listed, file_alias) = list_files(dir, &node.path);
-                let (subs, dir_sym) = list_subdirs(dir, &node.path, true);
-                local_recheck |= file_alias || dir_sym;
+                let listing =
+                    list_dir_for_node(dir, &node.path, file_filter, true, true, root_source)?;
+                local_recheck |= listing.file_alias || listing.dir_symlink;
                 node.items.clear();
-                if skip_hidden {
-                    listed.retain(|(name, _)| !name.starts_with('.'));
-                }
-                collect_jsonl_files(source, root, &node.path, listed, &mut node.items);
-                let desired = subs
+                collect_jsonl_files(source, root, &node.path, listing.files, &mut node.items);
+                let desired = listing
+                    .subdirs
                     .into_iter()
                     .map(|(n, is_sym)| (n, child_kind, inherited_recheck || is_sym))
                     .collect();
@@ -803,18 +751,38 @@ fn refresh_node(
             }
             NodeKind::ProjectSubagents(_) | NodeKind::DroidProject | NodeKind::OmpSession => {
                 let dir = preopened.expect("leaf files dir");
-                let (listed, file_alias) = list_files(dir, &node.path);
-                local_recheck |= file_alias;
+                let file_filter = match node.kind {
+                    NodeKind::ProjectSubagents("claude") => FileFilter::ClaudeSubagents,
+                    NodeKind::ProjectSubagents(_) => FileFilter::CodebuddySubagents,
+                    NodeKind::DroidProject => FileFilter::Jsonl,
+                    NodeKind::OmpSession => FileFilter::OmpSubagents,
+                    _ => unreachable!(),
+                };
+                let listing =
+                    list_dir_for_node(dir, &node.path, file_filter, false, false, root_source)?;
+                local_recheck |= listing.file_alias;
                 node.items.clear();
                 match node.kind {
                     NodeKind::ProjectSubagents(source) => {
-                        collect_subagents(source, root, &node.path, &listed, &mut node.items);
+                        collect_subagents(
+                            source,
+                            root,
+                            &node.path,
+                            &listing.files,
+                            &mut node.items,
+                        );
                     }
                     NodeKind::DroidProject => {
-                        collect_jsonl_files("droid", root, &node.path, listed, &mut node.items);
+                        collect_jsonl_files(
+                            "droid",
+                            root,
+                            &node.path,
+                            listing.files,
+                            &mut node.items,
+                        );
                     }
                     NodeKind::OmpSession => {
-                        super::collect_omp_subagents(root, &node.path, &listed, &mut node.items);
+                        collect_omp_subagents(root, &node.path, &listing.files, &mut node.items);
                     }
                     _ => unreachable!(),
                 }
@@ -822,14 +790,21 @@ fn refresh_node(
             }
             NodeKind::CodexDir => {
                 let dir = preopened.expect("codex dir");
-                let (listed, file_alias) = list_files(dir, &node.path);
-                let (subs, _) = list_subdirs(dir, &node.path, false);
-                local_recheck |= file_alias;
+                let listing = list_dir_for_node(
+                    dir,
+                    &node.path,
+                    FileFilter::Jsonl,
+                    true,
+                    false,
+                    root_source,
+                )?;
+                local_recheck |= listing.file_alias;
                 node.items.clear();
-                collect_jsonl_files("codex", root, &node.path, listed, &mut node.items);
-                let desired = subs
+                collect_jsonl_files("codex", root, &node.path, listing.files, &mut node.items);
+                let desired = listing
+                    .subdirs
                     .into_iter()
-                    .filter(|(name, _)| super::codex_history_subdir(node.path == root, name))
+                    .filter(|(name, _)| codex_history_subdir(node.path == root, name))
                     .map(|(n, _)| (n, NodeKind::CodexDir, inherited_recheck))
                     .collect();
                 sync_children(node, desired, inotify);
@@ -845,7 +820,7 @@ fn refresh_node(
                 local_recheck |= ["summary.json", "chat_history.jsonl", "events.jsonl"]
                     .into_iter()
                     .any(|name| has_alias_risk(&node.path.join(name)));
-                if let Some(found) = super::discover_grok_dir(root, node.path.clone()) {
+                if let Some(found) = discover_grok_dir(root, node.path.clone()) {
                     node.items.push(found);
                 }
                 node.clear_children();

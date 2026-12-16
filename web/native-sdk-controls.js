@@ -141,7 +141,7 @@ const NativeSdkControls = {
       const button = SdkUI.actionButton({
         action: method, label, title, icon: icons[method],
         onClick: method === 'swarm-board'
-          ? () => AgySwarmBoard.open(view)
+          ? () => { void this.openAgySwarmBoard(view); }
           : () => { view.closeToolbarMenus(); void this.action(view,method); },
       });
       if (method === 'swarm-board') button.setAttribute('aria-haspopup', 'dialog');
@@ -158,8 +158,24 @@ const NativeSdkControls = {
       }).catch(()=>{});
     }
   },
+  async openAgySwarmBoard(view) {
+    const generation = view.generation;
+    try {
+      if (typeof globalThis.AgySwarmBoard === 'undefined') {
+        await Promise.all([
+          SessionDockAssets.style('agy-swarm.css'),
+          SessionDockAssets.script('agy-swarm.js'),
+        ]);
+      }
+      if (view.current(generation) && typeof globalThis.AgySwarmBoard !== 'undefined') {
+        globalThis.AgySwarmBoard.open(view);
+      }
+    } catch (error) {
+      if (view.current(generation)) view.setFeedback(`加载 Swarm 看板失败：${error.message || error}`, true);
+    }
+  },
   close(view) {
-    AgySwarmBoard.close(view);
+    if (typeof globalThis.AgySwarmBoard !== 'undefined') globalThis.AgySwarmBoard.close(view);
     UsageUI.watchers.delete(view.pane);
     if(view.uid)this.rememberUsage(view);
     view.quotaRead?.abort();view.quotaRead=null;
@@ -767,7 +783,7 @@ const NativeSdkControls = {
       // /usage and /context refresh the always-visible footer; no menu opens.
       success=true;
     }else if(agySwarm && command==='swarm'){
-      if(arg==='board'){AgySwarmBoard.open(view);success=true;}
+      if(arg==='board'){void this.openAgySwarmBoard(view);success=true;}
       else view.setFeedback('用法：/swarm 任务，或 /swarm board 打开看板。',true);
     }else if(command==='new'){
       document.querySelector('#new-session')?.click();

@@ -1,4 +1,5 @@
-use super::{NativeSdks, Provider, blocking_io};
+use super::{NativeSdks, Provider};
+use crate::sdk_common::blocking_io;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,15 +9,57 @@ use std::{
 };
 
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_MODEL_CATALOGS: usize = 64;
+const MAX_MODEL_REFRESH_ENTRIES: usize = 128;
+
+fn insert_model_catalog(
+    catalogs: &mut std::collections::BTreeMap<String, (String, u64, Value)>,
+    key: String,
+    fp: String,
+    updated_at: u64,
+    value: Value,
+) {
+    catalogs.insert(key.clone(), (fp, updated_at, value));
+    if catalogs.len() > MAX_MODEL_CATALOGS {
+        let evict_count = catalogs.len() - MAX_MODEL_CATALOGS;
+        let mut oldest: Vec<(u64, String)> = catalogs
+            .iter()
+            .filter(|(k, _)| k.as_str() != key.as_str())
+            .map(|(k, (_, ts, _))| (*ts, k.clone()))
+            .collect();
+        oldest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, stale) in oldest.into_iter().take(evict_count) {
+            catalogs.remove(&stale);
+        }
+    }
+}
+
+fn note_model_refresh(
+    refresh_at: &mut std::collections::BTreeMap<String, Instant>,
+    key: String,
+    now: Instant,
+) {
+    if refresh_at.len() >= MAX_MODEL_CATALOGS {
+        refresh_at.retain(|_, at| at.elapsed() < MODEL_CACHE_TTL);
+    }
+    refresh_at.insert(key.clone(), now);
+    if refresh_at.len() > MAX_MODEL_REFRESH_ENTRIES {
+        let evict_count = refresh_at.len() - MAX_MODEL_REFRESH_ENTRIES;
+        let mut oldest: Vec<(Instant, String)> = refresh_at
+            .iter()
+            .filter(|(k, _)| k.as_str() != key.as_str())
+            .map(|(k, at)| (*at, k.clone()))
+            .collect();
+        oldest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, stale) in oldest.into_iter().take(evict_count) {
+            refresh_at.remove(&stale);
+        }
+    }
+}
 
 impl NativeSdks {
     fn model_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.model_locks
-            .lock()
-            .expect("SDK model locks")
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        self.model_locks.get(key)
     }
 
     fn models_cache_key_and_fp(&self, source: &str, target: &Value) -> (String, String) {
@@ -53,10 +96,13 @@ impl NativeSdks {
             return;
         }
         let now = crate::model_cache::now_ms();
-        self.model_catalogs
-            .lock()
-            .expect("SDK model catalogs")
-            .insert(key.to_owned(), (fp.to_owned(), now, value.clone()));
+        insert_model_catalog(
+            &mut self.model_catalogs.lock().expect("SDK model catalogs"),
+            key.to_owned(),
+            fp.to_owned(),
+            now,
+            value.clone(),
+        );
         if let Some(path) = self.model_cache_file(key, source) {
             let _ = blocking_io(|| crate::model_cache::save(&path, fp, value));
         }
@@ -74,7 +120,7 @@ impl NativeSdks {
             {
                 return;
             }
-            last.insert(key.clone(), Instant::now());
+            note_model_refresh(&mut last, key.clone(), Instant::now());
         }
         let sdks = self.clone();
         let source = source.to_owned();
@@ -212,10 +258,13 @@ impl NativeSdks {
                     blocking_io(|| crate::model_cache::load(&path, &fp))
                 && crate::model_cache::has_models(&value)
             {
-                self.model_catalogs
-                    .lock()
-                    .expect("SDK model catalogs")
-                    .insert(key.clone(), (fp.clone(), updated_at, value.clone()));
+                insert_model_catalog(
+                    &mut self.model_catalogs.lock().expect("SDK model catalogs"),
+                    key.clone(),
+                    fp.clone(),
+                    updated_at,
+                    value.clone(),
+                );
                 if crate::model_cache::now_ms().saturating_sub(updated_at) >= ttl_ms {
                     drop(_guard);
                     self.spawn_model_refresh(source, key, fp, target.clone());
@@ -245,10 +294,11 @@ impl NativeSdks {
                 return Ok(value);
             }
         }
-        self.model_refresh_at
-            .lock()
-            .expect("SDK model refresh")
-            .insert(key.clone(), Instant::now());
+        note_model_refresh(
+            &mut self.model_refresh_at.lock().expect("SDK model refresh"),
+            key.clone(),
+            Instant::now(),
+        );
         let result = dispatch!(
             bridge,
             bridge,

@@ -38,7 +38,54 @@ _AGY_BILLING_MODEL_RE = re.compile(
 _DROID_INFO_BRACKET = b'] INFO: ['
 _DROID_STREAMING_MARKER = b'] INFO: [Agent] Streaming result | Context: '
 _DROID_ROUTER_MARKER = b'] INFO: [Model-Router] Model transition | Context: '
+_JSONL_TS_RE = re.compile(rb'"timestamp"\s*:\s*("([^"\\]+)"|(\d+(?:\.\d+)?))')
+_CODEX_JSONL_MARKERS = (
+    b'token_usage_record',
+    b'token_count',
+    b'turn_context',
+    b'session_meta',
+    b'compacted',
+    b'thread_settings_applied',
+)
+_OMP_JSONL_MARKERS = (b'"assistant"', b'"model_usage"', b'"session"')
 _UNSET = object()
+
+
+def _jsonl_might_match(source, raw):
+    if source == 'claude':
+        return b'"assistant"' in raw
+    if source == 'codex':
+        return any(marker in raw for marker in _CODEX_JSONL_MARKERS)
+    if source == 'agy':
+        return b'PLANNER_RESPONSE' in raw or b'USER_SETTINGS_CHANGE' in raw
+    if source == 'codebuddy':
+        return b'rawUsage' in raw
+    if source == 'omp':
+        return any(marker in raw for marker in _OMP_JSONL_MARKERS)
+    return True
+
+
+def _extract_raw_timestamp(raw):
+    if raw is None or b'"timestamp"' not in raw:
+        return None
+    match = _JSONL_TS_RE.search(raw)
+    if match:
+        if match.group(2) is not None:
+            candidate = match.group(2).decode('utf-8', 'ignore')
+            return candidate if stamp(candidate) is not None else None
+        if match.group(3) is not None:
+            text = match.group(3).decode('ascii', 'ignore')
+            val = float(text) if '.' in text else int(text)
+            return val if stamp(val) is not None else None
+    try:
+        row = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(row, dict):
+        ts = row.get('timestamp')
+        if ts is not None and stamp(ts) is not None:
+            return ts
+    return None
 
 
 def stamp(value):
@@ -378,8 +425,23 @@ class Ownership:
         trash = config.get('trash_dir')
         if not directory:
             return
-        for path in Path(directory).glob('*/operation.json'):
-            op = read_json(path, {})
+        try:
+            with os.scandir(directory) as entries:
+                op_paths = [
+                    os.path.join(entry.path, 'operation.json')
+                    for entry in entries
+                    if entry.is_dir()
+                ]
+        except OSError:
+            op_paths = []
+        for path in op_paths:
+            try:
+                raw_op = Path(path).read_bytes()
+            except OSError:
+                continue
+            if b'"moving"' not in raw_op or b'true' not in raw_op:
+                continue
+            op = json.loads(raw_op) or {}
             if not op.get('moving') or op.get('phase') not in ('complete','moved','retiring','retired'):
                 continue
             at = stamp(op.get('created_ms'))
@@ -432,8 +494,11 @@ class Ledger:
     def __init__(self, directory):
         # Preserve the old index, whose rows lack machine attribution and quotas.
         self.db = sqlite3.connect(directory / 'ledger-v2.sqlite')
+        self.db.execute('pragma busy_timeout=5000')
         self.db.execute('pragma journal_mode=WAL')
         self.db.execute('pragma synchronous=NORMAL')
+        self.db.execute('pragma temp_store=MEMORY')
+        self.db.execute('pragma journal_size_limit=16777216')
         self.db.executescript('''
             create table if not exists events(source text, id text, at real, data text,
               primary key(source,id));
@@ -625,6 +690,16 @@ class Ledger:
             flush_last_at()
         elif kind == 'jsonl':
             bytes_read = 0
+            last_skipped_raw = None
+
+            def flush_skipped_ts():
+                nonlocal last_skipped_raw
+                if last_skipped_raw is not None:
+                    ts_val = _extract_raw_timestamp(last_skipped_raw)
+                    if ts_val is not None:
+                        state['last_at'] = ts_val
+                    last_skipped_raw = None
+
             with open(path_key, 'rb') as stream:
                 if offset:
                     stream.seek(offset)
@@ -633,17 +708,26 @@ class Ledger:
                     bytes_read += raw_len
                     if not raw.endswith(b'\n'):
                         break
+                    if (raw.startswith(b'{') and (raw.endswith(b'}\n') or raw.endswith(b'}\r\n'))
+                            and not _jsonl_might_match(source, raw)):
+                        if b'"timestamp"' in raw:
+                            last_skipped_raw = raw
+                        offset += raw_len
+                        continue
                     try:
                         row = json.loads(raw)
                         if isinstance(row, dict):
                             ts = row.get('timestamp')
                             if ts is not None and stamp(ts) is not None:
                                 state['last_at'] = ts
+                                last_skipped_raw = None
                         for item in parse_record(source, row, state, path_obj, offset):
                             self.put(source, item)
                     except (ValueError, TypeError, AttributeError):
+                        flush_skipped_ts()
                         incomplete(state, state.get('last_at'))
                     offset += raw_len
+            flush_skipped_ts()
             self.bytes += bytes_read
         elif source == 'grok':
             value = read_json(path_obj); self.bytes += stat.st_size
@@ -1332,11 +1416,22 @@ def summarize(ledger, config, settings, prices, statuses, now, ownership=None):
         if valid_specs:
             min_start = min(spec['start'] for spec in valid_specs)
             max_upper = max(spec['upper_bound'] for spec in valid_specs)
-            items = ledger.db.execute(
-                'select data from events e where source=? and (at is null or (at>=? and at<?)) '
-                'and not exists (select 1 from excluded_events x where x.source=e.source and x.id=e.id)',
-                (source, min_start, max_upper),
-            )
+            if source == 'codex':
+                items = ledger.db.execute(
+                    'select data from events e where source=? and at is null '
+                    'and not exists (select 1 from excluded_events x where x.source=e.source and x.id=e.id) '
+                    'union all '
+                    'select data from events e where source=? and at>=? and at<? '
+                    'and not exists (select 1 from excluded_events x where x.source=e.source and x.id=e.id)',
+                    (source, source, min_start, max_upper),
+                )
+            else:
+                items = ledger.db.execute(
+                    'select data from events where source=? and at is null '
+                    'union all '
+                    'select data from events where source=? and at>=? and at<?',
+                    (source, source, min_start, max_upper),
+                )
             single_valid = len(valid_specs) == 1
             is_grok = source == 'grok'
             for raw, in items:

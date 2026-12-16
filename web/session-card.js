@@ -10,7 +10,8 @@
     const body = mark.body.replaceAll('i-agy-fill', `sd-card-agy-${++serial}`);
     return `<svg class="ico source-icon" data-source="${key}" viewBox="${mark.box}" aria-hidden="true">${body}</svg>`;
   }
-  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
+  const esc = globalThis.SessionDockDom?.esc
+    || (value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c])));
   // Catalog titles retain the existing live-title hook without depending on its renderer.
   function sessionTitle(session) {
     const title = session.title || session.session_uid || '未命名';

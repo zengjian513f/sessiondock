@@ -75,11 +75,11 @@ def tool_thinking(page, uid, expect, screenshot=None):
         page.screenshot(path=str(screenshot), full_page=True)
 
 
-def check(fixture,base,screenshots):
-    from playwright.sync_api import sync_playwright,expect
-    with sync_playwright() as p:
-        browser=p.chromium.launch(headless=True)
-        page=browser.new_page(viewport={'width':1280,'height':900},color_scheme='light')
+def check(fixture,base,screenshots,browser):
+    from playwright.sync_api import expect
+    context=browser.new_context(viewport={'width':1280,'height':900},color_scheme='light')
+    try:
+        page=context.new_page()
         page.context.route('**/research-ledger/api/overview', lambda route: route.fulfill(
             json={'research_projects': ['m2'], 'projects_meta': {'m2': {'short': 'm2', 'dir': fixture.cwd.name}}}))
         page.context.route('**/research-ledger/experiments?*', lambda route: route.fulfill(
@@ -144,117 +144,136 @@ def check(fixture,base,screenshots):
         assert sum(f.get('method')=='droid.add_user_message' and f['params']['text']=='new Droid' for f in fixture.frames())==1
         assert sum(f.get('method')=='droid.add_user_message' and f['params']['text']=='hold' for f in fixture.frames())==1
         assert not any(f.get('method')=='droid.add_user_message' and f['params']['text'].startswith('/model') for f in fixture.frames())
-        browser.close()
+    finally:
+        context.close()
 
 
-def restart_check(fixture):
-    from playwright.sync_api import sync_playwright,expect
-    with sync_playwright() as p:
-        browser=p.chromium.launch(headless=True)
-        with fixture.server(BINARY,preserve_sdkhosts=True) as base:
-            page=browser.new_page();page.goto(base,wait_until='networkidle');open_sdk(page,fixture,expect)
-            send(page,'hold');wait_snapshot(page,fixture.uid,lambda r:r['running']);page.close()
-        checkpoint = fixture.root / 'state' / 'sdk-adapters' / 'droid' / (fixture.uid.encode().hex() + '.json')
-        saved = json.loads(checkpoint.read_text())
-        saved['items'].append({'id':'thinking:old:0', 'native_id':'old', 'role':'thinking',
-                               'native_type':'thinking', 'text':'', 'content':''})
-        checkpoint.write_text(json.dumps(saved))
-        with fixture.server(BINARY) as base:
-            page=browser.new_page();page.goto(base,wait_until='networkidle');open_sdk(page,fixture,expect)
+def restart_check(fixture,browser):
+    from playwright.sync_api import expect
+    with fixture.server(BINARY,preserve_sdkhosts=True) as base:
+        context=browser.new_context()
+        try:
+            page=context.new_page();page.goto(base,wait_until='networkidle');open_sdk(page,fixture,expect)
+            send(page,'hold');wait_snapshot(page,fixture.uid,lambda r:r['running'])
+        finally:
+            context.close()
+    checkpoint = fixture.root / 'state' / 'sdk-adapters' / 'droid' / (fixture.uid.encode().hex() + '.json')
+    saved = json.loads(checkpoint.read_text())
+    saved['items'].append({'id':'thinking:old:0', 'native_id':'old', 'role':'thinking',
+                           'native_type':'thinking', 'text':'', 'content':''})
+    checkpoint.write_text(json.dumps(saved))
+    with fixture.server(BINARY) as base:
+        context=browser.new_context()
+        try:
+            page=context.new_page();page.goto(base,wait_until='networkidle');open_sdk(page,fixture,expect)
             assert len(fixture.frames('spawn'))==1
             raw = snapshot(page,fixture.uid)['raw']
             assert raw['running']
             assert not any(i['id'] == 'thinking:old:0' for i in raw['items'])
             assert sum(f.get('method')=='droid.add_user_message' for f in fixture.frames())==1
             page.locator('#sdk-stop').click();wait_snapshot(page,fixture.uid,lambda r:not r['running'])
-        browser.close()
+        finally:
+            context.close()
 
 
-def hub_check(root, screenshots):
+def hub_check(root, screenshots, browser):
     from node_auth_fixtures import node_env,free_port,TOKEN
     from hub_fixtures import Hub
     from types import SimpleNamespace
-    from playwright.sync_api import sync_playwright,expect
+    from playwright.sync_api import expect
     f=DroidFixture(root);port=free_port();extra=node_env(Path(root),port,'127.0.0.0/8')
     with f.server(BINARY,extra) as base:
         hub_root=Path(root)/'hub';hub_root.mkdir()
         hub=Hub(BINARY.with_name('sessiondock-hub'),hub_root,[SimpleNamespace(name='DroidNode',token=TOKEN,port=port)])
         hub.start()
         try:
-            with sync_playwright() as p:
-                browser=p.chromium.launch(headless=True)
-                page=browser.new_page(viewport={'width':390,'height':844},color_scheme='dark')
+            context=browser.new_context(viewport={'width':390,'height':844},color_scheme='dark')
+            try:
+                page=context.new_page()
                 page.goto(f'http://127.0.0.1:{hub.port}',wait_until='networkidle')
                 row=page.locator('#side .item[data-uid^="droid:"]').first;expect(row).to_be_visible();uid=row.get_attribute('data-uid')
                 open_sdk(page,f,expect,uid=uid);send(page,'hub Droid');expect(page.locator('.native-sdk-pane')).to_contain_text('Droid final hub Droid')
                 tool_thinking(page,uid,expect,screenshots/'droid-tool-thinking-hub-mobile-dark.png' if screenshots else None)
                 delta_burst(page,f,expect,thinking_frames=150)
-                browser.close()
+            finally:
+                context.close()
         finally:hub.stop()
 
 
-def cli_check(root,screenshots):
+def cli_check(root,screenshots,browser):
     import json
     from private_hosts import private_hosts
     from codebuddy_cli_browser import wait_start
-    from playwright.sync_api import sync_playwright,expect
+    from playwright.sync_api import expect
     f=DroidFixture(root);config=json.loads(f.launcher.read_text());config['host_binary']=str(BINARY.with_name('ptyhost'));f.launcher.write_text(json.dumps(config))
-    with private_hosts(f.root/'host'),f.server(BINARY) as base,sync_playwright() as p:
-        browser=p.chromium.launch(headless=True);page=browser.new_page(viewport={'width':1280,'height':900});page.goto(base,wait_until='networkidle')
-        page.locator(f'#side .item[data-uid="{f.uid}"]').click();expect(page.locator('#a-chat')).to_be_visible()
-        page.locator('#a-term').click();expect(page.locator('#termpane')).to_be_visible()
-        start=wait_start(f,lambda r:'--resume' in r['args']);assert start['args'][-1]==f.sid
-        page.wait_for_function("T.ws?.readyState === WebSocket.OPEN")
-        page.locator('#termpane .xterm-helper-textarea').focus();page.keyboard.type('DROID_TERMINAL_INPUT');page.keyboard.press('Enter')
-        page.wait_for_function("() => Array.from({length:T.term.buffer.active.length},(_,i)=>T.term.buffer.active.getLine(i)?.translateToString()||'').join(' ').includes('Droid CLI echoed: DROID_TERMINAL_INPUT')")
-        if screenshots:page.screenshot(path=str(screenshots/'droid-cli-wide.png'),full_page=True)
-        page.request.post(base+'/api/session/stop',data={'uid':f.uid})
-        if not page.locator('#settings').is_visible():page.locator('#header-more-btn').click()
-        page.locator('#settings').click();page.locator('.settings-tab[data-tab="features"]').click();page.locator('[data-agent-start-mode="droid"]').select_option('cli');page.locator('#settings-dialog .modal-close').click()
-        page.locator('#new-session').click();page.locator('#new-session-form label:has(input[value="droid"])').click();page.locator('#new-cwd').fill(str(f.cwd))
-        with page.expect_response(lambda r:r.url.endswith('/api/term/create')) as created:page.locator('#new-session-go').click()
-        assert created.value.ok,created.value.text()
-        wait_start(f,lambda r:'--resume' not in r['args']);expect(page.locator('#a-chat')).to_have_attribute('aria-pressed','true')
-        page.set_viewport_size({'width':390,'height':844});page.emulate_media(color_scheme='dark')
-        page.reload(wait_until='networkidle')
-        expect(page.locator('dialog.app-popup[open]')).to_have_count(0)
-        if page.locator('body').evaluate("e => e.classList.contains('mobile-detail')"):
-            expect(page.locator('#detail .mobile-back')).to_be_visible();page.locator('#detail .mobile-back').click()
-        if not page.locator('#new-session').is_visible():page.locator('#header-more-btn').click()
-        page.locator('#new-session').click();expect(page.locator('#new-session-form label:has(input[value="droid"])')).to_be_visible()
-        if screenshots:page.screenshot(path=str(screenshots/'droid-picker-mobile-dark.png'),full_page=True)
-        browser.close()
+    with private_hosts(f.root/'host'),f.server(BINARY) as base:
+        context=browser.new_context(viewport={'width':1280,'height':900})
+        try:
+            page=context.new_page();page.goto(base,wait_until='networkidle')
+            page.locator(f'#side .item[data-uid="{f.uid}"]').click();expect(page.locator('#a-chat')).to_be_visible()
+            page.locator('#a-term').click();expect(page.locator('#termpane')).to_be_visible()
+            start=wait_start(f,lambda r:'--resume' in r['args']);assert start['args'][-1]==f.sid
+            page.wait_for_function("T.ws?.readyState === WebSocket.OPEN")
+            page.locator('#termpane .xterm-helper-textarea').focus();page.keyboard.type('DROID_TERMINAL_INPUT');page.keyboard.press('Enter')
+            page.wait_for_function("() => Array.from({length:T.term.buffer.active.length},(_,i)=>T.term.buffer.active.getLine(i)?.translateToString()||'').join(' ').includes('Droid CLI echoed: DROID_TERMINAL_INPUT')")
+            if screenshots:page.screenshot(path=str(screenshots/'droid-cli-wide.png'),full_page=True)
+            page.request.post(base+'/api/session/stop',data={'uid':f.uid})
+            if not page.locator('#settings').is_visible():page.locator('#header-more-btn').click()
+            page.locator('#settings').click();page.locator('.settings-tab[data-tab="features"]').click();page.locator('[data-agent-start-mode="droid"]').select_option('cli');page.locator('#settings-dialog .modal-close').click()
+            page.locator('#new-session').click();page.locator('#new-session-form label:has(input[value="droid"])').click();page.locator('#new-cwd').fill(str(f.cwd))
+            with page.expect_response(lambda r:r.url.endswith('/api/term/create')) as created:page.locator('#new-session-go').click()
+            assert created.value.ok,created.value.text()
+            wait_start(f,lambda r:'--resume' not in r['args']);expect(page.locator('#a-chat')).to_have_attribute('aria-pressed','true')
+            page.set_viewport_size({'width':390,'height':844});page.emulate_media(color_scheme='dark')
+            page.reload(wait_until='networkidle')
+            expect(page.locator('dialog.app-popup[open]')).to_have_count(0)
+            if page.locator('body').evaluate("e => e.classList.contains('mobile-detail')"):
+                expect(page.locator('#detail .mobile-back')).to_be_visible();page.locator('#detail .mobile-back').click()
+            if not page.locator('#new-session').is_visible():page.locator('#header-more-btn').click()
+            page.locator('#new-session').click();expect(page.locator('#new-session-form label:has(input[value="droid"])')).to_be_visible()
+            if screenshots:page.screenshot(path=str(screenshots/'droid-picker-mobile-dark.png'),full_page=True)
+        finally:
+            context.close()
 
 
-def trash_check(root):
+def trash_check(root,browser):
     from trash_interactions_browser import confirm
-    from playwright.sync_api import sync_playwright,expect
+    from playwright.sync_api import expect
     f=DroidFixture(root);settings=f.path.with_suffix('.settings.json');settings.write_text('{"modelId":"fake-droid"}');trash=Path(root)/'trash';trash.mkdir()
-    with f.server(BINARY,{'SESSIONDOCK_TRASH_DIR':str(trash)}) as base,sync_playwright() as p:
-        browser=p.chromium.launch(headless=True);page=browser.new_page();page.goto(base,wait_until='networkidle')
-        page.locator(f'#side .item[data-uid="{f.uid}"]').click()
-        if not page.locator('#a-session-action').is_visible():page.locator('#a-more').click()
-        page.locator('#a-session-action').click();confirm(page,True)
-        expect(page.locator('#detail')).to_contain_text('已移入回收站');assert not f.path.exists() and not settings.exists()
-        page.locator('#detail-open-trash').click();page.locator('.trash-item [data-act=restore]').click()
-        expect(page.locator('#trash-list')).to_contain_text('没有已删除的会话');assert f.path.is_file() and settings.is_file()
-        browser.close()
+    with f.server(BINARY,{'SESSIONDOCK_TRASH_DIR':str(trash)}) as base:
+        context=browser.new_context()
+        try:
+            page=context.new_page();page.goto(base,wait_until='networkidle')
+            page.locator(f'#side .item[data-uid="{f.uid}"]').click()
+            if not page.locator('#a-session-action').is_visible():page.locator('#a-more').click()
+            page.locator('#a-session-action').click();confirm(page,True)
+            expect(page.locator('#detail')).to_contain_text('已移入回收站');assert not f.path.exists() and not settings.exists()
+            page.locator('#detail-open-trash').click();page.locator('.trash-item [data-act=restore]').click()
+            expect(page.locator('#trash-list')).to_contain_text('没有已删除的会话');assert f.path.is_file() and settings.is_file()
+        finally:
+            context.close()
 
 
 def main():
+    from playwright.sync_api import sync_playwright
     ap=argparse.ArgumentParser();ap.add_argument('--screenshots',type=Path);args=ap.parse_args()
     if args.screenshots:args.screenshots.mkdir(parents=True,exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='sessiondock-droid-browser-') as root:
-        f=DroidFixture(root)
-        rows = [json.loads(line) for line in f.path.read_text().splitlines()]
-        rows[-1]['message']['content'].insert(0, {'type': 'thinking', 'thinking': THINKING})
-        f.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
-        with f.server(BINARY, {'SESSIONDOCK_LABDESK_URL': '/research-ledger/'}) as base:
-            check(f,base,args.screenshots)
-    with tempfile.TemporaryDirectory(prefix='sessiondock-droid-restart-') as root:restart_check(DroidFixture(root))
-    with tempfile.TemporaryDirectory(prefix='sessiondock-droid-hub-') as root:hub_check(root,args.screenshots)
-    with tempfile.TemporaryDirectory(prefix='sessiondock-droid-cli-') as root:cli_check(root,args.screenshots)
-    with tempfile.TemporaryDirectory(prefix='sessiondock-droid-trash-') as root:trash_check(root)
+    with sync_playwright() as p:
+        browser=p.chromium.launch(headless=True)
+        try:
+            with tempfile.TemporaryDirectory(prefix='sessiondock-droid-browser-') as root:
+                f=DroidFixture(root)
+                rows = [json.loads(line) for line in f.path.read_text().splitlines()]
+                rows[-1]['message']['content'].insert(0, {'type': 'thinking', 'thinking': THINKING})
+                f.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+                with f.server(BINARY, {'SESSIONDOCK_LABDESK_URL': '/research-ledger/'}) as base:
+                    check(f,base,args.screenshots,browser)
+            with tempfile.TemporaryDirectory(prefix='sessiondock-droid-restart-') as root:restart_check(DroidFixture(root),browser)
+            with tempfile.TemporaryDirectory(prefix='sessiondock-droid-hub-') as root:hub_check(root,args.screenshots,browser)
+            with tempfile.TemporaryDirectory(prefix='sessiondock-droid-cli-') as root:cli_check(root,args.screenshots,browser)
+            with tempfile.TemporaryDirectory(prefix='sessiondock-droid-trash-') as root:trash_check(root,browser)
+        finally:
+            browser.close()
     print('Droid SDK Chromium: PASS')
 
 

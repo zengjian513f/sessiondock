@@ -108,15 +108,7 @@ fn compact(input: &mut Input) {
 }
 const UPSERT_INPUT: &str = "INSERT INTO inputs VALUES (?1,?2,?3,?4) ON CONFLICT(scope,id) DO UPDATE SET active=excluded.active,row=excluded.row";
 
-fn blocking_io<T>(f: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(f)
-    } else {
-        f()
-    }
-}
+use crate::sdk_common::blocking_io;
 
 fn hot(input: &Input) -> bool {
     !terminal(input) || !input.runtime_state.is_empty()

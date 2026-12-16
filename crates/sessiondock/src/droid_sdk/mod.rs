@@ -8,13 +8,12 @@ mod protocol;
 mod transport;
 mod writers;
 use crate::sdk_common::hosted::{
-    ControlReply, HostedLive, StderrRing, check_settings_action, discard_idle_session,
-    find_cached_models, impl_hosted_live, probe_unattached_models, publish_live, send_control,
+    ControlReply, HostedLive, StderrRing, check_settings_action, checkpoint_owners_for,
+    discard_idle_session, empty_project_creation_path, find_cached_models, impl_hosted_live,
+    observed_model_from_target, probe_unattached_models, publish_live, register_created_session,
+    remove_session_if_same, resolve_select_transcript, send_control,
 };
-use crate::sdk_common::{
-    canonical_create_cwd, check_create_request, hosted_error_kind, pending_session_value,
-    resolve_project_transcript,
-};
+use crate::sdk_common::{blocking_io, hosted_error_kind};
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -359,11 +358,13 @@ impl Bridge {
         &self,
         identities: &[(String, String)],
     ) -> Vec<(String, process_links::Process)> {
-        let Some(state) = &self.state_dir else {
-            return Vec::new();
-        };
-        crate::native_sdk::resources::checkpoint_owners(&self.proc_root, state, "droid", identities)
-            .await
+        checkpoint_owners_for(
+            self.state_dir.as_deref(),
+            &self.proc_root,
+            "droid",
+            identities,
+        )
+        .await
     }
 
     /// Admission checks ownership, not UI readiness. A lost connection or failed
@@ -379,7 +380,7 @@ impl Bridge {
         } else if let Some(state) = &self.state_dir {
             let path =
                 crate::sdk_common::checkpoint_file(&state.join("sdk-adapters/droid"), uid, sid);
-            match std::fs::read(path) {
+            match blocking_io(|| std::fs::read(&path)) {
                 Ok(bytes) => {
                     serde_json::from_slice::<Live>(&bytes)
                         .map_err(|_| "droid_sdk_session_busy: SDK 所有权检查点无法读取")?
@@ -419,7 +420,7 @@ impl Bridge {
         let session = self.select(target)?;
         if lock(&session.live).checkpoint.is_none() {
             let path = self.checkpoint_path(&session)?;
-            match std::fs::read(&path) {
+            match blocking_io(|| std::fs::read(&path)) {
                 Ok(bytes) => {
                     let mut restored: Live =
                         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
@@ -488,17 +489,7 @@ impl Bridge {
 
     pub(crate) fn empty_creation_path(&self, uid: &str, sid: &str, cwd: &Path) -> Option<PathBuf> {
         self.native_home().ok()?;
-        if cwd.canonicalize().ok()?.as_path() != cwd {
-            return None;
-        }
-        let path = self
-            .root
-            .join(project_key(cwd))
-            .join(format!("{sid}.jsonl"));
-        (crate::sessions::uid_for("droid", &path) == uid
-            && std::fs::symlink_metadata(&path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
-        .then_some(path)
+        empty_project_creation_path(&self.root, "droid", uid, sid, cwd, project_key)
     }
 
     async fn stop_host(&self, key: &str) -> Result<(), String> {
@@ -707,31 +698,14 @@ impl Bridge {
         }
         self.native_home()?;
         let legacy = self.root.join(format!("{sid}.jsonl"));
-        let (path, seed) = if target["sdk_pending"] == true {
-            let path = resolve_project_transcript(&self.root, "droid", uid, sid, Some(legacy))
-                .or_else(|err| self.empty_creation_path(uid, sid, &cwd).ok_or(err))?;
-            let seed = if !path.is_file() {
-                json!({
-                    "model": target["sdk_model"],
-                    "effort": target["sdk_effort"],
-                })
-            } else {
-                Value::Null
-            };
-            (path, seed)
-        } else {
-            (
-                resolve_project_transcript(&self.root, "droid", uid, sid, Some(legacy))?,
-                Value::Null,
-            )
-        };
+        let (path, seed) =
+            resolve_select_transcript(&self.root, "droid", target, uid, sid, Some(legacy), || {
+                self.empty_creation_path(uid, sid, &cwd)
+            })?;
         let mut session = Session::new(uid.into(), sid.into(), cwd, path, &seed);
         // Historical evidence is display-only until JSON-RPC reports the
         // runtime's model. Never turn a resumed transcript into a CLI override.
-        session.observed_model = target["observed_model"]
-            .as_str()
-            .filter(|model| !model.is_empty() && *model != "<synthetic>")
-            .map(str::to_owned);
+        session.observed_model = observed_model_from_target(target);
         let session = Arc::new(session);
         state.sessions.insert(uid.into(), session.clone());
         Ok(session)
@@ -740,32 +714,21 @@ impl Bridge {
     fn create(&self, target: &Value, input: &Value) -> Result<Value, String> {
         self.native_home()?;
         let mut state = lock(&self.state);
-        let (request, identity, cached) =
-            check_create_request(&state.creates, target, input, "droid_sdk")?;
-        if let Some(receipt) = cached {
-            return Ok(receipt);
-        }
-        let cwd = canonical_create_cwd(target, "droid_sdk")?;
-        let sid = uuid()?;
-        let path = self
-            .root
-            .join(project_key(&cwd))
-            .join(format!("{sid}.jsonl"));
-        let uid = crate::sessions::uid_for("droid", &path);
-        let session = Arc::new(Session::new(
-            uid.clone(),
-            sid.clone(),
-            cwd.clone(),
-            path,
+        let BridgeState {
+            sessions, creates, ..
+        } = &mut *state;
+        register_created_session(
+            "droid",
+            "droid_sdk",
+            &self.root,
+            sessions,
+            creates,
+            target,
             input,
-        ));
-        let mut receipt = session.receipt();
-        receipt["session"] = pending_session_value(&uid, "droid", &sid, &cwd, &input["model"]);
-        state.sessions.insert(uid, session);
-        state
-            .creates
-            .insert(request.into(), (identity, receipt.clone()));
-        Ok(receipt)
+            project_key,
+            |uid, sid, cwd, path| Arc::new(Session::new(uid, sid, cwd, path, input)),
+            Session::receipt,
+        )
     }
 
     pub async fn call(
@@ -884,13 +847,7 @@ impl Bridge {
                 let uid = session.uid.clone();
                 discard_idle_session("droid", &session.live, &session.stop, || {
                     let mut state = lock(&self.state);
-                    if state
-                        .sessions
-                        .get(&uid)
-                        .is_some_and(|current| Arc::ptr_eq(current, &session))
-                    {
-                        state.sessions.remove(&uid);
-                    }
+                    remove_session_if_same(&mut state.sessions, &uid, &session);
                     state
                         .creates
                         .retain(|_, (_, receipt)| receipt["uid"] != uid);

@@ -383,6 +383,7 @@ impl Catalog {
                             if let Err(error) = observer.observe_native() {
                                 crate::log::warn("kiro.native_observation", json!({"error":error}));
                             }
+                            observer.prune_native_observed(false);
                         }).await;
                     }
                 }
@@ -635,7 +636,29 @@ impl Catalog {
                 writes.summaries.extend(summaries)
             })?;
         }
+        self.prune_native_observed(true);
         self.flush_projections(&mut writes)
+    }
+
+    fn prune_native_observed(&self, check_disk: bool) {
+        let snapshot = self.manifest();
+        let mut observed = self.native_observed.lock().unwrap();
+        if observed.is_empty() {
+            return;
+        }
+        observed.retain(|path, _| {
+            let live = path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .is_some_and(|sid| {
+                    snapshot
+                        .entries
+                        .get(sid)
+                        .is_some_and(|entry| !entry.deleted && entry.host_key.is_none())
+                });
+            live && (!check_disk || path.exists())
+        });
     }
 
     pub(crate) fn recover_native(
@@ -744,6 +767,7 @@ impl Catalog {
                 writes.summaries.remove(&entry.sid);
                 writes.removals.insert(entry.path.clone());
             })?;
+            catalog.prune_native_observed(false);
             Self::remove_projection(&entry.path)?;
             writes.removals.remove(&entry.path);
             Ok(())

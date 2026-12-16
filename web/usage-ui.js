@@ -2,7 +2,8 @@
 
 // Shared labels and quota identity for SDK and conversation status bars.
 const UsageUI = (() => {
-  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+  const el = globalThis.SessionDockDom?.el
+    || ((tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; });
   return {
   sessions: new Map(),
   accounts: new Map(),
@@ -225,7 +226,7 @@ const UsageUI = (() => {
         if (!document.hidden && !globalThis.SessionDockSleep?.sleeping && this.clocks.size) this.flushClocks();
       });
     }
-    if (this.clock == null) this.clock = setInterval(() => this.flushClocks(),1000);
+    if (this.clock == null) this.clock = setInterval(() => this.flushClocks(), 15000);
   },
   groups(buckets) {
     const groups = new Map();
@@ -267,8 +268,9 @@ const UsageUI = (() => {
   paintQuotaMenu(menu, quota, groups) {
     let section=menu.querySelector(':scope > .sdk-other-quotas');
     if(!section){section=el('section','sdk-usage-group sdk-other-quotas');menu.append(section);}
-    const signature=JSON.stringify([groups,quota?.captured_at,quota?.error]);
     section.hidden=!groups.length;
+    if (!groups.length && section.dataset.quota === 'empty') return;
+    const signature=groups.length ? JSON.stringify([groups,quota?.captured_at,quota?.error]) : 'empty';
     if(section.dataset.quota===signature)return;
     section.dataset.quota=signature;section.replaceChildren();
     if(!groups.length)return;

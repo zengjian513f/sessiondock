@@ -1,8 +1,8 @@
 [package]
 name = "ptyhost"
-version = "0.1.0"
-edition = "2024"
-publish = false
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
 description = "ptyhost：独立终端后端，每个 CLI 会话一个独立进程，pty + 本地 socket"
 
 [[bin]]

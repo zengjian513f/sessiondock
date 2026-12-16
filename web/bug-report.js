@@ -330,6 +330,7 @@ async function openBugReportDialog() {
   modelCatalogs.clear(); // 每次打开都读一遍：CLI 升级或换配置后列表会变
   if (bugReportWorkerEnabled()) BugReportModels.refresh();
   dialog.showModal();
+  void ConversationUI.ensureVoiceInput();
   closeBugReportAttachMenu();
   autoGrow($('#bug-report-description'));
   setTimeout(() => $('#bug-report-description').focus(), 0);

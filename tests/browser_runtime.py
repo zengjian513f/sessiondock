@@ -5,6 +5,27 @@ import time
 from frontend_paths import entry_asset, frontend_dir
 
 
+def install_chromium_hook():
+    """Ensure direct pw.chromium.launch() calls also honor PLAYWRIGHT_CHROMIUM_EXECUTABLE."""
+    try:
+        from playwright.sync_api import BrowserType
+    except ImportError:
+        return False
+    if getattr(BrowserType.launch, "_sessiondock_hooked", False):
+        return True
+    original = BrowserType.launch
+
+    def hooked_launch(self, *args, **kwargs):
+        executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE")
+        if executable and self.name == "chromium" and not kwargs.get("executable_path"):
+            kwargs["executable_path"] = executable
+        return original(self, *args, **kwargs)
+
+    hooked_launch._sessiondock_hooked = True
+    BrowserType.launch = hooked_launch
+    return True
+
+
 def launch_chromium(pw, *, headless=True, **kwargs):
     """Launch Chromium honoring PLAYWRIGHT_CHROMIUM_EXECUTABLE when set."""
     options = {"headless": headless, **kwargs}
@@ -12,6 +33,9 @@ def launch_chromium(pw, *, headless=True, **kwargs):
     if executable and not options.get("executable_path"):
         options["executable_path"] = executable
     return pw.chromium.launch(**options)
+
+
+install_chromium_hook()
 
 
 def entry_pattern() -> str:

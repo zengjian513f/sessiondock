@@ -9,15 +9,7 @@ const SETTLE_COLD_SQL: &str = "UPDATE records SET row=json_set(row,'$.turn_statu
             WHERE active=0 AND scope=?1 AND json_extract(row,'$.turn_id')=?2 AND json_extract(row,'$.state')='sent'
             AND json_extract(row,'$.turn_status') IS NOT ?3";
 
-fn blocking_io<T>(f: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(f)
-    } else {
-        f()
-    }
-}
+use crate::sdk_common::blocking_io;
 
 pub(super) struct Ledger(Mutex<Connection>);
 impl Ledger {
@@ -187,5 +179,89 @@ impl Ledger {
             stmt.query_row([scope, id], |r| r.get(0))
                 .map_err(io::Error::other)
         })
+    }
+
+    pub fn index_receipt_lookups(&self) -> io::Result<()> {
+        blocking_io(|| {
+            self.0
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "CREATE INDEX IF NOT EXISTS receipt_requests ON records(json_extract(row,'$.request_id')) WHERE scope='';
+                     CREATE INDEX IF NOT EXISTS receipt_sids ON records(json_extract(row,'$.row.sid')) WHERE scope='';",
+                )
+                .map_err(io::Error::other)
+        })
+    }
+
+    pub fn load_recent_cold<T: DeserializeOwned>(
+        &self,
+        limit: usize,
+    ) -> io::Result<(Vec<(String, T)>, bool)> {
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut raw: Vec<(String, String)> = blocking_io(|| {
+            let db = self.0.lock().unwrap();
+            let mut query = db
+                .prepare_cached(
+                    "SELECT id,row FROM records WHERE scope='' AND active=0 ORDER BY rowid DESC LIMIT ?1",
+                )
+                .map_err(io::Error::other)?;
+            query
+                .query_map([fetch], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(io::Error::other)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(io::Error::other)
+        })?;
+        let has_more = raw.len() > limit;
+        if has_more {
+            raw.truncate(limit);
+        }
+        raw.reverse();
+        let rows = raw
+            .into_iter()
+            .map(|(id, row)| Ok((id, serde_json::from_str(&row)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok((rows, has_more))
+    }
+
+    pub fn find_by_request_id<T: DeserializeOwned>(
+        &self,
+        request_id: &str,
+    ) -> io::Result<Option<T>> {
+        let row: Option<String> = blocking_io(|| {
+            let db = self.0.lock().unwrap();
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT row FROM records WHERE scope='' AND json_extract(row,'$.request_id')=?1 ORDER BY rowid DESC LIMIT 1",
+                )
+                .map_err(io::Error::other)?;
+            stmt.query_row([request_id], |r| r.get(0))
+                .optional()
+                .map_err(io::Error::other)
+        })?;
+        row.map(|r| serde_json::from_str(&r).map_err(io::Error::other))
+            .transpose()
+    }
+
+    pub fn find_by_sid<T: DeserializeOwned>(&self, sid: &str) -> io::Result<Vec<(String, T)>> {
+        let raw: Vec<(String, String)> = blocking_io(|| {
+            let db = self.0.lock().unwrap();
+            let mut stmt = db
+                .prepare_cached(
+                    "SELECT id,row FROM records WHERE scope='' AND json_extract(row,'$.row.sid')=?1 ORDER BY rowid",
+                )
+                .map_err(io::Error::other)?;
+            stmt.query_map([sid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(io::Error::other)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(io::Error::other)
+        })?;
+        raw.into_iter()
+            .map(|(id, row)| Ok((id, serde_json::from_str(&row)?)))
+            .collect()
     }
 }

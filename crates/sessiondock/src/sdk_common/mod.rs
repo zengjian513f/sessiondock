@@ -5,6 +5,7 @@ pub(crate) mod host;
 pub(crate) mod hosted;
 pub(crate) mod outbox;
 pub(crate) mod projection;
+pub(crate) mod stream_json;
 pub(crate) mod usage;
 pub(crate) mod writers;
 
@@ -91,7 +92,116 @@ pub(crate) fn uuid_v4() -> Result<String, getrandom::Error> {
     ))
 }
 
-pub(crate) fn save_atomic(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+pub(crate) fn blocking_io<T>(f: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WeakLocks(
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+);
+
+impl WeakLocks {
+    pub(crate) fn get(&self, key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = map.get(key).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        if map.len() >= 64 {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(key.to_owned(), std::sync::Arc::downgrade(&lock));
+        lock
+    }
+}
+
+pub(crate) struct BoundedSet {
+    max_entries: usize,
+    entries: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl BoundedSet {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: String) {
+        let now = std::time::Instant::now();
+        if self.entries.insert(key.clone(), now).is_none() && self.entries.len() > self.max_entries
+        {
+            let keep_target = (self.max_entries * 3 / 4).max(1);
+            let evict_count = self.entries.len().saturating_sub(keep_target);
+            let mut oldest: Vec<(std::time::Instant, String)> = self
+                .entries
+                .iter()
+                .filter(|(k, _)| k.as_str() != key.as_str())
+                .map(|(k, at)| (*at, k.clone()))
+                .collect();
+            oldest.sort_by_key(|(at, _)| *at);
+            for (_, stale) in oldest.into_iter().take(evict_count) {
+                self.entries.remove(&stale);
+            }
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> bool {
+        self.entries.remove(key).is_some()
+    }
+
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+}
+
+pub(crate) struct BoundedMap<V> {
+    max_entries: usize,
+    entries: std::collections::HashMap<String, (V, std::time::Instant)>,
+}
+
+impl<V> BoundedMap<V> {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&V> {
+        self.entries.get(key).map(|(value, _)| value)
+    }
+
+    pub(crate) fn insert(&mut self, key: String, value: V) {
+        let now = std::time::Instant::now();
+        if self.entries.insert(key.clone(), (value, now)).is_none()
+            && self.entries.len() > self.max_entries
+        {
+            let keep_target = (self.max_entries * 3 / 4).max(1);
+            let evict_count = self.entries.len().saturating_sub(keep_target);
+            let mut oldest: Vec<(std::time::Instant, String)> = self
+                .entries
+                .iter()
+                .filter(|(k, _)| k.as_str() != key.as_str())
+                .map(|(k, (_, at))| (*at, k.clone()))
+                .collect();
+            oldest.sort_by_key(|(at, _)| *at);
+            for (_, stale) in oldest.into_iter().take(evict_count) {
+                self.entries.remove(&stale);
+            }
+        }
+    }
+}
+
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let temporary = path.with_extension("tmp");
     let result = (|| -> io::Result<()> {
@@ -103,7 +213,7 @@ pub(crate) fn save_atomic(path: &Path, value: &impl serde::Serialize) -> io::Res
             options.mode(0o600);
         }
         let mut file = options.open(&temporary)?;
-        file.write_all(&serde_json::to_vec(value).map_err(io::Error::other)?)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&temporary, path)
     })();
@@ -113,13 +223,21 @@ pub(crate) fn save_atomic(path: &Path, value: &impl serde::Serialize) -> io::Res
     result
 }
 
+pub(crate) fn save_atomic(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    blocking_io(|| write_atomic_bytes(path, &bytes))
+}
+
 pub(crate) fn save_atomic_sync_dir(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
-    save_atomic(path, value)?;
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        std::fs::File::open(parent)?.sync_all()?;
-    }
-    Ok(())
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    blocking_io(|| {
+        write_atomic_bytes(path, &bytes)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn save_atomic_unique(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
@@ -127,31 +245,34 @@ pub(crate) fn save_atomic_unique(path: &Path, value: &impl serde::Serialize) -> 
     let Some(parent) = path.parent() else {
         return Ok(());
     };
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(parent)?;
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     let suffix = getrandom::u64().map_err(io::Error::other)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "atomic.json".into());
     let temp = parent.join(format!(".{name}.{suffix:016x}.tmp"));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let result = (|| {
-        let mut file = options.open(&temp)?;
-        file.write_all(&serde_json::to_vec(value).map_err(io::Error::other)?)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    blocking_io(|| {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(parent)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let result = (|| {
+            let mut file = options.open(&temp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&temp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
+    })
 }
 
 pub(crate) fn native_projects_home(

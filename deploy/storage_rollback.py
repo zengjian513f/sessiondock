@@ -13,20 +13,27 @@ import sqlite3
 import sys
 
 
-def write(path, value):
-    temporary = path.with_suffix('.rollback-tmp')
-    with open(temporary, 'w', encoding='utf-8') as stream:
-        os.chmod(temporary, 0o600)
-        json.dump(value, stream, ensure_ascii=False, separators=(',', ':'))
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+def fsync_dir(directory):
     if os.name != 'nt':
-        fd = os.open(path.parent, os.O_RDONLY)
+        fd = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
+
+
+def write(path, value):
+    temporary = path.with_suffix('.rollback-tmp')
+    try:
+        with open(temporary, 'w', encoding='utf-8') as stream:
+            os.chmod(temporary, 0o600)
+            json.dump(value, stream, ensure_ascii=False, separators=(',', ':'))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        fsync_dir(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def remove_database(path):
@@ -80,22 +87,20 @@ def export_abandoned_streams(root):
         if not pieces:
             continue
         temporary = target.with_suffix('.rollback-tmp')
-        with open(temporary, 'wb') as out:
-            os.chmod(temporary, 0o600)
-            for offset, path in sorted(pieces.items()):
-                if out.tell() != offset:
-                    raise ValueError('incomplete SDK output segments')
-                with (gzip.open(path, 'rb') if path.suffix == '.gz' else open(path, 'rb')) as incoming:
-                    shutil.copyfileobj(incoming, out)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(temporary, target)
-        if os.name != 'nt':
-            fd = os.open(target.parent, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+        try:
+            with open(temporary, 'wb') as out:
+                os.chmod(temporary, 0o600)
+                for offset, path in sorted(pieces.items()):
+                    if out.tell() != offset:
+                        raise ValueError('incomplete SDK output segments')
+                    with (gzip.open(path, 'rb') if path.suffix == '.gz' else open(path, 'rb')) as incoming:
+                        shutil.copyfileobj(incoming, out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temporary, target)
+            fsync_dir(target.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def export(root):
@@ -143,12 +148,16 @@ def export(root):
         if target.exists():
             continue
         temporary = target.with_suffix('.rollback-tmp')
-        with gzip.open(path, 'rb') as source, open(temporary, 'wb') as out:
-            os.chmod(temporary, 0o600)
-            shutil.copyfileobj(source, out)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(temporary, target)
+        try:
+            with gzip.open(path, 'rb') as source, open(temporary, 'wb') as out:
+                os.chmod(temporary, 0o600)
+                shutil.copyfileobj(source, out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temporary, target)
+            fsync_dir(target.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

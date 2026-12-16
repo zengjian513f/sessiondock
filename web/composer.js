@@ -58,9 +58,11 @@ const nodeConversationDraftEnabled = node => !HUB_MODE
 const conversationDraftEnabled = uid => conversationSendEnabled() && nodeConversationDraftEnabled(nodeOf(uid));
 const newComposerDraft = () => ({text:'', attachments:[], quotes:[], nextAttachmentNumber:1,
   revision:0, editVersion:0, savedVersion:0});
+const COMPOSER_HISTORY_CACHE_MAX = 64;
 const composerHydrations = new Map();
 let composerDraftWrites = Promise.resolve();
-const composerSaveQueues = new Map();
+const composerSaveQueues = new WeakMap();
+const activeComposerSaves = new Set();
 function composerDraftOwner(uid) {
   const seen = new Set();
   while (composerDraftAliases.has(uid) && !seen.has(uid)) {
@@ -478,7 +480,7 @@ async function followServerDraft(uid, revision = null) {
 /** A draft changed on the server (UI event): read it now instead of at the
  *  next input CHECK. A read already in flight may predate that write. */
 function followPushedDraft() {
-  if (SdkView.pane) void CodexSdkCompose.follow(SdkView.active);
+  if (SdkView.pane) void CodexSdkCompose.follow(SdkView.active, true);
   if (!composerUid) return;
   if (composerFollowBusy) { composerFollowPushed = true; return; }
   void followServerDraft(composerUid, Infinity);
@@ -581,8 +583,13 @@ function persistComposerDraft(uid = composerUid, {waitForPause = false} = {}) {
       }
     }
   })();
-  composerSaveQueues.set(draft,task);
-  composerDraftWrites=Promise.all([...composerSaveQueues.values()]);
+  composerSaveQueues.set(draft, task);
+  activeComposerSaves.add(task);
+  composerDraftWrites = Promise.all([...activeComposerSaves]);
+  task.finally(() => {
+    if (composerSaveQueues.get(draft) === task) composerSaveQueues.delete(draft);
+    activeComposerSaves.delete(task);
+  });
   return task;
 }
 // Retry storage, never SEND: keep unsaved text/Files in memory until the
@@ -763,6 +770,8 @@ async function composerHistoryItems(uid) {
     const stamp = composerHistoryStamp(entry);
     const cached = composerInputHistoryCache.get(uid);
     if (cached?.stamp === stamp) {
+      composerInputHistoryCache.delete(uid);
+      composerInputHistoryCache.set(uid, cached);
       items = cached.items.map(item => ({ ...item }));
     } else {
       const query = new URLSearchParams({uid});
@@ -773,9 +782,13 @@ async function composerHistoryItems(uid) {
         id: `native-${index}`, text: String(item.text || ''), ts: item.ts || null,
       })).filter(item => item.text.trim());
       const resultStamp = `${data.end || 0}:${data.version?.head || ''}:${data.anchor || ''}`;
+      composerInputHistoryCache.delete(uid);
       composerInputHistoryCache.set(uid, {
         stamp: resultStamp, items: items.map(item => ({ ...item })),
       });
+      while (composerInputHistoryCache.size > COMPOSER_HISTORY_CACHE_MAX) {
+        composerInputHistoryCache.delete(composerInputHistoryCache.keys().next().value);
+      }
     }
   }
   return items.map(item => ({ ...item }));
@@ -991,6 +1004,7 @@ function renderComposer() {
     $('#composer').classList.add('hidden');
     $('#conversation-status')?.classList.add('hidden');
     if (typeof syncConversationStatusClass === 'function') syncConversationStatusClass();
+    syncComposerCheckTimer();
     return;
   }
   const shell = typeof sessionIsPtyOnly === 'function' && sessionIsPtyOnly(S.sel);
@@ -1014,7 +1028,12 @@ function renderComposer() {
   $('#right')?.classList.toggle('shell-session', !!shell);
   $('#right')?.classList.toggle('terminal-first', !!first);
   switchComposerDraft(show && !S.agent ? S.sel : null);
-  if (show) { syncComposerMode(); renderComposerInputStatus(); }
+  if (show) {
+    void ConversationUI.ensureVoiceInput();
+    syncComposerMode();
+    renderComposerInputStatus();
+  }
+  syncComposerCheckTimer();
   if (first && typeof layoutTermPane === 'function') layoutTermPane();
 }
 
@@ -1301,6 +1320,7 @@ function resetComposerPendingNotice() {
 function renderComposerInputStatus() {
   // Late CHECK/draft replies still update their model, but must not render
   // hidden questions or scroll the covered ordinary conversation.
+  syncComposerCheckTimer();
   if (SessionContentView.kind) return;
   const node = $('#composer-input-status');
   const draft = composerDrafts.get(composerDraftOwner(composerUid));
@@ -1479,7 +1499,7 @@ async function pollComposerInput() {
   if (SessionDockNetwork.paused) return;
   const uid=composerUid;
   if (!uid || !conversationSendEnabled() || document.hidden || composerSending || composerInputProbeBusy
-      || !$('#composer').getClientRects().length || !takenOver(uid)) return;
+      || SessionContentView.kind || !takenOver(uid) || !$('#composer').getClientRects().length) return;
   composerInputProbeBusy=true;
   composerCheckOutput=false;
   let data;
@@ -1503,14 +1523,38 @@ async function pollComposerInput() {
 const COMPOSER_CHECK_MS = 1500, COMPOSER_CHECK_IDLE_MS = 6000;
 let composerCheckDelay = COMPOSER_CHECK_MS, composerCheckDue = 0, composerCheckTimer = 0;
 let composerCheckBasis = '', composerCheckOutput = false, composerCheckPoll = null;
+function composerCheckNeeded() {
+  return Boolean(composerCheckPoll && composerUid && conversationSendEnabled()
+    && !document.hidden && !SessionDockNetwork.paused && !SessionContentView.kind
+    && takenOver(composerUid));
+}
+function syncComposerCheckTimer() {
+  if (!composerCheckNeeded()) {
+    clearTimeout(composerCheckTimer);
+    composerCheckTimer = 0;
+    composerCheckDue = 0;
+    return;
+  }
+  if (!composerCheckTimer) armComposerChecks();
+}
 function armComposerChecks() {
   clearTimeout(composerCheckTimer);
+  if (!composerCheckNeeded()) {
+    composerCheckTimer = 0;
+    composerCheckDue = 0;
+    return;
+  }
   composerCheckDue = performance.now() + composerCheckDelay;
-  composerCheckTimer = setTimeout(() => { armComposerChecks(); composerCheckPoll?.(); }, composerCheckDelay);
+  composerCheckTimer = setTimeout(() => {
+    composerCheckTimer = 0;
+    composerCheckPoll?.();
+    armComposerChecks();
+  }, composerCheckDelay);
 }
 function composerChecksFast() {
   composerCheckDelay = COMPOSER_CHECK_MS;
-  if (composerCheckPoll && composerCheckDue - performance.now() > COMPOSER_CHECK_MS) armComposerChecks();
+  if (!composerCheckNeeded()) { syncComposerCheckTimer(); return; }
+  if (!composerCheckTimer || composerCheckDue - performance.now() > COMPOSER_CHECK_MS) armComposerChecks();
 }
 function noteComposerTermOutput(view) {
   if (!composerUid || takenOver(composerUid) !== view.name) return;
@@ -1527,10 +1571,14 @@ function noteComposerCheck(uid, data) {
 }
 function scheduleComposerInputChecks(poll) {
   composerCheckPoll = poll;
-  armComposerChecks();
+  syncComposerCheckTimer();
   for (const type of ['input', 'focus', 'keydown']) $('#cinput').addEventListener(type, composerChecksFast);
   addEventListener('focus', composerChecksFast);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) composerChecksFast(); });
+  addEventListener('sessiondock-network-resumed', composerChecksFast);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) syncComposerCheckTimer();
+    else composerChecksFast();
+  });
   // Parent layout can hide the composer without changing its own classes.
   // Resume immediately on terminal/split toggles that reveal the input.
   let wasVisible = false;
@@ -1538,6 +1586,7 @@ function scheduleComposerInputChecks(poll) {
     const visible = !!$('#composer').getClientRects().length;
     const resumed = visible && !wasVisible;
     wasVisible = visible;
+    syncComposerCheckTimer();
     if (resumed) poll();
   });
   visibility.observe($('#composer'));
@@ -1663,7 +1712,10 @@ function consolePasteFiles(view, name, e) {
     // One paste after another keeps its order, and each paste is one batch.
     const previous = consolePasteJobs.get(name) || Promise.resolve();
     const job = previous.then(() => publishConsolePaste(view, name, uid, files));
-    consolePasteJobs.set(name, job.catch(() => {}));
+    const settled = job.catch(() => {}).finally(() => {
+      if (consolePasteJobs.get(name) === settled) consolePasteJobs.delete(name);
+    });
+    consolePasteJobs.set(name, settled);
   });
 }
 const consolePasteJobs = new Map();
@@ -1939,7 +1991,7 @@ async function uploadComposerAttachment(attachment, uid, attachmentId = null,
 let COMPOSER_UPLOAD_STALL_MS = 30000;
 const COMPOSER_UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
 const COMPOSER_UPLOAD_LANES = 2;
-const composerUploadLanes = new Map();
+const composerUploadLanes = new WeakMap();
 /** Stage a new attachment's bytes right away, so a refresh or another device
  *  can still send it; publication into the session cwd waits for SEND. At most
  *  two uploads run per draft. A failed card keeps the File and offers a retry;
@@ -1962,13 +2014,19 @@ function stageComposerAttachment(attachment, uid, options = {}) {
       delete attachment.staging;
     }
   }));
-  pumpComposerUploads(lane);
+  pumpComposerUploads(draft, lane);
   return attachment.staging;
 }
-function pumpComposerUploads(lane) {
+function pumpComposerUploads(draft, lane) {
   while (lane.active < COMPOSER_UPLOAD_LANES && lane.queue.length) {
     lane.active++;
-    lane.queue.shift()().finally(() => { lane.active--; pumpComposerUploads(lane); });
+    lane.queue.shift()().finally(() => {
+      lane.active--;
+      pumpComposerUploads(draft, lane);
+      if (lane.active === 0 && !lane.queue.length && composerUploadLanes.get(draft) === lane) {
+        composerUploadLanes.delete(draft);
+      }
+    });
   }
 }
 /** A draft read back from the server carries attachment metadata only: an
@@ -2260,14 +2318,19 @@ const closeAttachMenu = bindTermAttachPicker({
 document.addEventListener('click', e => {
   if (!e.target.closest('.composer-input-wrap')) closeComposerHistory();
 });
+let selectionChangeTimer = 0;
 document.addEventListener('selectionchange', () => {
-  const selection = getSelection();
-  if (!selection || selection.isCollapsed || !selection.anchorNode || !selection.focusNode) return;
-  const messages = $('#msgs');
-  if (messages?.contains(selection.anchorNode) && messages.contains(selection.focusNode)) {
-    lastMessageSelection = selection.toString().trim().slice(0, 16000);
-    lastMessageSelectionUid = S.sel;
-  }
+  clearTimeout(selectionChangeTimer);
+  selectionChangeTimer = setTimeout(() => {
+    selectionChangeTimer = 0;
+    const selection = getSelection();
+    if (!selection || selection.isCollapsed || !selection.anchorNode || !selection.focusNode) return;
+    const messages = $('#msgs');
+    if (messages?.contains(selection.anchorNode) && messages.contains(selection.focusNode)) {
+      lastMessageSelection = selection.toString().trim().slice(0, 16000);
+      lastMessageSelectionUid = S.sel;
+    }
+  }, 120);
 });
 const PASTE_CONFIRM_FILES = 5;
 const PASTE_CONFIRM_BYTES = 50 * 1024 * 1024;

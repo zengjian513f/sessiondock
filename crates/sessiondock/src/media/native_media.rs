@@ -310,7 +310,11 @@ impl MediaStore {
                 return Err(error(MediaError::Invalid));
             }
         }
-        let mut encoded_bytes = Vec::new();
+        let mut encoded_bytes = Vec::with_capacity(
+            usize::try_from(encoded)
+                .unwrap_or(0)
+                .min(MAX_IMAGE_BYTES.saturating_mul(2)),
+        );
         let read = verified.read_to_end(&mut encoded_bytes);
         verified.finish()?;
         read.map_err(|_| error(MediaError::Invalid))?;

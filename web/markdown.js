@@ -84,6 +84,9 @@ function md(text, full, media = [], context = {}, cache = null) {
         Math.max(94, 54 + (close - i - 1) * (vertical ? 41 : grouped ? 23 : 12)));
       const wide = /^\s*(?:flowchart|graph)\s+LR\b/i.test(lines[i + 1] || '');
       output.push(`<sd-mermaid${wide ? ' data-left-to-right' : ''} style="--diagram-height:${height}px">${fence}</sd-mermaid>`);
+      if (!customElements.get('sd-mermaid') && typeof SessionDockAssets === 'object' && SessionDockAssets) {
+        void SessionDockAssets.script('mermaid-preview.js').catch(() => {});
+      }
     } else output.push(fence);
     if (canCache && !hadUnclosedFence && close < lines.length - 1) {
       save(close + 1, '');

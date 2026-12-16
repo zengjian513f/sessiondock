@@ -217,7 +217,7 @@ def check(page, base, fixture, output, hub=False):
     open_sdk(page,fixture,expect,uid=uid)
     expect(page.locator('.sdk-live')).to_contain_text('后台任务结束')
     for button in page.get_by_role('button',name='展开本轮过程').all(): button.click()
-    page.get_by_text('后台任务结束',exact=False).last.scroll_into_view_if_needed()
+    page.locator('.sdk-live').get_by_text('后台任务结束',exact=False).locator('visible=true').last.scroll_into_view_if_needed()
     page.screenshot(path=str(output/'activity-mobile-dark.png'),full_page=True)
     # Notification refreshes the existing read model; only persisted provenance
     # supplies a navigable child, and availability does not claim an active turn.
@@ -247,28 +247,31 @@ def main():
              (check_retry, DroidRetryFixture, True, 390, 'light'),
              (check, DroidActivityFixture, False, 1280, 'light'),
              (check, DroidActivityFixture, True, 390, 'dark')]
-    for exercise, fixture_type, hub_mode, width, theme in cases:
-        with tempfile.TemporaryDirectory(prefix='sessiondock-droid-activity-') as directory, ExitStack() as stack:
-            root=Path(directory);fixture=fixture_type(root)
-            port=free_port();extra=node_env(root,port,'127.0.0.0/8') if hub_mode else None
-            base=stack.enter_context(fixture.server(args.binary,extra))
-            if hub_mode:
-                hub_root=root/'hub';hub_root.mkdir()
-                hub=Hub(args.binary.with_name('sessiondock-hub'),hub_root,[SimpleNamespace(name='DroidNode',port=port,token=TOKEN)])
-                hub.start();stack.callback(hub.stop);base=f'http://127.0.0.1:{hub.port}'
-            mode='hub' if hub_mode else 'node'
-            output = args.output / f'{exercise.__name__}-{mode}-{width}-{theme}'
-            output.mkdir(exist_ok=True)
-            with sync_playwright() as playwright:
-                browser=playwright.chromium.launch(headless=True)
-                viewport = {'width':width,'height':844 if width == 390 else 900}
-                page=browser.new_page(viewport=viewport,color_scheme=theme)
-                exercise(page, base, fixture, output)
-                browser.close()
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
-        check_legacy_recovery(browser, args.binary)
-        browser.close()
+        try:
+            for exercise, fixture_type, hub_mode, width, theme in cases:
+                with tempfile.TemporaryDirectory(prefix='sessiondock-droid-activity-') as directory, ExitStack() as stack:
+                    root=Path(directory);fixture=fixture_type(root)
+                    port=free_port();extra=node_env(root,port,'127.0.0.0/8') if hub_mode else None
+                    base=stack.enter_context(fixture.server(args.binary,extra))
+                    if hub_mode:
+                        hub_root=root/'hub';hub_root.mkdir()
+                        hub=Hub(args.binary.with_name('sessiondock-hub'),hub_root,[SimpleNamespace(name='DroidNode',port=port,token=TOKEN)])
+                        hub.start();stack.callback(hub.stop);base=f'http://127.0.0.1:{hub.port}'
+                    mode='hub' if hub_mode else 'node'
+                    output = args.output / f'{exercise.__name__}-{mode}-{width}-{theme}'
+                    output.mkdir(exist_ok=True)
+                    viewport = {'width':width,'height':844 if width == 390 else 900}
+                    context=browser.new_context(viewport=viewport,color_scheme=theme)
+                    try:
+                        page=context.new_page()
+                        exercise(page, base, fixture, output)
+                    finally:
+                        context.close()
+            check_legacy_recovery(browser, args.binary)
+        finally:
+            browser.close()
     print('Droid activity Chromium node + Hub: PASS')
 
 

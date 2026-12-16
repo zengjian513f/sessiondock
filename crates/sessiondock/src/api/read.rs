@@ -43,6 +43,11 @@ pub struct ListQuery {
 /// they have left the process (docs/read-model.md "常驻内存预算").
 const LARGE_RESPONSE: usize = 4 * 1024 * 1024;
 
+fn request_log_mode() -> crate::log::RequestLog {
+    static MODE: std::sync::OnceLock<crate::log::RequestLog> = std::sync::OnceLock::new();
+    *MODE.get_or_init(crate::log::RequestLog::from_env)
+}
+
 fn query_error(error: QueryRejection) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_query", error.body_text())
 }
@@ -256,7 +261,7 @@ pub async fn messages(
     }
     let elapsed_ms = started.elapsed().as_millis();
     let slow = elapsed_ms >= crate::log::SLOW_MS;
-    if slow || crate::log::RequestLog::from_env() == crate::log::RequestLog::All {
+    if slow || request_log_mode() == crate::log::RequestLog::All {
         crate::log::emit(
             if slow { "warn" } else { "info" },
             if slow {

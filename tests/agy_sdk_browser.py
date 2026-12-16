@@ -443,16 +443,22 @@ def exercise(browser, base, fixture, screenshots=None):
         page.keyboard.press('Escape')
         print('Agy: click SDK, type/send, sparse tool result, idempotent retry', flush=True)
         receipt = send(page, 'SDK 中文\nsecond line')
-        expect(page.locator('.sdk-live')).to_contain_text('Synthetic Agy reply: SDK 中文')
-        expect(page.locator('.sdk-live')).to_contain_text('synthetic tool output')
+        expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: SDK 中文')
         idle(page)
+        for _ in range(4):
+            toggle = page.locator('.sdk-msgs .turn-process.folded > .turn-toolbar .fold-toggle')
+            if not toggle.count():
+                break
+            toggle.first.click()
+        expect(page.locator('.sdk-msgs')).to_contain_text('synthetic tool output')
         post(page, base, 'turn', {'uid': uid, 'text': 'SDK 中文\nsecond line', 'request_id': receipt['request_id']})
         assert len(fixture.inputs('SDK 中文\nsecond line')) == 1
         assert fixture.inputs('SDK 中文\nsecond line')[0]['model'] == 'synthetic-agy-high'
         assert fixture.inputs('SDK 中文\nsecond line')[0]['effort'] is None
         assert fixture.inputs('SDK 中文\nsecond line')[0]['mode'] == 'plan'
         footer = page.locator('.native-sdk-pane .sdk-status-row > .sdk-gauges')
-        expect(footer).to_have_attribute('title', re.compile('累计 Token：12,800'))
+        expect(footer).to_have_attribute('title', re.compile('Agy Standard · 5小时：剩余 72%'))
+        assert page.evaluate('() => NativeSdkView.raw?.usage?.total_tokens === 12800 || ((NativeSdkView.raw?.usage?.input_tokens || 0) + (NativeSdkView.raw?.usage?.output_tokens || 0) === 12800)'), page.evaluate('() => NativeSdkView.raw?.usage')
         assert_usage_outside_menu(page)
         # A long native diagnostic stays in the footer description; /usage clears it again.
         def expanded_usage(route):
@@ -472,7 +478,7 @@ def exercise(browser, base, fixture, screenshots=None):
         assert len(fixture.inputs()) == before, 'slash query must never reach NDJSON user input'
         page.locator('#sdk-input').fill('/unknown-native-command')
         page.locator('#sdk-send').click()
-        expect(page.locator('.native-sdk-pane .sdk-input-feedback')).to_contain_text('尚未映射')
+        expect(page.locator('.native-sdk-pane .sdk-input-feedback[role="status"]')).to_contain_text('尚未映射')
         expect(page.locator('#sdk-input')).to_have_value('/unknown-native-command')
         assert len(fixture.inputs()) == before
         page.locator('#sdk-input').fill('')
@@ -488,7 +494,7 @@ def exercise(browser, base, fixture, screenshots=None):
         send(page,'__ARTIFACT__');idle(page)
         assert fixture.inputs('__ARTIFACT__')[0]['pid']==first_pid, 'ordinary next turn restarted the native runtime'
         assert page.locator('.sdk-live').inner_text().count('Native runtime restarted')==initial_notices
-        document=page.locator('.sdk-live a[data-file-ref^="file://"]').last
+        document=page.locator('.sdk-msgs a[data-file-ref^="file://"]').last
         expect(document).to_have_text('SessionDock 全量代码审计报告 (codebase_audit_report.md)')
         if screenshots:
             document.scroll_into_view_if_needed()
@@ -520,8 +526,8 @@ def exercise(browser, base, fixture, screenshots=None):
         send(page,'__BACKGROUND__');idle(page)
         before_background=len(fixture.inputs())
         fixture.release('background')
-        expect(page.locator('.sdk-live')).to_contain_text('后台子代理已完成审计，运行时未重启。')
-        expect(page.locator('.sdk-live')).to_contain_text('回合结束后补齐的原生系统正文。')
+        expect(page.locator('.sdk-msgs')).to_contain_text('后台子代理已完成审计，运行时未重启。')
+        expect(page.locator('.sdk-msgs')).to_contain_text('回合结束后补齐的原生系统正文。')
         assert len(fixture.inputs())==before_background and fixture.inputs()[-1]['pid']==first_pid
 
         # Only an explicit setting change rebuilds the native argv/runtime.
@@ -539,11 +545,11 @@ def exercise(browser, base, fixture, screenshots=None):
 
         print('Agy: metadata-only notifications hydrate native system/thinking/reply text without empty bubbles', flush=True)
         send(page, '__METADATA_ONLY__')
-        expect(page.locator('.sdk-live')).to_contain_text('服务重启后，请核对子代理状态再继续审计。')
-        expect(page.locator('.sdk-live')).to_contain_text('已接续原会话，正在核对各项审计结果。')
-        expect(page.locator('.sdk-live')).to_contain_text('全部子代理状态已核对。')
-        expect(page.locator('.sdk-live')).not_to_contain_text('"step_type"')
-        expect(page.locator('.sdk-live')).not_to_contain_text('附加信息 · system_message')
+        expect(page.locator('.sdk-msgs')).to_contain_text('服务重启后，请核对子代理状态再继续审计。')
+        expect(page.locator('.sdk-msgs')).to_contain_text('已接续原会话，正在核对各项审计结果。')
+        expect(page.locator('.sdk-msgs')).to_contain_text('全部子代理状态已核对。')
+        expect(page.locator('.sdk-msgs')).not_to_contain_text('"step_type"')
+        expect(page.locator('.sdk-msgs')).not_to_contain_text('附加信息 · system_message')
         page.wait_for_function("window.__agySnapshot.raw.items.some(item=>item.role==='thinking' && item.content==='核对已有子代理的状态与历史记录。')")
         assert page.evaluate("window.__agySnapshot.raw.running"), 'body must appear before final result'
         assert page.locator('.sdk-live .msg[data-role="assistant"]').evaluate_all('(nodes)=>nodes.every(node=>node.textContent.trim().length>0)')
@@ -557,14 +563,14 @@ def exercise(browser, base, fixture, screenshots=None):
             page.emulate_media(color_scheme='light')
         page.reload(wait_until='domcontentloaded')
         select_sdk(page, uid);watch(page,uid)
-        expect(page.locator('.sdk-live')).to_contain_text('已接续原会话，正在核对各项审计结果。')
+        expect(page.locator('.sdk-msgs')).to_contain_text('已接续原会话，正在核对各项审计结果。')
         assert len(fixture.inputs('__METADATA_ONLY__')) == 1
         fixture.release('metadata-only');idle(page)
-        assert page.locator('.sdk-live .msg[data-role="assistant"]').filter(has_text='已接续原会话，正在核对各项审计结果。').count() == 1
+        assert page.locator('.sdk-msgs .msg[data-role="assistant"]').filter(has_text='已接续原会话，正在核对各项审计结果。').count() == 1
 
         print('Agy: running request retry, FIFO, detach/reopen without cancellation', flush=True)
         held = send(page, 'hold:detached')
-        expect(page.locator('.sdk-live')).to_contain_text('Agy running detached')
+        expect(page.locator('.sdk-msgs')).to_contain_text('Agy running detached')
         # BUG-20261020-131530-fda8ec: navigation reconnects the browser
         # subscription, not the native runtime. Drop the test observer too so
         # it cannot accidentally keep accepted work alive during the switch.
@@ -585,7 +591,7 @@ def exercise(browser, base, fixture, screenshots=None):
         assert page.evaluate('window.__navigationStream.readyState === EventSource.CLOSED')
         select_sdk(page, uid)
         page.wait_for_function('NativeSdkView.connected && NativeSdkView.running')
-        expect(page.locator('.sdk-live')).to_contain_text('Agy running detached')
+        expect(page.locator('.sdk-msgs')).to_contain_text('Agy running detached')
         expect(page.locator('#sdk-input')).to_have_value('未发送的切换草稿')
         assert page.evaluate('NativeSdkView.es !== window.__navigationStream')
         assert len(fixture.inputs('hold:detached')) == 1
@@ -604,8 +610,8 @@ def exercise(browser, base, fixture, screenshots=None):
         fixture.release('detached')
         select_sdk(page, uid)
         watch(page, uid)
-        expect(page.locator('.sdk-live')).to_contain_text('finished detached')
-        expect(page.locator('.sdk-live')).to_contain_text('Synthetic Agy reply: queued after detach')
+        expect(page.locator('.sdk-msgs')).to_contain_text('finished detached')
+        expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: queued after detach')
         idle(page)
         assert len(fixture.inputs('hold:detached')) == len(fixture.inputs('queued after detach')) == 1
         assert fixture.inputs('queued after detach')[0]['pid'] == detached_pid
@@ -620,7 +626,7 @@ def exercise(browser, base, fixture, screenshots=None):
             (fixture.root / 'interrupt-mode').write_text(mode)
             token = 'interrupt-' + mode
             send(page, 'hold:' + token)
-            expect(page.locator('.sdk-live')).to_contain_text('Agy running ' + token)
+            expect(page.locator('.sdk-msgs')).to_contain_text('Agy running ' + token)
             with page.expect_response(lambda response: '/api/native-sdk/interrupt' in response.url) as stopped:
                 page.locator('#sdk-stop').click()
             if mode == 'reject':
@@ -642,7 +648,7 @@ def exercise(browser, base, fixture, screenshots=None):
             assert page.evaluate('NativeSdkView.raw.cancel_requested === false')
             (fixture.root / 'interrupt-mode').unlink()
             send(page, 'after interrupt-' + mode)
-            expect(page.locator('.sdk-live')).to_contain_text('Synthetic Agy reply: after interrupt-' + mode)
+            expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: after interrupt-' + mode)
             idle(page)
             assert fixture.inputs('after interrupt-' + mode)[0]['pid'] == interrupted_pid
 
@@ -650,7 +656,7 @@ def exercise(browser, base, fixture, screenshots=None):
         post(page, base, 'respond', {'uid': uid, 'key': 'not-a-native-request', 'result': 'approve'}, ok=False)
         send(page, '__ERROR__')
         idle(page)
-        expect(page.locator('.sdk-live')).to_contain_text('synthetic native error')
+        expect(page.locator('.sdk-msgs')).to_contain_text('synthetic native error')
         diagnostic = page.evaluate('window.__agySnapshot.raw.diagnostics')
         assert 'synthetic transport diagnostic' in diagnostic
         assert fixture.env['AGY_SDK_FAKE_KEY'] not in diagnostic and '[redacted]' in diagnostic
@@ -658,7 +664,7 @@ def exercise(browser, base, fixture, screenshots=None):
         # (docs/native-sdk.md): no visible queue record, nothing to remove.
         page.wait_for_function("!(NativeSdkView.raw.input_queue||[]).some(row=>row.text==='__ERROR__')")
         send(page, 'continue after native error')
-        expect(page.locator('.sdk-live')).to_contain_text('Synthetic Agy reply: continue after native error')
+        expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: continue after native error')
         idle(page)
         assert fixture.inputs('__ERROR__')[-1]['pid'] == fixture.inputs('continue after native error')[-1]['pid']
         assert len(fixture.inputs('__ERROR__')) == 1
@@ -673,7 +679,7 @@ def exercise(browser, base, fixture, screenshots=None):
             raw = page.evaluate('NativeSdkView.raw')
             assert raw['error_kind'] == ('uncertain' if conflict else 'turn'), raw['error']
             if conflict:
-                expect(page.locator('.sdk-live')).to_contain_text('最终结果：所有指定检查通过')
+                expect(page.locator('.sdk-msgs')).to_contain_text('最终结果：所有指定检查通过')
                 expect(page.locator('.native-sdk-pane .sdk-status')).to_have_text('结果待核对')
                 expect(page.locator('.native-sdk-pane .sdk-status')).to_have_attribute('data-state', 'warning')
                 assert not any(item.get('id', '').startswith('agy:error:') and item.get('content', '').startswith('agy_sdk_result_conflict:') for item in raw['items'])
@@ -689,19 +695,19 @@ def exercise(browser, base, fixture, screenshots=None):
             if not conflict:
                 followup = 'continue after ' + marker
                 send(page, followup)
-                expect(page.locator('.sdk-live')).to_contain_text('Synthetic Agy reply: ' + followup)
+                expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: ' + followup)
                 idle(page)
                 assert fixture.inputs(marker)[-1]['pid'] == fixture.inputs(followup)[-1]['pid']
                 assert len(fixture.inputs(marker)) == 1
             if conflict:
                 send(page, 'after conflicting result')
-                expect(page.locator('.sdk-live')).to_contain_text('Synthetic Agy reply: after conflicting result')
+                expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: after conflicting result')
                 idle(page)
                 assert fixture.inputs(marker)[-1]['pid'] == fixture.inputs('after conflicting result')[-1]['pid']
                 assert len(fixture.inputs(marker)) == 1
                 print('Agy: completed native turn ignores proven earlier-turn ERROR and keeps its runtime', flush=True)
                 receipt = send(page, '__HISTORICAL_ERROR__')
-                expect(page.locator('.sdk-live')).to_contain_text('本轮完整回复：历史错误未污染本轮。')
+                expect(page.locator('.sdk-msgs')).to_contain_text('本轮完整回复：历史错误未污染本轮。')
                 idle(page)
                 raw = page.evaluate('NativeSdkView.raw')
                 assert not raw.get('error'), raw.get('error')
@@ -716,7 +722,7 @@ def exercise(browser, base, fixture, screenshots=None):
                     page.set_viewport_size({'width':1440,'height':900})
                     page.emulate_media(color_scheme='dark')
                 send(page, 'next round after historical error')
-                expect(page.locator('.sdk-live')).to_contain_text('Synthetic Agy reply: next round after historical error')
+                expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: next round after historical error')
                 idle(page)
                 assert fixture.inputs(marker)[-1]['pid'] == fixture.inputs('next round after historical error')[-1]['pid']
         blocked_input, warm_input = check_writer_admission(page, fixture, screenshots)
@@ -726,7 +732,7 @@ def exercise(browser, base, fixture, screenshots=None):
         page.wait_for_function('T.listLoaded')
         select_sdk(page, created['uid'])
         expect(page.locator('#sdk-input')).to_have_value('')
-        expect(page.locator('.sdk-live')).to_contain_text('Synthetic Agy reply: created native conversation')
+        expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: created native conversation')
         # Shared SessionDock attachments work even without native image content.
         watch(page, created['uid'])
         page.locator('#sdk-add').click()
@@ -736,7 +742,7 @@ def exercise(browser, base, fixture, screenshots=None):
         expect(page.locator('#sdk-compose-items')).to_contain_text('agy-attachment.png')
         expect(page.locator('#native-media-note')).to_have_count(0)
         send(page, 'shared attachment through SDK')
-        expect(page.locator('.sdk-live')).to_contain_text('Synthetic Agy reply: shared attachment through SDK')
+        expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: shared attachment through SDK')
         idle(page)
         expect(page.locator('#sdk-compose-items .draft-card')).to_have_count(0)
         assert list(fixture.work.rglob('agy-attachment.png')), 'shared upload was not published'

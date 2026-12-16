@@ -5,6 +5,7 @@
 import {GridModel} from './model.js?v=__SESSIONDOCK_ASSET_VERSION__';
 import {GridRenderer, THEMES, isLightBackground} from './render.js?v=__SESSIONDOCK_ASSET_VERSION__';
 import {InputEncoder, KeyCapture} from './input.js?v=__SESSIONDOCK_ASSET_VERSION__';
+import {segmentText} from './wire.js?v=__SESSIONDOCK_ASSET_VERSION__';
 
 const DEFAULT_COLS = 80;
 const DEFAULT_ROWS = 24;
@@ -172,6 +173,7 @@ export class GridTerm {
     this.model = this._newModel();
     this.renderer = new GridRenderer(null, {
       theme: 'dark',
+      segmentText,
       ...(fontFamily ? {fontFamily} : {}),
       ...(fontSize > 0 ? {fontSize} : {}),
     });

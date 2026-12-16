@@ -47,3 +47,15 @@ globalThis.SessionDockCapabilities = (() => {
   };
   return Object.freeze({config, allows, integration, namespace, declared: !!meta, stored, applyStoredTheme});
 })();
+
+globalThis.SessionDockDom = Object.freeze({
+  esc: value => String(value ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch])),
+  el: (tag, cls, text) => {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  },
+});

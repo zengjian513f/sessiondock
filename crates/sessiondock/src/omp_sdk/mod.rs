@@ -8,9 +8,10 @@ mod protocol;
 mod transport;
 
 use crate::sdk_common::hosted::{
-    ControlReply, HostedLive, StderrRing, check_settings_action, discard_idle_session,
-    impl_hosted_live, loaded_session_uids, publish_live, send_control, stop_session,
-    subscribe_session,
+    ControlReply, HostedLive, StderrRing, check_settings_action, checkpoint_owners_for,
+    discard_idle_session, discard_released_creation, impl_hosted_live, loaded_session_uids,
+    observed_model_from_target, parse_select_identity, publish_live, remove_session_if_same,
+    send_control, stop_registered_session, stop_session, subscribe_session,
 };
 use crate::sdk_common::{
     canonical_create_cwd, check_create_request, hosted_error_kind, pending_session_value,
@@ -349,38 +350,30 @@ impl Bridge {
         &self,
         identities: &[(String, String)],
     ) -> Vec<(String, process_links::Process)> {
-        let Some(state) = &self.state_dir else {
-            return Vec::new();
-        };
-        crate::native_sdk::resources::checkpoint_owners(&self.proc_root, state, "omp", identities)
-            .await
+        checkpoint_owners_for(
+            self.state_dir.as_deref(),
+            &self.proc_root,
+            "omp",
+            identities,
+        )
+        .await
     }
 
     pub async fn stop(&self, uid: &str) -> Result<bool, String> {
-        let Some(session) = lock(&self.state).sessions.get(uid).cloned() else {
-            return Ok(false);
-        };
-        stop_session("OMP", &session.live, &session.stop).await?;
-        let mut state = lock(&self.state);
-        if state
-            .sessions
-            .get(uid)
-            .is_some_and(|current| Arc::ptr_eq(current, &session))
-        {
-            state.sessions.remove(uid);
-        }
-        Ok(true)
+        stop_registered_session(
+            "OMP",
+            || lock(&self.state).sessions.get(uid).cloned(),
+            |session| remove_session_if_same(&mut lock(&self.state).sessions, uid, session),
+            |s| &s.live,
+            |s| &s.stop,
+        )
+        .await
     }
 
     pub(crate) fn discard_released_creation(&self, uid: &str) -> Result<Value, String> {
         let mut state = lock(&self.state);
-        if state.sessions.contains_key(uid) {
-            return Err("omp_sdk_session_busy: SDK 运行时尚未释放，请先停止会话".into());
-        }
-        state
-            .creates
-            .retain(|_, (_, receipt)| receipt["uid"] != uid);
-        Ok(json!({"discarded":true,"native_history_preserved":true}))
+        let BridgeState { sessions, creates } = &mut *state;
+        discard_released_creation("omp", sessions, creates, uid)
     }
 
     pub fn loaded_uids(&self) -> Vec<String> {
@@ -446,15 +439,7 @@ impl Bridge {
         {
             return Err("omp_sdk_unsupported: OMP subagent transcripts are read-only history views (subagents:false)".into());
         }
-        let uid = target["uid"].as_str().ok_or("omp_sdk: uid is required")?;
-        let sid = target["session_id"]
-            .as_str()
-            .ok_or("omp_sdk: resolved session_id is required")?;
-        let cwd = PathBuf::from(
-            target["cwd"]
-                .as_str()
-                .ok_or("omp_sdk: resolved cwd is required")?,
-        );
+        let (uid, sid, cwd) = parse_select_identity("omp_sdk", target)?;
         let mut state = lock(&self.state);
         if let Some(session) = state.sessions.get(uid) {
             if session.sid != sid || session.cwd != cwd {
@@ -472,10 +457,7 @@ impl Bridge {
             Value::Null
         };
         let mut session = Session::new(uid.into(), sid.into(), cwd, path, &seed);
-        session.observed_model = target["observed_model"]
-            .as_str()
-            .filter(|model| !model.is_empty() && *model != "<synthetic>")
-            .map(str::to_owned);
+        session.observed_model = observed_model_from_target(target);
         let session = Arc::new(session);
         state.sessions.insert(uid.into(), session.clone());
         Ok(session)
@@ -594,13 +576,7 @@ impl Bridge {
                 let uid = session.current_uid();
                 discard_idle_session("omp", &session.live, &session.stop, || {
                     let mut state = lock(&self.state);
-                    if state
-                        .sessions
-                        .get(&uid)
-                        .is_some_and(|current| Arc::ptr_eq(current, &session))
-                    {
-                        state.sessions.remove(&uid);
-                    }
+                    remove_session_if_same(&mut state.sessions, &uid, &session);
                     state
                         .creates
                         .retain(|_, (_, receipt)| receipt["uid"] != uid);

@@ -53,13 +53,7 @@ impl Bridge {
     }
 
     pub(super) async fn check_conflict(&self, session: &Arc<Session>) -> Result<(), String> {
-        let own_pids = || {
-            lock(&self.state)
-                .sessions
-                .values()
-                .filter_map(|session| lock(&session.live).pid)
-                .collect::<std::collections::BTreeSet<_>>()
-        };
+        let own_pids = || own_session_pids(lock(&self.state).sessions.values(), |s| &s.live);
         #[cfg(target_os = "linux")]
         crate::sdk_common::host::check_external_cli_conflict(
             "codebuddy",

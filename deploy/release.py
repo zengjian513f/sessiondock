@@ -146,24 +146,22 @@ def package(files: dict[str, bytes], meta: dict, epoch: int, name: str) -> bytes
     for binary in meta['binaries']:
         files[f'bin/{binary}.version'] = (version + '\n').encode()
     files["manifest.json"] = (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode()
-    raw = io.BytesIO()
-    with tarfile.open(fileobj=raw, mode="w", format=tarfile.PAX_FORMAT) as tar:
-        dirs = sorted({str(Path(path).parent) for path in files if "/" in path}
-                      | {str(p) for path in files for p in Path(path).parents if str(p) != "."})
-        for entry in [name] + [f"{name}/{d}" for d in dirs]:
-            info = tarfile.TarInfo(entry)
-            info.type, info.mode, info.mtime = tarfile.DIRTYPE, 0o755, epoch
-            tar.addfile(info)
-        for path, data in sorted(files.items()):
-            info = tarfile.TarInfo(f"{name}/{path}")
-            info.size, info.mtime = len(data), epoch
-            info.mode = 0o755 if path.startswith("bin/") else 0o644
-            info.uid = info.gid = 0
-            info.uname = info.gname = ""
-            tar.addfile(info, io.BytesIO(data))
     out = io.BytesIO()
     with gzip.GzipFile(filename="", mode="wb", fileobj=out, mtime=epoch, compresslevel=9) as gz:
-        gz.write(raw.getvalue())
+        with tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+            dirs = sorted({str(Path(path).parent) for path in files if "/" in path}
+                          | {str(p) for path in files for p in Path(path).parents if str(p) != "."})
+            for entry in [name] + [f"{name}/{d}" for d in dirs]:
+                info = tarfile.TarInfo(entry)
+                info.type, info.mode, info.mtime = tarfile.DIRTYPE, 0o755, epoch
+                tar.addfile(info)
+            for path, data in sorted(files.items()):
+                info = tarfile.TarInfo(f"{name}/{path}")
+                info.size, info.mtime = len(data), epoch
+                info.mode = 0o755 if path.startswith("bin/") else 0o644
+                info.uid = info.gid = 0
+                info.uname = info.gname = ""
+                tar.addfile(info, io.BytesIO(data))
     return out.getvalue()
 
 

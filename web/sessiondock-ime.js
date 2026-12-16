@@ -136,6 +136,31 @@
     wsPath: '/api/ime/ws',
     appId: 'sessiondock',
     commitDiagnostics: true,
+    storage: {
+      get(key) {
+        const prefix = storagePrefix();
+        const stored = SessionDockCapabilities.stored(key, prefix);
+        if (stored != null) return stored;
+        try {
+          const legacy = localStorage.getItem(key);
+          if (legacy != null) {
+            localStorage.setItem(prefix + key, legacy);
+            localStorage.removeItem(key);
+            return legacy;
+          }
+        } catch {}
+        return null;
+      },
+      set(key, value) {
+        try { localStorage.setItem(storagePrefix() + key, value); } catch {}
+      },
+      remove(key) {
+        try {
+          localStorage.removeItem(storagePrefix() + key);
+          localStorage.removeItem(key);
+        } catch {}
+      },
+    },
     initialEnabled: prefs.enabled,
     pageSize: 5,
     useNeural: prefs.useNeural,
@@ -463,33 +488,22 @@
     const anchor = (popoverAnchor && popoverAnchor.isConnected)
       ? popoverAnchor
       : ([...mountedControls].find(c => c.group.isConnected)?.group || null);
-    const margin = 8;
-    const zoom = pop.currentCSSZoom || 1;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const popRect = pop.getBoundingClientRect();
-    const popW = popRect.width || Math.min(350, vw - margin * 2);
-    const popH = popRect.height || 340;
-
-    if (!anchor) {
-      pop.style.left = `${Math.round(Math.max(margin, vw - popW - margin) / zoom)}px`;
-      pop.style.top = `${Math.round(Math.max(margin, vh - popH - 64) / zoom)}px`;
-      return;
-    }
-
-    const rect = anchor.getBoundingClientRect();
-    let left = rect.right - popW;
-    left = Math.max(margin, Math.min(left, vw - popW - margin));
-
-    let top = rect.top - popH - 8;
-    if (top < margin && rect.bottom + 8 + popH <= vh - margin) {
-      top = rect.bottom + 8;
-    } else {
-      top = Math.max(margin, Math.min(top, vh - popH - margin));
-    }
-    pop.style.left = `${Math.round(left / zoom)}px`;
-    pop.style.top = `${Math.round(top / zoom)}px`;
+    ConversationUI.positionAnchoredPopover(pop, anchor, {
+      gap: 8, margin: 8,
+      fallbackWidth: Math.min(350, window.innerWidth - 16),
+      fallbackHeight: 340,
+      round: true,
+    });
   }
+
+  function syncWimePillObscured() {
+    document.body.classList.toggle(
+      'wime-pill-obscured',
+      Boolean(document.querySelector('#sd-ime-popover:popover-open, .voice-model-menu:popover-open, .voice-status-pill:popover-open'))
+    );
+  }
+
+  pop.addEventListener('toggle', syncWimePillObscured);
 
   async function openPopover(anchor = null) {
     popoverAnchor = anchor || ([...mountedControls].find(c => c.group.isConnected)?.group || null);
@@ -504,6 +518,7 @@
         pop.showPopover();
       }
     } catch {}
+    syncWimePillObscured();
     positionPopover();
     syncButtonsUi();
     await Promise.all([refreshStatus(), syncSessionContext(true), refreshUserWords()]);
@@ -520,6 +535,7 @@
       }
     } catch {}
     pop.hidden = true;
+    syncWimePillObscured();
     syncButtonsUi();
   }
 
@@ -665,11 +681,14 @@
     return entry;
   }
 
+  globalThis.__sdImeLoader?.dispose?.();
+
   function ensureMountedInRow(row) {
     if (!row) return;
     const host = row.querySelector('.cbtns');
     const input = row.querySelector('textarea');
     if (!host || !input) return;
+    host.querySelector('.sd-ime-group[data-ime-placeholder]')?.remove();
     let group = host.querySelector('.sd-ime-group[data-ime-controls]');
     if (!group) {
       group = createControlGroup(input).group;
@@ -811,7 +830,17 @@
   }, { capture: true });
 
   mountAllComposers();
-  if (prefs.enabled) {
+  const pendingAction = globalThis.__sdImePendingAction;
+  globalThis.__sdImePendingAction = null;
+  if (pendingAction?.type === 'enable') {
+    if (!prefs.enabled) applyEnabled(true);
+    if (pendingAction.inputEl && pendingAction.inputEl.isConnected && !pendingAction.inputEl.disabled) {
+      pendingAction.inputEl.focus();
+    }
+  } else if (pendingAction?.type === 'popover') {
+    const group = pendingAction.row?.querySelector?.('.sd-ime-group[data-ime-controls]') || null;
+    void openPopover(group);
+  } else if (prefs.enabled) {
     scheduleSync(150);
   }
 })();

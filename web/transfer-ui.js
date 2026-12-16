@@ -706,12 +706,15 @@ function paintTransferFreezeControls() {
   }
 }
 let transferFrozenLoading = false, transferFrozenPending = false, transferFrozenAt = 0;
+let transferFrozenUiTimer = 0, transferTasksUiTimer = 0;
 async function refreshTransferFrozen(invalidated = false) {
   if (SessionDockNetwork.paused) return;
+  if (!invalidated && transferFrozenAt && Date.now() - transferFrozenAt < 1000) return;
   if (transferFrozenLoading) {
     transferFrozenPending ||= invalidated;
     return;
   }
+  clearTimeout(transferFrozenUiTimer); transferFrozenUiTimer = 0;
   transferFrozenLoading = true;
   try {
     const response = await fetch(appUrl('api/session/frozen'));
@@ -727,13 +730,14 @@ async function refreshTransferFrozen(invalidated = false) {
     transferFrozenLoading = false;
     if (transferFrozenPending) {
       transferFrozenPending = false;
-      void refreshTransferFrozen();
+      void refreshTransferFrozen(true);
     }
   }
 }
 async function refreshTransferTasks(refreshFreeze = true) {
   if (refreshFreeze) void refreshTransferFrozen(true);
   if (!HUB_MODE || transferTasksLoading || SessionDockNetwork.paused) return;
+  clearTimeout(transferTasksUiTimer); transferTasksUiTimer = 0;
   transferTasksLoading = true;
   try {
     const response = await fetch(appUrl('api/session/transfers'));
@@ -837,7 +841,10 @@ setInterval(() => {
       && !$('#transfer-tasks-dialog') && Date.now() - transferFrozenAt < TRANSFER_TASKS_IDLE_MS) return;
   void refreshTransferFrozen();
 }, TRANSFER_TASKS_MS);
-addEventListener('sessiondock-ui-sessions', () => refreshTransferFrozen(true));
+addEventListener('sessiondock-ui-sessions', () => {
+  clearTimeout(transferFrozenUiTimer);
+  transferFrozenUiTimer = setTimeout(() => { transferFrozenUiTimer = 0; void refreshTransferFrozen(true); }, 200);
+});
 addEventListener('sessiondock-network-resumed', () => refreshTransferFrozen(true));
 document.addEventListener('visibilitychange', () => { if (!document.hidden) void refreshTransferFrozen(true); });
 if (HUB_MODE) {
@@ -850,7 +857,10 @@ if (HUB_MODE) {
         && Date.now() - transferTasksAt < TRANSFER_TASKS_IDLE_MS) return;
     refreshTransferTasks(false);
   }, TRANSFER_TASKS_MS);
-  addEventListener('sessiondock-ui-sessions', () => refreshTransferTasks(false));
+  addEventListener('sessiondock-ui-sessions', () => {
+    clearTimeout(transferTasksUiTimer);
+    transferTasksUiTimer = setTimeout(() => { transferTasksUiTimer = 0; void refreshTransferTasks(false); }, 200);
+  });
   addEventListener('sessiondock-network-resumed', () => refreshTransferTasks(false));
 }
 

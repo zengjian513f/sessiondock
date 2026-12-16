@@ -5,7 +5,20 @@ use aes_gcm::{
     aead::{Aead, KeyInit, consts::U16},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::OnceLock, time::Duration};
+
+fn http_client() -> Result<&'static reqwest::Client, ()> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| ())?;
+    Ok(CLIENT.get_or_init(|| client))
+}
 
 fn environment(profile: &CliProfile, key: &str) -> Option<String> {
     if profile.env_remove.iter().any(|name| name == key) {
@@ -58,11 +71,7 @@ pub(super) async fn query(profile: &CliProfile) -> Result<Value, ()> {
     };
     let base =
         environment(profile, "FACTORY_API_BASE").unwrap_or_else(|| "https://api.factory.ai".into());
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| ())?;
+    let client = http_client()?;
     let response = client
         .get(format!("{}/api/billing/limits", base.trim_end_matches('/')))
         .bearer_auth(token)

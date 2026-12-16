@@ -45,6 +45,7 @@ pub const HUB_ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/meta"),
     ("GET", "/api/events"),
     ("GET", "/api/nodes"),
+    ("GET", "/api/shell-env"),
     ("GET", "/api/groups"),
     ("GET", "/api/session/info"),
     ("GET", "/api/sessions/relations"),
@@ -233,6 +234,7 @@ pub fn hub_router(state: HubState) -> Router {
         Arc::new(crate::list_sync::Store::default()),
         crate::list_sync::middleware,
     ))
+    .layer(middleware::from_fn(crate::api::gzip_middleware))
     .layer(middleware::from_fn_with_state(state, hub_gate))
 }
 
@@ -338,10 +340,7 @@ pub fn hub_app(config: &HubConfig, shutdown: CancellationToken) -> std::io::Resu
         let registry = counter_registry.clone();
         let client = counter_client.clone();
         async move {
-            let params = vec![
-                ("force".into(), "1".into()),
-                ("online_only".into(), "1".into()),
-            ];
+            let params = vec![("online_only".into(), "1".into())];
             let (sessions, live) = tokio::join!(
                 aggregate::sessions(&registry, &client, &params),
                 aggregate::live(&registry, &client, &params),

@@ -489,17 +489,23 @@ def exercise_exec_matrix(cmd, root, terminal, node, parent):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
-    parser.add_argument("--host-binary", type=Path, default=REPO / "target/debug/ptyhost")
+    parser.add_argument("--host-binary", type=Path)
     parser.add_argument("--hub-binary", type=Path)
     parser.add_argument("--options-report", type=Path, help="save the per-invocation invalid-option matrix as CSV")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    host_binary = args.host_binary
+    if host_binary is None:
+        host_binary = next(
+            (candidate for candidate in (binary.with_name("ptyhost"), REPO / "target/release/ptyhost", REPO / "target/debug/ptyhost") if candidate.is_file()),
+            REPO / "target/debug/ptyhost",
+        )
     hub_binary = (args.hub_binary or binary.with_name("sessiondock-hub")).resolve(strict=True)
     check_help(binary, hub_binary)
     invalid_options(binary, args.options_report)
     with tempfile.TemporaryDirectory(prefix="sd-session-cli-") as temporary, ExitStack() as stack:
         root = Path(temporary)
-        sdk, terminal, sdk_node, cli_node = start_nodes(stack, root, binary, args.host_binary.resolve(strict=True))
+        sdk, terminal, sdk_node, cli_node = start_nodes(stack, root, binary, host_binary.resolve(strict=True))
         hub_root = root / "hub"
         hub_root.mkdir()
         hub = Hub(hub_binary, hub_root, [sdk_node, cli_node])

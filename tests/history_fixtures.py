@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 from urllib.request import ProxyHandler, build_opener
 from http_fixtures import MAX_RESPONSE_BYTES, NoRedirects
 from frontend_paths import frontend_dir
+import browser_runtime as _browser_runtime  # noqa: F401
 import sdkhost_fixtures as _sdkhost_fixtures  # noqa: F401
 
 

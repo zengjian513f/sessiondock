@@ -17,10 +17,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 FORBIDDEN_PARTS = {".git", ".runtime", "target", "__pycache__", ".remember", "node_modules"}
 PERSONAL_PATH = re.compile(r"/(?:home|Users)/(?!user/|example/)[^/\s]+/(?:Projects|Desktop|Documents)/")
+PRIVATE_KEY = re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----")
 
 
 def git(*args: str) -> bytes:
@@ -57,29 +59,46 @@ def blob(commit: str, name: str) -> bytes:
 
 
 def write_files(entries: dict, outputs: dict[str, str], destination: Path) -> None:
-    # One batch process avoids one Git subprocess per file. Only allowlisted blobs
-    # are ever read into the staging directory; private paths are not extracted.
+    # One batch process avoids one Git subprocess per file; feeding OIDs on a
+    # writer thread lets git cat-file stream continuously without per-file flushes.
+    items = []
+    for source, output in sorted(outputs.items()):
+        mode, oid = entries[source]
+        if mode not in {"100644", "100755"}:
+            raise ValueError(f"only regular tracked files are exportable: {source}")
+        path_ok(output)
+        items.append((source, output, mode, oid))
     with subprocess.Popen(["git", "cat-file", "--batch"], cwd=ROOT,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as reader:
         assert reader.stdin is not None and reader.stdout is not None
-        for source, output in sorted(outputs.items()):
-            mode, oid = entries[source]
-            if mode not in {"100644", "100755"}:
-                raise ValueError(f"only regular tracked files are exportable: {source}")
-            path_ok(output)
-            reader.stdin.write((oid + "\n").encode())
-            reader.stdin.flush()
-            header = reader.stdout.readline().decode().strip().split()
-            if len(header) != 3 or header[1] != "blob":
-                raise ValueError(f"cannot read source blob: {source}")
-            data = reader.stdout.read(int(header[2]))
-            if reader.stdout.read(1) != b"\n":
-                raise ValueError(f"incomplete source blob: {source}")
-            target = destination / output
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-            target.chmod(0o755 if mode == "100755" else 0o644)
-        reader.stdin.close()
+        payload = "".join(f"{oid}\n" for _, _, _, oid in items).encode()
+        write_error: list[BaseException] = []
+
+        def feed() -> None:
+            try:
+                reader.stdin.write(payload)
+                reader.stdin.close()
+            except BaseException as exc:
+                write_error.append(exc)
+
+        feeder = threading.Thread(target=feed, daemon=True)
+        feeder.start()
+        try:
+            for source, output, mode, _ in items:
+                header = reader.stdout.readline().decode().strip().split()
+                if len(header) != 3 or header[1] != "blob":
+                    raise ValueError(f"cannot read source blob: {source}")
+                data = reader.stdout.read(int(header[2]))
+                if reader.stdout.read(1) != b"\n":
+                    raise ValueError(f"incomplete source blob: {source}")
+                target = destination / output
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                target.chmod(0o755 if mode == "100755" else 0o644)
+        finally:
+            feeder.join(timeout=30)
+        if write_error:
+            raise write_error[0]
         if reader.wait() != 0:
             raise ValueError("git cat-file failed")
 
@@ -97,7 +116,7 @@ def check_snapshot(destination: Path) -> None:
             content = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
-        if PERSONAL_PATH.search(content) or re.search(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----", content):
+        if PERSONAL_PATH.search(content) or PRIVATE_KEY.search(content):
             findings.append(rel)
     if findings:
         raise ValueError("review private path/key material in: " + ", ".join(findings))

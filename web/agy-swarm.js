@@ -1,6 +1,6 @@
 'use strict';
 
-const AgySwarmBoard = {
+globalThis.AgySwarmBoard = {
   open(view) {
     if (view.agyBoard) return;
     view.closeToolbarMenus();
@@ -160,7 +160,7 @@ const AgySwarmBoard = {
     const header = el('div', 'message-header');
     if (post.agent) header.append(el('strong', '', '@' + post.agent));
     if (post.time) header.append(el('time', 'message-time', fmtTime(post.time)));
-    const bubble = el('div', 'message-bubble');
+    const bubble = el('div', 'message-bubble has-mb');
     const message = el('div', 'mb');
     message.innerHTML = md(post.text, true);
     bubble.append(message);

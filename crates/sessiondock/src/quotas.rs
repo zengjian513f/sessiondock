@@ -60,6 +60,11 @@ async fn read_snapshot(path: &Path, source: &str) -> Option<Value> {
 pub fn save(path: &Path, value: &Value) -> std::io::Result<()> {
     crate::sdk_common::save_atomic_unique(path, value)
 }
+pub(crate) async fn save_async(path: PathBuf, value: Value) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || save(&path, &value))
+        .await
+        .map_err(std::io::Error::other)?
+}
 impl Quotas {
     pub fn new(
         state: Option<&Path>,
@@ -78,23 +83,40 @@ impl Quotas {
         }
     }
     pub async fn read(&self) -> Value {
-        let claude_configured = match &self.directory {
-            Some(directory) => {
-                tokio::fs::try_exists(directory.parent().unwrap().join("quota-statusline.json"))
-                    .await
-                    .unwrap_or(false)
+        let dir = self.directory.as_deref();
+        let read_opt = |source: &'static str| async move {
+            match dir {
+                Some(dir) => read_snapshot(&dir.join(format!("{source}.json")), source).await,
+                None => None,
             }
-            None => false,
         };
-        let mut agents = Vec::new();
-        for source in ["codex", "claude", "agy", "kiro", "droid"] {
-            let mut value = empty(source);
-            if let Some(dir) = &self.directory
-                && let Some(saved) =
-                    read_snapshot(&dir.join(format!("{source}.json")), source).await
-            {
-                value = saved;
+        let claude_check = async move {
+            match dir {
+                Some(directory) => {
+                    tokio::fs::try_exists(directory.parent().unwrap().join("quota-statusline.json"))
+                        .await
+                        .unwrap_or(false)
+                }
+                None => false,
             }
+        };
+        let (claude_configured, codex, claude, agy, kiro, droid) = tokio::join!(
+            claude_check,
+            read_opt("codex"),
+            read_opt("claude"),
+            read_opt("agy"),
+            read_opt("kiro"),
+            read_opt("droid"),
+        );
+        let mut agents = Vec::with_capacity(5);
+        for (source, saved) in [
+            ("codex", codex),
+            ("claude", claude),
+            ("agy", agy),
+            ("kiro", kiro),
+            ("droid", droid),
+        ] {
+            let mut value = saved.unwrap_or_else(|| empty(source));
             value["configured"] = json!(
                 self.directory.is_some()
                     && ((source == "claude" && claude_configured)
@@ -126,7 +148,7 @@ impl Quotas {
         {
             return Some(previous);
         }
-        if save(&path, &value).is_ok() {
+        if save_async(path, value.clone()).await.is_ok() {
             *completed = Some(Instant::now());
         }
         Some(value)
@@ -224,7 +246,7 @@ impl Quotas {
                     previous
                 }
             };
-            if save(&path, &value).is_err() {
+            if save_async(path.clone(), value.clone()).await.is_err() {
                 value["error"] = json!("快照保存失败，本次结果仅在当前页面有效");
             }
             *completed = Some(Instant::now());
@@ -243,7 +265,7 @@ impl Quotas {
                     query(profile, self.kiro_home.as_deref()),
                 )
                 .await
-                    && save(&path, &fresh).is_ok()
+                    && save_async(path.clone(), fresh.clone()).await.is_ok()
                 {
                     value = fresh;
                     *completed = Some(Instant::now());

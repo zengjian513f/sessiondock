@@ -262,20 +262,21 @@ pub(super) async fn connect_upstream_ws(
             .write_all(connect_req.as_bytes())
             .await
             .map_err(|e| format!("代理握手发送失败：{e}"))?;
-        let mut resp = Vec::with_capacity(256);
-        let mut byte = [0u8; 1];
-        while !resp.ends_with(b"\r\n\r\n") {
+        let mut resp = Vec::with_capacity(512);
+        let mut buf = [0u8; 512];
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
             if resp.len() >= 8192 {
                 return Err("代理响应头过长".to_string());
             }
-            let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte))
+            let want = buf.len().min(8192 - resp.len());
+            let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf[..want]))
                 .await
                 .map_err(|_| "代理握手超时".to_string())?
                 .map_err(|e| format!("代理响应读取失败：{e}"))?;
             if n == 0 {
                 return Err("代理连接意外关闭".to_string());
             }
-            resp.push(byte[0]);
+            resp.extend_from_slice(&buf[..n]);
         }
         let status_line = std::str::from_utf8(&resp)
             .unwrap_or("")
@@ -284,6 +285,9 @@ pub(super) async fn connect_upstream_ws(
             .unwrap_or("");
         if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
             return Err(format!("代理隧道建立失败：{status_line}"));
+        }
+        if !resp.ends_with(b"\r\n\r\n") {
+            return Err("代理响应包含意外数据".to_string());
         }
         stream
     } else {

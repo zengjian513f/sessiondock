@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -168,6 +168,7 @@ pub struct Transfers {
     directory: PathBuf,
     work: crate::transfer::progress::Registry,
     links: Arc<std::sync::Mutex<std::collections::BTreeMap<String, crate::session_links::Record>>>,
+    links_version: Arc<AtomicU64>,
     // Allocate and publish successful move positions in the same order, even
     // when independent transfers finish on different nodes at the same time.
     completed_moves: Arc<std::sync::Mutex<u64>>,
@@ -231,6 +232,7 @@ impl Transfers {
             directory,
             work: Default::default(),
             links: Arc::new(std::sync::Mutex::new(links)),
+            links_version: Arc::new(AtomicU64::new(1)),
             tasks: Arc::new(std::sync::Mutex::new(tasks)),
             frozen_active,
             saves: Default::default(),
@@ -251,7 +253,9 @@ impl Transfers {
         client: Arc<Client>,
         shutdown: tokio_util::sync::CancellationToken,
     ) {
-        let _ = registry.transfer_links.set(self.links.clone());
+        let _ = registry
+            .transfer_links
+            .set((self.links.clone(), self.links_version.clone()));
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             let mut workers = tokio::task::JoinSet::new();
@@ -305,6 +309,7 @@ impl Transfers {
         let tasks = self.tasks.clone();
         let frozen_active = self.frozen_active.clone();
         let links = self.links.clone();
+        let links_version = self.links_version.clone();
         let completed_moves = self.completed_moves.clone();
         let save_guard = self
             .saves
@@ -372,10 +377,11 @@ impl Transfers {
                 let mut tasks = tasks.lock().unwrap_or_else(|e| e.into_inner());
                 fs::rename(temp, &path)?;
                 let record = Self::link_record(&journal);
-                links
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(record.id.clone(), record);
+                {
+                    let mut guard = links.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.insert(record.id.clone(), record);
+                    links_version.fetch_add(1, Ordering::Release);
+                }
                 tasks.update(journal);
                 frozen_active.store(tasks.has_frozen(), Ordering::Release);
             }

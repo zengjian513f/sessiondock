@@ -200,17 +200,23 @@ globalThis.SessionDockGroups = (() => {
   // refreshes immediately. A Hub can still merge a catalog edited directly on
   // a node without one, so keep a slow read while events flow and the old
   // 10 s cadence while they are down. Page sleep and hidden tabs read nothing.
-  let refreshedAt = Date.now();
+  let refreshedAt = Date.now(), uiRefreshTimer = 0;
   const due = () => !document.hidden && !busy && !editing && !menuEditing && !SessionDockNetwork.paused;
-  const reread = () => { refreshedAt = Date.now(); void refresh(); };
-  void refresh();
-  setInterval(() => {
-    if (due() && Date.now() - refreshedAt >= (typeof uiEventsReady !== 'undefined' && uiEventsReady ? 60000 : 10000)) reread();
-  }, 10000);
-  // A change seen while editing is read on the next tick after editing ends.
-  addEventListener('sessiondock-ui-sessions', () => { if (due()) reread(); else refreshedAt = 0; });
-  addEventListener('sessiondock-network-resumed', () => { if (due()) reread(); });
-  document.addEventListener('visibilitychange', () => { if (due()) reread(); });
+  const reread = () => { clearTimeout(uiRefreshTimer); uiRefreshTimer = 0; refreshedAt = Date.now(); void refresh(); };
+  if (enabled) {
+    void refresh();
+    setInterval(() => {
+      if (due() && Date.now() - refreshedAt >= (typeof uiEventsReady !== 'undefined' && uiEventsReady ? 60000 : 10000)) reread();
+    }, 10000);
+    // A change seen while editing is read on the next tick after editing ends.
+    addEventListener('sessiondock-ui-sessions', () => {
+      if (!due()) { refreshedAt = 0; return; }
+      clearTimeout(uiRefreshTimer);
+      uiRefreshTimer = setTimeout(() => { uiRefreshTimer = 0; if (due()) reread(); else refreshedAt = 0; }, 200);
+    });
+    addEventListener('sessiondock-network-resumed', () => { if (due()) reread(); });
+    document.addEventListener('visibilitychange', () => { if (due()) reread(); });
+  }
   return {matches, paintRow, canAssign, paintHeading, paintSidebar, showMenu, closeMenu, escapeMenu,
     contains: name => catalogSet.has(name), get names() { return catalog; }, get available() { return available; }};
 })();

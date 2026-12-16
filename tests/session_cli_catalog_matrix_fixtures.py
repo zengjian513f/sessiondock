@@ -31,6 +31,7 @@ from terminal_browser import SHELL_SCRIPT
 
 SOURCES = ("codex", "claude", "grok", "opencode", "kiro", "agy", "droid", "codebuddy")
 MOVE_SOURCES = ("codex", "claude", "grok", "droid")
+TREE_DELETE_SOURCES = MOVE_SOURCES + ("codebuddy", "omp")
 PERMANENT = ("agy", "kiro", "opencode")
 NEEDLES = {
     "codex": "catalog matrix question",
@@ -71,15 +72,23 @@ def _until(read, accepts, label, seconds=20):
         time.sleep(0.15)
 
 
+def _ptyhost_binary(binary):
+    for candidate in (binary.with_name("ptyhost"), REPO / "target/release/ptyhost", REPO / "target/debug/ptyhost"):
+        if candidate.is_file():
+            return candidate
+    return REPO / "target/debug/ptyhost"
+
+
 @contextmanager
 def _picker_node(source, root, binary, env, pty_argv=None):
     """Preserve native SDK discovery; the delete helper gets the source's picker/API fixture."""
+    host_binary = _ptyhost_binary(binary)
     with private_hosts(root, ("host",)), ExitStack() as stack:
         for name in ("claude", "codex", "grok", "state", "proc", "host"):
             (root / name).mkdir(exist_ok=True)
         (root / "proc/stat").write_text("btime 1700000000\n")
         if source == "agy":
-            peer = AgyFixture(root, REPO / "target/debug/ptyhost")
+            peer = AgyFixture(root, host_binary)
             profile = json.loads(peer.launcher.read_text())["profiles"][0]
             platform = peer.extra_env
             picker = root / "delete-picker.py"
@@ -106,7 +115,7 @@ def _picker_node(source, root, binary, env, pty_argv=None):
                 else ""
             )
             + (
-                f'if os.isatty(0) and Path({str(root/"deleting")!r}).exists(): os.execv(sys.executable, [sys.executable,{str(picker)!r},*sys.argv[1:]])\n'
+                f'if (os.isatty(0) or sys.argv[1:3] == ["conversations", "clean"]) and Path({str(root/"deleting")!r}).exists(): os.execv(sys.executable, [sys.executable,{str(picker)!r},*sys.argv[1:]])\n'
                 if source == "agy"
                 else f'if sys.argv[1:3] == ["api","session.create"] or Path({str(root/"deleting")!r}).exists() and sys.argv[1:3] in (["api","session.remove"],["api","session.get"]): os.execv(sys.executable, [sys.executable,{str(REPO/"tests/fake_opencode_composer.py")!r},*sys.argv[1:]])\n'
             )
@@ -119,7 +128,7 @@ def _picker_node(source, root, binary, env, pty_argv=None):
             json.dumps(
                 {
                     "schema": 2,
-                    "host_binary": str(REPO / "target/debug/ptyhost"),
+                    "host_binary": str(host_binary),
                     "host_dir": str(root / "host"),
                     "profiles": [profile],
                 }
@@ -342,6 +351,11 @@ def _archive(cmd, source, root, uid, owner, dest):
         operation = ("--operation-id", plan["operation_id"], "--to", dest)
         assert cmd("move", uid, "--status", *operation)["phase"] == "planned"
         assert cmd("move", uid, "--cancel", *operation)["phase"] == "aborted"
+    else:
+        assert "no selectable sessions" in cmd("move", uid, "--plan", "--to", dest, error=True)
+        explicit = cmd("move", uid, "--plan", "--members", uid, "--to", dest, error=True)
+        assert "move_group_unsupported" in explicit, explicit
+    if source in TREE_DELETE_SOURCES:
         preview = cmd("delete", uid, "--tree")
         args = ("--tree", "--request-id", preview["request_id"])
         members = ",".join(preview["members"])
@@ -357,9 +371,6 @@ def _archive(cmd, source, root, uid, owner, dest):
         assert result["deleted"] and cmd("trash", "restore", entry["id"])["ok"]
         assert cmd("delete", uid, *args, "--confirm", "--members", members)["phase"] == "complete"
     else:
-        assert "no selectable sessions" in cmd("move", uid, "--plan", "--to", dest, error=True)
-        explicit = cmd("move", uid, "--plan", "--members", uid, "--to", dest, error=True)
-        assert "move_group_unsupported" in explicit, explicit
         assert "tree_incomplete" in cmd(
             "delete", uid, "--tree", "--request-id", "unsupported-tree-catalog", error=True
         )

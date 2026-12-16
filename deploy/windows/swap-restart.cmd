@@ -30,11 +30,15 @@ echo ===LAUNCH_ON_DESKTOP===
 schtasks /delete /tn sd-restart-s1 /f >nul 2>&1
 schtasks /create /tn sd-restart-s1 /tr "explorer.exe %LNK%" /sc once /st 23:59 /it /f >nul
 schtasks /run /tn sd-restart-s1
-ping -n 16 127.0.0.1 >nul
+for /l %%I in (1,1,15) do (
+  curl.exe -sf --max-time 1 "@TERM_LIST@" >nul 2>&1 && goto :launched
+  ping -n 2 127.0.0.1 >nul
+)
+:launched
 schtasks /delete /tn sd-restart-s1 /f >nul 2>&1
 echo ===VERIFY===
-powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'sessiondock.exe' -or ($_.Name -eq 'pythonw.exe' -and $_.CommandLine -like '*supervise_sessiondock*') } | ForEach-Object { $pp = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $_.ParentProcessId); Write-Output ($_.Name + ' pid=' + $_.ProcessId + ' session=' + $_.SessionId + ' parent=' + $pp.Name) }"
-curl -s -o NUL -w "term/list=%%{http_code}\n" -m 5 @TERM_LIST@
+tasklist /FI "IMAGENAME eq sessiondock.exe" /FO CSV /NH
+curl.exe -s -o NUL -w "term/list=%%{http_code}\n" -m 5 "@TERM_LIST@"
 "%PY%" "%SD%\start_sessiondock.py" status
 echo ===END===
 exit /b 0

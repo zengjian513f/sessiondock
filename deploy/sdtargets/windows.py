@@ -85,7 +85,7 @@ class CmdShell(Shell):
         return p.returncode, out
 
     def scp_upload(self, local: Path, remote: str, *, timeout: float = 300) -> None:
-        argv = ["scp", "-q", *SSH_BASE_OPTS, *self.t.ssh_opts]
+        argv = ["scp", "-q", *self.ssh_options()]
         if self.t.ssh_port:
             argv += ["-P", str(self.t.ssh_port)]
         argv += [str(local), f"{self.t.ssh}:{_scp_path(remote)}"]
@@ -116,9 +116,14 @@ class WindowsNode(TargetHandler):
         self.staged: list[str] = []
         self.restarted = False
         self.service_pids_before: list[int] = []
+        self._deploy_dir_ready = False
         self.vars: dict[str, str] = {k: str(v) for k, v in
                                      (("PY", self.t.service.get("python")),
                                       ("LNK", self.t.service.get("shortcut"))) if v}
+
+    def close(self) -> None:
+        super().close()
+        self.tmp.cleanup()
 
     # -- config -----------------------------------------------------------------
     @property
@@ -176,14 +181,22 @@ class WindowsNode(TargetHandler):
         return BUILD_TIMEOUT + (TEST_TIMEOUT if self.run_tests else 0.0)
 
     # -- remote helpers -----------------------------------------------------------
-    def _tasklist(self, image: str) -> list[int]:
-        _, out = self.sh.run(f'tasklist /FI "IMAGENAME eq {image}" /FO CSV /NH', timeout=30)
-        pids = []
+    @staticmethod
+    def _parse_tasklist(out: str, image: str) -> tuple[list[int], dict[int, int]]:
+        pids: list[int] = []
+        sessions: dict[int, int] = {}
         for line in out.splitlines():
             cells = [c.strip('"') for c in line.strip().split('","')]
             if len(cells) >= 2 and cells[0].lower() == image.lower() and cells[1].isdigit():
-                pids.append(int(cells[1]))
-        return sorted(pids)
+                pid = int(cells[1])
+                pids.append(pid)
+                if len(cells) >= 4 and cells[3].isdigit():
+                    sessions[pid] = int(cells[3])
+        return sorted(pids), sessions
+
+    def _tasklist(self, image: str) -> list[int]:
+        _, out = self.sh.run(f'tasklist /FI "IMAGENAME eq {image}" /FO CSV /NH', timeout=30)
+        return self._parse_tasklist(out, image)[0]
 
     def _version(self, path: str) -> str | None:
         rc, out = self.sh.run(f'type "{path}.version" 2>nul', timeout=20)
@@ -194,24 +207,91 @@ class WindowsNode(TargetHandler):
         tok = out.split()
         return int(tok[-1]) if tok and tok[-1].isdigit() else 0
 
-    def _load_vars(self) -> None:
-        """Read PY/LNK from the node's restart-session1.cmd unless configured."""
-        if "PY" in self.vars and "LNK" in self.vars:
-            return
-        rc, out = self.sh.run(f'findstr /b /c:"set PY=" /c:"set LNK=" "{self.restart_cmd}"', timeout=30)
+    def _snapshot(self, *, include_vars: bool = False) -> tuple[ProbeResult, list[int], dict[int, int]]:
+        p = self.prefix
+        parts = [
+            "echo ===VER===", "ver",
+            "echo ===SVC===", 'tasklist /FI "IMAGENAME eq sessiondock.exe" /FO CSV /NH',
+            "echo ===META===", f'curl.exe -sS --max-time 8 "{self.t.health_url}" 2>nul',
+        ]
+        for name in self.bins:
+            parts += [f"echo ===VERSION:{name}===", f'type "{p}\\bin\\{name}.exe.version" 2>nul']
+        parts += [
+            "echo ===PTYHOST===", 'tasklist /FI "IMAGENAME eq ptyhost.exe" /FO CSV /NH',
+            "echo ===HOSTS===", f'dir /b "{p}\\host\\*.json" 2>nul | find /c /v ""',
+            "echo ===MARKER===", f'type "{p}\\etc\\deployed-commit" 2>nul',
+        ]
+        if include_vars and ("PY" not in self.vars or "LNK" not in self.vars):
+            parts += ["echo ===VARS===", f'findstr /b /c:"set PY=" /c:"set LNK=" "{self.restart_cmd}" 2>nul']
+        parts.append("echo ===END===")
+        try:
+            rc, out = self.sh.run(" & ".join(parts), timeout=60)
+        except ShellError as e:
+            return failed_probe(self.t, e.rc, e.out or str(e)), [], {}
+        if "===VER===" not in out:
+            return failed_probe(self.t, rc, out.strip() or f"probe failed: rc={rc}"), [], {}
+        sections: dict[str, list[str]] = {}
+        current = None
         for line in out.splitlines():
-            k, _, v = line.strip()[4:].partition("=")
-            if k in ("PY", "LNK") and v and k not in self.vars:
-                self.vars[k] = v.replace("%SD%", self.prefix)
-        if "PY" not in self.vars:
-            self.log(f"warning: no `set PY=` in {self.restart_cmd} (rc={rc}); swap() will refuse")
-        self.vars.setdefault("LNK", f"{self.prefix}\\SessionDock.lnk")
+            stripped = line.strip()
+            if stripped.startswith("===") and stripped.endswith("==="):
+                current = stripped[3:-3]
+                sections.setdefault(current, [])
+            elif current is not None:
+                sections[current].append(line)
+        ver_text = "\n".join(sections.get("VER", []))
+        if "Windows" not in ver_text:
+            return ProbeResult(reachable=False, detail=f"not a Windows host: rc={rc} {ver_text.strip()[:120]}"), [], {}
+        svc_pids, svc_sessions = self._parse_tasklist("\n".join(sections.get("SVC", [])), "sessiondock.exe")
+        meta = None
+        meta_raw = "\n".join(sections.get("META", [])).strip()
+        if meta_raw:
+            try:
+                parsed = json.loads(meta_raw)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except ValueError:
+                meta = None
+        versions: dict[str, str] = {}
+        for name in self.bins:
+            val = "\n".join(sections.get(f"VERSION:{name}", [])).strip()
+            if val:
+                versions[name] = val
+        ptyhost_pids, _ = self._parse_tasklist("\n".join(sections.get("PTYHOST", [])), "ptyhost.exe")
+        hosts_tok = "\n".join(sections.get("HOSTS", [])).split()
+        host_records = int(hosts_tok[-1]) if hosts_tok and hosts_tok[-1].isdigit() else 0
+        marker = "\n".join(sections.get("MARKER", [])).strip() or None
+        if include_vars and ("PY" not in self.vars or "LNK" not in self.vars):
+            for line in sections.get("VARS", []):
+                k, _, v = line.strip()[4:].partition("=")
+                if k in ("PY", "LNK") and v and k not in self.vars:
+                    self.vars[k] = v.replace("%SD%", p)
+            if "PY" not in self.vars:
+                self.log(f"warning: no `set PY=` in {self.restart_cmd}; swap() will refuse")
+            self.vars.setdefault("LNK", f"{p}\\SessionDock.lnk")
+        res = ProbeResult(
+            reachable=True,
+            active=bool(svc_pids),
+            build=meta.get("build") if meta else None,
+            detail=f"sessiondock.exe pids={svc_pids}",
+            binary_versions=versions,
+            ptyhost_pids=ptyhost_pids,
+            host_records=host_records,
+            deployed_commit=marker,
+        )
+        return res, svc_pids, svc_sessions
+
+    def _ensure_deploy_dir(self) -> None:
+        if self._deploy_dir_ready:
+            return
+        self.sh.run(f'if not exist "{self.deploy_dir}" mkdir "{self.deploy_dir}"', timeout=30, check=True)
+        self._deploy_dir_ready = True
 
     def _upload_script(self, name: str, text: str) -> str:
         local = Path(self.tmp.name) / name
         local.write_bytes(text.encode("ascii"))
         remote = f"{self.deploy_dir}\\{name}"
-        self.sh.run(f'if not exist "{self.deploy_dir}" mkdir "{self.deploy_dir}"', timeout=30, check=True)
+        self._ensure_deploy_dir()
         self.sh.scp_upload(local, remote)
         return remote
 
@@ -221,30 +301,33 @@ class WindowsNode(TargetHandler):
             raise ShellError(remote, rc, out)
         return out
 
-    def _source_zip(self) -> Path:
-        """`artifacts.source_zip`, or the tar converted locally (prefix directory stripped)."""
+    def _source_bundle(self) -> tuple[Path, str, int]:
+        """Return (local_archive, remote_filename, strip_components).
+
+        Prefers uploading `artifacts.source_archive` directly (e.g. `source.tar.gz`)
+        so Windows native `tar.exe` extracts it without local tar->zip recompression.
+        """
         if self.a.source_zip:
-            with zipfile.ZipFile(self.a.source_zip) as zf:
+            zip_path = Path(self.a.source_zip)
+            with zipfile.ZipFile(zip_path) as zf:
                 if "Cargo.toml" not in zf.namelist():
                     raise ValueError(f"{self.a.source_zip}: Cargo.toml must be at the zip root")
-            return Path(self.a.source_zip)
+            return zip_path, f"source-{self.a.short}.zip", 0
         if not self.a.source_archive:
             raise RuntimeError("windows-node needs artifacts.source_zip or source_archive")
-        out = Path(self.tmp.name) / f"source-{self.a.short}.zip"
-        with tarfile.open(self.a.source_archive) as tf, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-            members = [m for m in tf.getmembers() if m.name != "pax_global_header"]
-            names = {m.name for m in members}
-            strip = 0 if "Cargo.toml" in names else 1
-            for m in members:
-                if not m.isfile() or (strip and "/" not in m.name):
-                    continue
-                rel = m.name.split("/", 1)[1] if strip else m.name
-                fh = tf.extractfile(m)
-                if fh is not None:
-                    zf.writestr(rel, fh.read())
-            if strip and "Cargo.toml" not in zf.namelist():
-                raise ValueError(f"{self.a.source_archive}: no Cargo.toml at the root")
-        return out
+        arc = Path(self.a.source_archive)
+        with tarfile.open(arc) as tf:
+            names = [m.name for m in tf.getmembers() if m.name != "pax_global_header"]
+        if "Cargo.toml" in names:
+            strip = 0
+        else:
+            tops = {n.split("/", 1)[0] for n in names}
+            if len(tops) == 1 and f"{next(iter(tops))}/Cargo.toml" in names:
+                strip = 1
+            else:
+                raise ValueError(f"{arc}: no Cargo.toml at the root or under one prefix directory")
+        suffix = "".join(arc.suffixes[-2:]) if arc.name.endswith(".tar.gz") else arc.suffix or ".tar"
+        return arc, f"source-{self.a.short}{suffix}", strip
 
     def _web_zip(self) -> Path:
         out, root = Path(self.tmp.name) / "web.zip", Path(self.a.web_dir)
@@ -255,40 +338,31 @@ class WindowsNode(TargetHandler):
 
     # -- steps ----------------------------------------------------------------------
     def probe(self) -> ProbeResult:
-        try:
-            rc, out = self.sh.run("ver", timeout=20)
-        except ShellError as e:
-            return failed_probe(self.t, e.rc, e.out or str(e))
-        if rc != 0:
-            return failed_probe(self.t, rc, out.strip() or f"probe failed: rc={rc}")
-        if rc != 0 or "Windows" not in out:
-            return ProbeResult(reachable=False, detail=f"not a Windows host: rc={rc} {out.strip()[:120]}")
-        self.service_pids_before = self._tasklist("sessiondock.exe")
-        meta = self.sh.http_json(self.t.health_url)
-        res = ProbeResult(reachable=True, active=bool(self.service_pids_before),
-                          build=meta.get("build") if meta else None,
-                          detail=f"sessiondock.exe pids={self.service_pids_before}")
-        for name in self.bins:
-            version = self._version(f"{self.prefix}\\bin\\{name}.exe")
-            if version:
-                res.binary_versions[name] = version
-        res.ptyhost_pids = self._tasklist("ptyhost.exe")
-        res.host_records = self._host_records()
-        _, out = self.sh.run(f'type "{self.prefix}\\etc\\deployed-commit" 2>nul', timeout=20)
-        res.deployed_commit = out.strip() or None
-        self._load_vars()
+        res, pids, _ = self._snapshot(include_vars=True)
+        self.service_pids_before = pids
         self.before = res
         return res
 
-    def _scripts(self) -> dict[str, str]:
+    def _scripts(self, archive_name: str | None = None, strip: int = 0) -> dict[str, str]:
         p, bins = self.prefix, " ".join(self.bins)
         term_list = self.t.health_url.rsplit("/api/", 1)[0] + "/api/term/list"
+        if archive_name is None:
+            if self.a.source_zip:
+                archive_name = f"source-{self.a.short}.zip"
+            elif self.a.source_archive and str(self.a.source_archive).endswith(".tar.gz"):
+                archive_name = f"source-{self.a.short}.tar.gz"
+            else:
+                archive_name = f"source-{self.a.short}.tar"
         out = {}
         if self.ship_bin:
             out["build.cmd"] = render("build.cmd", {
                 "SD": p, "SRC": self.source_dir, "TC": self.toolchain_bin,
-                "ZIP": f"{self.deploy_dir}\\source-{self.a.short}.zip", "BINS": bins,
-                "VERSION": self.a.version, "PKGS": " ".join(f"-p {n}" for n in self.bins), "TEST": "1" if self.run_tests else "0"})
+                "ARCHIVE": f"{self.deploy_dir}\\{archive_name}", "STRIP": str(strip),
+                "PY": self.vars.get("PY", ""), "BINS": bins, "VERSION": self.a.version,
+                "PKGS": " ".join(f"-p {n}" for n in self.bins),
+                "BIN_FLAGS": " ".join(f"--bin {n}" for n in self.bins),
+                "TEST": "1" if self.run_tests else "0",
+            })
         out["backup.cmd"] = render("backup.cmd", {"SD": p, "BACKUP": self.backup_dir or
                                                   f"{p}\\backup-deploy-{self.a.short}-<UTC stamp>", "BINS": bins})
         out["swap-restart.cmd"] = render("swap-restart.cmd", {
@@ -301,19 +375,23 @@ class WindowsNode(TargetHandler):
         steps: list[str] = []
         if self.ship_bin:
             packages = " ".join(f"-p {name}" for name in self.bins)
+            bin_flags = " ".join(f"--bin {name}" for name in self.bins)
+            archive_name = (f"source-{self.a.short}.zip" if self.a.source_zip
+                            else f"source-{self.a.short}.tar.gz" if self.a.source_archive and str(self.a.source_archive).endswith(".tar.gz")
+                            else f"source-{self.a.short}.tar")
             test = (f"cargo.exe check {packages} --all-targets --locked ({self.o.test_mode}; TEST_FAILED = FAILED before staging), "
                     if self.run_tests else "tests skipped (mode none), ")
-            steps += [f"scp <source zip of {self.a.short}> -> {d}\\source-{self.a.short}.zip",
-                      f"scp build.cmd -> {d}\\build.cmd ; run it (timeout {int(self.build_timeout)}s): extract, {test}"
-                      f"real cargo.exe build --release --locked, MTIME check, copy -> bin\\<name>.new.exe with release date"]
+            steps += [f"scp <source archive of {self.a.short}> -> {d}\\{archive_name}",
+                      f"scp build.cmd -> {d}\\build.cmd ; run it (timeout {int(self.build_timeout)}s): tar.exe extract + mtime-preserving sync, {test}"
+                      f"real cargo.exe build --release --locked {packages} {bin_flags}, MTIME check, copy -> bin\\<name>.new.exe with release date"]
         if self.ship_voice_config:
             steps.append(f"scp voice.local.json -> {p}\\etc\\voice.json.new, then move /y over {p}\\etc\\voice.json")
         if self.ship_web:
-            steps.append(f"scp web.zip -> {d}\\web.zip ; Expand-Archive -> {p}\\{WEB_STAGING}\\ "
+            steps.append(f"scp web.zip -> {d}\\web.zip ; tar.exe extract -> {p}\\{WEB_STAGING}\\ "
                          "(release date version)")
         steps += [f"scp backup.cmd ; run: copy bin\\*.exe + robocopy /MIR web -> {p}\\backup-deploy-{self.a.short}-<stamp>\\",
                   f"scp swap-restart.cmd ; run (timeout {int(SWAP_TIMEOUT)}s): process_identity.py --include-supervisor "
-                  "-> move /y .new.exe -> robocopy /MIR web.staging web -> schtasks /IT explorer.exe SessionDock.lnk",
+                  "-> move /y .new.exe -> robocopy /MIR web.staging web -> schtasks /IT explorer.exe SessionDock.lnk (poll ready <=15s)",
                   "restart: no-op (done inside swap-restart.cmd)",
                   f"verify: {self.t.health_url} within {self.o.health_timeout:.0f}s, new sessiondock.exe pid in a desktop session (not 0), "
                   "release versions match staged date, ptyhost.exe pids kept, host records >= before",
@@ -325,11 +403,12 @@ class WindowsNode(TargetHandler):
 
     def stage(self) -> None:
         p = self.prefix
-        scripts = self._scripts()
         if self.ship_bin:
             self.check_sdkhost_dependency(self.bins)
+            local_arc, archive_name, strip = self._source_bundle()
+            scripts = self._scripts(archive_name=archive_name, strip=strip)
             remote = self._upload_script("build.cmd", scripts["build.cmd"])   # also creates .deploy\
-            self.sh.scp_upload(self._source_zip(), f"{self.deploy_dir}\\source-{self.a.short}.zip", timeout=600)
+            self.sh.scp_upload(local_arc, f"{self.deploy_dir}\\{archive_name}", timeout=600)
             out = self._run_script(remote, "BUILD_OK", self.build_timeout)
             if self.run_tests and "TEST_OK" not in out:
                 raise RuntimeError(f"build.cmd printed no TEST_OK although the test phase was on\n{out[-1500:]}")
@@ -355,12 +434,16 @@ class WindowsNode(TargetHandler):
             self.log("staged etc\\voice.json.new")
         if self.ship_web:
             web_zip = self._web_zip()
-            self.sh.run(f'if not exist "{self.deploy_dir}" mkdir "{self.deploy_dir}"', timeout=30, check=True)
+            self._ensure_deploy_dir()
             self.sh.scp_upload(web_zip, f"{self.deploy_dir}\\web.zip")
             staging = f"{p}\\{WEB_STAGING}"
-            self.sh.run(f'rd /s /q "{staging}" 2>nul & powershell -NoProfile -Command "Expand-Archive -LiteralPath '
-                        f"'{self.deploy_dir}\\web.zip' -DestinationPath '{staging}' -Force\" & "
-                        f'if exist "{staging}\\index.html" (echo WEB_STAGED) else (exit /b 5)', timeout=120, check=True)
+            self.sh.run(
+                f'rd /s /q "{staging}" 2>nul & mkdir "{staging}" & '
+                f'(tar.exe -xf "{self.deploy_dir}\\web.zip" -C "{staging}" 2>nul || '
+                f'powershell -NoProfile -Command "Expand-Archive -LiteralPath \'{self.deploy_dir}\\web.zip\' -DestinationPath \'{staging}\' -Force") & '
+                f'if exist "{staging}\\index.html" (echo WEB_STAGED) else (exit /b 5)',
+                timeout=120, check=True,
+            )
 
     def discard_staging(self) -> None:
         """Remove bin\\<name>.new.exe{,.version} and web.staging\\; source_dir\\.deploy is reused by the next run."""
@@ -413,45 +496,49 @@ class WindowsNode(TargetHandler):
         t0 = time.monotonic()
         before = self.before or ProbeResult(reachable=True)
         deadline = t0 + self.o.health_timeout
-        meta, pids = None, []
+        after, pids, sessions = ProbeResult(reachable=False), [], {}
         while True:
-            pids = self._tasklist("sessiondock.exe")
-            meta = self.sh.http_json(self.t.health_url) if pids else None
-            if meta and (not self.restarted or pids != self.service_pids_before):
+            after, pids, sessions = self._snapshot()
+            if after.reachable and after.build and pids and (not self.restarted or pids != self.service_pids_before):
                 break
             if time.monotonic() >= deadline:
                 break
             time.sleep(1.0)
-        res = VerifyResult(ok=True, build=meta.get("build") if meta else None, active=bool(pids))
+        res = VerifyResult(ok=True, build=after.build, active=bool(pids))
         problems: list[str] = []
         if not pids:
             problems.append("no sessiondock.exe process")
-        if meta is None:
+        if after.build is None:
             problems.append(f"{self.t.health_url} did not answer within {self.o.health_timeout:.0f}s")
         if self.restarted and pids and pids == self.service_pids_before:
             problems.append(f"sessiondock.exe pids {pids} unchanged: no restart happened")
-        _, out = self.sh.run('powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object '
-                             "{ $_.Name -eq 'sessiondock.exe' } | ForEach-Object { 'SESSION ' + $_.ProcessId + ' ' + "
-                             '$_.SessionId }"', timeout=60)
-        for line in out.splitlines():
-            tok = line.split()
-            if len(tok) == 3 and tok[0] == "SESSION" and tok[2] == "0":
-                problems.append(f"sessiondock.exe pid {tok[1]} runs in session 0, not a desktop session")
+        if pids and all(pid in sessions for pid in pids):
+            for pid in pids:
+                if sessions[pid] == 0:
+                    problems.append(f"sessiondock.exe pid {pid} runs in session 0, not a desktop session")
+        elif pids:
+            _, out = self.sh.run('powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object '
+                                 "{ $_.Name -eq 'sessiondock.exe' } | ForEach-Object { 'SESSION ' + $_.ProcessId + ' ' + "
+                                 '$_.SessionId }"', timeout=60)
+            for line in out.splitlines():
+                tok = line.split()
+                if len(tok) == 3 and tok[0] == "SESSION" and tok[2] == "0":
+                    problems.append(f"sessiondock.exe pid {tok[1]} runs in session 0, not a desktop session")
         expected = dict(before.binary_versions)
         expected.update(self.expected_versions)
         for name in self.bins:
-            version = self._version(f"{self.prefix}\\bin\\{name}.exe")
+            version = after.binary_versions.get(name)
             if version:
                 res.binary_versions[name] = version
             if name in expected and version != expected[name]:
                 problems.append(f"{name}: version {version} != expected {expected[name]}")
         if self.ship_web and res.build != self.a.version:
             problems.append(f"served build {res.build} != release {self.a.version}")
-        res.ptyhost_pids = self._tasklist("ptyhost.exe")
+        res.ptyhost_pids = after.ptyhost_pids
         lost = sorted(set(before.ptyhost_pids) - set(res.ptyhost_pids))
         if lost:
             problems.append(f"ptyhost.exe pids lost: {lost}")
-        res.host_records = self._host_records()
+        res.host_records = after.host_records or 0
         if before.host_records is not None and res.host_records < before.host_records:
             problems.append(f"host records {before.host_records} -> {res.host_records}")
         res.ok = not problems
@@ -483,6 +570,13 @@ class WindowsNode(TargetHandler):
 
     def write_marker(self) -> None:
         line = f"{self.a.commit} {self.a.short} {self.a.built_at} dirty={int(self.a.dirty)}"
+        if re.fullmatch(r"[A-Za-z0-9._:=+ -]+", line):
+            self.sh.run(
+                f'if not exist "{self.prefix}\\etc" mkdir "{self.prefix}\\etc" & '
+                f'(echo {line})> "{self.prefix}\\etc\\deployed-commit"',
+                timeout=30, check=True,
+            )
+            return
         self.sh.run(f"powershell -NoProfile -Command \"Set-Content -LiteralPath '{self.prefix}\\etc\\deployed-commit' "
                     f"-Value '{line}' -Encoding ascii\"", timeout=30, check=True)
 

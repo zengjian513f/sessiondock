@@ -832,3 +832,36 @@ $('#setting-cleanup-days').onchange = e => {
   paintCleanupCount();
 };
 $('#setting-console-paste-files').onchange = e => store.set('consolePasteFiles', e.target.checked === true);
+
+(() => {
+  const entry = $('#quota-open');
+  if (!entry || entry.dataset.quotaLazyBound === '1') return;
+  entry.dataset.quotaLazyBound = '1';
+  let loadQuotas = null;
+  const ensureQuotas = () => loadQuotas ||= Promise.all([
+    SessionDockAssets.style('quotas.css'),
+    SessionDockAssets.script('cycle-usage.js'),
+    SessionDockAssets.script('quotas.js'),
+  ]).catch(error => { loadQuotas = null; throw error; });
+  entry.addEventListener('click', event => {
+    event.preventDefault();
+    $('#quota-dialog')?.remove();
+    const dialog = document.createElement('dialog');
+    dialog.id = 'quota-dialog';
+    dialog.className = 'app-dialog';
+    dialog.setAttribute('aria-labelledby', 'quota-title');
+    dialog.innerHTML = '<div class="quota-panel"><div class="modal-head"><h2 id="quota-title">Agent 用量</h2><button id="quota-refresh" class="btn" type="button">刷新</button><button class="modal-close" type="button" aria-label="关闭">×</button></div><div id="quota-tabs" class="quota-tabs" role="tablist" aria-label="Agent 类型" hidden></div><div class="quota-body"><p id="quota-status" role="status">正在加载用量视图…</p><div id="quota-agents"></div></div></div>';
+    dialog.querySelector('.modal-close').onclick = () => dialog.close();
+    dialog.addEventListener('click', e => { if (e.target === dialog) dialog.close(); });
+    dialog.addEventListener('close', () => dialog.remove(), {once: true});
+    document.body.append(dialog);
+    dialog.showModal();
+    void ensureQuotas().then(() => {
+      if (dialog.isConnected && typeof initQuotas === 'function') void initQuotas(dialog);
+    }).catch(error => {
+      if (!dialog.isConnected) return;
+      const status = dialog.querySelector('#quota-status');
+      if (status) status.textContent = `加载用量视图失败：${error.message || error}`;
+    });
+  });
+})();

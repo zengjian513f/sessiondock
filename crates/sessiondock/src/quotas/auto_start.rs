@@ -1,4 +1,4 @@
-use super::{CliProfile, Source, Value, background_cli, now, read_snapshot, save};
+use super::{CliProfile, Source, Value, background_cli, now, read_snapshot, save_async};
 use chrono::{DateTime, FixedOffset};
 use std::{
     path::{Path, PathBuf},
@@ -152,7 +152,7 @@ pub(super) async fn run(
         for (_, key) in &pending {
             attempts[key] = attempted_at.clone().into();
         }
-        if save(&path, &attempts).is_err() {
+        if save_async(path.clone(), attempts.clone()).await.is_err() {
             eprintln!("quota auto-start: {source} {id} cannot save attempt");
             continue;
         }

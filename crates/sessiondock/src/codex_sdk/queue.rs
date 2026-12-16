@@ -42,6 +42,8 @@ fn hot(item: &Input) -> bool {
         || (item.state == "sent" && !item.text.is_empty())
 }
 
+const MAX_COLD_TURNS: usize = 4096;
+
 type Document = HashMap<String, Vec<Input>>;
 pub(super) struct Queue {
     ledger: super::ledger::Ledger,
@@ -51,7 +53,17 @@ pub(super) struct Queue {
     /// `None` if unset/mixed. Avoids unconditional SQLite write transactions in
     /// `settle_turn` when no unsettled cold record exists.
     cold_turns: Mutex<HashMap<(String, String), Option<String>>>,
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    locks: crate::sdk_common::WeakLocks,
+}
+
+fn is_terminal_turn_status(status: Option<&str>) -> bool {
+    matches!(status, Some("completed" | "interrupted" | "failed"))
+}
+
+fn prune_settled_cold_turns(cold_turns: &mut HashMap<(String, String), Option<String>>) {
+    if cold_turns.len() > MAX_COLD_TURNS {
+        cold_turns.retain(|_, status| !is_terminal_turn_status(status.as_deref()));
+    }
 }
 
 fn note_cold_turn(
@@ -71,6 +83,7 @@ fn note_cold_turn(
             }
         }
     }
+    prune_settled_cold_turns(cold_turns);
 }
 
 fn normalize_input(mut item: Input, previous: Option<&Input>) -> Input {
@@ -169,17 +182,12 @@ impl Queue {
             ledger,
             rows: Mutex::new(rows),
             cold_turns: Mutex::new(cold_turns),
-            locks: Mutex::new(HashMap::new()),
+            locks: crate::sdk_common::WeakLocks::default(),
         })
     }
 
     pub(super) fn lock(&self, thread: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.locks
-            .lock()
-            .expect("queue locks")
-            .entry(thread.into())
-            .or_default()
-            .clone()
+        self.locks.get(thread)
     }
 
     pub fn visible(&self, thread: &str) -> Value {
@@ -433,6 +441,7 @@ impl Queue {
         {
             *slot = Some(status.to_owned());
         }
+        prune_settled_cold_turns(&mut cold_turns);
         for item in normalized {
             if !hot(&item)
                 && item.state == "sent"

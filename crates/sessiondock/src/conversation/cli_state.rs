@@ -57,10 +57,16 @@ impl PartialEq for InputStatus {
     }
 }
 
+/// Maximum entries kept in-memory for per-session CLI state and uid->key mapping.
+const MAX_CLI_STATE_ENTRIES: usize = 512;
+const MAX_CLI_STATE_KEYS: usize = 1024;
+const CLI_STATE_STALE_TTL: Duration = Duration::from_secs(6 * 3600);
+
 /// The last observation of one identity key.
 #[derive(Default)]
 struct Entry {
     attempted: Option<Instant>,
+    touched: Option<Instant>,
     observed_at: Option<f64>,
     running: Option<bool>,
     input: Option<InputStatus>,
@@ -91,8 +97,52 @@ pub type Observation = Result<
 #[derive(Default)]
 pub struct Registry {
     entries: Mutex<HashMap<String, Entry>>,
-    /// uid → identity key, so packet builders read state without resolving.
-    keys: Mutex<HashMap<String, String>>,
+    /// uid → (identity key, last remembered), so packet builders read state without resolving.
+    keys: Mutex<HashMap<String, (String, Instant)>>,
+}
+
+fn prune_entries(entries: &mut HashMap<String, Entry>, keep: &str) {
+    if entries.len() <= MAX_CLI_STATE_ENTRIES {
+        return;
+    }
+    entries.retain(|k, entry| {
+        k.as_str() == keep
+            || entry
+                .touched
+                .or(entry.attempted)
+                .is_none_or(|at| at.elapsed() <= CLI_STATE_STALE_TTL)
+    });
+    if entries.len() <= MAX_CLI_STATE_ENTRIES {
+        return;
+    }
+    let keep_target = (MAX_CLI_STATE_ENTRIES * 3 / 4).max(1);
+    let evict_count = entries.len().saturating_sub(keep_target);
+    let mut oldest: Vec<(Option<Instant>, String)> = entries
+        .iter()
+        .filter(|(k, _)| k.as_str() != keep)
+        .map(|(k, entry)| (entry.touched.or(entry.attempted), k.clone()))
+        .collect();
+    oldest.sort_by_key(|(at, _)| *at);
+    for (_, stale) in oldest.into_iter().take(evict_count) {
+        entries.remove(&stale);
+    }
+}
+
+fn prune_keys(keys: &mut HashMap<String, (String, Instant)>, keep: &str) {
+    if keys.len() <= MAX_CLI_STATE_KEYS {
+        return;
+    }
+    let keep_target = (MAX_CLI_STATE_KEYS * 3 / 4).max(1);
+    let evict_count = keys.len().saturating_sub(keep_target);
+    let mut oldest: Vec<(Instant, String)> = keys
+        .iter()
+        .filter(|(uid, _)| uid.as_str() != keep)
+        .map(|(uid, (_, at))| (*at, uid.clone()))
+        .collect();
+    oldest.sort_by_key(|(at, _)| *at);
+    for (_, stale) in oldest.into_iter().take(evict_count) {
+        keys.remove(&stale);
+    }
 }
 
 pub fn unix_now() -> f64 {
@@ -104,17 +154,16 @@ pub fn unix_now() -> f64 {
 
 impl Registry {
     pub fn remember(&self, uid: &str, key: &str) {
-        self.keys
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(uid.into(), key.into());
+        let mut keys = self.keys.lock().unwrap_or_else(|p| p.into_inner());
+        keys.insert(uid.into(), (key.into(), Instant::now()));
+        prune_keys(&mut keys, uid);
     }
     pub fn key_of(&self, uid: &str) -> Option<String> {
         self.keys
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(uid)
-            .cloned()
+            .map(|(key, _)| key.clone())
     }
     /// The cached state when it is younger than `max_age`, or when the last
     /// attempt failed less than the backoff ago (no fresh read is due).
@@ -136,13 +185,19 @@ impl Registry {
     /// Remembers the text of a send whose native record just retired it.
     pub fn retired(&self, key: &str, text: &str) {
         let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        entries.entry(key.into()).or_default().retired = Some(text.into());
+        let entry = entries.entry(key.into()).or_default();
+        entry.touched = Some(Instant::now());
+        entry.retired = Some(text.into());
+        prune_entries(&mut entries, key);
     }
     /// Stores the transcript of the reading just recorded (`None` when the
     /// read failed or the CLI has no recognized editor).
     pub fn set_transcript(&self, key: &str, transcript: Option<String>) {
         let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        entries.entry(key.into()).or_default().transcript = transcript;
+        let entry = entries.entry(key.into()).or_default();
+        entry.touched = Some(Instant::now());
+        entry.transcript = transcript;
+        prune_entries(&mut entries, key);
     }
     pub fn transcript(&self, key: &str) -> Option<String> {
         let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
@@ -187,36 +242,41 @@ impl Registry {
         queued: Vec<QueuedSend>,
     ) -> (CliState, bool) {
         let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = entries.entry(key.into()).or_default();
         let now = Instant::now();
-        entry.attempted = Some(now);
-        match observation {
-            Ok((input, text, busy, phase)) => {
-                entry.observed_at = Some(unix_now());
-                entry.running = Some(true);
-                entry.input = Some(if matches!(source, "claude" | "codex" | "agy") {
-                    returned(*input, text.as_deref(), entry, &queued)
-                } else {
-                    *input
-                });
-                entry.editor_text = text.clone();
-                entry.busy = *busy;
-                entry.phase = *phase;
-                entry.failing_since = None;
+        let (state, lost) = {
+            let entry = entries.entry(key.into()).or_default();
+            entry.attempted = Some(now);
+            entry.touched = Some(now);
+            match observation {
+                Ok((input, text, busy, phase)) => {
+                    entry.observed_at = Some(unix_now());
+                    entry.running = Some(true);
+                    entry.input = Some(if matches!(source, "claude" | "codex" | "agy") {
+                        returned(*input, text.as_deref(), entry, &queued)
+                    } else {
+                        *input
+                    });
+                    entry.editor_text = text.clone();
+                    entry.busy = *busy;
+                    entry.phase = *phase;
+                    entry.failing_since = None;
+                }
+                Err(_) => {
+                    entry.running = Some(false);
+                    entry.input = None;
+                    entry.editor_text = None;
+                    entry.busy = None;
+                    entry.phase = None;
+                    entry.failing_since.get_or_insert(now);
+                }
             }
-            Err(_) => {
-                entry.running = Some(false);
-                entry.input = None;
-                entry.editor_text = None;
-                entry.busy = None;
-                entry.phase = None;
-                entry.failing_since.get_or_insert(now);
-            }
-        }
-        let lost = entry
-            .failing_since
-            .is_some_and(|since| since.elapsed() >= LOST_AFTER);
-        (Self::state(entry, queued), lost)
+            let lost = entry
+                .failing_since
+                .is_some_and(|since| since.elapsed() >= LOST_AFTER);
+            (Self::state(entry, queued), lost)
+        };
+        prune_entries(&mut entries, key);
+        (state, lost)
     }
     fn state(entry: &Entry, queued: Vec<QueuedSend>) -> CliState {
         CliState {
@@ -269,7 +329,9 @@ pub fn editor_text(
     match source {
         "claude" => driver::inspect(capture).text,
         "codex" => driver::inspect_codex(capture).text,
-        "agy" | "kiro" | "codebuddy" | "droid" | "omp" => super::input::native_editor(source, capture),
+        "agy" | "kiro" | "codebuddy" | "droid" | "omp" => {
+            super::input::native_editor(source, capture)
+        }
         _ => None,
     }
 }

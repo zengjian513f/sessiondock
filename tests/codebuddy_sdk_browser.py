@@ -28,17 +28,16 @@ def user_prompts(fixture, text):
     return [frame for frame in fixture.frames("user") if frame["message"]["content"] == text]
 
 
-def browser_check(fixture, base, screenshots):
-    from playwright.sync_api import sync_playwright, expect
+def browser_check(fixture, base, screenshots, browser):
+    from playwright.sync_api import expect
 
     def capture(page, name):
         if screenshots:
             screenshots.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=str(screenshots / name), full_page=True)
 
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-        context = browser.new_context(viewport={"width": 1280, "height": 900}, color_scheme="light", service_workers="block")
+    context = browser.new_context(viewport={"width": 1280, "height": 900}, color_scheme="light", service_workers="block")
+    try:
         page = context.new_page()
         errors, turns, settings = [], [], []
         page.on("pageerror", lambda error: errors.append(str(error)))
@@ -193,7 +192,9 @@ def browser_check(fixture, base, screenshots):
         messages = page.locator("#msgs")
         expect(messages.get_by_text("Synthetic experiment 1", exact=True)).to_be_visible()
         expect(messages.get_by_text("Synthetic experiment 2 progress", exact=True)).to_have_count(0)
-        expect(page.locator("#sdk-input:visible, #composer textarea:visible")).to_have_count(0)
+        expect(page.locator("#sdk-input:visible, #composer textarea:visible:enabled")).to_have_count(0)
+        expect(page.locator("#cinput")).to_be_disabled()
+        expect(page.locator("#csend")).to_be_disabled()
         for selector in (".turn-toolbar", ".group-preview"):
             toggle = messages.locator(f"{selector} .fold-toggle[aria-expanded=false]:visible")
             if toggle.count():
@@ -337,24 +338,27 @@ def browser_check(fixture, base, screenshots):
 
         assert not errors, errors
         assert not list((fixture.root / "host").glob("*.session")), "SDK path started a PTY"
+    finally:
         context.close()
-        browser.close()
 
 
-def restart_check(fixture, binary):
+def restart_check(fixture, binary, browser):
     """A node restart re-attaches the sdkhost child instead of launching again."""
-    from playwright.sync_api import sync_playwright, expect
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-        with fixture.server(binary, preserve_sdkhosts=True) as base:
-            page = browser.new_page(service_workers="block")
+    from playwright.sync_api import expect
+    with fixture.server(binary, preserve_sdkhosts=True) as base:
+        context = browser.new_context(service_workers="block")
+        try:
+            page = context.new_page()
             page.goto(base, wait_until="networkidle")
             open_sdk(page, fixture, expect)
             send(page, "hold subagents")
             expect(page.locator(".sdk-live")).to_contain_text("streaming CodeBuddy progress")
-            page.close()
-        with fixture.server(binary) as base:
-            page = browser.new_page(service_workers="block")
+        finally:
+            context.close()
+    with fixture.server(binary) as base:
+        context = browser.new_context(service_workers="block")
+        try:
+            page = context.new_page()
             page.goto(base, wait_until="networkidle")
             open_sdk(page, fixture, expect)
             assert len(fixture.frames("spawn")) == 1, "restart launched a second runtime"
@@ -363,28 +367,32 @@ def restart_check(fixture, binary):
             expect(page.locator(".sdk-live")).to_contain_text("CodeBuddy interrupted")
             raw = wait_snapshot(page, fixture.uid, lambda raw: not raw["running"])["raw"]
             assert raw["error"] is None and raw["runtime_error"] is None and not raw["requests"], raw
-        browser.close()
+        finally:
+            context.close()
 
 
-def buffered_recovery_check(fixture, binary):
-    from playwright.sync_api import sync_playwright, expect
+def buffered_recovery_check(fixture, binary, browser):
+    from playwright.sync_api import expect
 
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-        with fixture.server(binary, preserve_sdkhosts=True) as base:
-            page = browser.new_page(service_workers="block")
+    with fixture.server(binary, preserve_sdkhosts=True) as base:
+        context = browser.new_context(service_workers="block")
+        try:
+            page = context.new_page()
             page.goto(base, wait_until="networkidle")
             open_sdk(page, fixture, expect)
             send(page, "recover offline output")
             expect(page.locator(".sdk-live")).to_contain_text("Ready to write offline output")
-            page.close()
-        (fixture.cwd / "write-offline-output").touch()
-        deadline = time.monotonic() + 10
-        while not (fixture.cwd / "offline-output-written").exists():
-            assert time.monotonic() < deadline, "fake CLI did not write its offline backlog"
-            time.sleep(0.02)
-        with fixture.server(binary) as base:
-            page = browser.new_page(service_workers="block")
+        finally:
+            context.close()
+    (fixture.cwd / "write-offline-output").touch()
+    deadline = time.monotonic() + 10
+    while not (fixture.cwd / "offline-output-written").exists():
+        assert time.monotonic() < deadline, "fake CLI did not write its offline backlog"
+        time.sleep(0.02)
+    with fixture.server(binary) as base:
+        context = browser.new_context(service_workers="block")
+        try:
+            page = context.new_page()
             page.goto(base, wait_until="networkidle")
             started = time.monotonic()
             page.locator(f'#side .item[data-uid="{fixture.uid}"]').click()
@@ -396,11 +404,12 @@ def buffered_recovery_check(fixture, binary):
             assert raw["last_turn"]["status"] == "completed" and not raw["running"], raw["last_turn"]
             assert len(fixture.frames("spawn")) == 1
             assert len(user_prompts(fixture, "recover offline output")) == 1
-        browser.close()
+        finally:
+            context.close()
 
 
-def startup_recovery_check(fixture, binary, screenshots):
-    from playwright.sync_api import sync_playwright, expect
+def startup_recovery_check(fixture, binary, screenshots, browser):
+    from playwright.sync_api import expect
 
     checkpoint = fixture.root / "state/sdk-adapters/codebuddy" / (fixture.uid.encode().hex() + ".json")
     detail = "codebuddy_sdk: native stream session_id differs from selected session"
@@ -425,10 +434,10 @@ def startup_recovery_check(fixture, binary, screenshots):
         assert len(user_prompts(fixture, "wrong SID at startup")) == 1
         assert len(fixture.frames("spawn")) == 2
 
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-        with fixture.server(binary, preserve_sdkhosts=True) as base:
-            page = browser.new_page(viewport={"width": 390, "height": 844}, color_scheme="light")
+    with fixture.server(binary, preserve_sdkhosts=True) as base:
+        context = browser.new_context(viewport={"width": 390, "height": 844}, color_scheme="light")
+        try:
+            page = context.new_page()
             page.goto(base, wait_until="networkidle")
             open_sdk(page, fixture, expect)
             send(page, "wrong SID at startup")
@@ -440,15 +449,18 @@ def startup_recovery_check(fixture, binary, screenshots):
             page.reload(wait_until="networkidle")
             open_sdk(page, fixture, expect)
             verify_previous_turn(page, "codebuddy-reopened-mobile-light.png")
-            page.close()
+        finally:
+            context.close()
 
-        # Older builds persisted the previous error alongside a healthy replacement PID.
-        saved = json.loads(checkpoint.read_text())
-        assert saved["ready"] and saved["replaying"] and not saved["turns"], saved
-        saved.update(error=detail, error_kind="transport", last_turn=None)
-        checkpoint.write_text(json.dumps(saved))
-        with fixture.server(binary) as base:
-            page = browser.new_page(viewport={"width": 1280, "height": 900}, color_scheme="dark")
+    # Older builds persisted the previous error alongside a healthy replacement PID.
+    saved = json.loads(checkpoint.read_text())
+    assert saved["ready"] and saved["replaying"] and not saved["turns"], saved
+    saved.update(error=detail, error_kind="transport", last_turn=None)
+    checkpoint.write_text(json.dumps(saved))
+    with fixture.server(binary) as base:
+        context = browser.new_context(viewport={"width": 1280, "height": 900}, color_scheme="dark")
+        try:
+            page = context.new_page()
             page.goto(base, wait_until="networkidle")
             open_sdk(page, fixture, expect)
             verify_previous_turn(page, "codebuddy-reattached-wide-dark.png")
@@ -459,49 +471,58 @@ def startup_recovery_check(fixture, binary, screenshots):
             expect(page.locator(".native-sdk-pane .sdk-status")).to_have_text("就绪")
             assert len(user_prompts(fixture, "continue after restart")) == 1
             assert len(fixture.frames("spawn")) == 2
-        browser.close()
+        finally:
+            context.close()
 
 
-def direct_check(fixture, binary):
-    from playwright.sync_api import sync_playwright, expect
+def direct_check(fixture, binary, browser):
+    from playwright.sync_api import expect
 
-    with fixture.server(binary, hosted=False) as base, sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-        page = browser.new_page()
-        page.goto(base, wait_until="networkidle")
-        open_sdk(page, fixture, expect)
-        for prompt in ("direct first turn", "direct second turn"):
-            send(page, prompt)
-            expect(page.locator(".sdk-live")).to_contain_text("CodeBuddy synthetic final " + prompt)
+    with fixture.server(binary, hosted=False) as base:
+        context = browser.new_context()
+        try:
+            page = context.new_page()
+            page.goto(base, wait_until="networkidle")
+            open_sdk(page, fixture, expect)
+            for prompt in ("direct first turn", "direct second turn"):
+                send(page, prompt)
+                expect(page.locator(".sdk-live")).to_contain_text("CodeBuddy synthetic final " + prompt)
+                wait_snapshot(page, fixture.uid, lambda raw: not raw["running"])
+                assert len(user_prompts(fixture, prompt)) == 1
+            assert len(fixture.frames("spawn")) == 1, "direct writer did not survive the first result"
+            assert not (fixture.root / "state/sdkhost").exists(), "test unexpectedly used persistent sdkhost"
+            send(page, "hold")
+            wait_snapshot(page, fixture.uid, lambda raw: raw["running"])
+            page.locator("#sdk-stop").click()
             wait_snapshot(page, fixture.uid, lambda raw: not raw["running"])
-            assert len(user_prompts(fixture, prompt)) == 1
-        assert len(fixture.frames("spawn")) == 1, "direct writer did not survive the first result"
-        assert not (fixture.root / "state/sdkhost").exists(), "test unexpectedly used persistent sdkhost"
-        send(page, "hold")
-        wait_snapshot(page, fixture.uid, lambda raw: raw["running"])
-        page.locator("#sdk-stop").click()
-        wait_snapshot(page, fixture.uid, lambda raw: not raw["running"])
-        assert any(f["request"].get("subtype") == "interrupt" for f in fixture.frames("control_request"))
-        browser.close()
+            assert any(f["request"].get("subtype") == "interrupt" for f in fixture.frames("control_request"))
+        finally:
+            context.close()
 
 
 def main():
+    from playwright.sync_api import sync_playwright
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
     parser.add_argument("--screenshots", type=Path)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="sessiondock-codebuddy-sdk-") as temporary:
-        fixture = CodebuddyFixture(Path(temporary))
-        with fixture.server(args.binary) as base:
-            browser_check(fixture, base, args.screenshots)
-    with tempfile.TemporaryDirectory(prefix="sessiondock-codebuddy-sdk-restart-") as temporary:
-        restart_check(CodebuddyFixture(Path(temporary)), args.binary)
-    with tempfile.TemporaryDirectory(prefix="sessiondock-codebuddy-sdk-backlog-") as temporary:
-        buffered_recovery_check(CodebuddyFixture(Path(temporary)), args.binary)
-    with tempfile.TemporaryDirectory(prefix="sessiondock-codebuddy-sdk-startup-") as temporary:
-        startup_recovery_check(CodebuddyFixture(Path(temporary)), args.binary, args.screenshots)
-    with tempfile.TemporaryDirectory(prefix="sessiondock-codebuddy-sdk-direct-") as temporary:
-        direct_check(CodebuddyFixture(Path(temporary)), args.binary)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
+        try:
+            with tempfile.TemporaryDirectory(prefix="sessiondock-codebuddy-sdk-") as temporary:
+                fixture = CodebuddyFixture(Path(temporary))
+                with fixture.server(args.binary) as base:
+                    browser_check(fixture, base, args.screenshots, browser)
+            with tempfile.TemporaryDirectory(prefix="sessiondock-codebuddy-sdk-restart-") as temporary:
+                restart_check(CodebuddyFixture(Path(temporary)), args.binary, browser)
+            with tempfile.TemporaryDirectory(prefix="sessiondock-codebuddy-sdk-backlog-") as temporary:
+                buffered_recovery_check(CodebuddyFixture(Path(temporary)), args.binary, browser)
+            with tempfile.TemporaryDirectory(prefix="sessiondock-codebuddy-sdk-startup-") as temporary:
+                startup_recovery_check(CodebuddyFixture(Path(temporary)), args.binary, args.screenshots, browser)
+            with tempfile.TemporaryDirectory(prefix="sessiondock-codebuddy-sdk-direct-") as temporary:
+                direct_check(CodebuddyFixture(Path(temporary)), args.binary, browser)
+        finally:
+            browser.close()
     print("PASS CodeBuddy native SDK: read-model listing, replay suppression, settings, send/dedupe/stop, subagent navigation/live history/stream isolation, approval/question answers, create naming, unsupported controls, writer conflict, startup error recovery, restart re-attach")
 
 

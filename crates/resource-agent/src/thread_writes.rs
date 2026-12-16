@@ -21,6 +21,15 @@ struct Counter {
     total: u64,
     threads: BTreeMap<u32, Thread>,
 }
+pub enum WriteSample {
+    /// Process incarnation matched `/proc/<pid>/stat` after reading task I/O.
+    Verified(Option<u64>),
+    /// `/proc/<pid>/stat` start time no longer matched (exited or PID reused).
+    Mismatch,
+    /// `task/` could not be opened so `stat` was not rechecked here.
+    Unchecked,
+}
+
 #[derive(Default)]
 pub struct ThreadWrites {
     counters: BTreeMap<Process, Counter>,
@@ -49,11 +58,20 @@ impl ThreadWrites {
             counter.threads.clear();
         }
     }
+    #[allow(dead_code)]
     pub fn sample(&mut self, root: &Path, process: &Process) -> Option<u64> {
+        match self.sample_checked(root, process) {
+            WriteSample::Verified(bytes) => bytes,
+            WriteSample::Mismatch | WriteSample::Unchecked => None,
+        }
+    }
+    pub fn sample_checked(&mut self, root: &Path, process: &Process) -> WriteSample {
         let counter = self.counters.entry(process.clone()).or_default();
         let mut prior = std::mem::take(&mut counter.threads);
         let dir = root.join(process.pid.to_string());
-        let entries = fs::read_dir(dir.join("task")).ok()?;
+        let Ok(entries) = fs::read_dir(dir.join("task")) else {
+            return WriteSample::Unchecked;
+        };
         let mut current = BTreeMap::new();
         let mut delta = 0u64;
         for entry in entries.flatten() {
@@ -86,13 +104,16 @@ impl ThreadWrites {
                 current.insert(tid, thread);
             }
         }
-        if start_time(&dir.join("stat")) != Some(process.start) || current.is_empty() {
-            return None;
+        if start_time(&dir.join("stat")) != Some(process.start) {
+            return WriteSample::Mismatch;
+        }
+        if current.is_empty() {
+            return WriteSample::Verified(None);
         }
         counter.total = counter.total.saturating_add(delta);
         // Missing/unreadable tasks lose both baseline and descriptor.
         counter.threads = current;
-        Some(counter.total)
+        WriteSample::Verified(Some(counter.total))
     }
 }
 fn read_writes(file: &mut File) -> Option<u64> {

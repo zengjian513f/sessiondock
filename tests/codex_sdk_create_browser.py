@@ -297,48 +297,43 @@ def main():
         token = "synthetic-codex-loopback-token" if args.transport == "ws" else None
         if token:
             environment["SESSIONDOCK_CODEX_APP_SERVER_TOKEN"] = token
-        with FakeAppServer(app_socket, corpus.paths["sdk"], THREAD, token=token) as fake:
+        with FakeAppServer(app_socket, corpus.paths["sdk"], THREAD, token=token) as fake, sync_playwright() as playwright:
             fake.service_tiers["fake-luna"] = [
                 {"id": "priority", "name": "Fast", "description": "Faster responses"}]
-            with server(corpus, args.binary, fake.socket_path, environment) as base:
-                hub_root = root / "hub"
-                hub_root.mkdir()
-                node = SimpleNamespace(name="SdkNode", token=TOKEN, port=port)
-                hub = Hub(hub_binary.resolve(), hub_root, [node])
-                print("isolated node registered; starting Hub", flush=True)
-                hub.start()
-                try:
-                    with sync_playwright() as playwright:
-                        browser = playwright.chromium.launch(headless=True)
-                        try:
-                            for mode, url in (("node", base), ("hub", f"http://127.0.0.1:{hub.port}")):
-                                for width, theme in ((1280, "light"), (390, "dark"), (1280, "dark"), (390, "light")):
-                                    label = f"{mode}-{width}-{theme}"
-                                    exercise(browser, url, fake, root, width, theme, args.screenshots, label)
-                                for entry in ('header', 'sidebar'):
-                                    discard_empty(browser, url, fake, root, mode + '-discard-' + entry, entry, args.screenshots)
-                        finally:
-                            browser.close()
-                finally:
-                    hub.stop()
-            catalog_path = state / "models/codex-sdk.json"
-            # Cold SessionDock with a stale disk cache, same native app-server.
-            catalog = json.loads(catalog_path.read_text())
-            catalog["updated_at_ms"] = 0
-            fake.extra_models = [{
-                "id": "fake-astra", "model": "fake-astra", "displayName": "Fake Astra",
-                "hidden": False, "isDefault": False, "defaultReasoningEffort": "high",
-                "supportedReasoningEfforts": [{"reasoningEffort": "high", "description": "deep"}],
-            }]
-            for available in (True, False):
-                catalog_path.write_text(json.dumps(catalog))
-                fake.models_available = available
-                with server(corpus, args.binary, fake.socket_path, environment) as base, sync_playwright() as playwright:
-                    browser = playwright.chromium.launch(headless=True)
+            browser = playwright.chromium.launch(headless=True)
+            try:
+                with server(corpus, args.binary, fake.socket_path, environment) as base:
+                    hub_root = root / "hub"
+                    hub_root.mkdir()
+                    node = SimpleNamespace(name="SdkNode", token=TOKEN, port=port)
+                    hub = Hub(hub_binary.resolve(), hub_root, [node])
+                    print("isolated node registered; starting Hub", flush=True)
+                    hub.start()
                     try:
-                        revalidate_catalog(browser, base, fake, catalog_path, args.screenshots if available else None)
+                        for mode, url in (("node", base), ("hub", f"http://127.0.0.1:{hub.port}")):
+                            for width, theme in ((1280, "light"), (390, "dark"), (1280, "dark"), (390, "light")):
+                                label = f"{mode}-{width}-{theme}"
+                                exercise(browser, url, fake, root, width, theme, args.screenshots, label)
+                            for entry in ('header', 'sidebar'):
+                                discard_empty(browser, url, fake, root, mode + '-discard-' + entry, entry, args.screenshots)
                     finally:
-                        browser.close()
+                        hub.stop()
+                catalog_path = state / "models/codex-sdk.json"
+                # Cold SessionDock with a stale disk cache, same native app-server.
+                catalog = json.loads(catalog_path.read_text())
+                catalog["updated_at_ms"] = 0
+                fake.extra_models = [{
+                    "id": "fake-astra", "model": "fake-astra", "displayName": "Fake Astra",
+                    "hidden": False, "isDefault": False, "defaultReasoningEffort": "high",
+                    "supportedReasoningEfforts": [{"reasoningEffort": "high", "description": "deep"}],
+                }]
+                for available in (True, False):
+                    catalog_path.write_text(json.dumps(catalog))
+                    fake.models_available = available
+                    with server(corpus, args.binary, fake.socket_path, environment) as base:
+                        revalidate_catalog(browser, base, fake, catalog_path, args.screenshots if available else None)
+            finally:
+                browser.close()
     print("PASS SDK default: node/Hub create, lost-response retry, no rollout before first input, "
           "reload, first SEND, approval, stable native identity, desktop/mobile light/dark, catalog revalidation and retry cooldown")
 

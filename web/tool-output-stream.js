@@ -172,6 +172,7 @@ function appendToolStream(pre, delta, final = false) {
     syntaxGenerations.set(pre, renderSeq);
     scheduleSyntax();
   } else pre.dataset.syntaxDone = '1';
+  if (final && !state.diff) state.source = '';
 }
 function streamSyntaxJob(pre) {
   const state = pre._toolStream;
@@ -267,18 +268,24 @@ function updateCommandOutput(card, message, appended, streamDelta) {
   if (pre) {
     pre._outputCommand = message.text;
     appendToolStream(pre, delta, !message.streamOutput);
-    if (pre._toolStream.length === source.length) pre._toolStream.source = source;
+    if (pre._toolStream.final && !pre._toolStream.diff) {
+      pre._toolStream.source = '';
+    } else if (pre._toolStream.length === source.length) {
+      pre._toolStream.source = source;
+    }
     const actions = pre.parentNode.nextElementSibling;
     if ((source.length > OUT_CHARS || pre._toolStream.lastNonemptyLine > OUT_LINES) && !actions.querySelector('.more'))
       addToolExpansion(pre, actions);
     if (pre.classList.contains('collapsed-output') && !pre.closest('.text-scroll-active')) queuePreviewTail(pre);
     pre.classList.toggle('err', !!result.error);
+    pre.parentElement?.classList.toggle('err', !!result.error);
   }
   entry.dataset.result = '1';
   entry._toolComplete = ConversationUI.toolComplete(message);
   const status = entry.querySelector('.tool-status');
   if (status) {
     status.classList.toggle('err', !!result.error);
+    entry.classList.toggle('has-status-err', !!result.error);
     status.textContent = message.streamOutput ? '运行中…' : toolResultLabel(result, entry._toolComplete,
       {chars: source.length, lines: pre?._toolStream?.lastNonemptyLine ?? outputStats(source).lines});
   }

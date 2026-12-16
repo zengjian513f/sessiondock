@@ -1079,7 +1079,8 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128, screenshots=None):
                             query = parse_qs(urlsplit(route.request.url).query)
                             if query.get('force') == ['1'] and 'children' not in query:
                                 pending['lookup'] = route
-                            elif query.get('children') == ['hidden'] and 'force' not in query and 'expanded' not in query:
+                            elif (query.get('children') == ['hidden'] and 'force' not in query and 'expanded' not in query
+                                  and route.request.headers.get('x-sessiondock-list') not in (None, 'new')):
                                 pending['poll'] = route
                             else:
                                 route.continue_()
@@ -1099,6 +1100,11 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128, screenshots=None):
                         page.wait_for_function('parent => !!S.sig && uiEventsReady && !uiEventApplying && '
                             'uiEvents?.readyState === EventSource.OPEN && S.lazyOpen.has(parent)', arg=parent_uid)
                         assert set(pending) == {'lookup', 'poll'}, pending
+                        for _ in range(60):
+                            if any(query.get('children') == ['hidden'] and 'expanded' not in query
+                                   for query in cancelled):
+                                break
+                            page.wait_for_timeout(50)
                         assert any(query.get('children') == ['hidden'] and 'expanded' not in query
                                    for query in cancelled), cancelled
                         pending['poll'].abort()

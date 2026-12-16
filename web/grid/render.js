@@ -1,7 +1,20 @@
 // Canvas 2D grid renderer. The page injects a model; this module does not import it.
 // Pixel math is in CSS pixels unless noted; the backing store is CSS × devicePixelRatio × effective CSS zoom.
 
-import {segmentText} from './wire.js?v=__SESSIONDOCK_ASSET_VERSION__';
+const fallbackSegmenter = typeof Intl === 'object' && Intl && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, {granularity: 'grapheme'})
+  : null;
+
+function fallbackSegmentText(text) {
+  const key = text == null ? '' : String(text);
+  if (key.length <= 1) return key ? [key] : [];
+  if (fallbackSegmenter) {
+    const out = [];
+    for (const part of fallbackSegmenter.segment(key)) out.push(part.segment);
+    return out;
+  }
+  return Array.from(key);
+}
 
 const FLAG_BOLD = 1;
 const FLAG_DIM = 2;
@@ -253,11 +266,13 @@ export class GridRenderer {
     fontFamily = 'UbuntuSansMono, Consolas, monospace',
     fontSize = 14,
     lineHeight = 1.2,
+    segmentText = fallbackSegmentText,
   } = {}) {
     this.canvas = canvas;
     this.fontFamily = fontFamily;
     this.fontSize = fontSize;
     this.lineHeight = lineHeight;
+    this._segmentText = typeof segmentText === 'function' ? segmentText : fallbackSegmentText;
     this.themeName = THEMES[theme] ? theme : 'dark';
     this.theme = THEMES[this.themeName];
     this.dpr = 1;
@@ -634,7 +649,7 @@ export class GridRenderer {
             col += width;
           }
         } else {
-          const segs = segmentText(rawText);
+          const segs = this._segmentText(rawText);
           for (let j = 0; j < segs.length; j++) {
             if (col + width > limit) {
               col = limit;

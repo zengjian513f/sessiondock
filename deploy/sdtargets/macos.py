@@ -214,18 +214,25 @@ class MacOSNode(TargetHandler):
         self.before = res
         return res
 
+    def _cargo_build_flags(self) -> str:
+        pkgs = " ".join(f"-p {n}" for n in self.bins)
+        bin_flags = " ".join(f"--bin {n}" for n in self.bins)
+        return f"{pkgs} {bin_flags}".strip()
+
     def plan(self) -> list[str]:
         p = self.prefix
         steps: list[str] = []
         if self.ship_bin:
             src = self.source_dir
             pk = " ".join(f"-p {n}" for n in self.bins)
-            steps.append(f"rsync {self.a.source_archive} -> {src}/.deploy/source.tar; wipe {src}/* except target/ ; tar -x")
+            build_flags = self._cargo_build_flags()
+            archive_name = Path(self.a.source_archive).name if self.a.source_archive else "source.tar.gz"
+            steps.append(f"rsync {self.a.source_archive} -> {src}/.deploy/{archive_name}; extract -> rsync -rlp --checksum --delete into {src} (preserving target/ and unchanged mtimes)")
             if self.run_tests:
                 steps.append(f"test ({self.o.test_mode}): cd {src} && TMPDIR={TEST_TMPDIR} {self.cargo} check {pk} "
                              f"--all-targets --locked   (timeout {int(TEST_TIMEOUT)}s; failure = FAILED before anything is staged)")
             steps += [
-                f"cd {src} && {self.cargo} build --release --locked {pk}   (timeout {int(BUILD_TIMEOUT)}s)",
+                f"cd {src} && {self.cargo} build --release --locked {build_flags}   (timeout {int(BUILD_TIMEOUT)}s)",
             ] + [f"cp -f {src}/target/release/{n} {p}/bin/{n}.new and write release date marker"
                  for n in self.bins]
         if self.ship_voice_config:
@@ -252,12 +259,18 @@ class MacOSNode(TargetHandler):
             if not self.a.source_archive:
                 raise RuntimeError("macos-node needs artifacts.source_archive (git archive tar)")
             src = self.source_dir
-            strip = tar_strip_components(Path(self.a.source_archive))
+            archive_path = Path(self.a.source_archive)
+            strip = tar_strip_components(archive_path)
+            remote_archive = f"{src}/.deploy/{archive_path.name}"
             self.sh.run(f"mkdir -p {_q(src + '/.deploy')}", timeout=20, check=True)
-            self.sh.upload(Path(self.a.source_archive), f"{src}/.deploy/source.tar")
-            self.sh.run(f"cd {_q(src)} && find . -mindepth 1 -maxdepth 1 ! -name target ! -name .deploy "
-                        f"-exec rm -rf {{}} + && tar -xf .deploy/source.tar --strip-components={strip} "
-                        f"&& rm -rf .deploy && test -f Cargo.toml", timeout=120, check=True)
+            self.sh.upload(archive_path, remote_archive)
+            self.sh.run(
+                f"cd {_q(src)} && rm -rf .deploy/src-new && mkdir -p .deploy/src-new "
+                f"&& tar -xf {_q('.deploy/' + archive_path.name)} -C .deploy/src-new --strip-components={strip} "
+                f"&& rsync -rlp --checksum --delete --exclude=target --exclude=.deploy .deploy/src-new/ ./ "
+                f"&& rm -rf .deploy && test -f Cargo.toml",
+                timeout=120, check=True,
+            )
             if self.run_tests:
                 t0 = time.monotonic()
                 rc, out = self.sh.run(self.test_cmd(), timeout=TEST_TIMEOUT)
@@ -265,10 +278,10 @@ class MacOSNode(TargetHandler):
                     raise RuntimeError(f"cargo check failed on the node (rc={rc}); log {src}/{TEST_LOG} on the node, "
                                        f"tail in {self.o.log_dir / (self.t.name + '.log')}:\n{out[-1500:]}")
                 self.log(f"tests ({self.o.test_mode}) passed in {time.monotonic() - t0:.0f}s")
-            pk = " ".join(f"-p {n}" for n in self.bins)
+            build_flags = self._cargo_build_flags()
             t0 = time.monotonic()
             rc, out = self.sh.run(
-                f"cd {_q(src)} && {self.cargo} build --release --locked {pk} >.deploy-build.log 2>&1; rc=$?; "
+                f"cd {_q(src)} && {self.cargo} build --release --locked {build_flags} >.deploy-build.log 2>&1; rc=$?; "
                 f"tail -n 25 .deploy-build.log; rm -f .deploy-build.log; exit $rc", timeout=BUILD_TIMEOUT)
             if rc != 0 or "Finished" not in out:
                 raise ShellError("cargo build", rc, out)

@@ -29,6 +29,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -40,6 +41,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SKIP_PY = {"run_validation.py"}
 MAIN_RE = re.compile(r"""if\s+__name__\s*==\s*['"]__main__['"]""")
 SCREENSHOTS_REQUIRED_RE = re.compile(r"""add_argument\([^)]*['"]--screenshots['"][^)]*required\s*=\s*True""", re.S)
+WAIT_TIMEOUT_RE = re.compile(r"""wait_for_timeout\(\s*([0-9]+(?:\.[0-9]+)?)\s*\)""")
+SLEEP_RE = re.compile(r"""\btime\.sleep\(\s*([0-9]+(?:\.[0-9]+)?)\s*\)""")
 # Report/utility scripts opt out with this exact comment line near their top.
 SKIP_MARK = "# run_validation: skip"
 # Suites that must not share the machine with other suites (timing assertions).
@@ -50,13 +53,30 @@ RUST_LANES = [["cargo_clippy"], ["cargo_build"], ["cargo_check_windows"], ["carg
 
 # name, argv, kind, timeout seconds, tags
 RUST = [
-    ("cargo_fmt", ["cargo", "fmt", "-p", "sessiondock", "-p", "ptyhost-client", "--check"], "rust", 120, ("rust",)),
-    ("cargo_clippy", ["cargo", "clippy", "-p", "sessiondock", "-p", "ptyhost-client",
-                      "--all-targets", "--locked", "--", "-D", "warnings"], "rust", 900, ("rust",)),
+    ("cargo_fmt", ["cargo", "fmt", "--all", "--check"], "rust", 120, ("rust",)),
+    ("cargo_clippy", ["cargo", "clippy", "--workspace", "--all-targets",
+                      "--locked", "--", "-D", "warnings"], "rust", 900, ("rust",)),
     ("cargo_check_windows", ["cargo", *([] if os.name == "nt" else ["xwin"]), "check", "--workspace", "--all-targets",
                              "--target", "x86_64-pc-windows-msvc", "--locked"], "rust", 900, ("rust",)),
     ("cargo_build", ["cargo", "build", "--release", "-p", "sessiondock", "--locked"], "rust", 900, ("rust",)),
 ]
+
+
+def estimate_wait_weight(text):
+    """Estimate literal test wait seconds for longest-first scheduling (ignoring child-process sleepers)."""
+    total = 0.0
+    for line in text.splitlines():
+        if "Popen(" in line or "'-c'" in line or '"-c"' in line:
+            continue
+        for match in WAIT_TIMEOUT_RE.findall(line):
+            val = float(match) / 1000.0
+            if val >= 1.0:
+                total += val
+        for match in SLEEP_RE.findall(line):
+            val = float(match)
+            if val >= 1.0:
+                total += val
+    return total
 
 
 def csv(value):
@@ -112,6 +132,7 @@ def suites(binary):
                 "host_binary": has_flag(text, "--host-binary"),
                 "hub_binary": has_flag(text, "--hub-binary"),
                 "real": real, "binary": binary, "size": len(text),
+                "wait_weight": estimate_wait_weight(text) if browser else 0.0,
                 "output_dir": has_flag(text, "--output") and path.stem != "terminal_rtt_browser"}
         items.append(item)
         if path.name == "lifecycle_browser.py":
@@ -175,13 +196,16 @@ def run_one(suite, env, log_dir, scale):
     return "FAIL", elapsed, f"exit {proc.returncode}"
 
 
-def prepare_env(suite, base, chrome):
+def prepare_env(suite, base, chrome, hook_dir=None):
     env = dict(base)
     if suite.get("binary"):
         env["SESSIONDOCK_TEST_BINARY"] = str(Path(suite["binary"]).resolve())
     kind = suite["kind"]
     if kind == "python" and chrome and not env.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE"):
         env["PLAYWRIGHT_CHROMIUM_EXECUTABLE"] = chrome
+    if kind == "python" and suite.get("browser") and hook_dir and env.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE"):
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{hook_dir}{os.pathsep}{existing}" if existing else str(hook_dir)
     # A broken physical Vulkan device can stop Chromium's animation frames,
     # which makes Playwright wait forever for otherwise stable click targets.
     # Browser suites test UI behavior, so prefer the distro software ICD when
@@ -190,6 +214,23 @@ def prepare_env(suite, base, chrome):
     if suite.get("browser") and software_vulkan.is_file():
         env.setdefault("VK_ICD_FILENAMES", str(software_vulkan))
     return env
+
+
+def create_chromium_hook_dir(parent):
+    hook_dir = tempfile.TemporaryDirectory(prefix="sd-pyhook-", dir=parent)
+    tests_dir = str((ROOT / "tests").resolve())
+    (Path(hook_dir.name) / "sitecustomize.py").write_text(
+        f"import sys\n"
+        f"if {tests_dir!r} not in sys.path:\n"
+        f"    sys.path.insert(0, {tests_dir!r})\n"
+        f"try:\n"
+        f"    import browser_runtime\n"
+        f"    browser_runtime.install_chromium_hook()\n"
+        f"except Exception:\n"
+        f"    pass\n",
+        encoding="utf-8",
+    )
+    return hook_dir
 
 
 def dump_json(path, payload):
@@ -298,6 +339,7 @@ def main(argv=None):
 
     log_dir.mkdir(parents=True, exist_ok=True)
     started = datetime.now().astimezone().isoformat()
+    wall_started = time.monotonic()
     if args.json:
         dump_json(args.json, {"status": "running", "started": started,
             "plan": [suite["name"] for suite in plan], "results": [], "exit_code": None})
@@ -307,6 +349,7 @@ def main(argv=None):
         if cargo_bin.is_dir():
             env["PATH"] = str(cargo_bin) + os.pathsep + env.get("PATH", "")
     chrome = find_chromium()
+    hook_dir = create_chromium_hook_dir(log_dir) if not args.dry_run else None
 
     print(f"frontend: {selected_web}", flush=True)
 
@@ -328,7 +371,7 @@ def main(argv=None):
         if args.dry_run:
             status, elapsed, reason = "DRY", 0.0, None
         else:
-            status, elapsed, reason = run_one(suite, prepare_env(suite, env, chrome),
+            status, elapsed, reason = run_one(suite, prepare_env(suite, env, chrome, hook_dir.name if hook_dir else None),
                                               log_dir, args.timeout_scale)
         with lock:
             extra = f"  {reason}" if reason else ""
@@ -351,34 +394,39 @@ def main(argv=None):
     rust = [suite for suite in plan if suite["kind"] == "rust"]
     pooled = [suite for suite in plan if suite["kind"] != "rust" and not suite.get("serial")]
     serial = [suite for suite in plan if suite["kind"] != "rust" and suite.get("serial")]
-    if jobs == 1:
-        lane(plan)
-    else:
-        by_name = {suite["name"]: suite for suite in rust}
-        lanes = [[by_name[name] for name in names if name in by_name] for names in RUST_LANES]
-        lanes = [group for group in lanes if group]
-        with ThreadPoolExecutor(max_workers=max(1, len(lanes))) as pool:
-            list(pool.map(lane, lanes))
-        headless = [suite for suite in pooled if not suite.get("browser")]
-        browsers = [suite for suite in pooled if suite.get("browser")]
-        durations = load_durations(args.order_from) if args.order_from else {}
-        if len(browsers) > 1 and args.browser_jobs > 1:
-            if durations:
-                browsers.sort(key=lambda s: (-durations.get(s["name"], -1.0), -s.get("size", 0), s["name"]))
-            else:
-                browsers.sort(key=lambda s: (-s.get("size", 0), s["name"]))
-        with ThreadPoolExecutor(max_workers=jobs + args.browser_jobs) as pool:
-            futures = [pool.submit(execute, suite) for suite in headless]
-            # A separate, smaller lane keeps at most browser_jobs Chromiums up:
-            # 8-wide Chromium contention makes click/visibility waits flake.
-            def browser_lane():
-                with ThreadPoolExecutor(max_workers=args.browser_jobs) as bp:
-                    list(bp.map(execute, browsers))
-            futures.append(pool.submit(browser_lane))
-            for future in futures:
-                future.result()
-        lane(serial)
+    try:
+        if jobs == 1:
+            lane(plan)
+        else:
+            by_name = {suite["name"]: suite for suite in rust}
+            lanes = [[by_name[name] for name in names if name in by_name] for names in RUST_LANES]
+            lanes = [group for group in lanes if group]
+            with ThreadPoolExecutor(max_workers=max(1, len(lanes))) as pool:
+                list(pool.map(lane, lanes))
+            headless = [suite for suite in pooled if not suite.get("browser")]
+            browsers = [suite for suite in pooled if suite.get("browser")]
+            durations = load_durations(args.order_from) if args.order_from else {}
+            if len(browsers) > 1 and args.browser_jobs > 1:
+                if durations:
+                    browsers.sort(key=lambda s: (-durations.get(s["name"], -1.0), -s.get("wait_weight", 0.0), -s.get("size", 0), s["name"]))
+                else:
+                    browsers.sort(key=lambda s: (-s.get("wait_weight", 0.0), -s.get("size", 0), s["name"]))
+            with ThreadPoolExecutor(max_workers=jobs + args.browser_jobs) as pool:
+                futures = [pool.submit(execute, suite) for suite in headless]
+                # A separate, smaller lane keeps at most browser_jobs Chromiums up:
+                # 8-wide Chromium contention makes click/visibility waits flake.
+                def browser_lane():
+                    with ThreadPoolExecutor(max_workers=args.browser_jobs) as bp:
+                        list(bp.map(execute, browsers))
+                futures.append(pool.submit(browser_lane))
+                for future in futures:
+                    future.result()
+            lane(serial)
+    finally:
+        if hook_dir is not None:
+            hook_dir.cleanup()
 
+    wall_elapsed = time.monotonic() - wall_started
     results = [(suite, *outcome[suite["name"]]) for suite in plan if suite["name"] in outcome]
     failed = any(status in {"FAIL", "TIMEOUT"} for _, status, _, _ in results)
 
@@ -392,8 +440,15 @@ def main(argv=None):
         time_s = "" if status == "SKIP" else f"{elapsed:8.1f}s"
         print(f"  {suite['name']:<{width}}  {status:<7}{time_s}{extra}")
     dry = f", {counts['DRY']} dry" if counts.get("DRY") else ""
+    sum_elapsed = sum(el for _, st, el, _ in results if st != "SKIP")
     print(f"  {len(results)} suites: {counts['PASS']} passed, {counts['FAIL']} failed, "
-          f"{counts['TIMEOUT']} timeout, {counts['SKIP']} skipped{dry}")
+          f"{counts['TIMEOUT']} timeout, {counts['SKIP']} skipped{dry} "
+          f"(wall {wall_elapsed:.1f}s, sum {sum_elapsed:.1f}s)")
+    timed = sorted(((el, s["name"], st) for s, st, el, _ in results if st not in {"SKIP", "DRY"}), reverse=True)
+    if len(timed) > 1:
+        print("  slowest (top 10):")
+        for el, name, st in timed[:10]:
+            print(f"    {el:7.1f}s  {name} ({st})")
     print(f"  logs: {log_dir}")
     exit_code = 1 if failed else 0
     if args.json:
@@ -403,6 +458,8 @@ def main(argv=None):
         dump_json(args.json, {
             "started": started,
             "finished": datetime.now().astimezone().isoformat(),
+            "wall_elapsed_s": round(wall_elapsed, 3),
+            "sum_elapsed_s": round(sum_elapsed, 3),
             "log_dir": str(log_dir),
             "plan": [s["name"] for s in plan],
             **({"operations": CLAUDE_OPERATIONS} if args.claude_code else {}),

@@ -77,31 +77,34 @@ def restart_failure_fixture(context, hub_url):
     data = {nid: {"configured": True, "stale": True, "started_at": "fixture-start",
                   "changed": ["SD_FIXTURE_CHANGED"]} for nid in (NID, second)}
 
+    seen = set()
+
     def env_route(route):
-        nid = route.request.url.split("/api/nodes/", 1)[1].split("/", 1)[0]
-        route.fulfill(json=data[nid])
+        if "/api/nodes/" in route.request.url:
+            nid = route.request.url.split("/api/nodes/", 1)[1].split("/", 1)[0]
+            seen.add(nid)
+            route.fulfill(json=data[nid])
+        else:
+            seen.update(data)
+            route.fulfill(json={"nodes": data})
 
     def restart_route(route):
         assert route.request.method == "POST", route.request.method
         requests.append(route)  # Leave the real fetch pending until the assertions finish.
 
-    page.route("**/api/nodes/*/api/shell-env", env_route)
+    page.route("**/api/shell-env", env_route)
     page.route("**/api/nodes/*/api/shell-env/restart", restart_route)
     try:
         # Let the startup timer's own check finish before holding any POST:
         # legacy would otherwise recreate its directly disabled button at 3s.
-        with ExitStack() as initial_check:
-            for nid in (NID, second):
-                initial_check.enter_context(page.expect_response(
-                    lambda response, nid=nid: response.request.method == "GET"
-                    and response.url.endswith(f"/api/nodes/{nid}/api/shell-env")))
-            page.goto(hub_url, wait_until="networkidle")
-            page.wait_for_function("Nodes.list.length === 2")
+        page.goto(hub_url, wait_until="networkidle")
+        page.wait_for_function("Nodes.list.length === 2")
         notice = page.locator("#shell-env-notice")
         first_row = notice.locator(f'tr[data-node="{NID}"]')
         second_row = notice.locator(f'tr[data-node="{second}"]')
-        expect(first_row).to_be_visible()
-        expect(second_row).to_be_visible()
+        expect(first_row).to_be_visible(timeout=10000)
+        expect(second_row).to_be_visible(timeout=10000)
+        assert seen == {NID, second}, seen
         # Ignore only this machine's exact names; the other row and card remain.
         card = notice.element_handle()
         second_row.get_by_role("button", name="忽略 shellnode2", exact=True).click()

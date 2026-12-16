@@ -17,7 +17,8 @@ async function initQuotas(container) {
   let nodes = [], hub = false, stopped = false;
   let selected = 'codex';
   const positions = new Map(), buttons = new Map();
-  const el = (tag, cls, text) => {const n=document.createElement(tag);n.className=cls || '';if(text!=null)n.textContent=text;return n;};
+  const el = globalThis.SessionDockDom?.el
+    || ((tag, cls, text) => {const n=document.createElement(tag);n.className=cls || '';if(text!=null)n.textContent=text;return n;});
   function select(source, focus=false) {
     if(buttons.get(source)?.hidden)return;
     positions.set(selected,viewport.scrollTop);
@@ -274,6 +275,7 @@ async function initQuotas(container) {
 (() => {
   const entry=document.querySelector('#quota-open');
   if (!entry) { initQuotas(document);return; }
+  if (entry.dataset.quotaLazyBound === '1') return;
   entry.addEventListener('click', event => {
     event.preventDefault();
     const dialog=document.createElement('dialog');

@@ -246,10 +246,21 @@ impl TextReader {
             } => (&prefix[..], file, *total),
         };
         let invalid = |_| SearchError::new(503, "session_error", "搜索文本缓存条目不是 UTF-8");
-        buffer.clear();
+        if buffer.len() > 2 * CHUNK_BYTES {
+            buffer.truncate(CHUNK_BYTES);
+            buffer.shrink_to(CHUNK_BYTES);
+        }
         let initial = prefix.len().min(remaining as usize);
+        let needed = if remaining > initial as u64 {
+            initial + CHUNK_BYTES
+        } else {
+            initial
+        };
+        if buffer.len() < needed {
+            buffer.resize(needed, 0);
+        }
         if initial > 0 {
-            buffer.extend_from_slice(&prefix[..initial]);
+            buffer[..initial].copy_from_slice(&prefix[..initial]);
         }
         let mut filled = initial;
         remaining -= initial as u64;
@@ -263,7 +274,9 @@ impl TextReader {
             if buffer.len() < filled + CHUNK_BYTES {
                 buffer.resize(filled + CHUNK_BYTES, 0);
             }
-            let want = (buffer.len() - filled).min(remaining as usize);
+            let want = CHUNK_BYTES
+                .min(buffer.len() - filled)
+                .min(remaining as usize);
             let read = if want == 0 {
                 0
             } else {
@@ -290,10 +303,7 @@ impl TextReader {
                 return Ok(());
             }
             let chunk = if line_aligned {
-                let Some(newline) = buffer[search_start..filled]
-                    .iter()
-                    .rposition(|byte| *byte == b'\n')
-                else {
+                let Some(newline) = memchr::memrchr(b'\n', &buffer[search_start..filled]) else {
                     // A line longer than the buffer: keep reading it.
                     search_start = filled;
                     continue;
@@ -339,7 +349,7 @@ pub enum Lookup {
 
 struct Entry {
     bytes: u64,
-    used: u64,
+    used: AtomicU64,
     /// Memory-only mode keeps the payload here; on disk it is the file.
     memory: Option<(SearchVersionKey, Cached)>,
 }
@@ -347,7 +357,6 @@ struct Entry {
 struct State {
     entries: HashMap<String, Entry>,
     total: u64,
-    clock: u64,
 }
 
 /// The folded copy of one body at one version (`fold::fold`).
@@ -370,7 +379,8 @@ pub struct SearchCache {
     dir: Option<PathBuf>,
     limit: u64,
     fold_limit: u64,
-    state: Mutex<State>,
+    state: RwLock<State>,
+    state_clock: AtomicU64,
     folded: RwLock<FoldTier>,
     fold_clock: AtomicU64,
     inflight: Mutex<HashSet<String>>,
@@ -422,8 +432,8 @@ impl SearchCache {
         let mut state = State {
             entries: HashMap::new(),
             total: 0,
-            clock: 0,
         };
+        let mut initial_clock = 0u64;
         let limit = match &dir {
             Some(dir) => {
                 fs::create_dir_all(dir)?;
@@ -452,13 +462,13 @@ impl SearchCache {
                 }
                 found.sort();
                 for (_, uid, bytes) in found {
-                    state.clock += 1;
+                    initial_clock += 1;
                     state.total += bytes;
                     state.entries.insert(
                         uid,
                         Entry {
                             bytes,
-                            used: state.clock,
+                            used: AtomicU64::new(initial_clock),
                             memory: None,
                         },
                     );
@@ -471,7 +481,8 @@ impl SearchCache {
             dir,
             limit,
             fold_limit,
-            state: Mutex::new(state),
+            state: RwLock::new(state),
+            state_clock: AtomicU64::new(initial_clock),
             folded: RwLock::new(FoldTier {
                 entries: HashMap::new(),
                 total: 0,
@@ -548,18 +559,22 @@ impl SearchCache {
                 folded: Arc::clone(&folded),
             },
         );
-        while tier.total > self.fold_limit {
-            let Some(victim) = tier
+        if tier.total > self.fold_limit {
+            let mut order: Vec<(u64, String)> = tier
                 .entries
                 .iter()
                 .filter(|(other, _)| other.as_str() != uid)
-                .min_by_key(|(_, entry)| entry.used.load(Ordering::Relaxed))
-                .map(|(other, _)| other.clone())
-            else {
-                break;
-            };
-            let entry = tier.entries.remove(&victim).expect("selected entry");
-            tier.total -= entry.folded.text.len() as u64 + FOLD_ENTRY_BYTES;
+                .map(|(other, entry)| (entry.used.load(Ordering::Relaxed), other.clone()))
+                .collect();
+            order.sort_unstable_by_key(|(used, _)| *used);
+            for (_, victim) in order {
+                if tier.total <= self.fold_limit {
+                    break;
+                }
+                if let Some(entry) = tier.entries.remove(&victim) {
+                    tier.total -= entry.folded.text.len() as u64 + FOLD_ENTRY_BYTES;
+                }
+            }
         }
         folded
     }
@@ -632,7 +647,7 @@ impl SearchCache {
                     return Lookup::Miss;
                 };
                 head.truncate(start + read);
-                if let Some(position) = head[start..].iter().position(|byte| *byte == b'\n') {
+                if let Some(position) = memchr::memchr(b'\n', &head[start..]) {
                     break start + position;
                 }
                 if read == 0 {
@@ -644,8 +659,7 @@ impl SearchCache {
                 };
                 let start = filled;
                 filled += read;
-                if let Some(position) = stack[start..filled].iter().position(|byte| *byte == b'\n')
-                {
+                if let Some(position) = memchr::memchr(b'\n', &stack[start..filled]) {
                     break start + position;
                 }
                 if read == 0 {
@@ -714,10 +728,8 @@ impl SearchCache {
     }
 
     fn get_memory(&self, uid: &str, version: &SearchVersion) -> Lookup {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.clock += 1;
-        let clock = state.clock;
-        let Some(entry) = state.entries.get_mut(uid) else {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.entries.get(uid) else {
             return Lookup::Miss;
         };
         let Some((stored_version, cached)) = &entry.memory else {
@@ -726,7 +738,8 @@ impl SearchCache {
         if *stored_version != version.key {
             return Lookup::Miss;
         }
-        entry.used = clock;
+        let clock = self.state_clock.fetch_add(1, Ordering::Relaxed) + 1;
+        entry.used.store(clock, Ordering::Relaxed);
         Lookup::Hit(match cached {
             Cached::Text(text) => Hit::Text(TextReader::memory(text.clone())),
             Cached::Error { status, message } => Hit::Error {
@@ -737,11 +750,10 @@ impl SearchCache {
     }
 
     fn touch(&self, uid: &str) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.clock += 1;
-        let clock = state.clock;
-        if let Some(entry) = state.entries.get_mut(uid) {
-            entry.used = clock;
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.entries.get(uid) {
+            let clock = self.state_clock.fetch_add(1, Ordering::Relaxed) + 1;
+            entry.used.store(clock, Ordering::Relaxed);
         }
     }
 
@@ -779,9 +791,8 @@ impl SearchCache {
     }
 
     fn record(&self, uid: &str, bytes: u64, memory: Option<(SearchVersionKey, Cached)>) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.clock += 1;
-        let clock = state.clock;
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let clock = self.state_clock.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(previous) = state.entries.remove(uid) {
             state.total -= previous.bytes;
         }
@@ -790,7 +801,7 @@ impl SearchCache {
             uid.to_owned(),
             Entry {
                 bytes,
-                used: clock,
+                used: AtomicU64::new(clock),
                 memory,
             },
         );
@@ -814,9 +825,19 @@ impl SearchCache {
         }
         let result = (|| {
             let mut file = options.open(&temp)?;
-            file.write_all(&serde_json::to_vec(header).expect("header serializes"))?;
-            file.write_all(b"\n")?;
-            file.write_all(cached.payload().as_bytes())?;
+            let mut header_bytes = serde_json::to_vec(header).expect("header serializes");
+            header_bytes.push(b'\n');
+            let payload = cached.payload().as_bytes();
+            let mut slices = [io::IoSlice::new(&header_bytes), io::IoSlice::new(payload)];
+            let mut pending: &mut [io::IoSlice<'_>] = &mut slices;
+            while !pending.is_empty() {
+                match file.write_vectored(pending) {
+                    Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                    Ok(n) => io::IoSlice::advance_slices(&mut pending, n),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
             drop(file);
             fs::rename(&temp, path)
         })();
@@ -830,21 +851,25 @@ impl SearchCache {
     /// `keep` (the entry just written) is never the victim.
     fn evict(&self, keep: Option<&str>) {
         let victims = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             let mut victims = Vec::new();
-            while state.total > self.limit {
-                let Some(uid) = state
+            if state.total > self.limit {
+                let mut order: Vec<(u64, String)> = state
                     .entries
                     .iter()
                     .filter(|(uid, _)| keep != Some(uid.as_str()))
-                    .min_by_key(|(_, entry)| entry.used)
-                    .map(|(uid, _)| uid.clone())
-                else {
-                    break;
-                };
-                let entry = state.entries.remove(&uid).expect("selected entry");
-                state.total -= entry.bytes;
-                victims.push(uid);
+                    .map(|(uid, entry)| (entry.used.load(Ordering::Relaxed), uid.clone()))
+                    .collect();
+                order.sort_unstable_by_key(|(used, _)| *used);
+                for (_, uid) in order {
+                    if state.total <= self.limit {
+                        break;
+                    }
+                    if let Some(entry) = state.entries.remove(&uid) {
+                        state.total -= entry.bytes;
+                        victims.push(uid);
+                    }
+                }
             }
             victims
         };
@@ -859,7 +884,7 @@ impl SearchCache {
     /// Forget one session (its file and folded copy are removed).
     pub fn remove(&self, uid: &str) {
         {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = state.entries.remove(uid) {
                 state.total -= entry.bytes;
             }

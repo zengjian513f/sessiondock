@@ -159,8 +159,11 @@ async fn serve_server() -> Result<(), Box<dyn Error>> {
         signal_shutdown.cancel();
     });
     let stop = shutdown.clone();
+    use axum::serve::ListenerExt;
     let loopback = axum::serve(
-        listener,
+        listener.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        }),
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(async move { stop.cancelled().await });
@@ -168,7 +171,9 @@ async fn serve_server() -> Result<(), Box<dyn Error>> {
         (Some(node_listener), Some(node_router)) => {
             let stop = shutdown.clone();
             let node = axum::serve(
-                node_listener,
+                node_listener.tap_io(|stream| {
+                    let _ = stream.set_nodelay(true);
+                }),
                 node_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .with_graceful_shutdown(async move { stop.cancelled().await });

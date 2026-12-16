@@ -983,16 +983,6 @@ impl Live {
     }
 }
 
-fn blocking_io<T>(f: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(f)
-    } else {
-        f()
-    }
-}
-
 fn write_settings(
     adapter_dir: Option<&std::path::Path>,
     sid: &str,
@@ -1030,7 +1020,7 @@ fn write_binding(
 }
 
 fn write_adapter(path: &std::path::Path, value: &impl serde::Serialize) -> io::Result<()> {
-    blocking_io(|| {
+    crate::sdk_common::blocking_io(|| {
         if let Some(parent) = path.parent() {
             crate::sdk_common::private_dir(parent)?;
         }

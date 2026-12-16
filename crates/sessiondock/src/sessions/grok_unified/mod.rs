@@ -261,6 +261,7 @@ pub(crate) struct Mirror {
     home: PathBuf,
     root: PathBuf,
     versions: HashMap<String, NativeVersion>,
+    empty_dirs: HashSet<String>,
     last_seen: Option<HashSet<String>>,
     hot_until: HashMap<String, Instant>,
     polls: u64,
@@ -271,6 +272,7 @@ impl Mirror {
             home,
             root,
             versions: HashMap::new(),
+            empty_dirs: HashSet::new(),
             last_seen: None,
             hot_until: HashMap::new(),
             polls: 0,
@@ -306,6 +308,7 @@ impl Mirror {
         let sessions = host.join("sessions");
         let group = self.root.join("sessions");
         let mut seen = HashSet::new();
+        let mut all_dirs = HashSet::new();
         let mut first_error = None;
         if real_dir(&host)? && real_dir(&sessions)? {
             let mut dirs = Vec::new();
@@ -321,22 +324,29 @@ impl Mirror {
             }
             let check_all = dirs.len() <= GROK_ALWAYS_FULL_LIMIT || recovery_tick;
             for (slot, (id, session)) in dirs.into_iter().enumerate() {
-                let known = self.versions.contains_key(&id);
+                all_dirs.insert(id.clone());
+                let known_version = self.versions.contains_key(&id);
+                let known_empty = self.empty_dirs.contains(&id);
+                let known = known_version || known_empty;
                 let should_check = check_all
                     || !known
                     || self.hot_until.contains_key(&id)
                     || (slot % GROK_COLD_POLL_STRIDE == cold_bucket);
                 if !should_check {
-                    seen.insert(id);
+                    if !known_empty {
+                        seen.insert(id);
+                    }
                     continue;
                 }
                 let result = (|| -> io::Result<()> {
                     let Some(versions) = NativeVersion::read(&session)? else {
+                        self.empty_dirs.insert(id.clone());
                         return Ok(());
                     };
+                    self.empty_dirs.remove(&id);
                     seen.insert(id.clone());
                     let version_changed = self.versions.get(&id) != Some(&versions);
-                    let missing_mirror = (!known || recovery_tick)
+                    let missing_mirror = (!known_version || recovery_tick)
                         && !group.join(&id).join("summary.json").is_file();
                     if (version_changed || missing_mirror)
                         && project_session(&self.home, &self.root, &id)?.is_some()
@@ -354,6 +364,7 @@ impl Mirror {
             }
         }
         self.versions.retain(|sid, _| seen.contains(sid));
+        self.empty_dirs.retain(|sid| all_dirs.contains(sid));
         self.hot_until.retain(|sid, _| seen.contains(sid));
         // Only scan the mirror directory for orphan retirement on startup, when
         // the discovered session set changed, or on periodic 60 s recovery.

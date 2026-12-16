@@ -130,6 +130,8 @@ def main():
                     raise AssertionError('blocked wheel receipt did not reach disk')
                 fault.close()  # pagehide flushes to the real audit intake
                 page.bring_to_front()
+                if not page.locator('#settings').is_visible():
+                    page.locator('#header-more-btn').click()
                 page.locator('#settings').click()
                 expect(page.locator('#settings-dialog')).to_be_visible()
                 # Wait for real batched disk writes, including the modal occlusion state.

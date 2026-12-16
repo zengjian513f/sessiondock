@@ -33,7 +33,7 @@ impl CodexSdk {
         sample
             .ids
             .iter()
-            .filter(|id| stopped.contains(*id))
+            .filter(|id| stopped.contains(id))
             .cloned()
             .collect()
     }

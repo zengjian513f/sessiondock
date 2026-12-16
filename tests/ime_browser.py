@@ -591,7 +591,9 @@ def test_node_desktop_and_mobile(pw, binary: Path, root: Path, ime_up: FakeImeUp
                     assert abs((pill_after["y"] - pill_before["y"]) - (-90)) <= 8, (pill_before, pill_after)
                     assert page.evaluate("() => document.activeElement?.id") == "cinput"
                     assert page.locator(".wime-pill [data-act='mode']").get_attribute("data-on") == "true"
-                    assert page.evaluate("() => !!localStorage.getItem('webIme.pillPos.v1')")
+                    assert page.evaluate(
+                        "() => { const prefix = (typeof ConversationUI !== 'undefined' && typeof ConversationUI.voiceStoragePrefix === 'function') ? ConversationUI.voiceStoragePrefix() : (typeof STORAGE_PREFIX === 'string' && STORAGE_PREFIX ? STORAGE_PREFIX : SessionDockCapabilities.namespace); return !!(SessionDockCapabilities.stored('webIme.pillPos.v1', prefix) || localStorage.getItem('webIme.pillPos.v1')); }"
+                    )
 
                     page.keyboard.type("plyljbjb")
                     expect(page.locator(".wime-float")).to_be_visible()

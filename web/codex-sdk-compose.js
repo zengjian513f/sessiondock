@@ -23,13 +23,27 @@ const CodexSdkCompose = {
         }
         state.draft = composerDraft(state.uid);
         this.controls(view, state);
-        state.follow = () => this.follow(view);
+        state.follow = () => {
+          if (document.hidden || SessionDockNetwork.paused || globalThis.SessionDockSleep?.sleeping) return;
+          void this.follow(view);
+        };
+        state.scheduleFollow = () => {
+          clearTimeout(state.timer);
+          if (this.states.get(view) !== state) return;
+          const delay = typeof uiEventsReady !== 'undefined' && uiEventsReady ? 30000 : 5000;
+          state.timer = setTimeout(() => {
+            if (this.states.get(view) !== state) return;
+            if (!document.hidden && !SessionDockNetwork.paused && !globalThis.SessionDockSleep?.sleeping) {
+              void this.follow(view).finally(() => state.scheduleFollow());
+            } else {
+              state.scheduleFollow();
+            }
+          }, delay);
+        };
         window.addEventListener('focus', state.follow);
         window.addEventListener('online', state.follow);
         document.addEventListener('visibilitychange', state.follow);
-        state.timer = setInterval(() => {
-          if (!document.hidden) this.follow(view);
-        }, 1500);
+        state.scheduleFollow();
         hydrateComposerDraft(state.uid).then(() => {
           if (this.states.get(view) === state) this.paint(view, state);
           resolve();
@@ -47,7 +61,7 @@ const CodexSdkCompose = {
     const state = this.states.get(view);
     if (!state) return;
     state.initialSendReady?.(false);
-    clearInterval(state.timer);
+    clearTimeout(state.timer);
     window.removeEventListener('focus', state.follow);
     window.removeEventListener('online', state.follow);
     document.removeEventListener('visibilitychange', state.follow);
@@ -206,14 +220,19 @@ const CodexSdkCompose = {
     renderSavedComposerInputs(state.cards, draft);
   },
 
-  async follow(view) {
+  async follow(view, pushed = false) {
     const state = this.states.get(view);
-    if (!state?.draft || state.sending || document.hidden) return;
+    if (!state?.draft || state.sending || document.hidden
+        || SessionDockNetwork.paused || globalThis.SessionDockSleep?.sleeping) return;
+    const wasHydrating = Boolean(state.draft.loading || state.draft.loadFailed);
     await hydrateComposerDraft(state.uid, true);
+    if (this.states.get(view) !== state) return;
+    const settled = wasHydrating && !state.draft.loading && !state.draft.loadFailed;
     // The shared follow routine retains local File objects and refuses to
     // replace local edits while their CAS save is still pending.
-    await followServerDraft(state.uid);
-    if (!state.cards.contains(document.activeElement)) this.paint(view, state);
+    const changed = await followServerDraft(state.uid, pushed ? Infinity : null);
+    if (this.states.get(view) !== state) return;
+    if ((changed || settled) && !state.cards.contains(document.activeElement)) this.paint(view, state);
   },
 
   async collect(view) {

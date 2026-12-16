@@ -372,13 +372,16 @@ globalThis.VoiceInput = (() => {
 
   function placePopover(popover, anchor, gap = 8) {
     if (!popover || !anchor || !anchor.isConnected) return;
-    const anchorRect = anchor.getBoundingClientRect();
     const zoom = popover.currentCSSZoom || 1;
     const margin = 8;
     popover.style.maxWidth = `${Math.max(180, (window.innerWidth - margin * 2) / zoom)}px`;
+    if (typeof globalThis.ConversationUI?.positionAnchoredPopover === 'function') {
+      popover.dataset.placement = globalThis.ConversationUI.positionAnchoredPopover(popover, anchor, {gap, margin});
+      return;
+    }
+    const anchorRect = anchor.getBoundingClientRect();
     const box = popover.getBoundingClientRect();
-    let x = anchorRect.right - box.width;
-    x = Math.max(margin, Math.min(x, window.innerWidth - box.width - margin));
+    const x = Math.max(margin, Math.min(anchorRect.right - box.width, window.innerWidth - box.width - margin));
     let y = anchorRect.top - box.height - gap;
     let placement = 'above';
     if (y < margin && anchorRect.bottom + gap + box.height <= window.innerHeight - margin) {
@@ -396,12 +399,20 @@ globalThis.VoiceInput = (() => {
     return anchor?.closest?.('dialog') || document.body;
   }
 
+  function syncWimePillObscured() {
+    document.body?.classList.toggle(
+      'wime-pill-obscured',
+      Boolean(document.querySelector('#sd-ime-popover:popover-open, .voice-model-menu:popover-open, .voice-status-pill:popover-open'))
+    );
+  }
+
   function mountPopover(node, anchor) {
     const parent = popoverParent(anchor);
     if (node.parentElement !== parent) parent.appendChild(node);
     if (!node.matches(':popover-open')) {
       try { node.showPopover(); } catch { return false; }
     }
+    syncWimePillObscured();
     placePopover(node, anchor);
     return true;
   }
@@ -411,6 +422,7 @@ globalThis.VoiceInput = (() => {
     try {
       if (node.matches(':popover-open')) node.hidePopover();
     } catch {}
+    syncWimePillObscured();
   }
 
   function resolveHttpUrl(rawEndpoint) {
@@ -480,12 +492,14 @@ globalThis.VoiceInput = (() => {
     menu.setAttribute('popover', 'manual');
     menu.setAttribute('role', 'dialog');
     menu.setAttribute('aria-label', '语音识别服务与模型');
+    menu.addEventListener('toggle', syncWimePillObscured);
 
     const pill = document.createElement('div');
     pill.className = 'voice-status-pill';
     pill.setAttribute('popover', 'manual');
     pill.setAttribute('role', 'status');
     pill.setAttribute('aria-live', 'polite');
+    pill.addEventListener('toggle', syncWimePillObscured);
 
     let state = 'idle'; // 'idle' | 'recording' | 'transcribing'
     let menuOpen = false;

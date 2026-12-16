@@ -1,7 +1,7 @@
 'use strict';
 (() => {
   const choices = {
-    ubuntu: '"SessionDock CJK Sans", "SessionDock Ubuntu Sans Mono", "Ubuntu Sans Mono", "SessionDock Cascadia Mono", "Cascadia Mono", "Adwaita Mono", "Ubuntu Mono", Consola, Consolas, sans-serif',
+    ubuntu: '"SessionDock CJK Sans", "SessionDock Ubuntu Sans Mono", "Ubuntu Sans Mono", "Cascadia Mono", "Adwaita Mono", "Ubuntu Mono", Consola, Consolas, sans-serif',
     cascadia: '"SessionDock CJK Sans", "SessionDock Cascadia Mono", "Cascadia Mono", "Adwaita Mono", "Ubuntu Mono", Consola, Consolas, sans-serif',
     system: '"SessionDock CJK Sans", ui-monospace, "SFMono-Regular", "Cascadia Mono", "Adwaita Mono", "Ubuntu Mono", "Liberation Mono", Consolas, sans-serif',
     consolas: '"SessionDock CJK Sans", Consolas, Consola, "Cascadia Mono", "Liberation Mono", sans-serif',

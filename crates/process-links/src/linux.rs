@@ -2,11 +2,12 @@
 //! and established sockets. No commands, environment dumps, signals or writes.
 use super::{Connection, Process};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
     io::Read,
     net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 pub const IDENTITIES: [(&str, &str); 6] = [
@@ -34,6 +35,14 @@ pub fn opencode_session<'a>(args: &[&'a str]) -> Option<&'a str> {
         .filter(|sid| !sid.is_empty())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProcStat {
+    pub utime_ticks: u64,
+    pub stime_ticks: u64,
+    pub rss_pages: u64,
+    pub threads: u64,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub process: Process,
@@ -46,6 +55,8 @@ pub struct Entry {
     pub socket_scan_complete: bool,
     pub multiplexed: bool,
     pub shared_parent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stat: Option<ProcStat>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -98,16 +109,35 @@ fn with_small_text<T>(path: &Path, f: impl FnOnce(&str) -> Option<T>) -> Option<
     f(std::str::from_utf8(&extra).ok()?)
 }
 
-fn identity_at(dir: &Path, pid: u32) -> Option<(Process, u32)> {
+fn stat_at(dir: &Path, pid: u32) -> Option<(Process, u32, Option<ProcStat>)> {
     with_small_text(&dir.join("stat"), |stat| {
         let mut fields = stat.get(stat.rfind(')')? + 1..)?.split_ascii_whitespace();
         if fields.next()? == "Z" {
             return None;
         }
         let parent = fields.next()?.parse().ok()?;
-        let start = fields.nth(17)?.parse().ok()?;
-        Some((Process { pid, start }, parent))
+        let utime = fields.nth(9)?.parse::<u64>().ok();
+        let stime = fields.next()?.parse::<u64>().ok();
+        let threads = fields.nth(4)?.parse::<u64>().ok();
+        let start = fields.nth(1)?.parse().ok()?;
+        let rss = fields.nth(1).and_then(|v| v.parse::<u64>().ok());
+        let metrics = match (utime, stime, rss, threads) {
+            (Some(utime_ticks), Some(stime_ticks), Some(rss_pages), Some(threads)) => {
+                Some(ProcStat {
+                    utime_ticks,
+                    stime_ticks,
+                    rss_pages,
+                    threads,
+                })
+            }
+            _ => None,
+        };
+        Some((Process { pid, start }, parent, metrics))
     })
+}
+
+fn identity_at(dir: &Path, pid: u32) -> Option<(Process, u32)> {
+    stat_at(dir, pid).map(|(process, parent, _)| (process, parent))
 }
 
 pub fn identity(root: &Path, pid: u32) -> Option<(Process, u32)> {
@@ -199,19 +229,34 @@ pub fn collect(root: &Path) -> Snapshot {
     collect_uid(root, uid)
 }
 
-pub fn collect_uid(root: &Path, uid: u32) -> Snapshot {
-    // Only Unix compares owners; elsewhere there is no uid to match.
-    #[cfg(not(unix))]
-    let _ = uid;
-    let mut entries = BTreeMap::new();
-    let (sockets, sockets_complete) = observed_socket_table(root);
-    let mut namespace: Option<Option<PathBuf>> = None;
-    let mut listeners: Option<BTreeSet<u64>> = None;
-    let boot_id = fs::read_to_string(root.join("sys/kernel/random/boot_id"))
+struct CachedEnv {
+    start: u64,
+    cmd: Vec<u8>,
+    connection: Option<Connection>,
+    identities: Vec<(String, String)>,
+}
+
+fn live_boot_id() -> String {
+    static BOOT_ID: OnceLock<String> = OnceLock::new();
+    if let Some(id) = BOOT_ID.get() {
+        return id.clone();
+    }
+    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .unwrap_or_default()
         .trim()
         .to_string();
-    let boot_time = fs::read_to_string(root.join("stat"))
+    if !id.is_empty() {
+        let _ = BOOT_ID.set(id.clone());
+    }
+    id
+}
+
+fn live_boot_time() -> f64 {
+    static BOOT_TIME: OnceLock<f64> = OnceLock::new();
+    if let Some(&time) = BOOT_TIME.get() {
+        return time;
+    }
+    let time = fs::read_to_string("/proc/stat")
         .unwrap_or_default()
         .lines()
         .find_map(|line| {
@@ -219,6 +264,73 @@ pub fn collect_uid(root: &Path, uid: u32) -> Snapshot {
                 .and_then(|value| value.parse::<f64>().ok())
         })
         .unwrap_or(0.0);
+    if time > 0.0 {
+        let _ = BOOT_TIME.set(time);
+    }
+    time
+}
+
+fn env_cache() -> &'static Mutex<HashMap<u32, CachedEnv>> {
+    static CACHE: OnceLock<Mutex<HashMap<u32, CachedEnv>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn parse_environ(env: &[u8]) -> (Option<Connection>, Vec<(String, String)>) {
+    let mut identities = Vec::new();
+    let mut connection = None;
+    for part in env.split(|v| *v == 0) {
+        let Ok(part) = std::str::from_utf8(part) else {
+            continue;
+        };
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        if key == "SSH_CONNECTION" {
+            connection = Connection::parse(value);
+        }
+        if let Some((_, source)) = IDENTITIES.iter().find(|(k, _)| *k == key) {
+            identities.push((source.to_string(), value.to_ascii_lowercase()));
+        }
+    }
+    identities.sort_by_key(|(source, sid)| {
+        IDENTITIES
+            .iter()
+            .position(|(_, s)| *s == source)
+            .unwrap_or(99)
+            + usize::from(sid.is_empty()) * 99
+    });
+    (connection, identities)
+}
+
+pub fn collect_uid(root: &Path, uid: u32) -> Snapshot {
+    // Only Unix compares owners; elsewhere there is no uid to match.
+    #[cfg(not(unix))]
+    let _ = uid;
+    let live_proc = root == Path::new("/proc");
+    let mut entries = BTreeMap::new();
+    let (sockets, sockets_complete) = observed_socket_table(root);
+    let mut namespace: Option<Option<PathBuf>> = None;
+    let mut listeners: Option<BTreeSet<u64>> = None;
+    let boot_id = if live_proc {
+        live_boot_id()
+    } else {
+        fs::read_to_string(root.join("sys/kernel/random/boot_id"))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let boot_time = if live_proc {
+        live_boot_time()
+    } else {
+        fs::read_to_string(root.join("stat"))
+            .unwrap_or_default()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("btime ")
+                    .and_then(|value| value.parse::<f64>().ok())
+            })
+            .unwrap_or(0.0)
+    };
     #[cfg(target_os = "linux")]
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     #[cfg(not(target_os = "linux"))]
@@ -237,36 +349,45 @@ pub fn collect_uid(root: &Path, uid: u32) -> Snapshot {
                 continue;
             }
         }
-        let proc_dir = root.join(pid.to_string());
-        let Some((process, parent)) = identity_at(&proc_dir, pid) else {
+        let path = dir.path();
+        let Some((process, parent)) = identity_at(&path, pid) else {
             continue;
         };
-        let path = dir.path();
-        let env = fs::read(path.join("environ")).unwrap_or_default();
-        let mut identities = Vec::new();
-        let mut connection = None;
-        for part in env.split(|v| *v == 0) {
-            let Ok(part) = std::str::from_utf8(part) else {
-                continue;
-            };
-            let Some((key, value)) = part.split_once('=') else {
-                continue;
-            };
-            if key == "SSH_CONNECTION" {
-                connection = Connection::parse(value);
-            }
-            if let Some((_, source)) = IDENTITIES.iter().find(|(k, _)| *k == key) {
-                identities.push((source.to_string(), value.to_ascii_lowercase()));
-            }
-        }
-        identities.sort_by_key(|(source, sid)| {
-            IDENTITIES
-                .iter()
-                .position(|(_, s)| *s == source)
-                .unwrap_or(99)
-                + usize::from(sid.is_empty()) * 99
-        });
         let cmd = fs::read(path.join("cmdline")).unwrap_or_default();
+        let cached_env = if live_proc {
+            env_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pid)
+                .filter(|c| c.start == process.start && c.cmd == cmd)
+                .map(|c| (c.connection.clone(), c.identities.clone()))
+        } else {
+            None
+        };
+        let (connection, identities) = match cached_env {
+            Some(hit) => hit,
+            None => match fs::read(path.join("environ")) {
+                Ok(env) => {
+                    let (connection, identities) = parse_environ(&env);
+                    if live_proc {
+                        env_cache()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(
+                                pid,
+                                CachedEnv {
+                                    start: process.start,
+                                    cmd: cmd.clone(),
+                                    connection: connection.clone(),
+                                    identities: identities.clone(),
+                                },
+                            );
+                    }
+                    (connection, identities)
+                }
+                Err(_) => (None, Vec::new()),
+            },
+        };
         let mut args = cmd
             .split(|v| *v == 0)
             .filter_map(|v| std::str::from_utf8(v).ok());
@@ -288,6 +409,7 @@ pub fn collect_uid(root: &Path, uid: u32) -> Snapshot {
                 || name == "sdkhost"
                 || (name == "codex" && args.first() == Some(&"app-server"))
                 || (name == "opencode" && args.first() == Some(&"serve")),
+            stat: None,
         };
         if name == "ssh"
             && let Ok(fds) = fs::read_dir(path.join("fd"))
@@ -325,9 +447,18 @@ pub fn collect_uid(root: &Path, uid: u32) -> Snapshot {
         }
         // /proc is not an atomic snapshot. Discard a process that exited or
         // changed identity while its environment and descriptors were read.
-        if identity_at(&proc_dir, pid).is_some_and(|(current, _)| current == entry.process) {
+        if let Some((current, _, stat)) = stat_at(&path, pid)
+            && current == entry.process
+        {
+            entry.stat = stat;
             entries.insert(pid, entry);
         }
+    }
+    if live_proc {
+        env_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|pid, _| entries.contains_key(pid));
     }
     Snapshot { boot_id, entries }
 }

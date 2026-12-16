@@ -73,11 +73,25 @@ impl Groups {
         client: &Client,
         incoming: Option<GroupCatalogUpdate>,
     ) -> Value {
+        self.sync_inner(registry, client, incoming, false).await
+    }
+
+    async fn sync_inner(
+        &self,
+        registry: &Registry,
+        client: &Client,
+        incoming: Option<GroupCatalogUpdate>,
+        skip_offline: bool,
+    ) -> Value {
         // Read every node without holding the catalog: a slow or unreachable
         // node must not stall concurrent syncs and user edits for its timeout.
         // Merging is last-writer-wins per group, so reads taken before another
         // sync published its catalog are merged safely afterwards.
-        let reads = stream::iter(registry.all().into_iter().map(|node| async move {
+        let nodes = registry
+            .all()
+            .into_iter()
+            .filter(|node| !skip_offline || !registry.offline(&node.id));
+        let reads = stream::iter(nodes.map(|node| async move {
             let result = registry
                 .request(
                     client,
@@ -106,7 +120,7 @@ impl Groups {
                     errors.push(json!({"node_id": node.id, "error": error.message}));
                     continue;
                 }
-                ready.push(node);
+                ready.push((node, remote));
                 continue;
             }
             errors
@@ -119,9 +133,18 @@ impl Groups {
             }
             *catalog = next;
         }
-        let body = json!(&*catalog);
-        let writes = stream::iter(ready.into_iter().map(|node| {
-            let body = &body;
+        let mut synced = 0;
+        let mut to_push = Vec::new();
+        for (node, remote) in ready {
+            if remote == *catalog {
+                synced += 1;
+            } else {
+                to_push.push(node);
+            }
+        }
+        let body = (!to_push.is_empty()).then(|| json!(&*catalog));
+        let writes = stream::iter(to_push.into_iter().map(|node| {
+            let body = body.as_ref();
             async move {
                 let result = registry
                     .request(
@@ -129,7 +152,7 @@ impl Groups {
                         &node,
                         "/api/groups",
                         "POST",
-                        Some(body),
+                        body,
                         Duration::from_secs(3),
                     )
                     .await;
@@ -139,7 +162,6 @@ impl Groups {
         .buffer_unordered(16)
         .collect::<Vec<_>>()
         .await;
-        let mut synced = 0;
         for (node, result) in writes {
             if matches!(result, Ok((200, _))) {
                 synced += 1;
@@ -169,7 +191,7 @@ impl Groups {
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    _ = tick.tick() => { self.sync(&registry, &client, None).await; }
+                    _ = tick.tick() => { self.sync_inner(&registry, &client, None, true).await; }
                 }
             }
         });

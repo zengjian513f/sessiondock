@@ -201,15 +201,14 @@ def delta_burst(page, fixture, expect, *, thinking_frames=0):
         probe.dispose()
 
 
-def browser_check(fixture, base, screenshots):
-    from playwright.sync_api import sync_playwright, expect
+def browser_check(fixture, base, screenshots, browser):
+    from playwright.sync_api import expect
     def capture(page, name):
         if screenshots:
             screenshots.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=str(screenshots / name), full_page=True)
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
-        context = browser.new_context(viewport={"width": 1280, "height": 900}, color_scheme='light', service_workers="block")
+    context = browser.new_context(viewport={"width": 1280, "height": 900}, color_scheme='light', service_workers="block")
+    try:
         page = context.new_page()
         errors = []
         page.on('pageerror', lambda error: errors.append(str(error)))
@@ -513,15 +512,14 @@ def browser_check(fixture, base, screenshots):
         capture(page, 'claude-sdk-mobile.png')
         assert not errors, errors
         assert not list((fixture.root / "host").glob("*.session")), "SDK path started a PTY"
+    finally:
         context.close()
-        browser.close()
 
 
-def idle_check(fixture, base, clock, screenshots=None):
-    from playwright.sync_api import sync_playwright, expect
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=['--no-sandbox'])
-        control = browser.new_context(service_workers='block')
+def idle_check(fixture, base, clock, screenshots=None, browser=None):
+    from playwright.sync_api import expect
+    control = browser.new_context(service_workers='block')
+    try:
 
         def wake():
             assert control.request.get(base + '/api/health').ok
@@ -626,20 +624,19 @@ def idle_check(fixture, base, clock, screenshots=None):
         resumed = wait_snapshot(page, fixture.uid, lambda raw: not raw['running'])['raw']
         assert resumed['settings']['permission_mode'] == 'plan' and resumed['settings']['fast_mode_state'] == 'on', resumed['settings']
         context.close()
+    finally:
         control.close()
-        browser.close()
 
 
-def fork_restart_check(fixture, binary):
-    from playwright.sync_api import sync_playwright, expect
+def fork_restart_check(fixture, binary, browser):
+    from playwright.sync_api import expect
     failure = fixture.root / 'fork-initialize-fail-once'
     failure.write_text('synthetic transport failure')
     launcher = json.loads(fixture.launcher.read_text())
     launcher['profiles'][0]['env']['SESSIONDOCK_FAKE_FORK_FAIL_ONCE'] = str(failure)
     fixture.launcher.write_text(json.dumps(launcher))
     original = fixture.path.read_text()
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=['--no-sandbox'])
+    if True:
         with fixture.server(binary, preserve_sdkhosts=True) as base:
             context = browser.new_context(service_workers='block')
             page = context.new_page()
@@ -685,93 +682,98 @@ def fork_restart_check(fixture, binary):
             assert any(row.get('uuid') == 'seed-u' for row in rows)
             assert fixture.path.read_text() == original
             context.close()
-        browser.close()
 
 
-def startup_hooks_check(fixture, binary, foreign_kind):
-    from playwright.sync_api import sync_playwright, expect
+def startup_hooks_check(fixture, binary, foreign_kind, browser):
+    from playwright.sync_api import expect
     launcher = json.loads(fixture.launcher.read_text())
     launcher['profiles'][0]['env']['SESSIONDOCK_FAKE_STARTUP_HOOKS'] = '1'
     fixture.launcher.write_text(json.dumps(launcher))
-    with fixture.server(binary) as base, sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=['--no-sandbox'])
-        page = browser.new_page(service_workers='block')
-        page.goto(base, wait_until='networkidle')
-        open_sdk(page, fixture, expect)
-        assert '--resume=' + str(fixture.path) in fixture.frames('spawn')[-1]['args']
-        send(page, 'browser startup hook resume')
-        expect(page.locator('.sdk-live')).to_contain_text('Claude synthetic final browser startup hook resume')
-        wait_snapshot(page, fixture.uid, lambda raw: not raw['running'])
-        assert 'startup-hook-must-not-project' not in page.locator('.sdk-pane').inner_text()
-        send(page, 'foreign-identity-' + foreign_kind)
-        expect(page.locator('.sdk-pane #sdk-status-menu')).to_contain_text('native stream session_id differs')
-        raw = wait_snapshot(page, fixture.uid, lambda raw: raw.get('error_kind') == 'transport')['raw']
-        assert raw['session_id'] == fixture.sid
-        assert not any('FOREIGN_NATIVE_CONTENT' in json.dumps(row) for row in raw['items'])
-        assert not raw['requests'], 'foreign approval crossed the native SID guard'
-        expect(page.locator('[data-sdk-request]')).to_have_count(0)
-        browser.close()
+    with fixture.server(binary) as base:
+        context = browser.new_context(service_workers='block')
+        try:
+            page = context.new_page()
+            page.goto(base, wait_until='networkidle')
+            open_sdk(page, fixture, expect)
+            assert '--resume=' + str(fixture.path) in fixture.frames('spawn')[-1]['args']
+            send(page, 'browser startup hook resume')
+            expect(page.locator('.sdk-live')).to_contain_text('Claude synthetic final browser startup hook resume')
+            wait_snapshot(page, fixture.uid, lambda raw: not raw['running'])
+            assert 'startup-hook-must-not-project' not in page.locator('.sdk-pane').inner_text()
+            send(page, 'foreign-identity-' + foreign_kind)
+            expect(page.locator('.sdk-pane #sdk-status-menu')).to_contain_text('native stream session_id differs')
+            raw = wait_snapshot(page, fixture.uid, lambda raw: raw.get('error_kind') == 'transport')['raw']
+            assert raw['session_id'] == fixture.sid
+            assert not any('FOREIGN_NATIVE_CONTENT' in json.dumps(row) for row in raw['items'])
+            assert not raw['requests'], 'foreign approval crossed the native SID guard'
+            expect(page.locator('[data-sdk-request]')).to_have_count(0)
+        finally:
+            context.close()
 
 
-def startup_cancel_check(fixture, binary):
-    from playwright.sync_api import sync_playwright, expect
-    with fixture.server(binary) as base, sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=['--no-sandbox'])
-        page = browser.new_page(viewport={'width': 1280, 'height': 900}, service_workers='block')
-        page.goto(base, wait_until='networkidle')
-        open_sdk(page, fixture, expect)
-        reveal(page, '#native-sdk-permission_mode').select_option('plan')
-        wait_snapshot(page, fixture.uid, lambda raw: raw['settings'].get('permission_mode') == 'plan')
-        close_more(page)
+def startup_cancel_check(fixture, binary, browser):
+    from playwright.sync_api import expect
+    with fixture.server(binary) as base:
+        context = browser.new_context(viewport={'width': 1280, 'height': 900}, service_workers='block')
+        try:
+            page = context.new_page()
+            page.goto(base, wait_until='networkidle')
+            open_sdk(page, fixture, expect)
+            reveal(page, '#native-sdk-permission_mode').select_option('plan')
+            wait_snapshot(page, fixture.uid, lambda raw: raw['settings'].get('permission_mode') == 'plan')
+            close_more(page)
 
-        stop = page.locator('#a-session-toggle')
-        if not stop.is_visible():
-            page.locator('#a-more').click()
-        expect(stop).to_have_attribute('aria-label', '停止会话')
-        with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/stop')) as stopped:
-            stop.click()
-        assert stopped.value.ok, stopped.value.text()
-        (fixture.root / 'cancel-startup-approval').touch()
+            stop = page.locator('#a-session-toggle')
+            if not stop.is_visible():
+                page.locator('#a-more').click()
+            expect(stop).to_have_attribute('aria-label', '停止会话')
+            with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/stop')) as stopped:
+                stop.click()
+            assert stopped.value.ok, stopped.value.text()
+            (fixture.root / 'cancel-startup-approval').touch()
 
-        page.reload(wait_until='networkidle')
-        open_sdk(page, fixture, expect)
-        assert len(fixture.frames('spawn')) == 2
-        controls = [frame['request'] for frame in fixture.frames('control_request')]
-        assert [frame['mode'] for frame in controls if frame['subtype'] == 'set_permission_mode'] == ['plan', 'plan']
-        raw = snapshot(page, fixture.uid)['raw']
-        assert [card['key'] for card in raw['requests']] == ['startup-pending'], raw['requests']
+            page.reload(wait_until='networkidle')
+            open_sdk(page, fixture, expect)
+            assert len(fixture.frames('spawn')) == 2
+            controls = [frame['request'] for frame in fixture.frames('control_request')]
+            assert [frame['mode'] for frame in controls if frame['subtype'] == 'set_permission_mode'] == ['plan', 'plan']
+            raw = snapshot(page, fixture.uid)['raw']
+            assert [card['key'] for card in raw['requests']] == ['startup-pending'], raw['requests']
 
-        expect(page.locator('[data-sdk-request="startup-cancelled"]')).to_have_count(0)
-        card = page.locator('[data-sdk-request="startup-pending"]')
-        card.get_by_role('button', name='拒绝', exact=True).click()
-        expect(card).to_have_count(0)
-        send(page, 'browser startup cancellation')
-        expect(page.locator('.sdk-live')).to_contain_text('Claude synthetic final browser startup cancellation')
-        assert [frame['response']['request_id'] for frame in fixture.frames('control_response')] == ['startup-pending']
-        browser.close()
+            expect(page.locator('[data-sdk-request="startup-cancelled"]')).to_have_count(0)
+            card = page.locator('[data-sdk-request="startup-pending"]')
+            card.get_by_role('button', name='拒绝', exact=True).click()
+            expect(card).to_have_count(0)
+            send(page, 'browser startup cancellation')
+            expect(page.locator('.sdk-live')).to_contain_text('Claude synthetic final browser startup cancellation')
+            assert [frame['response']['request_id'] for frame in fixture.frames('control_response')] == ['startup-pending']
+        finally:
+            context.close()
 
 
-def startup_failure_check(fixture, binary, screenshots=None):
-    from playwright.sync_api import sync_playwright, expect
+def startup_failure_check(fixture, binary, screenshots=None, browser=None):
+    from playwright.sync_api import expect
     launcher = json.loads(fixture.launcher.read_text())
     launcher['profiles'][0]['env']['SESSIONDOCK_FAKE_STARTUP_FAILURE'] = '1'
     fixture.launcher.write_text(json.dumps(launcher))
-    with fixture.server(binary) as base, sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=['--no-sandbox'])
-        page = browser.new_page(service_workers='block')
-        page.goto(base, wait_until='networkidle')
-        page.locator(f'#side .item[data-uid="{fixture.uid}"]').click()
-        page.locator('#a-sdk').click()
-        start_sdk_if_needed(page)
-        expect(page.locator('.sdk-pane #sdk-status-menu')).to_contain_text('command not found')
-        expect(page.locator('.sdk-pane #sdk-status-menu')).to_contain_text('[redacted]')
-        assert 'synthetic-startup-secret' not in page.locator('.sdk-pane .sdk-status').inner_text()
-        assert not page.evaluate('NativeSdkView.connected')
-        assert not fixture.frames('user'), 'startup failure submitted a model prompt'
-        if screenshots:
-            screenshots.mkdir(parents=True, exist_ok=True)
-            page.screenshot(path=str(screenshots / 'claude-sdk-startup-error.png'), full_page=True)
-        browser.close()
+    with fixture.server(binary) as base:
+        context = browser.new_context(service_workers='block')
+        try:
+            page = context.new_page()
+            page.goto(base, wait_until='networkidle')
+            page.locator(f'#side .item[data-uid="{fixture.uid}"]').click()
+            page.locator('#a-sdk').click()
+            start_sdk_if_needed(page)
+            expect(page.locator('.sdk-pane #sdk-status-menu')).to_contain_text('command not found')
+            expect(page.locator('.sdk-pane #sdk-status-menu')).to_contain_text('[redacted]')
+            assert 'synthetic-startup-secret' not in page.locator('.sdk-pane .sdk-status').inner_text()
+            assert not page.evaluate('NativeSdkView.connected')
+            assert not fixture.frames('user'), 'startup failure submitted a model prompt'
+            if screenshots:
+                screenshots.mkdir(parents=True, exist_ok=True)
+                page.screenshot(path=str(screenshots / 'claude-sdk-startup-error.png'), full_page=True)
+        finally:
+            context.close()
 
 
 def main():
@@ -780,33 +782,40 @@ def main():
     parser.add_argument("--screenshots", type=Path)
     args = parser.parse_args()
     from playwright.sync_api import expect, sync_playwright
-    with tempfile.TemporaryDirectory(prefix='sessiondock-claude-burst-') as temporary:
-        fixture = ClaudeFixture(Path(temporary))
-        with fixture.server(args.binary) as base, sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
-            page = browser.new_page()
-            page.goto(base, wait_until='networkidle')
-            open_sdk(page, fixture, expect)
-            delta_burst(page, fixture, expect)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, args=['--no-sandbox'])
+        try:
+            with tempfile.TemporaryDirectory(prefix='sessiondock-claude-burst-') as temporary:
+                fixture = ClaudeFixture(Path(temporary))
+                with fixture.server(args.binary) as base:
+                    context = browser.new_context()
+                    try:
+                        page = context.new_page()
+                        page.goto(base, wait_until='networkidle')
+                        open_sdk(page, fixture, expect)
+                        delta_burst(page, fixture, expect)
+                    finally:
+                        context.close()
+            for kind in ('user', 'approval'):
+                with tempfile.TemporaryDirectory(prefix='sessiondock-claude-sdk-startup-hooks-') as temporary:
+                    startup_hooks_check(ClaudeFixture(Path(temporary)), args.binary, kind, browser)
+            with tempfile.TemporaryDirectory(prefix='sessiondock-claude-sdk-startup-') as temporary:
+                startup_failure_check(ClaudeFixture(Path(temporary)), args.binary, args.screenshots, browser)
+            with tempfile.TemporaryDirectory(prefix='sessiondock-claude-sdk-startup-cancel-') as temporary:
+                startup_cancel_check(ClaudeFixture(Path(temporary)), args.binary, browser)
+            with tempfile.TemporaryDirectory(prefix="sessiondock-claude-sdk-") as temporary:
+                fixture = ClaudeFixture(Path(temporary))
+                with fixture.server(args.binary) as base:
+                    browser_check(fixture, base, args.screenshots, browser)
+            with tempfile.TemporaryDirectory(prefix='sessiondock-claude-sdk-idle-') as temporary:
+                fixture = ClaudeFixture(Path(temporary))
+                clock = MonotonicClock(Path(temporary))
+                with fixture.server(args.binary, extra_env=clock.env) as base:
+                    idle_check(fixture, base, clock, args.screenshots, browser)
+            with tempfile.TemporaryDirectory(prefix='sessiondock-claude-sdk-fork-restart-') as temporary:
+                fork_restart_check(ClaudeFixture(Path(temporary)), args.binary, browser)
+        finally:
             browser.close()
-    for kind in ('user', 'approval'):
-        with tempfile.TemporaryDirectory(prefix='sessiondock-claude-sdk-startup-hooks-') as temporary:
-            startup_hooks_check(ClaudeFixture(Path(temporary)), args.binary, kind)
-    with tempfile.TemporaryDirectory(prefix='sessiondock-claude-sdk-startup-') as temporary:
-        startup_failure_check(ClaudeFixture(Path(temporary)), args.binary, args.screenshots)
-    with tempfile.TemporaryDirectory(prefix='sessiondock-claude-sdk-startup-cancel-') as temporary:
-        startup_cancel_check(ClaudeFixture(Path(temporary)), args.binary)
-    with tempfile.TemporaryDirectory(prefix="sessiondock-claude-sdk-") as temporary:
-        fixture = ClaudeFixture(Path(temporary))
-        with fixture.server(args.binary) as base:
-            browser_check(fixture, base, args.screenshots)
-    with tempfile.TemporaryDirectory(prefix='sessiondock-claude-sdk-idle-') as temporary:
-        fixture = ClaudeFixture(Path(temporary))
-        clock = MonotonicClock(Path(temporary))
-        with fixture.server(args.binary, extra_env=clock.env) as base:
-            idle_check(fixture, base, clock, args.screenshots)
-    with tempfile.TemporaryDirectory(prefix='sessiondock-claude-sdk-fork-restart-') as temporary:
-        fork_restart_check(ClaudeFixture(Path(temporary)), args.binary)
     print("PASS Claude native SDK: browser send/stop, usage/settings/compact/image/requests, startup approval cancellation, native fork boundaries/source preservation/deduplication, quiet/active/request/task/subscriber survival and same-instance reopen")
 
 

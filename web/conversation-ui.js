@@ -557,22 +557,53 @@ const ConversationUI = {
       if (menu.matches(':popover-open')) menu.hidePopover();
   },
 
+  positionAnchoredPopover(popover, anchor, {gap = 8, margin = 8, fallbackWidth = 0, fallbackHeight = 0, round = false} = {}) {
+    if (!popover) return 'above';
+    const zoom = popover.currentCSSZoom || 1;
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const box = popover.getBoundingClientRect();
+    const w = box.width || fallbackWidth;
+    const h = box.height || fallbackHeight;
+    const fmt = v => `${round ? Math.round(v / zoom) : v / zoom}px`;
+    if (!anchor || !anchor.isConnected) {
+      popover.style.left = fmt(Math.max(margin, vw - w - margin));
+      popover.style.top = fmt(Math.max(margin, vh - h - 64));
+      return 'above';
+    }
+    const anchorRect = anchor.getBoundingClientRect();
+    const x = Math.max(margin, Math.min(anchorRect.right - w, vw - w - margin));
+    let y = anchorRect.top - h - gap;
+    let placement = 'above';
+    if (y < margin && anchorRect.bottom + gap + h <= vh - margin) {
+      y = anchorRect.bottom + gap;
+      placement = 'below';
+    } else {
+      y = Math.max(margin, Math.min(y, vh - h - margin));
+    }
+    popover.style.left = fmt(x);
+    popover.style.top = fmt(y);
+    return placement;
+  },
+
   placePopover(menu, button, preferredWidth = 300) {
     const box = button.getBoundingClientRect(), zoom = menu.currentCSSZoom || 1;
     const timers = menu.dataset.statusLayout === 'timers';
     const taskList = timers || menu.classList.contains('background-command-list');
     const edge = 8, gap = 6, limit = Math.min(taskList ? 400 : preferredWidth, innerWidth - edge * 2);
     const status = menu.classList.contains('sdk-status-menu');
-    menu.style.width = status && !timers ? 'max-content' : `${limit / zoom}px`;
+    const autoWidth = status && !timers;
+    menu.style.width = autoWidth ? 'max-content' : `${limit / zoom}px`;
     if (status) menu.style.maxWidth = `${limit / zoom}px`;
-    const width = menu.getBoundingClientRect().width;
     const above = box.top - gap - edge, below = innerHeight - box.bottom - gap - edge;
     const up = above > below;
     const height = Math.max(0, up ? above : below) / zoom;
     menu.style.maxHeight = `${taskList ? Math.min(420, height) : height}px`;
+    // Single geometry read after width/maxHeight writes: fixed-width menus already know their viewport width.
+    const menuRect = autoWidth || up ? menu.getBoundingClientRect() : null;
+    const width = autoWidth ? menuRect.width : limit;
     const left = taskList || menu.classList.contains('sdk-background-status-menu') ? box.left : box.right - width;
     menu.style.left = `${Math.max(edge, Math.min(left, innerWidth - edge - width)) / zoom}px`;
-    menu.style.top = `${(up ? box.top - gap - menu.getBoundingClientRect().height : box.bottom + gap) / zoom}px`;
+    menu.style.top = `${(up ? box.top - gap - menuRect.height : box.bottom + gap) / zoom}px`;
   },
 
   statusSummary(text, kind) {
@@ -662,13 +693,43 @@ const ConversationUI = {
     });
   },
 
-  voiceEnabled() {
-    if (typeof VoiceInput !== 'object' || !VoiceInput) return false;
+  voiceAllowed() {
     if (typeof SessionDockCapabilities === 'object' && SessionDockCapabilities) {
       if (SessionDockCapabilities.config?.read_only === true) return false;
       if (!SessionDockCapabilities.allows('voice_input')) return false;
+      return true;
     }
-    return true;
+    return false;
+  },
+
+  voiceEnabled() {
+    return typeof VoiceInput === 'object' && !!VoiceInput && this.voiceAllowed();
+  },
+
+  _voiceLoadPromise: null,
+  _pendingVoiceMounts: [],
+
+  ensureVoiceInput() {
+    if (typeof VoiceInput === 'object' && VoiceInput) return Promise.resolve(VoiceInput);
+    if (!this.voiceAllowed() || typeof SessionDockAssets !== 'object' || !SessionDockAssets) return Promise.resolve(null);
+    if (this._voiceLoadPromise) return this._voiceLoadPromise;
+    this._voiceLoadPromise = Promise.all([
+      SessionDockAssets.style('voice-input.css'),
+      SessionDockAssets.script('voice-input.js'),
+    ]).then(() => {
+      const pending = this._pendingVoiceMounts.splice(0);
+      for (const entry of pending) {
+        if (entry.cancelled || !entry.input.isConnected || !entry.buttonHost.isConnected) continue;
+        if (entry.buttonHost.querySelector('[data-voice-input]')) continue;
+        entry.real = this._attachVoiceInputNow(entry.input, entry.buttonHost, entry.opts);
+        globalThis.__sdImeLoader?.reposition?.(entry.buttonHost.closest('.composer-row'));
+      }
+      return globalThis.VoiceInput || null;
+    }, () => {
+      this._voiceLoadPromise = null;
+      return null;
+    });
+    return this._voiceLoadPromise;
   },
 
   voiceStoragePrefix() {
@@ -815,13 +876,13 @@ const ConversationUI = {
     return {title: this.activeConversationTitle(), messages: messages.slice(-6)};
   },
 
-  mountVoiceInput(input, buttonHost, {beforeElement = null, getUid = null} = {}) {
+  _attachVoiceInputNow(input, buttonHost, {beforeElement = null, getUid = null} = {}) {
     if (!this.voiceEnabled() || !input || !buttonHost) return null;
     const resolveUidObj = () => {
       const uid = typeof getUid === 'function' ? String(getUid() || '').trim() : '';
       return uid ? {uid} : {};
     };
-    return VoiceInput.attach({
+    const handle = VoiceInput.attach({
       input,
       buttonHost,
       beforeElement,
@@ -843,10 +904,29 @@ const ConversationUI = {
         return headers;
       },
     });
+    globalThis.__sdImeLoader?.reposition?.(buttonHost.closest('.composer-row'));
+    return handle;
+  },
+
+  mountVoiceInput(input, buttonHost, opts = {}) {
+    if (!this.voiceAllowed() || !input || !buttonHost) return null;
+    if (typeof VoiceInput === 'object' && VoiceInput) {
+      return this._attachVoiceInputNow(input, buttonHost, opts);
+    }
+    const entry = {input, buttonHost, opts, cancelled: false, real: null};
+    this._pendingVoiceMounts.push(entry);
+    if (!opts.deferLoad) void this.ensureVoiceInput();
+    return {
+      destroy() {
+        entry.cancelled = true;
+        entry.real?.destroy?.();
+        entry.real = null;
+      },
+    };
   },
 
   mountStaticVoiceInputs() {
-    if (!this.voiceEnabled()) return;
+    if (!this.voiceAllowed()) return;
     const bindings = [
       {
         input: document.querySelector('#cinput'),
@@ -872,9 +952,143 @@ const ConversationUI = {
       this.mountVoiceInput(item.input, item.host, {
         beforeElement: item.before,
         getUid: item.getUid,
+        deferLoad: true,
       });
     }
   },
 };
 
 ConversationUI.mountStaticVoiceInputs();
+
+// Zero-bundler Tier-2 lazy loader for WebIme + SessionDockIme.
+// Loads zero files when web_ime is disabled or read_only; when enabled but turned
+// off by user prefs, mounts only a lightweight toggle icon and defers web-ime.js
+// (90 KB), web-ime.css (26 KB), and sessiondock-ime.js (15 KB) until first activation.
+(() => {
+  if (typeof SessionDockCapabilities !== 'object' || !SessionDockCapabilities) return;
+  if (SessionDockCapabilities.config?.read_only === true || SessionDockCapabilities.config?.web_ime !== true) return;
+  if (typeof SessionDockAssets !== 'object' || !SessionDockAssets) return;
+  const KEYBOARD_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="5" width="19.5" height="14" rx="2.5"/><rect x="5.95" y="8.2" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="9.35" y="8.2" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="12.75" y="8.2" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="16.15" y="8.2" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="5.95" y="11.3" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="9.35" y="11.3" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="12.75" y="11.3" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="16.15" y="11.3" width="1.9" height="1.9" rx="0.55" fill="currentColor" stroke="none"/><rect x="7.2" y="14.4" width="9.6" height="1.8" rx="0.9" fill="currentColor" stroke="none"/></svg>';
+  let fullLoading = null;
+  let disposed = false;
+  const loadFullIme = () => fullLoading ||= Promise.all([
+    SessionDockAssets.style('sessiondock-ime.css'),
+    SessionDockAssets.style('web-ime.css'),
+    SessionDockAssets.script('web-ime.js'),
+  ]).then(() => SessionDockAssets.script('sessiondock-ime.js')).catch(() => { fullLoading = null; });
+
+  let savedEnabled = false;
+  try {
+    const raw = JSON.parse(SessionDockCapabilities.stored('webIme.v1', ConversationUI.voiceStoragePrefix()) || '{}');
+    savedEnabled = Boolean(raw.enabled);
+  } catch {}
+  if (savedEnabled) {
+    void loadFullIme();
+    return;
+  }
+
+  void SessionDockAssets.style('sessiondock-ime.css').catch(() => {});
+
+  const positionGroup = (host, group) => {
+    const anchorBefore = host.querySelector('[data-voice-input]')
+      || host.querySelector('#sdk-stop, #csend, #sdk-send, #continue-session-go, #bug-report-go, .btn.go');
+    if (group.parentElement !== host) {
+      if (anchorBefore && anchorBefore.parentElement === host) host.insertBefore(group, anchorBefore);
+      else host.appendChild(group);
+    } else if (anchorBefore && group.nextElementSibling !== anchorBefore) {
+      host.insertBefore(group, anchorBefore);
+    }
+  };
+
+  const mountRow = row => {
+    if (disposed || !row) return;
+    const host = row.querySelector('.cbtns');
+    const input = row.querySelector('textarea');
+    if (!host || !input) return;
+    if (host.querySelector('.sd-ime-group[data-ime-controls]')) return;
+    let group = host.querySelector('.sd-ime-group[data-ime-placeholder]');
+    if (!group) {
+      group = document.createElement('div');
+      group.className = 'sd-ime-group';
+      group.dataset.imePlaceholder = '1';
+      group.innerHTML = `<button class="btn sd-ime-toggle" type="button" aria-pressed="false" title="双拼（单击开关，右键或长按打开设置与热词）" aria-label="双拼">${KEYBOARD_SVG}</button><button class="btn sd-ime-menu-btn" type="button" hidden aria-haspopup="dialog" aria-expanded="false" title="双拼设置与热词" aria-label="双拼设置">▾</button>`;
+      const toggleBtn = group.querySelector('.sd-ime-toggle');
+      let holdTimer = null, suppressClick = false;
+      toggleBtn.addEventListener('mousedown', e => { if (e.button === 0) e.preventDefault(); });
+      toggleBtn.addEventListener('pointerdown', e => {
+        if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+        clearTimeout(holdTimer);
+        holdTimer = setTimeout(() => {
+          holdTimer = null;
+          suppressClick = true;
+          globalThis.__sdImePendingAction = {type: 'popover', row};
+          void loadFullIme();
+        }, 360);
+      });
+      const clearHold = () => { clearTimeout(holdTimer); holdTimer = null; };
+      toggleBtn.addEventListener('pointerup', clearHold);
+      toggleBtn.addEventListener('pointercancel', clearHold);
+      toggleBtn.addEventListener('pointerleave', clearHold);
+      toggleBtn.addEventListener('contextmenu', e => {
+        e.preventDefault();
+        clearHold();
+        globalThis.__sdImePendingAction = {type: 'popover', row};
+        void loadFullIme();
+      });
+      toggleBtn.addEventListener('click', e => {
+        if (suppressClick) { suppressClick = false; e.preventDefault(); e.stopPropagation(); return; }
+        globalThis.__sdImePendingAction = {type: 'enable', inputEl: input};
+        void loadFullIme();
+      });
+    }
+    positionGroup(host, group);
+  };
+
+  const mountAll = () => {
+    if (disposed) return;
+    for (const row of document.querySelectorAll('.composer-row')) mountRow(row);
+  };
+
+  let obs = null;
+  const rightPane = document.getElementById('right');
+  if (rightPane) {
+    const watched = new WeakSet();
+    const watch = el => {
+      if (!el || watched.has(el)) return;
+      watched.add(el);
+      obs.observe(el, {childList: true});
+    };
+    const syncTargets = () => {
+      watch(rightPane);
+      const contentView = document.getElementById('session-content-view');
+      if (contentView) {
+        watch(contentView);
+        const sdkView = contentView.querySelector(':scope > .sdk-view');
+        if (sdkView) watch(sdkView);
+        watch((sdkView || contentView).querySelector(':scope > #sdk-composer'));
+      }
+    };
+    obs = new MutationObserver(() => {
+      if (disposed) return;
+      syncTargets();
+      mountAll();
+    });
+    syncTargets();
+  }
+
+  globalThis.__sdImeLoader = {
+    reposition(row) {
+      if (disposed || !row) return;
+      const host = row.querySelector('.cbtns');
+      const group = host?.querySelector('.sd-ime-group[data-ime-placeholder]');
+      if (host && group) positionGroup(host, group);
+    },
+    dispose() {
+      disposed = true;
+      obs?.disconnect();
+      obs = null;
+      globalThis.__sdImeLoader = null;
+    },
+  };
+  mountAll();
+})();

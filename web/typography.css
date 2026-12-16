@@ -61,7 +61,7 @@
 
 :root {
   --terminal-font: "SessionDock CJK Sans", "SessionDock Ubuntu Sans Mono", "Ubuntu Sans Mono",
-    "SessionDock Cascadia Mono", "Cascadia Mono", "Adwaita Mono", "Ubuntu Mono",
+    "Cascadia Mono", "Adwaita Mono", "Ubuntu Mono",
     Consola, Consolas, sans-serif;
   --reading-font: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
 }

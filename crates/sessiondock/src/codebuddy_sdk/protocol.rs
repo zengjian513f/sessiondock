@@ -5,6 +5,10 @@ use crate::sdk_common::projection::{
     self, StreamEventState, SystemFrameState, TurnResultState, can_use_tool_card, mark_user_echo,
     observe_rate_limit, observe_system_frame, observe_turn_result, observe_user_tool_result, text,
 };
+use crate::sdk_common::stream_json::{
+    control_response_result, is_content_block_delta, is_session_start_hook,
+    reject_unsupported_control, validate_question_answers,
+};
 
 fn upsert(live: &mut Live, row: Value) -> Option<usize> {
     projection::upsert_row(&mut live.items, &mut live.message_time, row)
@@ -41,13 +45,7 @@ pub(super) fn observe_at(
     // Native SessionStart hooks run before --resume loads its persisted SID.
     // These unprojected startup notifications carry a temporary process UUID;
     // discard their telemetry without accepting any of its content or identity.
-    if frame["type"] == "system"
-        && frame["hook_event"] == "SessionStart"
-        && matches!(
-            frame["subtype"].as_str(),
-            Some("hook_started" | "hook_response")
-        )
-    {
+    if is_session_start_hook(&frame) {
         return Observation::OffsetOnly;
     }
     let init = frame["type"] == "system" && frame["subtype"] == "init";
@@ -89,8 +87,7 @@ pub(super) fn observe_at(
     if init {
         live.replaying = false;
     }
-    let is_delta =
-        frame["type"] == "stream_event" && frame["event"]["type"] == "content_block_delta";
+    let is_delta = is_content_block_delta(&frame);
     if !is_delta {
         live.streaming_rows.clear();
     }
@@ -136,20 +133,7 @@ pub(super) fn observe_at(
             session.publish(&mut live);
             drop(live);
             if let Some(waiter) = waiter {
-                let result = if response["subtype"] == "error" {
-                    Err(format!(
-                        "codebuddy_sdk_rejected: {}",
-                        response["error"]
-                            .as_str()
-                            .unwrap_or("native control rejected")
-                    ))
-                } else {
-                    Ok(response
-                        .get("response")
-                        .cloned()
-                        .unwrap_or_else(|| json!({})))
-                };
-                let _ = waiter.send(result);
+                let _ = waiter.send(control_response_result("codebuddy_sdk", response));
             }
             return Observation::Published;
         }
@@ -163,15 +147,19 @@ pub(super) fn observe_at(
                 live.requests
                     .insert(key.into(), can_use_tool_card(key, native));
             } else {
-                if let Some(sender) = &live.outbound {
-                    let _=sender.send(json!({"type":"control_response","response":{"subtype":"error","request_id":key,
-                        "error":"SessionDock does not implement this CodeBuddy native control request"}}));
-                }
-                upsert(
-                    &mut live,
-                    json!({"id":format!("unsupported:{key}"),"role":"system",
-                    "content":format!("Unsupported CodeBuddy request: {}",native["subtype"]),
-                    "text":format!("Unsupported CodeBuddy request: {}",native["subtype"]),"error":true}),
+                let Live {
+                    outbound,
+                    items,
+                    message_time,
+                    ..
+                } = &mut *live;
+                reject_unsupported_control(
+                    outbound.as_ref(),
+                    items,
+                    message_time,
+                    key,
+                    "SessionDock does not implement this CodeBuddy native control request",
+                    format!("Unsupported CodeBuddy request: {}", native["subtype"]),
                 );
             }
         }
@@ -343,14 +331,7 @@ pub(super) fn permission_result(card: &Value, result: &Value) -> Result<Value, S
             "tool_use_id":card["tool_use_id"]}));
     }
     if card["type"] == "question" {
-        let answers = result["answers"].as_object().ok_or(
-            "codebuddy_sdk: AskUserQuestion requires result.answers keyed by native question text",
-        )?;
-        if answers.values().any(|v| !v.is_string()) {
-            return Err("codebuddy_sdk: native question answers must be strings".into());
-        }
-        let mut input = card["input"].clone();
-        input["answers"] = json!(answers);
+        let input = validate_question_answers("codebuddy_sdk", card, result)?;
         return Ok(json!({"allowed":true,"updatedInput":input,"tool_use_id":card["tool_use_id"]}));
     }
     if behavior == Some("allow") {

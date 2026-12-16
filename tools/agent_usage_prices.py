@@ -16,18 +16,26 @@ CACHE_SCHEMA = 2
 ULTRAFAST_LIST_START = '2027-03-01T08:00:00Z'  # Midnight Pacific Standard Time.
 FIELDS = {'input':'input', 'output':'output', 'cached input':'cache_read',
           '30m write':'cache_write', '12h write':'cache_write_long'}
+_BOUNDARY_RE = re.compile(
+    r'Short context:\s*(?:≤|<=)\s*([\d,.]+)\s*([KM]?) input tokens\.\s*'
+    r'Long context:\s*>\s*([\d,.]+)\s*([KM]?) input tokens',
+    re.I,
+)
+_SECTIONS_RE = re.compile(r'^### ([^\n]+?) pricing data[^\S\n]*\n(.*?)(?=^### |\Z)', re.M | re.S)
+_SEP_CELL_RE = re.compile(r':?-+:?')
+_MODEL_LABEL_RE = re.compile(r'[a-z0-9][a-z0-9_.-]*')
+_PRICE_CELL_RE = re.compile(r'\$[\d,]+(?:\.\d+)?')
 
 
 def parse_openai(text):
-    boundary = re.search(r'Short context:\s*(?:≤|<=)\s*([\d,.]+)\s*([KM]?) input tokens\.\s*'
-                         r'Long context:\s*>\s*([\d,.]+)\s*([KM]?) input tokens', text, re.I)
+    boundary = _BOUNDARY_RE.search(text)
     threshold = None
     if boundary:
         sizes = [float(boundary[i].replace(',', '')) * {'':1,'K':1000,'M':1000000}[boundary[i+1].upper()]
                  for i in (1,3)]
         if sizes[0] == sizes[1] and math.isfinite(sizes[0]) and sizes[0] > 0:
             threshold = sizes[0]
-    sections = dict(re.findall(r'^### ([^\n]+?) pricing data[^\S\n]*\n(.*?)(?=^### |\Z)', text, re.M | re.S))
+    sections = dict(_SECTIONS_RE.findall(text))
     models = parse_table(sections.get('Standard'), threshold)
     fast = parse_table(sections.get('Fast'), threshold)
     ultrafast = parse_table(sections.get('Ultrafast'), threshold)
@@ -69,7 +77,7 @@ def parse_table(section, threshold):
         if not line.strip().startswith('|'):
             continue
         cells = [cell.strip().strip('`') for cell in line.strip().strip('|').split('|')]
-        if all(re.fullmatch(r':?-+:?', cell) for cell in cells):
+        if all(_SEP_CELL_RE.fullmatch(cell) for cell in cells):
             continue
         if cells[0] == 'Model':
             headers = [cell.lower() for cell in cells]
@@ -82,13 +90,13 @@ def parse_table(section, threshold):
         if headers is None or len(cells) != len(headers):
             raise ValueError('Incomplete pricing row')
         model = cells[0].split(' (',1)[0]
-        if not re.fullmatch(r'[a-z0-9][a-z0-9_.-]*', model):
+        if not _MODEL_LABEL_RE.fullmatch(model):
             raise ValueError('Unknown model label')
         values = {}
         for column, cell in zip(headers[1:], cells[1:]):
             if cell == '-':
                 continue
-            if not re.fullmatch(r'\$[\d,]+(?:\.\d+)?', cell):
+            if not _PRICE_CELL_RE.fullmatch(cell):
                 raise ValueError('Unknown price')
             value = float(cell[1:].replace(',', ''))
             if not math.isfinite(value):

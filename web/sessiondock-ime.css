@@ -82,7 +82,7 @@ html.wime-kb-open #sdk-composer {
 }
 
 /* Avoid desktop .wime-pill peeking behind composer popovers (IME settings / Voice menu / Voice HUD) */
-body:has(#sd-ime-popover:popover-open, .voice-model-menu:popover-open, .voice-status-pill:popover-open) .wime-pill {
+body.wime-pill-obscured .wime-pill {
   opacity: 0 !important;
   pointer-events: none !important;
 }

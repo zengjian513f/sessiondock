@@ -55,8 +55,9 @@ const CodexSdkView = {
     // Account collection is shared by every session on this node. It does not
     // resume the selected thread, including an externally running CLI.
     const quotaRead=new AbortController();this.quotaRead=quotaRead;
+    const quotaPasses=this.readOnly?[false,true]:[false];
     void (async()=>{
-      for(const refresh of [false,true]) {
+      for(const refresh of quotaPasses) {
         try {
           const quota=await UsageUI.readQuota(uid,quotaRead.signal,refresh);
           if(!this.current(generation))return;
@@ -212,8 +213,19 @@ const CodexSdkView = {
     if (this.openFailed) this.start(this.generation);
   },
 
+  modelCatalogCache: new Map(),
+
   async loadModels(generation, {refresh = false} = {}) {
     if (!this.current(generation)) return false;
+    const cacheKey = `${nodeOf(this.uid) || ''}|${this.agent || ''}`;
+    if (!refresh) {
+      const cached = this.modelCatalogCache.get(cacheKey);
+      if (cached && Date.now() - cached.at < 30000 && cached.models.length) {
+        this.models = cached.models;
+        this.paintPickers();
+        return true;
+      }
+    }
     try {
       const params = new URLSearchParams({uid: this.uid});
       if (this.agent) params.set('agent', this.agent);
@@ -225,6 +237,7 @@ const CodexSdkView = {
       if (!this.current(generation) || this.modelCatalogRequest !== request || !data?.ok) return false;
       const models = (data.raw?.data || []).filter(model => !model.hidden);
       if (refresh && !models.length) return false;
+      if (models.length) this.modelCatalogCache.set(cacheKey, {models, at: Date.now()});
       this.models = models;
       this.paintPickers();
       return true;
@@ -344,11 +357,16 @@ const CodexSdkView = {
     const quota=UsageUI.quota(this.uid);
     const model=sdkSettingValue(this,'model',this.summary?.settings?.model || this.recordedModel || '');
     const usage = this.summary && Object.hasOwn(this.summary,'usage') ? this.summary.usage : this.cachedUsage;
-    const usageState = JSON.stringify([
+    const usageRefs = [
       this.uid, this.agent, model, this.limits || null, this.limitsRecordedAt ?? null,
       this.connected, this.recordedAt ?? null, quota || null,
       usage?.modelContextWindow ?? null, usage?.last?.totalTokens ?? null,
-    ]);
+    ];
+    const prevRefs = gauges._usageRefs;
+    if (prevRefs && prevRefs.length === usageRefs.length
+        && prevRefs.every((val, i) => val === usageRefs[i])) return;
+    gauges._usageRefs = usageRefs;
+    const usageState = JSON.stringify(usageRefs);
     if (gauges.dataset.usageState === usageState) return;
     gauges.dataset.usageState = usageState;
     const selection=UsageUI.quotaSelection(quota,'codex',model);
@@ -360,7 +378,8 @@ const CodexSdkView = {
       UsageUI.appendQuotas(groups,quota,'codex',selection.inline);
       gauges.insertBefore(groups,gauges.querySelector('.sdk-credits'));
     }
-    const windows = multipleGroups ? [] : quota ? selection.inline.flatMap(([,rows])=>rows)
+    const hasQuota = Boolean(quota && (quota.captured_at || quota.buckets?.length));
+    const windows = multipleGroups ? [] : hasQuota ? selection.inline.flatMap(([,rows])=>rows)
       .filter(row=>Number.isFinite(row.remaining_percent)).map(row=>({usedPercent:100-row.remaining_percent,
         windowDurationMins:UsageUI.minutes(row.window),resetsAt:row.resets_at ? Date.parse(row.resets_at)/1000 : null}))
       : [bucket.primary, bucket.secondary].filter(window => window && Number.isFinite(window.usedPercent));
@@ -1004,10 +1023,7 @@ const CodexSdkView = {
     if (this.stopRequest && (stop.hidden || this.stopRequest.target !== stopTarget)) this.stopRequest = null;
     stop.disabled = !this.connected || !!this.stopRequest;
     if (this.reconnecting) { this.setNotice('重连中', 'connecting'); return; }
-    const send = this.pane.querySelector('#sdk-send');
     sdkSyncSettings(this);
-    SdkUI.setSendButtonMode(send, active ? 'queue' : 'send');
-    if (!send.disabled) send.title = active ? '当前回合结束后发送；排队消息可撤销或立即引导；Ctrl+Enter 直接引导' : '开始新回合';
     SdkUI.paintSend(this);
     this.paintQueue();
     this.paintGauges();

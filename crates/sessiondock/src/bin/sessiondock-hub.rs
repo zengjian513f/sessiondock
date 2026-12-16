@@ -180,8 +180,11 @@ async fn serve(config: HubConfig) -> Result<(), Box<dyn Error>> {
         signal_shutdown.cancel();
     });
     let stop = shutdown.clone();
+    use axum::serve::ListenerExt;
     let served = axum::serve(
-        listener,
+        listener.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        }),
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(async move { stop.cancelled().await })

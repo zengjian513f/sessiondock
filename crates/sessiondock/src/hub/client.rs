@@ -209,7 +209,7 @@ const POOL_MAX_IDLE_PER_TARGET: usize = 16;
 const POOL_MAX_TARGETS: usize = 64;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
 const COALESCE_BODY_LIMIT: usize = 64 * 1024;
-const GZIP_DECODE_WORK_THRESHOLD: usize = 32 * 1024;
+pub(crate) const GZIP_DECODE_WORK_THRESHOLD: usize = 32 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PoolKey {
@@ -435,7 +435,15 @@ impl Client {
         };
 
         let response = if let Some(stream) = pooled {
-            match send_and_read_response(stream, &head, request.body, request.idle, head_only).await
+            match send_and_read_response(
+                stream,
+                &head,
+                request.body,
+                request.idle,
+                head_only,
+                false,
+            )
+            .await
             {
                 Ok(response) => response,
                 Err((ClientError::ConnectionClosed, false)) if idempotent => {
@@ -443,9 +451,16 @@ impl Client {
                         Ok(result) => result?,
                         Err(_) => return Err(ClientError::Timeout),
                     };
-                    send_and_read_response(fresh, &head, request.body, request.idle, head_only)
-                        .await
-                        .map_err(|(error, _)| error)?
+                    send_and_read_response(
+                        fresh,
+                        &head,
+                        request.body,
+                        request.idle,
+                        head_only,
+                        false,
+                    )
+                    .await
+                    .map_err(|(error, _)| error)?
                 }
                 Err((error, _)) => return Err(error),
             }
@@ -454,7 +469,7 @@ impl Client {
                 Ok(result) => result?,
                 Err(_) => return Err(ClientError::Timeout),
             };
-            send_and_read_response(fresh, &head, request.body, request.idle, head_only)
+            send_and_read_response(fresh, &head, request.body, request.idle, head_only, false)
                 .await
                 .map_err(|(error, _)| error)?
         };
@@ -565,10 +580,27 @@ impl Client {
     /// connection from `ConnectionPool`, retries once on a stale pre-response
     /// close for idempotent methods (GET/HEAD), and automatically returns the
     /// stream to the pool once `Body` reaches a clean EOF.
+    #[allow(dead_code)]
     pub(crate) async fn open_pooled(
         &self,
         target: &Target,
         request: Request<'_>,
+    ) -> Result<Response, ClientError> {
+        let idempotent = request.method.eq_ignore_ascii_case("HEAD")
+            || request.method.eq_ignore_ascii_case("GET");
+        self.open_pooled_with(target, request, idempotent, false)
+            .await
+    }
+
+    /// Pooled keep-alive variant of `open` with explicit retry safety and
+    /// `Accept-Encoding` negotiation. Non-idempotent requests reuse idle
+    /// checked sockets but never retry on `ConnectionClosed`.
+    pub(crate) async fn open_pooled_with(
+        &self,
+        target: &Target,
+        request: Request<'_>,
+        idempotent: bool,
+        accept_gzip: bool,
     ) -> Result<Response, ClientError> {
         let caller_set_connection = request
             .headers
@@ -578,9 +610,8 @@ impl Client {
             name.eq_ignore_ascii_case("connection") && value_has_token(value, "close")
         });
         let use_pool = !caller_wants_close;
-        let idempotent = request.method.eq_ignore_ascii_case("HEAD")
-            || request.method.eq_ignore_ascii_case("GET");
-        let head = encode_head_mode(target, &request, !caller_set_connection, "identity")?;
+        let accept_encoding = if accept_gzip { "gzip" } else { "identity" };
+        let head = encode_head_mode(target, &request, !caller_set_connection, accept_encoding)?;
         let head_only = request.method.eq_ignore_ascii_case("HEAD");
         let pool_key = PoolKey::from_target(target);
 
@@ -591,17 +622,26 @@ impl Client {
             None
         };
         let mut response = if let Some(stream) = pooled {
-            match send_and_read_response(stream, &head, request.body, request.idle, head_only).await
+            match send_and_read_response(stream, &head, request.body, request.idle, head_only, true)
+                .await
             {
                 Ok(response) => response,
                 Err((ClientError::ConnectionClosed, false)) if idempotent => {
+                    crate::log::phase("upstream_connect");
                     let fresh = match timeout(request.connect, connect_stream(target)).await {
                         Ok(result) => result?,
                         Err(_) => return Err(ClientError::Timeout),
                     };
-                    send_and_read_response(fresh, &head, request.body, request.idle, head_only)
-                        .await
-                        .map_err(|(error, _)| error)?
+                    send_and_read_response(
+                        fresh,
+                        &head,
+                        request.body,
+                        request.idle,
+                        head_only,
+                        true,
+                    )
+                    .await
+                    .map_err(|(error, _)| error)?
                 }
                 Err((error, _)) => return Err(error),
             }
@@ -610,11 +650,10 @@ impl Client {
                 Ok(result) => result?,
                 Err(_) => return Err(ClientError::Timeout),
             };
-            send_and_read_response(fresh, &head, request.body, request.idle, head_only)
+            send_and_read_response(fresh, &head, request.body, request.idle, head_only, true)
                 .await
                 .map_err(|(error, _)| error)?
         };
-        crate::log::phase("upstream_headers");
         if use_pool
             && response_allows_keep_alive(response.status, response.http11, &response.headers)
         {
@@ -694,19 +733,26 @@ async fn send_and_read_response(
     body: Option<&[u8]>,
     idle: Duration,
     head_only: bool,
+    trace_phases: bool,
 ) -> Result<Response, (ClientError, bool)> {
     let mut pending = Pending {
         stream,
         idle,
         head_only,
     };
+    if trace_phases && body.is_some() {
+        crate::log::phase("upstream_request_body");
+    }
     send_head_and_body(&mut pending, head, body)
         .await
         .map_err(|error| (error, false))?;
+    if trace_phases {
+        crate::log::phase("upstream_headers");
+    }
     pending.response_tracked().await
 }
 
-fn decode_gzip_bounded(raw: &[u8], limit: usize) -> Result<Vec<u8>, ClientError> {
+pub(crate) fn decode_gzip_bounded(raw: &[u8], limit: usize) -> Result<Vec<u8>, ClientError> {
     use std::io::Read;
     let mut decoder = flate2::read::MultiGzDecoder::new(raw);
     let mut out = Vec::with_capacity(raw.len().saturating_mul(2).min(limit.min(4 * 1024 * 1024)));
@@ -1193,6 +1239,11 @@ impl Response {
     /// First header with this name, ASCII case-insensitive.
     pub fn header(&self, name: &str) -> Option<&str> {
         header(&self.headers, name)
+    }
+
+    pub(crate) fn is_gzip(&self) -> bool {
+        self.header("content-encoding")
+            .is_some_and(|v| value_has_token(v, "gzip") || value_has_token(v, "x-gzip"))
     }
 
     pub fn into_body(self) -> Body {

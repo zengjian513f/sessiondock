@@ -8,14 +8,18 @@ mod protocol;
 mod transport;
 mod usage;
 use crate::sdk_common::hosted::{
-    ControlReply, HostedLive, StderrRing, check_settings_action, discard_idle_session,
-    find_cached_models, impl_hosted_live, loaded_session_uids, probe_unattached_models,
-    publish_live, respond_stream_request, send_control, stop_session, subscribe_session,
+    ControlReply, HostedLive, StderrRing, check_settings_action, checkpoint_owners_for,
+    discard_idle_session, discard_released_creation, empty_project_creation_path,
+    find_cached_models, impl_hosted_live, loaded_session_uids, observed_model_from_target,
+    own_session_pids, parse_select_identity, probe_unattached_models, publish_live,
+    register_created_session, remove_session_if_same, resolve_select_transcript,
+    respond_stream_request, stop_registered_session, subscribe_session,
 };
-use crate::sdk_common::{
-    canonical_create_cwd, check_create_request, hosted_error_kind, native_projects_home,
-    pending_session_value, resolve_project_transcript,
+use crate::sdk_common::stream_json::{
+    StreamSnapshotHeader, send_stream_control, stream_snapshot_header, user_turn_frame,
+    user_turn_item, user_turn_receipt,
 };
+use crate::sdk_common::{hosted_error_kind, native_projects_home};
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -294,19 +298,32 @@ impl Session {
     }
 
     fn snapshot_header(&self, live: &Live) -> Value {
-        json!({"seq":live.seq,"type":"snapshot","raw":{
-            "session_id":self.sid,"running":!live.turns.is_empty() || live.native_running,
-            "requests":live.requests.values().collect::<Vec<_>>(),"model":live.model.as_ref().or(self.observed_model.as_ref()),"effort":live.effort,
-            "model_observed":live.model.is_none() && self.observed_model.is_some(),
-            "settings":live.settings,"usage":live.usage,"model_usage":live.model_usage,
-            "context_usage":live.context_usage,"rate_limits":live.rate_limits,
-            "usage_errors":live.usage_errors,"status":live.status,"retry":live.retry,"compact":live.compact,
-            "background_tasks":live.background_tasks,
-            "background_commands":background::commands(&live.background_tasks, &live.items),
-            "error":live.error,"error_kind":live.error_kind,
-            "last_turn":live.last_turn,"runtime_error":live.runtime_error,
-            "progress":live.turns.front().map(|id|json!({"request_id":id})),
-            "capabilities":capabilities()}})
+        stream_snapshot_header(StreamSnapshotHeader {
+            seq: live.seq,
+            sid: &self.sid,
+            running: !live.turns.is_empty() || live.native_running,
+            requests: live.requests.values().collect(),
+            model: live.model.as_ref(),
+            observed_model: self.observed_model.as_ref(),
+            effort: live.effort.as_ref(),
+            settings: &live.settings,
+            usage: &live.usage,
+            model_usage: &live.model_usage,
+            context_usage: &live.context_usage,
+            rate_limits: &live.rate_limits,
+            usage_errors: &live.usage_errors,
+            status: &live.status,
+            retry: &live.retry,
+            compact: &live.compact,
+            background_tasks: &live.background_tasks,
+            background_commands: background::commands(&live.background_tasks, &live.items),
+            error: live.error.as_ref(),
+            error_kind: live.error_kind,
+            last_turn: &live.last_turn,
+            runtime_error: live.runtime_error.as_ref(),
+            active_turn_request_id: live.turns.front(),
+            capabilities: capabilities(),
+        })
     }
 
     fn publish(&self, live: &mut Live) {
@@ -330,14 +347,7 @@ impl Session {
     }
 
     async fn control(&self, request: Value) -> Result<Value, String> {
-        send_control(
-            "claude",
-            &self.live,
-            request,
-            60,
-            |id, req| json!({"type":"control_request","request_id":id,"request":req}),
-        )
-        .await
+        send_stream_control("claude", &self.live, request).await
     }
 }
 
@@ -346,12 +356,9 @@ impl Bridge {
         &self,
         identities: &[(String, String)],
     ) -> Vec<(String, process_links::Process)> {
-        let Some(state) = &self.state_dir else {
-            return Vec::new();
-        };
-        crate::native_sdk::resources::checkpoint_owners(
+        checkpoint_owners_for(
+            self.state_dir.as_deref(),
             &self.proc_root,
-            state,
             "claude",
             identities,
         )
@@ -359,30 +366,22 @@ impl Bridge {
     }
 
     pub async fn stop(&self, uid: &str) -> Result<bool, String> {
-        let Some(session) = lock(&self.state).sessions.get(uid).cloned() else {
-            return Ok(false);
-        };
-        stop_session("Claude", &session.live, &session.stop).await?;
-        let mut state = lock(&self.state);
-        if state
-            .sessions
-            .get(uid)
-            .is_some_and(|current| Arc::ptr_eq(current, &session))
-        {
-            state.sessions.remove(uid);
-        }
-        Ok(true)
+        stop_registered_session(
+            "Claude",
+            || lock(&self.state).sessions.get(uid).cloned(),
+            |session| remove_session_if_same(&mut lock(&self.state).sessions, uid, session),
+            |s| &s.live,
+            |s| &s.stop,
+        )
+        .await
     }
 
     pub(crate) fn discard_released_creation(&self, uid: &str) -> Result<Value, String> {
         let mut state = lock(&self.state);
-        if state.sessions.contains_key(uid) {
-            return Err("claude_sdk_session_busy: SDK 运行时尚未释放，请先停止会话".into());
-        }
-        state
-            .creates
-            .retain(|_, (_, receipt)| receipt["uid"] != uid);
-        Ok(json!({"discarded":true,"native_history_preserved":true}))
+        let BridgeState {
+            sessions, creates, ..
+        } = &mut *state;
+        discard_released_creation("claude", sessions, creates, uid)
     }
 
     pub fn loaded_uids(&self) -> Vec<String> {
@@ -409,17 +408,7 @@ impl Bridge {
 
     pub(crate) fn empty_creation_path(&self, uid: &str, sid: &str, cwd: &Path) -> Option<PathBuf> {
         self.native_home().ok()?;
-        if cwd.canonicalize().ok()?.as_path() != cwd {
-            return None;
-        }
-        let path = self
-            .root
-            .join(project_key(cwd))
-            .join(format!("{sid}.jsonl"));
-        (crate::sessions::uid_for("claude", &path) == uid
-            && std::fs::symlink_metadata(&path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
-        .then_some(path)
+        empty_project_creation_path(&self.root, "claude", uid, sid, cwd, project_key)
     }
 
     fn native_home(&self) -> Result<PathBuf, String> {
@@ -433,17 +422,7 @@ impl Bridge {
         {
             return Err("claude_sdk_unsupported: native Claude subagent transcripts cannot be independently resumed (subagents:false)".into());
         }
-        let uid = target["uid"]
-            .as_str()
-            .ok_or("claude_sdk: uid is required")?;
-        let sid = target["session_id"]
-            .as_str()
-            .ok_or("claude_sdk: resolved session_id is required")?;
-        let cwd = PathBuf::from(
-            target["cwd"]
-                .as_str()
-                .ok_or("claude_sdk: resolved cwd is required")?,
-        );
+        let (uid, sid, cwd) = parse_select_identity("claude_sdk", target)?;
         let mut state = lock(&self.state);
         if let Some(session) = state.sessions.get(uid) {
             if session.sid != sid || session.cwd != cwd {
@@ -457,31 +436,14 @@ impl Bridge {
             state.sessions.insert(uid.into(), session.clone());
             return Ok(session);
         }
-        let (path, seed) = if target["sdk_pending"] == true {
-            let path = resolve_project_transcript(&self.root, "claude", uid, sid, None)
-                .or_else(|err| self.empty_creation_path(uid, sid, &cwd).ok_or(err))?;
-            let seed = if !path.is_file() {
-                json!({
-                    "model": target["sdk_model"],
-                    "effort": target["sdk_effort"],
-                })
-            } else {
-                Value::Null
-            };
-            (path, seed)
-        } else {
-            (
-                resolve_project_transcript(&self.root, "claude", uid, sid, None)?,
-                Value::Null,
-            )
-        };
+        let (path, seed) =
+            resolve_select_transcript(&self.root, "claude", target, uid, sid, None, || {
+                self.empty_creation_path(uid, sid, &cwd)
+            })?;
         let mut session = Session::new(uid.into(), sid.into(), cwd, path, &seed);
         // Historical evidence is display-only until stream-json reports the
         // runtime's model. Never turn a resumed transcript into a CLI override.
-        session.observed_model = target["observed_model"]
-            .as_str()
-            .filter(|model| !model.is_empty() && *model != "<synthetic>")
-            .map(str::to_owned);
+        session.observed_model = observed_model_from_target(target);
         let session = Arc::new(session);
         state.sessions.insert(uid.into(), session.clone());
         Ok(session)
@@ -490,32 +452,21 @@ impl Bridge {
     fn create(&self, target: &Value, input: &Value) -> Result<Value, String> {
         self.native_home()?;
         let mut state = lock(&self.state);
-        let (request, identity, cached) =
-            check_create_request(&state.creates, target, input, "claude_sdk")?;
-        if let Some(receipt) = cached {
-            return Ok(receipt);
-        }
-        let cwd = canonical_create_cwd(target, "claude_sdk")?;
-        let sid = uuid()?;
-        let path = self
-            .root
-            .join(project_key(&cwd))
-            .join(format!("{sid}.jsonl"));
-        let uid = crate::sessions::uid_for("claude", &path);
-        let session = Arc::new(Session::new(
-            uid.clone(),
-            sid.clone(),
-            cwd.clone(),
-            path,
+        let BridgeState {
+            sessions, creates, ..
+        } = &mut *state;
+        register_created_session(
+            "claude",
+            "claude_sdk",
+            &self.root,
+            sessions,
+            creates,
+            target,
             input,
-        ));
-        let mut receipt = session.receipt();
-        receipt["session"] = pending_session_value(&uid, "claude", &sid, &cwd, &input["model"]);
-        state.sessions.insert(uid, session);
-        state
-            .creates
-            .insert(request.into(), (identity, receipt.clone()));
-        Ok(receipt)
+            project_key,
+            |uid, sid, cwd, path| Arc::new(Session::new(uid, sid, cwd, path, input)),
+            Session::receipt,
+        )
     }
 
     async fn probe_models(
@@ -599,13 +550,7 @@ impl Bridge {
                 let uid = session.uid.clone();
                 discard_idle_session("claude", &session.live, &session.stop, || {
                     let mut state = lock(&self.state);
-                    if state
-                        .sessions
-                        .get(&uid)
-                        .is_some_and(|current| Arc::ptr_eq(current, &session))
-                    {
-                        state.sessions.remove(&uid);
-                    }
+                    remove_session_if_same(&mut state.sessions, &uid, &session);
                     state
                         .creates
                         .retain(|_, (_, receipt)| receipt["uid"] != uid);
@@ -752,12 +697,17 @@ impl Bridge {
                     .outbound
                     .clone()
                     .ok_or("claude_sdk: native transport disconnected")?;
-                let frame = json!({"type":"user","session_id":session.sid,"uuid":message_id,
-                    "parent_tool_use_id":null,"message":{"role":"user","content":content}});
-                let receipt = json!({"accepted":true,"request_id":request_id,"session_id":session.sid,"message_id":message_id,"sdkhost":live.host_key.is_some()});
+                let frame = user_turn_frame(&session.sid, &message_id, content);
+                let receipt = user_turn_receipt(
+                    &request_id,
+                    &session.sid,
+                    &message_id,
+                    live.host_key.is_some(),
+                );
                 live.accepted.insert(dedup_key, receipt.clone());
                 live.turns.push_back(request_id.clone());
-                live.items.push(json!({"id":message_id,"native_id":message_id,"role":"user","content":text,"text":text,"request_id":request_id,"received_at":crate::sdk_message_time::now()}));
+                live.items
+                    .push(user_turn_item(&message_id, text, &request_id));
                 if method == "compact" {
                     live.compact = json!({"state":"requested","request_id":request_id});
                 } else {

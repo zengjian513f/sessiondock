@@ -8,22 +8,43 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+const MAX_RELATED_ENTRIES: usize = 512;
+const RELATED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+type RelatedKey = (String, String, String);
+type RelatedEntry = (BTreeSet<String>, Instant);
 
 /// Remember verified participants while this Hub runs, including during outages.
 #[derive(Default)]
-pub struct RelatedNodes(Mutex<BTreeMap<(String, String, String), BTreeSet<String>>>);
+pub struct RelatedNodes(Mutex<BTreeMap<RelatedKey, RelatedEntry>>);
 impl RelatedNodes {
     fn filter(&self, session: &Session, rows: Vec<Value>) -> Vec<Value> {
+        let now = Instant::now();
+        let key = (
+            session.node_id.clone(),
+            session.source.clone(),
+            session.sid.clone(),
+        );
         let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let known = cache
-            .entry((
-                session.node_id.clone(),
-                session.source.clone(),
-                session.sid.clone(),
-            ))
-            .or_default();
+        let is_new = !cache.contains_key(&key);
+        if is_new && cache.len() >= MAX_RELATED_ENTRIES {
+            cache.retain(|_, (_, seen)| now.saturating_duration_since(*seen) <= RELATED_TTL);
+            while cache.len() >= MAX_RELATED_ENTRIES {
+                let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, (_, seen))| *seen)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                cache.remove(&oldest);
+            }
+        }
+        let (known, seen) = cache.entry(key).or_insert_with(|| (BTreeSet::new(), now));
+        *seen = now;
         known.insert(session.node_id.clone());
         for row in &rows {
             if row["session_related"] == true

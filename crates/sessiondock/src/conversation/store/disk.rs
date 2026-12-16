@@ -88,15 +88,7 @@ pub(super) fn open(directory: &Path) -> Result<(Connection, Document)> {
 }
 const UPSERT: &str = "INSERT INTO records VALUES(?1,?2,?3) ON CONFLICT(section,key) DO UPDATE SET data=excluded.data";
 
-fn blocking_io<T>(f: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(f)
-    } else {
-        f()
-    }
-}
+use crate::sdk_common::blocking_io;
 
 pub(super) fn save_draft(db: &Connection, key: &str, draft: &Draft) -> Result<()> {
     let encoded = serde_json::to_string(draft).map_err(failure)?;

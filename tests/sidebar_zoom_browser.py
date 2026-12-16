@@ -82,7 +82,19 @@ def main():
                         for index, session in enumerate(sessions):
                             session['group'] = f'滚动检查 {index // 99:02d}'
                         catalog = sorted({session['group'] for session in sessions})
+                        groups_by_uid = {session['uid']: session['group'] for session in sessions}
                         context.route('**/api/groups', lambda route: route.fulfill(json={'groups':catalog}))
+                        def inject_group(route, *, mapping=groups_by_uid):
+                            response = route.fetch()
+                            if 'application/json' not in response.headers.get('content-type', ''):
+                                route.fulfill(response=response)
+                                return
+                            payload = response.json()
+                            meta = payload.get('meta')
+                            if isinstance(meta, dict) and meta.get('uid') in mapping:
+                                meta['group'] = mapping[meta['uid']]
+                            route.fulfill(response=response, json=payload)
+                        context.route('**/api/messages/*', inject_group)
                     context.route('**/api/sessions*', lambda route: route.fulfill(json={'sessions':sessions,'sig':'zoom'}))
                     page = context.new_page()
                     page.goto(base, wait_until='networkidle')

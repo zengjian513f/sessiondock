@@ -155,7 +155,11 @@ impl ShellEnv {
     /// baseline exists yet; otherwise report the last result.
     pub async fn check(self: &std::sync::Arc<Self>) -> Value {
         let mut inner = self.inner.lock().await;
-        let stamps: Vec<_> = self.watch.iter().map(stamp).collect();
+        let this = self.clone();
+        let stamps: Vec<_> =
+            tokio::task::spawn_blocking(move || this.watch.iter().map(stamp).collect())
+                .await
+                .unwrap_or_default();
         let due = inner.baseline.is_none()
             || stamps != inner.stamps
             || inner.captured.is_none_or(|at| at.elapsed() >= RECHECK);

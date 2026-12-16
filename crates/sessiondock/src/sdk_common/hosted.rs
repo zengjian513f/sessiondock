@@ -174,7 +174,7 @@ pub(crate) fn adapter_checkpoint_path(
         .ok_or_else(|| format!("{source}_sdk_host: state directory unavailable"))?
         .join("sdk-adapters")
         .join(source);
-    super::private_dir(&root).map_err(|e| host_error(source, e))?;
+    super::blocking_io(|| super::private_dir(&root)).map_err(|e| host_error(source, e))?;
     Ok(super::checkpoint_file(&root, uid, sid))
 }
 
@@ -187,7 +187,7 @@ pub(crate) fn ensure_checkpoint_loaded<L: HostedLive>(
     if lock_live(live_mutex).checkpoint_state().0.is_some() {
         return Ok(true);
     }
-    match std::fs::read(path) {
+    match super::blocking_io(|| std::fs::read(path)) {
         Ok(bytes) => {
             let mut restored: L =
                 serde_json::from_slice(&bytes).map_err(|e| host_error(source, e))?;
@@ -213,7 +213,7 @@ fn load_outbox_entries(
     source: &str,
 ) -> Result<(PathBuf, Vec<Entry>), String> {
     let outbox_path = checkpoint.with_file_name(format!("{key}-outbox.json"));
-    let entries = match std::fs::read(&outbox_path) {
+    let entries = match super::blocking_io(|| std::fs::read(&outbox_path)) {
         Ok(bytes) => {
             serde_json::from_slice::<Vec<Entry>>(&bytes).map_err(|e| host_error(source, e))?
         }
@@ -1538,4 +1538,170 @@ pub(crate) fn subscribe_session<S, L: HostedLive>(
     }
     let rx = live.hosted().1.subscribe();
     Ok((snapshot_of(&session, &live), rx))
+}
+
+pub(crate) async fn checkpoint_owners_for(
+    state_dir: Option<&Path>,
+    proc_root: &Path,
+    source: &'static str,
+    identities: &[(String, String)],
+) -> Vec<(String, process_links::Process)> {
+    let Some(state) = state_dir else {
+        return Vec::new();
+    };
+    crate::native_sdk::resources::checkpoint_owners(proc_root, state, source, identities).await
+}
+
+pub(crate) fn remove_session_if_same<S>(
+    sessions: &mut BTreeMap<String, Arc<S>>,
+    uid: &str,
+    session: &Arc<S>,
+) {
+    if sessions
+        .get(uid)
+        .is_some_and(|current| Arc::ptr_eq(current, session))
+    {
+        sessions.remove(uid);
+    }
+}
+
+pub(crate) async fn stop_registered_session<S, L: HostedLive>(
+    label: &str,
+    get: impl FnOnce() -> Option<Arc<S>>,
+    remove: impl FnOnce(&Arc<S>),
+    live_of: fn(&S) -> &Mutex<L>,
+    stop_of: fn(&S) -> &CancellationToken,
+) -> Result<bool, String> {
+    let Some(session) = get() else {
+        return Ok(false);
+    };
+    stop_session(label, live_of(&session), stop_of(&session)).await?;
+    remove(&session);
+    Ok(true)
+}
+
+pub(crate) fn discard_released_creation<S>(
+    source: &str,
+    sessions: &BTreeMap<String, Arc<S>>,
+    creates: &mut BTreeMap<String, (Value, Value)>,
+    uid: &str,
+) -> Result<Value, String> {
+    if sessions.contains_key(uid) {
+        return Err(format!(
+            "{source}_sdk_session_busy: SDK 运行时尚未释放，请先停止会话"
+        ));
+    }
+    creates.retain(|_, (_, receipt)| receipt["uid"] != uid);
+    Ok(serde_json::json!({"discarded":true,"native_history_preserved":true}))
+}
+
+pub(crate) fn empty_project_creation_path(
+    root: &Path,
+    source: &str,
+    uid: &str,
+    sid: &str,
+    cwd: &Path,
+    project_key: impl FnOnce(&Path) -> String,
+) -> Option<PathBuf> {
+    if cwd.canonicalize().ok()?.as_path() != cwd {
+        return None;
+    }
+    let path = root.join(project_key(cwd)).join(format!("{sid}.jsonl"));
+    (crate::sessions::uid_for(source, &path) == uid
+        && std::fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound))
+    .then_some(path)
+}
+
+pub(crate) fn parse_select_identity<'a>(
+    sdk: &str,
+    target: &'a Value,
+) -> Result<(&'a str, &'a str, PathBuf), String> {
+    let uid = target["uid"]
+        .as_str()
+        .ok_or_else(|| format!("{sdk}: uid is required"))?;
+    let sid = target["session_id"]
+        .as_str()
+        .ok_or_else(|| format!("{sdk}: resolved session_id is required"))?;
+    let cwd = PathBuf::from(
+        target["cwd"]
+            .as_str()
+            .ok_or_else(|| format!("{sdk}: resolved cwd is required"))?,
+    );
+    Ok((uid, sid, cwd))
+}
+
+pub(crate) fn observed_model_from_target(target: &Value) -> Option<String> {
+    target["observed_model"]
+        .as_str()
+        .filter(|model| !model.is_empty() && *model != "<synthetic>")
+        .map(str::to_owned)
+}
+
+pub(crate) fn resolve_select_transcript(
+    root: &Path,
+    source: &str,
+    target: &Value,
+    uid: &str,
+    sid: &str,
+    legacy: Option<PathBuf>,
+    empty_creation: impl FnOnce() -> Option<PathBuf>,
+) -> Result<(PathBuf, Value), String> {
+    if target["sdk_pending"] == true {
+        let path = super::resolve_project_transcript(root, source, uid, sid, legacy)
+            .or_else(|err| empty_creation().ok_or(err))?;
+        let seed = if !path.is_file() {
+            serde_json::json!({
+                "model": target["sdk_model"],
+                "effort": target["sdk_effort"],
+            })
+        } else {
+            Value::Null
+        };
+        Ok((path, seed))
+    } else {
+        Ok((
+            super::resolve_project_transcript(root, source, uid, sid, legacy)?,
+            Value::Null,
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_created_session<S>(
+    source: &str,
+    sdk: &str,
+    root: &Path,
+    sessions: &mut BTreeMap<String, Arc<S>>,
+    creates: &mut BTreeMap<String, (Value, Value)>,
+    target: &Value,
+    input: &Value,
+    project_key: impl FnOnce(&Path) -> String,
+    build_session: impl FnOnce(String, String, PathBuf, PathBuf) -> Arc<S>,
+    receipt_of: impl FnOnce(&S) -> Value,
+) -> Result<Value, String> {
+    let (request, identity, cached) = super::check_create_request(creates, target, input, sdk)?;
+    if let Some(receipt) = cached {
+        return Ok(receipt);
+    }
+    let cwd = super::canonical_create_cwd(target, sdk)?;
+    let sid = super::uuid_v4().map_err(|_| format!("{sdk}: random identity unavailable"))?;
+    let path = root.join(project_key(&cwd)).join(format!("{sid}.jsonl"));
+    let uid = crate::sessions::uid_for(source, &path);
+    let session = build_session(uid.clone(), sid.clone(), cwd.clone(), path);
+    let mut receipt = receipt_of(&session);
+    receipt["session"] = super::pending_session_value(&uid, source, &sid, &cwd, &input["model"]);
+    sessions.insert(uid, session);
+    creates.insert(request.into(), (identity, receipt.clone()));
+    Ok(receipt)
+}
+
+pub(crate) fn own_session_pids<'a, S: 'a, L: HostedLive>(
+    sessions: impl IntoIterator<Item = &'a Arc<S>>,
+    live_of: fn(&S) -> &Mutex<L>,
+) -> std::collections::BTreeSet<u32> {
+    sessions
+        .into_iter()
+        .filter_map(|session| *lock_live(live_of(session)).hosted_mut().pid)
+        .collect()
 }

@@ -67,6 +67,16 @@ BUILD_TREE = STAGE_ROOT / "tree"
 BUILD_TARGET = STAGE_ROOT / "cargo-target"
 # The frontend is web/, served exactly as committed.
 DIRTY_SCOPE = ["crates", "web", "Cargo.toml", "Cargo.lock"]
+# Paths needed by remote Cargo builds (macos/windows) and resource-agent units.
+SOURCE_ARCHIVE_PATHS = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates",
+    "tools",
+    "deploy/resource-agent.service",
+    "deploy/resource-agent-pss.service",
+    "deploy/sys-fs-resctrl.mount",
+)
 GOOD = {"OK", "ALREADY_CURRENT", "PLANNED", "SKIPPED"}
 COLUMNS = ("target", "kind", "result", "build", "version", "ptyhost", "s", "backup")
 PRINT_LOCK = threading.Lock()
@@ -240,9 +250,11 @@ def cmd_build(args, targets: list[Target] | None = None) -> Path:
         targets is None or any(t.enabled and (t.build_on_target or t.kind == "resource-agent") for t in targets)
     )
     if need_source_archive:
-        source_archive = stage / "source.tar"
-        subprocess.run(["git", "archive", "--format=tar", snapshot_tree, "-o", str(source_archive)],
-                       cwd=ROOT, check=True, timeout=300)
+        source_archive = stage / "source.tar.gz"
+        subprocess.run(
+            ["git", "archive", "--format=tar.gz", snapshot_tree, "-o", str(source_archive), "--", *SOURCE_ARCHIVE_PATHS],
+            cwd=ROOT, check=True, timeout=300,
+        )
     if not args.web_only:
         checkout_build_tree(snapshot_tree)
     print(f"source: HEAD{' + ' + str(len(included)) + ' named uncommitted file(s)' if included else ''}"
@@ -306,7 +318,7 @@ def cmd_build(args, targets: list[Target] | None = None) -> Path:
         print(f"  {name:16} version={art.version}  {binary.stat().st_size} bytes")
     print(f"  web              {sum(1 for _ in (stage / 'web').rglob('*') if _.is_file())} files")
     if source_archive:
-        print(f"  source.tar {source_archive.stat().st_size} bytes")
+        print(f"  {source_archive.name} {source_archive.stat().st_size} bytes")
     return stage
 
 

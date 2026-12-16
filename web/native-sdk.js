@@ -429,6 +429,13 @@ const NativeSdkView = {
     this.clearPendingSnapshot();
     this.clearInputReceipt();
     this.closeBase(() => NativeSdkControls.close(this));
+    this.items = [];
+    this.nodes?.clear(); this.liveTurns?.clear(); this.requests?.clear(); this.modelById?.clear();
+    this.models = []; this.raw = {}; this.usageData = {}; this.usageError = null;
+    this.capabilities = {}; this.nativeAgents = null; this.stopRequest = null;
+    this.historyRenderedData = this.historyCut = this.historyTailComplete = this.historyNotices = null;
+    this.agyHistoryTools = []; this.historyRenderedTools = [];
+    this.agyJoinedHistory = this.agyReplayTailComplete = this.agyAnswer = null;
     this.renderedItemIds = this.renderedTailComplete = this.renderedCompactTurns = this.historyMessageTimeRefreshed = null;
     this.liveIndexByRawIndex = null; this.rawItemsLength = 0;
   },
@@ -1176,12 +1183,7 @@ const NativeSdkView = {
     NativeSdkControls.paintHistoryAvailability(this);
     if (this.reconnecting) { this.setNotice('重连中', 'connecting'); return; }
     paintSelectedAgentStatus(this.uid, this.agent);
-    const send=this.pane.querySelector('#sdk-send');SdkUI.setSendButtonMode(send,this.running?'queue':'send');
     sdkSyncSettings(this);
-    if(!send.disabled){
-      send.title=this.running?'当前任务结束后发送；尚未投递的排队消息可撤销':'开始新回合';
-      if(SdkUI.canSteer(this))send.title+='；Ctrl+Enter 引导当前任务';
-    }
     SdkUI.paintSend(this);
     const retryReason=raw.retry?.error?.message || raw.retry?.message || raw.retry?.reason;
     const scheduledRetry=raw.retry?.delay_seconds;
@@ -1300,8 +1302,8 @@ const NativeSdkView = {
     const tailComplete = (!join && cut < fullMessages.length)
       || (hasSnapshot ? this.turnTailComplete()
         && !(join && this.agyReplayTailComplete === false) : !livePending);
-    const actions=JSON.stringify([this.capabilities.fork,this.capabilities.fork_before,this.capabilities.fork_at_message,this.capabilities.revert,this.capabilities.rewind]);
-    const notices = JSON.stringify(join ? [...join.notices.values()] : []);
+    const actions = `${+!!this.capabilities.fork}|${+!!this.capabilities.fork_before}|${+!!this.capabilities.fork_at_message}|${+!!this.capabilities.revert}|${+!!this.capabilities.rewind}`;
+    const notices = join?.notices?.size ? JSON.stringify([...join.notices.values()]) : '[]';
     const joinedCalls = join ? [...join.calls.values()].map(item => this.mapSnapshotItem(item, 'agy')) : [];
     const tools = join ? [...joinedCalls, ...this.agyHistoryTools.filter(tool => nativeSdkAgyStep(tool) > join.step)] : [];
     if (this.historyRenderedData === this.historyData && this.historyCut === cut
@@ -1702,9 +1704,21 @@ function nativeSdkMessage(item, source) {
 
 // Existing history/navigation code talks to the selected view through this
 // facade. Codex-specific commands and protocol rendering keep their own view.
+const SESSION_VIEWS_MAX = 500;
+let sessionViewsCache = null;
+function readSessionViewsMap() {
+  if (!sessionViewsCache) {
+    const raw = store.get('sessionViews', {});
+    sessionViewsCache = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  }
+  return sessionViewsCache;
+}
+addEventListener('storage', event => {
+  if (!event.key || event.key === STORAGE_PREFIX + 'sessionViews') sessionViewsCache = null;
+});
 function savedSessionView(uid, agent) {
   const key = viewKey(uid, agent);
-  const saved = store.get('sessionViews', {})?.[key];
+  const saved = readSessionViewsMap()[key];
   const hasChat = sessionHasChatView(uid);
   if (!hasChat) return ['sdk', 'terminal'].includes(saved) ? saved : null;
   return ['sdk', 'chat', 'terminal'].includes(saved) ? saved : null;
@@ -1712,8 +1726,14 @@ function savedSessionView(uid, agent) {
 function rememberSessionView(uid, agent, mode) {
   const hasChat = sessionHasChatView(uid);
   const normalized = !hasChat && mode === 'chat' ? defaultSessionView(uid) : mode;
-  const saved = store.get('sessionViews', {}) || {};
-  saved[viewKey(uid, agent)] = normalized;
+  const saved = readSessionViewsMap();
+  const key = viewKey(uid, agent);
+  delete saved[key];
+  saved[key] = normalized;
+  const keys = Object.keys(saved);
+  if (keys.length > SESSION_VIEWS_MAX) {
+    for (let i = 0; i < keys.length - SESSION_VIEWS_MAX; i++) delete saved[keys[i]];
+  }
   store.set('sessionViews', saved);
 }
 function defaultSessionView(uid) {
@@ -1740,20 +1760,31 @@ const SdkView = new Proxy({
   discovering: false,
   selectController: null,
   backgroundLive: new Map(),
+  backgroundLiveAt: new Map(),
   backgroundTerms: null,
+  backgroundTermsAt: 0,
   refreshBackground(node) {
-    if (!this.backgroundLive.has(node)) {
+    const now = Date.now();
+    const eventsLive = typeof uiEventsReady !== 'undefined' && uiEventsReady;
+    const cooldownMs = 4000;
+    const liveFresh = eventsLive && now - (this.backgroundLiveAt.get(node) || 0) < cooldownMs;
+    if (!this.backgroundLive.has(node) && !liveFresh) {
       const query = new URLSearchParams({force: '1'});
       if (node) query.set('nodes', node);
       const request = fetch(appUrl('api/live?' + query)).then(r => r.ok && r.json()).then(() => {
+        this.backgroundLiveAt.set(node, Date.now());
         if (typeof paintLive === 'function') paintLive();
       }).catch(() => {}).finally(() => this.backgroundLive.delete(node));
       this.backgroundLive.set(node, request);
     }
     // Rapid selections share the pending inventory refresh. Each selection
     // still reads its own authoritative runtime before enabling input.
-    if (!this.backgroundTerms && typeof T !== 'undefined')
-      this.backgroundTerms = loadTermList(true).finally(() => { this.backgroundTerms = null; });
+    const termsFresh = eventsLive && this.backgroundTermsAt > 0 && now - this.backgroundTermsAt < cooldownMs;
+    if (!this.backgroundTerms && !termsFresh && typeof T !== 'undefined') {
+      this.backgroundTerms = loadTermList(true)
+        .then(() => { this.backgroundTermsAt = Date.now(); })
+        .finally(() => { this.backgroundTerms = null; });
+    }
     return this.backgroundTerms || Promise.resolve();
   },
   available(uid, agent) { return CodexSdkView.available(uid,agent) || NativeSdkView.available(uid,agent); },

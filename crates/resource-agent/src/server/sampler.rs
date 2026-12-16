@@ -147,11 +147,24 @@ impl ResourceSampler {
             .then(|| io.metric(io_events::IoKind::TcpSend, "", None, 0.0, io_lost, false));
         let mut samples = Vec::new();
         for entry in snapshot.entries.values() {
-            let Some(mut sample) = basic_sample(root, &entry.process, ticks, page_size) else {
+            let Some(mut sample) = basic_sample(root, entry, ticks, page_size) else {
                 self.writes.missing(&entry.process);
                 continue;
             };
-            sample.write_bytes = self.writes.sample(root, &entry.process);
+            let write_sample = self.writes.sample_checked(root, &entry.process);
+            let incarnation_ok = match write_sample {
+                crate::thread_writes::WriteSample::Verified(bytes) => {
+                    sample.write_bytes = bytes;
+                    true
+                }
+                crate::thread_writes::WriteSample::Mismatch => false,
+                crate::thread_writes::WriteSample::Unchecked => {
+                    memory::matches(root, &sample.process)
+                }
+            };
+            if !incarnation_ok {
+                continue;
+            }
             let prior = previous.and_then(|prior| prior.samples.get(&sample.process).copied());
             sample.metrics.insert(
                 "cpu_cores".into(),
@@ -321,11 +334,8 @@ impl ResourceSampler {
                 };
                 sample.metrics.insert(name.into(), value);
             }
-            // Reject exit/reuse during CPU, memory and GPU reads as one incarnation.
-            // When ThreadWrites::sample succeeded above, it just verified stat start.
-            if sample.write_bytes.is_some() || memory::matches(root, &sample.process) {
-                samples.push(sample);
-            }
+            // Incarnation was verified above right after task I/O reads (or via memory::matches).
+            samples.push(sample);
         }
         let mut metric_availability = BTreeMap::new();
         metric_availability.insert(
@@ -478,24 +488,38 @@ impl ResourceSampler {
     }
 }
 
-fn basic_sample(root: &Path, process: &Process, ticks: f64, page_size: u64) -> Option<Sample> {
+fn basic_sample(
+    root: &Path,
+    entry: &process_links::linux::Entry,
+    ticks: f64,
+    page_size: u64,
+) -> Option<Sample> {
+    let process = &entry.process;
     let dir = root.join(process.pid.to_string());
-    let (cpu_seconds, rss_bytes, threads) = memory::with_small_text(&dir.join("stat"), |raw| {
-        let mut fields = raw.get(raw.rfind(')')? + 1..)?.split_ascii_whitespace();
-        let utime: u64 = fields.nth(11)?.parse().ok()?;
-        let stime: u64 = fields.next()?.parse().ok()?;
-        let threads: u64 = fields.nth(4)?.parse().ok()?;
-        let start: u64 = fields.nth(1)?.parse().ok()?;
-        let rss: u64 = fields.nth(1)?.parse().ok()?;
-        if start != process.start {
-            return None;
-        }
-        Some((
-            (utime as f64 + stime as f64) / ticks,
-            rss.saturating_mul(page_size),
-            threads,
-        ))
-    })?;
+    let (cpu_seconds, rss_bytes, threads) = if let Some(stat) = entry.stat {
+        (
+            (stat.utime_ticks as f64 + stat.stime_ticks as f64) / ticks,
+            stat.rss_pages.saturating_mul(page_size),
+            stat.threads,
+        )
+    } else {
+        memory::with_small_text(&dir.join("stat"), |raw| {
+            let mut fields = raw.get(raw.rfind(')')? + 1..)?.split_ascii_whitespace();
+            let utime: u64 = fields.nth(11)?.parse().ok()?;
+            let stime: u64 = fields.next()?.parse().ok()?;
+            let threads: u64 = fields.nth(4)?.parse().ok()?;
+            let start: u64 = fields.nth(1)?.parse().ok()?;
+            let rss: u64 = fields.nth(1)?.parse().ok()?;
+            if start != process.start {
+                return None;
+            }
+            Some((
+                (utime as f64 + stime as f64) / ticks,
+                rss.saturating_mul(page_size),
+                threads,
+            ))
+        })?
+    };
     let read_bytes = memory::with_small_text(&dir.join("io"), |io| {
         io.lines()
             .find_map(|line| line.strip_prefix("read_bytes:")?.trim().parse::<u64>().ok())

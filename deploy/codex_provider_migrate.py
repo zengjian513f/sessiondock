@@ -33,7 +33,9 @@ def migrate(home, thread, source, destination, backup, apply=False):
     home, backup = Path(home), Path(backup)
     with ExitStack() as stack:
         if apply:
-            coordination = stack.enter_context((home/'thread-writer-locks/.coordination.lock').open('a+b'))
+            locks_dir = home / 'thread-writer-locks'
+            locks_dir.mkdir(parents=True, exist_ok=True)
+            coordination = stack.enter_context((locks_dir / '.coordination.lock').open('a+b'))
             fcntl.flock(coordination, fcntl.LOCK_EX | fcntl.LOCK_NB)
             lock = home/'thread-writer-locks'/f'{thread}.lock'
             if lock.exists():
@@ -62,6 +64,8 @@ def migrate(home, thread, source, destination, backup, apply=False):
         # snapshot used to restore current configuration and rebuild metadata.
         latest = None
         for n, line in enumerate(lines):
+            if b'thread_settings_applied' not in line:
+                continue
             value = json.loads(line)
             payload = value.get('payload', {})
             if (value.get('type') == 'event_msg' and payload.get('type') == 'thread_settings_applied'

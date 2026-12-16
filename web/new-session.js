@@ -574,6 +574,7 @@ function openNewSessionDialog(origin = null) {
   prepareNewNode();
   $('#new-cwd').value = PROJECT_VIEW.cwd || currentSessionCwd();
   if (newContinueOrigin) {
+    void ConversationUI.ensureVoiceInput();
     const input = $(`#new-session-form input[value="${CSS.escape(newContinueOrigin.source)}"]`);
     if (input) input.checked = true;
   }

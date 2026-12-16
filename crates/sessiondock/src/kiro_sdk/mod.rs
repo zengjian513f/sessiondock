@@ -50,7 +50,7 @@ pub(crate) fn model_row(model: &crate::lifecycle::models::Model) -> Value {
 
 pub struct Bridge {
     pub(super) catalog: Arc<Catalog>,
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    locks: crate::sdk_common::WeakLocks,
     creating: Mutex<HashMap<String, Arc<Session>>>,
     pub(super) profile: CliProfile,
     pub(super) root: PathBuf,
@@ -88,7 +88,7 @@ pub fn new(
         profile: catalog.profile.clone(),
         root: catalog.root.clone(),
         catalog,
-        locks: Mutex::new(HashMap::new()),
+        locks: crate::sdk_common::WeakLocks::default(),
         creating: Mutex::new(HashMap::new()),
         proc_root: config.proc_root.clone(),
         host: Some(crate::sdk_common::host::state_dir(config.state_dir.as_deref()).join("sdkhost")),
@@ -202,12 +202,7 @@ impl Bridge {
     }
 
     pub(super) fn lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.locks
-            .lock()
-            .unwrap()
-            .entry(key.into())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        self.locks.get(key)
     }
     pub(super) fn host_key_for(&self, uid: &str) -> Result<String, String> {
         self.catalog

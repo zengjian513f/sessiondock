@@ -258,12 +258,12 @@ def verify_readmodel_cases(page, base, fixture, cases, expect):
     expect(pane).not_to_contain_text('[OMP 错误]')
 
 
-def verify_sdk_and_cli(fixture, base, screenshots, readmodel=None):
-    from playwright.sync_api import expect, sync_playwright
+def verify_sdk_and_cli(fixture, base, screenshots, readmodel=None, browser=None):
+    from playwright.sync_api import expect
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, ignore_default_args=['--hide-scrollbars'])
-        page = browser.new_page(viewport={'width': 1280, 'height': 900}, color_scheme='light')
+    context = browser.new_context(viewport={'width': 1280, 'height': 900}, color_scheme='light')
+    try:
+        page = context.new_page()
         page.goto(base, wait_until='networkidle')
 
         # 1. Seeded OMP session & subagent appear in sidebar with OMP icon
@@ -478,24 +478,27 @@ def verify_sdk_and_cli(fixture, base, screenshots, readmodel=None):
         frames = fixture.frames('cli_start')
         assert frames, 'OMP CLI did not launch'
         assert '--session-id' in frames[-1]['args'] and '--model' in frames[-1]['args'] and '--thinking' in frames[-1]['args'], frames[-1]
+    finally:
+        context.close()
 
-        browser.close()
 
+def verify_sdkhost_restart(fixture, browser):
+    from playwright.sync_api import expect
 
-def verify_sdkhost_restart(fixture):
-    from playwright.sync_api import expect, sync_playwright
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        with fixture.server(BINARY, preserve_sdkhosts=True) as base:
-            page = browser.new_page()
+    with fixture.server(BINARY, preserve_sdkhosts=True) as base:
+        context = browser.new_context()
+        try:
+            page = context.new_page()
             page.goto(base, wait_until='networkidle')
             open_sdk(page, fixture, expect)
             send(page, 'hold')
             wait_snapshot(page, fixture.uid, lambda r: r['running'])
-            page.close()
-        with fixture.server(BINARY) as base:
-            page = browser.new_page()
+        finally:
+            context.close()
+    with fixture.server(BINARY) as base:
+        context = browser.new_context()
+        try:
+            page = context.new_page()
             page.goto(base, wait_until='networkidle')
             open_sdk(page, fixture, expect)
             spawns = fixture.frames('spawn')
@@ -503,8 +506,8 @@ def verify_sdkhost_restart(fixture):
             assert snapshot(page, fixture.uid)['raw']['running']
             page.locator('#sdk-stop').click()
             wait_snapshot(page, fixture.uid, lambda r: not r['running'])
-            page.close()
-        browser.close()
+        finally:
+            context.close()
 
 
 def stop_new_sdk(page, base, fixture, expect, node_id=None):
@@ -563,55 +566,67 @@ def discard_new_sdk(page, base, fixture, uid, sid, expect, screenshots, label, *
     assert not list(fixture.path.parent.glob(f'*_{sid}.jsonl'))
 
 
-def verify_stopped_discard(fixture, screenshots):
-    from playwright.sync_api import expect, sync_playwright
+def verify_stopped_discard(fixture, screenshots, browser):
+    from playwright.sync_api import expect
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        port = free_port()
-        with fixture.server(BINARY, node_env(fixture.root, port, '127.0.0.0/8')) as base:
-            hub_root = fixture.root / 'hub'
-            hub_root.mkdir()
-            hub = Hub(BINARY.resolve().with_name('sessiondock-hub'), hub_root,
-                      [SimpleNamespace(name='OMP Node', token=TOKEN, port=port)])
-            hub.start()
+    port = free_port()
+    with fixture.server(BINARY, node_env(fixture.root, port, '127.0.0.0/8')) as base:
+        hub_root = fixture.root / 'hub'
+        hub_root.mkdir()
+        hub = Hub(BINARY.resolve().with_name('sessiondock-hub'), hub_root,
+                  [SimpleNamespace(name='OMP Node', token=TOKEN, port=port)])
+        hub.start()
+        try:
+            hub_base = f'http://127.0.0.1:{hub.port}'
+            node_id = (fixture.root / 'ids/node-id').read_text().strip()
+            context = browser.new_context(viewport={'width': 1793, 'height': 948}, color_scheme='dark')
             try:
-                hub_base = f'http://127.0.0.1:{hub.port}'
-                node_id = (fixture.root / 'ids/node-id').read_text().strip()
-                page = browser.new_page(viewport={'width': 1793, 'height': 948}, color_scheme='dark')
+                page = context.new_page()
                 uid, sid = stop_new_sdk(page, hub_base, fixture, expect, node_id)
                 discard_new_sdk(page, hub_base, fixture, uid, sid, expect, screenshots, 'hub-stopped-sidebar')
-                page.close()
             finally:
-                hub.stop()
-            page = browser.new_page()
+                context.close()
+        finally:
+            hub.stop()
+        context = browser.new_context()
+        try:
+            page = context.new_page()
             uid, sid = stop_new_sdk(page, base, fixture, expect)
-            page.close()
-        with fixture.server(BINARY) as base:
-            page = browser.new_page(viewport={'width': 390, 'height': 844}, color_scheme='light')
+        finally:
+            context.close()
+    with fixture.server(BINARY) as base:
+        context = browser.new_context(viewport={'width': 390, 'height': 844}, color_scheme='light')
+        try:
+            page = context.new_page()
             page.goto(base, wait_until='networkidle')
             page.locator(f'#side .item[data-uid="{uid}"]').click()
             discard_new_sdk(page, base, fixture, uid, sid, expect, screenshots, 'restarted-header', header=True)
-            page.close()
-        browser.close()
+        finally:
+            context.close()
 
 
 def main():
+    from playwright.sync_api import sync_playwright
     parser = argparse.ArgumentParser()
     parser.add_argument('--screenshots', type=Path)
     args = parser.parse_args()
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='sessiondock-omp-discard-') as tmp:
-        verify_stopped_discard(OmpFixture(Path(tmp)), args.screenshots)
-    with tempfile.TemporaryDirectory(prefix='sessiondock-omp-test-') as tmp:
-        fixture = OmpFixture(Path(tmp))
-        readmodel = seed_readmodel_cases(fixture)
-        with fixture.server(BINARY) as base:
-            verify_sdk_and_cli(fixture, base, args.screenshots, readmodel=readmodel)
-    with tempfile.TemporaryDirectory(prefix='sessiondock-omp-restart-') as tmp:
-        fixture = OmpFixture(Path(tmp))
-        verify_sdkhost_restart(fixture)
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, ignore_default_args=['--hide-scrollbars'])
+        try:
+            with tempfile.TemporaryDirectory(prefix='sessiondock-omp-discard-') as tmp:
+                verify_stopped_discard(OmpFixture(Path(tmp)), args.screenshots, browser)
+            with tempfile.TemporaryDirectory(prefix='sessiondock-omp-test-') as tmp:
+                fixture = OmpFixture(Path(tmp))
+                readmodel = seed_readmodel_cases(fixture)
+                with fixture.server(BINARY) as base:
+                    verify_sdk_and_cli(fixture, base, args.screenshots, readmodel=readmodel, browser=browser)
+            with tempfile.TemporaryDirectory(prefix='sessiondock-omp-restart-') as tmp:
+                fixture = OmpFixture(Path(tmp))
+                verify_sdkhost_restart(fixture, browser)
+        finally:
+            browser.close()
     print('omp_browser: PASS')
 
 

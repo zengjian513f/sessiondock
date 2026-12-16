@@ -887,7 +887,7 @@ main { display: flex; flex: 1; min-height: 0; }
   background: var(--panel); border-right: 1px solid var(--border);
   container-type: size;
 }
-#left:has(#directory-filter-menu:not([hidden])) { z-index: 8; }
+#left.dir-filter-open { z-index: 8; }
 .side-search {
   flex: none; position: relative; z-index: 4; padding: 8px;
   background: var(--panel); border-bottom: 1px solid var(--border);
@@ -1718,11 +1718,11 @@ pre.event-detail-body { white-space: pre-wrap; overflow-wrap: anywhere; font-fam
 .tool-head > .tool-meta {
   flex: none; margin-left: auto; color: var(--muted); font-size: 11px;
 }
-.tool-entry > .tool-text-frame:has(> .tool-args) {
+.tool-entry > .tool-text-frame.has-args {
   margin-top: 0; border-top: 0; border-radius: 0; border-style: solid;
   box-shadow: none; opacity: .92;
 }
-.tool-entry:is([data-role="tool"], .tool-result-card) > .tool-text-frame:has(> .tool-args) { border-top: 1px solid var(--border); }
+.tool-entry:is([data-role="tool"], .tool-result-card) > .tool-text-frame.has-args { border-top: 1px solid var(--border); }
 .tool-entry > .tool-args-close {
   display: block; width: 100%; margin: 0; padding: 3px 10px;
   border: 0; border-top: 1px solid var(--border); border-radius: 0;
@@ -1735,15 +1735,15 @@ pre.event-detail-body { white-space: pre-wrap; overflow-wrap: anywhere; font-fam
   padding: 1px 10px 5px; color: var(--muted); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere;
 }
 .tool-entry > .tool-status.err { color: #e5534b; }
-.tool-entry > .tool-text-frame:has(> .tool-out) { margin-top: 3px; }
-.tool-entry > .tool-text-frame:has(> .tool-out.err) { border-color: color-mix(in srgb, #e5534b 45%, var(--border)); }
-.tool-entry:is([data-role="tool"], .tool-result-card):has(> .tool-status.err) {
+.tool-entry > .tool-text-frame.has-out { margin-top: 3px; }
+.tool-entry > .tool-text-frame.has-out.err { border-color: color-mix(in srgb, #e5534b 45%, var(--border)); }
+.tool-entry:is([data-role="tool"], .tool-result-card).has-status-err {
   border-color: color-mix(in srgb, #e5534b 45%, var(--border));
 }
-.tool-entry:is([data-role="tool"], .tool-result-card) > .tool-text-frame:has(> .tool-out) {
+.tool-entry:is([data-role="tool"], .tool-result-card) > .tool-text-frame.has-out {
   margin-top: 0; border-top: 1px solid var(--border);
 }
-.tool-entry:is([data-role="tool"], .tool-result-card) > .tool-text-frame:has(> .tool-out.err) {
+.tool-entry:is([data-role="tool"], .tool-result-card) > .tool-text-frame.has-out.err {
   border-top-color: color-mix(in srgb, #e5534b 45%, var(--border));
 }
 
@@ -2009,7 +2009,7 @@ sd-mermaid:is(:not([data-ready]), [data-view="source"], :not([data-view])[data-h
 .more:hover { background: var(--hover); }
 
 /* 普通命令输出中出现 git/unified diff 时，保留黑底但恢复增删语义色。 */
-.tool-text-frame > pre:has(> .tool-diff-line) { padding-inline: 0; }
+.tool-text-frame > pre.has-diff { padding-inline: 0; }
 .tool-diff-line {
   display: block; min-height: 1.5em; padding-inline: 10px; white-space: pre;
 }
@@ -2027,7 +2027,7 @@ sd-mermaid:is(:not([data-ready]), [data-view="source"], :not([data-view])[data-h
 .tool-diff-line.del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
 
 /* 落单输出仍由正文和操作栏拼成一张卡；已配对调用在下方覆盖成卡内分区。 */
-.tool-text-frame:has(+ .tool-out-actions) {
+.tool-text-frame.has-actions {
   border-bottom: 0;
   border-radius: var(--bubble-radius) var(--bubble-radius) 0 0;
 }
@@ -2050,7 +2050,7 @@ sd-mermaid:is(:not([data-ready]), [data-view="source"], :not([data-view])[data-h
 .tool-out-actions > .more, .tool-out-actions > .tool-args-close { flex: 1; }
 
 /* 已配对的调用、状态、输出是一张卡；操作栏只是卡内最后一个分区。 */
-.tool-entry:is([data-role="tool"], .tool-result-card) > .tool-text-frame:has(+ .tool-out-actions) { border-radius: 0; }
+.tool-entry:is([data-role="tool"], .tool-result-card) > .tool-text-frame.has-actions { border-radius: 0; }
 .tool-entry:is([data-role="tool"], .tool-result-card) > .tool-out-actions {
   border: 0; border-top: 1px solid var(--border); border-radius: 0;
   background: transparent;
@@ -2345,7 +2345,7 @@ sd-mermaid:is(:not([data-ready]), [data-view="source"], :not([data-view])[data-h
 #termpane.final-screen > .term-final-status { display: block; position: relative; z-index: 2; }
 /* 最终画面按宿主退出时的行列数呈现，可能比面板高：在 #xterm 里滚动，别盖住说明。 */
 #termpane.final-screen > #xterm { overflow: auto; }
-#right:has(> #termpane.final-screen:not(.hidden)) .new-session-wait, #termpane.term-collapsed > .term-final-status { display: none; }
+#right.has-term-final .new-session-wait, #termpane.term-collapsed > .term-final-status { display: none; }
 body.dragging-v { cursor: row-resize; user-select: none; }
 #xterm {
   --terminal-cursor: #315f9f;
@@ -2498,8 +2498,8 @@ body.dragging-v { cursor: row-resize; user-select: none; }
     right: 0; bottom: 0; left: 0; width: 100%; height: auto !important;
     max-width: none; max-height: none; border-top: 0;
   }
-  #right:not(.terminal-first):has(> #termpane:not(.hidden)) > #composer,
-  #right:not(.terminal-first):has(> #termpane:not(.hidden)) > #detail > #conversation-status { display: none !important; }
+  #right:not(.terminal-first).has-term-open > #composer,
+  #right:not(.terminal-first).has-term-open > #detail > #conversation-status { display: none !important; }
   #right.terminal-first:not(.term-full) > #termpane {
     position: relative; z-index: 0; top: auto; right: auto; bottom: auto; left: auto;
     height: auto !important; border-top: 1px solid var(--border);
@@ -3077,7 +3077,7 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 .message-bubble { min-width: 0; overflow: hidden; border: 1px solid var(--border);
   border-color: inherit; border-radius: var(--bubble-radius); background: var(--bubble); box-shadow: var(--shadow); }
 /* Size text bubbles independently of the timestamp and actions above them. */
-.msg:not(.question, [data-role="thinking"]) > .message-bubble:has(> .mb) { width: fit-content; max-width: 100%; }
+.msg:not(.question, [data-role="thinking"]) > .message-bubble.has-mb { width: fit-content; max-width: 100%; }
 .msg.message-with-header.has-mermaid, .msg.message-with-header.has-mermaid > .message-bubble { width: 100%; }
 .msg:is([data-role="user"], [data-role="command"], [data-role="answer"]) > .message-bubble { margin-inline-start: auto; }
 .message-header { display: flex; flex-wrap: wrap; align-items: center;
@@ -3135,7 +3135,7 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 
 /* The Codex wrapper is not a scroll surface. Focus moving between the
    composer and Goal must not pan the entire pane on narrow screens. */
-#right:has(> #session-content-view.sdk-pane:not(.native-sdk-pane)) { overflow: clip; }
+#right.has-codex-sdk { overflow: clip; }
 /* Goal uses the existing upward toolbar popover and compact form controls. */
 #sdk-goal { color: var(--muted); }
 #sdk-goal[data-goal-state="active"] { color: var(--accent); }

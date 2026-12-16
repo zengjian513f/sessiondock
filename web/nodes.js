@@ -254,7 +254,7 @@ const SessionContentView = {
     SdkView.close();
     this.pane?.remove();
     this.pane = null;
-    $('#right').classList.remove('session-content-view');
+    $('#right').classList.remove('session-content-view', 'has-codex-sdk');
     if (typeof renderTakeoverBtn === 'function') renderTakeoverBtn();
     // SDK history is rendered only in its visible pane. If this close exposes
     // the ordinary conversation, build it now from the current cache. Opening
@@ -339,6 +339,10 @@ const SessionContentView = {
       this.pane.append(frame);
     } else if (kind === 'sdk') {
       SdkView.open(uid, this.pane, agent, options);
+      $('#right').classList.toggle(
+        'has-codex-sdk',
+        this.pane.classList.contains('sdk-pane') && !this.pane.classList.contains('native-sdk-pane')
+      );
     } else {
       this.watchWheel(this.pane);
       SessionDockResources.open(S.sessions.find(row => row.uid === uid) || {uid}, this.pane);
@@ -347,6 +351,42 @@ const SessionContentView = {
     this.receipt('changed', {action: 'open'});
   },
 };
+
+// Lazy-load session-resources only when the user opens a resource view while
+// keeping setLoader/open/closeEmbedded synchronously callable beforehand.
+if (!window.SessionDockResources) {
+  window.SessionDockResources = (() => {
+    let pendingLoader = null, loading = null, activeOpenToken = 0;
+    const ensureLoaded = () => loading ||= Promise.all([
+      SessionDockAssets.style('session-resources.css'),
+      SessionDockAssets.script('session-resources.js'),
+    ]).then(() => {
+      const real = window.SessionDockResources;
+      if (pendingLoader && real && real !== stub) real.setLoader(pendingLoader);
+      return real;
+    }, error => { loading = null; throw error; });
+    const stub = {
+      setLoader(fn) { pendingLoader = fn; },
+      closeEmbedded() { activeOpenToken++; },
+      open(session, host = null) {
+        const token = ++activeOpenToken;
+        if (host) host.innerHTML = '<div class="spin">正在加载资源视图…</div>';
+        void ensureLoaded().then(real => {
+          if (token !== activeOpenToken || !real || real === stub) return;
+          if (host && (!host.isConnected || SessionContentView.pane !== host || SessionContentView.kind !== 'resources')) return;
+          if (host) host.replaceChildren();
+          real.open(session, host);
+        }).catch(error => {
+          if (token !== activeOpenToken) return;
+          if (host && host.isConnected && SessionContentView.pane === host) {
+            host.innerHTML = `<div class="empty">加载资源视图失败：${typeof esc === 'function' ? esc(error.message || error) : String(error.message || error)}</div>`;
+          }
+        });
+      },
+    };
+    return stub;
+  })();
+}
 
 function consoleButtonMarkup() {
   return `<div class="seg session-views" role="group" aria-label="会话视图">

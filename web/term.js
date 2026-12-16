@@ -1504,6 +1504,7 @@ async function openTermPane(name, autoFocus = true, requestedMode = null, auto =
   if (!auto) SdkView.selectMode(T.uid, null, T.mode === 'collapsed' && sessionHasChatView(T.uid) ? 'chat' : 'terminal');
   const pane = $('#termpane');
   pane.classList.remove('hidden');
+  syncRightTermClasses();
   layoutTermPane();
   renderTakeoverBtn();
   try { await terminalFontReady; } catch { /* 字体失败时继续用 Consola/monospace */ }
@@ -1511,6 +1512,7 @@ async function openTermPane(name, autoFocus = true, requestedMode = null, auto =
     if (openEpoch === termOpenEpoch) {
       pane.classList.add('hidden');
       $('#right').classList.remove('term-full');
+      syncRightTermClasses();
       renderTakeoverBtn();
     }
     return false;
@@ -1598,7 +1600,16 @@ function closeTermPane(preserveView = false) {
   pane.classList.add('hidden');
   pane.classList.remove('term-collapsed');
   $('#right').classList.remove('term-full');
+  syncRightTermClasses();
   renderTakeoverBtn();
+}
+
+function syncRightTermClasses() {
+  const pane = $('#termpane'), right = $('#right');
+  if (!pane || !right) return;
+  const open = !pane.classList.contains('hidden');
+  right.classList.toggle('has-term-open', open);
+  right.classList.toggle('has-term-final', open && pane.classList.contains('final-screen'));
 }
 
 function layoutTermPane() {
@@ -1606,6 +1617,7 @@ function layoutTermPane() {
   const right = $('#right');
   const desktop = !MOBILE.matches;
   const paneOpen = !pane.classList.contains('hidden');
+  syncRightTermClasses();
   const shell = typeof sessionTerminalFirst === 'function' && sessionTerminalFirst();
   right.classList.toggle('shell-session', typeof sessionIsPtyOnly === 'function' && sessionIsPtyOnly());
   right.classList.toggle('terminal-first', shell);
@@ -1791,6 +1803,7 @@ function sessionFinalScreenShown(uid) {
 
 function renderFinalScreenMode(view = currentTermViewObject()) {
   $('#termpane')?.classList.toggle('final-screen', !!view?.finalScreen);
+  syncRightTermClasses();
   const status = $('#term-final-status');
   if (status && view?.finalScreen) status.textContent = view.finalScreenStatus || '会话已结束 · 最后画面（只读）';
 }
@@ -2295,6 +2308,7 @@ function disposeTermView(name) {
     $('#termpane').classList.add('hidden');
     $('#termpane').classList.remove('term-collapsed');
     $('#right').classList.remove('term-full');
+    syncRightTermClasses();
   }
 }
 
@@ -2482,7 +2496,9 @@ async function pollTermList() {
 
 
 function bootTerm() {
-  loadTermList();
+  if (!T.listRequest && !(T.listLoaded && T.listLoadedAt && performance.now() - T.listLoadedAt < 2000)) {
+    loadTermList();
+  }
   if (SessionDockCapabilities.allows('terminal') && !SessionDockCapabilities.allows('live'))
     setTimeout(pollTermList, 3000);
 }

@@ -22,10 +22,13 @@ def main():
      context=browser.new_context(viewport={'width':width,'height':850},has_touch=True);page=context.new_page();requests=[]
      states={n.nid:{'configured':True,'stale':True,'started_at':'fixture-old','changed':['PRIVATE_TEST_FLAG']} for n in nodes}
      def env(route):
-      nid=route.request.url.split('/api/nodes/')[1].split('/')[0];route.fulfill(json=states[nid])
+      if '/api/nodes/' in route.request.url:
+       nid=route.request.url.split('/api/nodes/')[1].split('/')[0];route.fulfill(json=states[nid])
+      else:
+       route.fulfill(json={'nodes':states})
      def restart(route):
       requests.append(route.request.url);route.fulfill(status=503,json={'error':'isolated restart refused'})
-     page.route('**/api/nodes/*/api/shell-env',env);page.route('**/api/nodes/*/api/shell-env/restart',restart)
+     page.route('**/api/shell-env',env);page.route('**/api/nodes/*/api/shell-env/restart',restart)
      page.goto(base,wait_until='networkidle');notice=page.locator('#shell-env-notice');expect(notice).to_be_visible(timeout=10000)
      notice.get_by_role('button',name='重启 NodeA 后端',exact=True).click();expect(page.locator('.app-popup')).to_contain_text('isolated restart refused');page.locator('.app-popup .modal-close').click()
      assert len(requests)==1 and nodes[0].nid in requests[0]
@@ -50,14 +53,14 @@ def main():
      # Disabled source is a current product entry: pointer/keyboard cannot dispatch.
      unavailable=page.locator('#chips button[data-unavailable-reason]').first
      if unavailable.count():
-      request_count=[];page.on('request',lambda r:request_count.append(r.url) if r.method=='POST' else None)
+      request_count=[];page.on('request',lambda r:request_count.append(r.url) if r.method=='POST' and not r.url.endswith('/api/audit/browser') else None)
       box=unavailable.bounding_box();x=box['x']+box['width']/2;y=box['y']+box['height']/2
       page.mouse.click(x,y);page.mouse.dblclick(x,y);page.mouse.click(x,y,button='right')
       for _ in range(100):
        page.keyboard.press('Tab')
        if unavailable.evaluate('(el)=>el===document.activeElement'):break
       expect(unavailable).to_be_focused()
-      assert unavailable.get_attribute('title');assert not request_count
+      assert unavailable.get_attribute('title');assert not request_count,request_count
       done('sd.shell.unavailable','Unavailable chip remains focusable with reason; click/double/right click produce no POST',width)
      # The startup meta check reads a distinct served build; it is not invoked directly.
      context.close();context=browser.new_context(viewport={'width':width,'height':850});page=context.new_page()

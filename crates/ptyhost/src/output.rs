@@ -149,8 +149,13 @@ impl Client {
     }
 
     fn write_loop(&self, mut stream: Stream) {
+        const BATCH_BYTES: usize = 64 * 1024;
+        let mut batch: Vec<Arc<[u8]>> = Vec::new();
+        let mut coalesce: Vec<u8> = Vec::new();
+        let mut last_timeout = Some(WRITE_TIMEOUT);
         loop {
-            let frame = {
+            batch.clear();
+            let (batch_bytes, drain_deadline) = {
                 let mut queue = lock(&self.queue);
                 while queue.frames.is_empty() && !self.is_dead() && queue.drain_deadline.is_none() {
                     queue = self.changed.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -158,19 +163,35 @@ impl Client {
                 if self.is_dead() {
                     return;
                 }
-                match queue.frames.pop_front() {
-                    Some(frame) => {
-                        self.changed.notify_all();
-                        frame
+                let Some(first) = queue.frames.pop_front() else {
+                    drop(queue);
+                    self.disconnect();
+                    return;
+                };
+                let mut total = first.len();
+                batch.push(first);
+                while let Some(next) = queue.frames.front() {
+                    if total.saturating_add(next.len()) > BATCH_BYTES {
+                        break;
                     }
-                    None => {
-                        drop(queue);
-                        self.disconnect();
-                        return;
-                    }
+                    total += next.len();
+                    batch.push(queue.frames.pop_front().unwrap());
                 }
+                let drain_deadline = queue.drain_deadline;
+                self.changed.notify_all();
+                (total, drain_deadline)
             };
-            if self.write_frame(&mut stream, &frame).is_err() {
+            let result = if batch.len() == 1 {
+                self.write_bytes(&mut stream, &batch[0], drain_deadline, &mut last_timeout)
+            } else {
+                coalesce.clear();
+                coalesce.reserve(batch_bytes);
+                for frame in &batch {
+                    coalesce.extend_from_slice(frame);
+                }
+                self.write_bytes(&mut stream, &coalesce, drain_deadline, &mut last_timeout)
+            };
+            if result.is_err() {
                 crate::runtime_log::emit(
                     "warn",
                     "pty.attach_disconnected",
@@ -180,28 +201,51 @@ impl Client {
                 return;
             }
             let mut queue = lock(&self.queue);
-            queue.bytes = queue.bytes.saturating_sub(frame.len());
-            queue.count = queue.count.saturating_sub(1);
+            queue.bytes = queue.bytes.saturating_sub(batch_bytes);
+            queue.count = queue.count.saturating_sub(batch.len());
             self.changed.notify_all();
         }
     }
 
-    fn write_frame(&self, stream: &mut Stream, mut bytes: &[u8]) -> io::Result<()> {
+    fn write_bytes(
+        &self,
+        stream: &mut Stream,
+        mut bytes: &[u8],
+        mut drain_deadline: Option<Instant>,
+        last_timeout: &mut Option<Duration>,
+    ) -> io::Result<()> {
         let frame_deadline = Instant::now() + WRITE_TIMEOUT;
+        let mut first_attempt = true;
         while !bytes.is_empty() {
-            let deadline = lock(&self.queue)
-                .drain_deadline
-                .map_or(frame_deadline, |d| d.min(frame_deadline));
-            let left = deadline.saturating_duration_since(Instant::now());
-            if self.is_dead() || left.is_zero() {
+            if !first_attempt {
+                drain_deadline = lock(&self.queue).drain_deadline;
+            }
+            if self.is_dead() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "attach write deadline",
                 ));
             }
+            let desired_timeout = if first_attempt && drain_deadline.is_none() {
+                WRITE_TIMEOUT
+            } else {
+                let deadline = drain_deadline.map_or(frame_deadline, |d| d.min(frame_deadline));
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "attach write deadline",
+                    ));
+                }
+                left
+            };
             // An absolute frame deadline also bounds peers making tiny progress;
-            // write_all plus a per-syscall timeout alone does not do that.
-            stream.set_write_timeout(Some(left))?;
+            // steady-state single-write batches reuse the configured socket timeout.
+            if *last_timeout != Some(desired_timeout) {
+                stream.set_write_timeout(Some(desired_timeout))?;
+                *last_timeout = Some(desired_timeout);
+            }
+            first_attempt = false;
             match stream.write(bytes) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
                 Ok(n) => bytes = &bytes[n..],

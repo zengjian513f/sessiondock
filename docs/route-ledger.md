@@ -23,6 +23,7 @@ linked from [the documentation index](README.md).
 | Private move handoff | POST `/api/session/transfer/freeze`, `/api/session/transfer/abort`, `/api/session/transfer/switch`, `/api/session/transfer/activate`, `/api/session/transfer/retire` | authenticated node listener only |
 | Creation and control | POST `/api/term/create`, `/api/term/takeover`, `/api/term/kill`, `/api/term/bind`, `/api/term/discard`, `/api/session/stop`, `/api/session/freeze`; GET `/api/term/complete-dir`, `/api/term/models` | capability-gated |
 | Agent CLI versions | GET `/api/clients`; POST `/api/clients/update` (machine settings) | capability-gated |
+| Shell environment | GET `/api/shell-env` (node status; Hub aggregates online nodes into `nodes`), POST `/api/shell-env/restart` | capability-gated |
 | Terminal transport | POST `/api/term/claim`, `/api/term/send`, `/api/term/scroll`; WS `/api/term/attach` (`mode=grid` streams the server grid); GET `/api/term/grid/history` | capability-gated |
 | Terminal final screen | GET `/api/term/final` (an exited session's last screen, read-only, no lease) | capability-gated |
 | Files and media | POST `/api/session/resolve-files`, `/api/session/attachment`; GET `/api/session/file`, `/api/media/{token}` | capability-gated |

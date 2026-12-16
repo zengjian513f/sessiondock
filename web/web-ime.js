@@ -234,40 +234,50 @@ globalThis.WebIme = (() => {
     el.setSelectionRange(next, next);
   }
 
+  const CARET_MIRROR_PROPS = [
+    'boxSizing', 'width', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+    'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+    'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing',
+    'lineHeight', 'textTransform', 'wordSpacing', 'tabSize',
+  ];
+  let caretMirrorEl = null, caretMirrorText = null, caretMirrorMarker = null;
+  let caretMirrorTarget = null, caretMirrorWidth = -1, caretMirrorFont = '', caretMirrorLineH = 20;
+
+  function ensureCaretMirror() {
+    if (caretMirrorEl && caretMirrorEl.isConnected) return;
+    caretMirrorEl = document.createElement('div');
+    caretMirrorEl.setAttribute('aria-hidden', 'true');
+    caretMirrorEl.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;left:-99999px;top:0;word-wrap:break-word;overflow:hidden;contain:layout style;';
+    caretMirrorText = document.createTextNode('');
+    caretMirrorMarker = document.createElement('span');
+    caretMirrorMarker.textContent = '\u200b';
+    caretMirrorEl.append(caretMirrorText, caretMirrorMarker);
+    document.body.appendChild(caretMirrorEl);
+    caretMirrorTarget = null;
+  }
+
   function measureCaretRect(el) {
     const rect = el.getBoundingClientRect();
     if (typeof el.selectionStart !== 'number') {
       return { left: rect.left + 8, top: rect.top + 8, bottom: rect.bottom };
     }
-    const cs = getComputedStyle(el);
-    const mirror = document.createElement('div');
-    const props = [
-      'boxSizing', 'width', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
-      'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
-      'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing',
-      'lineHeight', 'textTransform', 'wordSpacing', 'tabSize',
-    ];
-    mirror.style.position = 'fixed';
-    mirror.style.visibility = 'hidden';
-    mirror.style.pointerEvents = 'none';
-    mirror.style.left = '-99999px';
-    mirror.style.top = '0';
-    mirror.style.whiteSpace = el.tagName === 'TEXTAREA' ? 'pre-wrap' : 'pre';
-    mirror.style.wordWrap = 'break-word';
-    mirror.style.overflow = 'hidden';
-    for (const p of props) mirror.style[p] = cs[p];
+    ensureCaretMirror();
+    if (caretMirrorTarget !== el || Math.abs(rect.width - caretMirrorWidth) > 0.5) {
+      const cs = getComputedStyle(el);
+      caretMirrorEl.style.whiteSpace = el.tagName === 'TEXTAREA' ? 'pre-wrap' : 'pre';
+      for (const p of CARET_MIRROR_PROPS) caretMirrorEl.style[p] = cs[p];
+      caretMirrorTarget = el;
+      caretMirrorWidth = rect.width;
+      caretMirrorFont = cs.font || `${cs.fontSize}|${cs.fontFamily}`;
+      caretMirrorLineH = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 14) * 1.4;
+    }
 
     const pos = el.selectionStart;
-    mirror.textContent = el.value.slice(0, pos);
-    const marker = document.createElement('span');
-    marker.textContent = '\u200b';
-    mirror.appendChild(marker);
-    document.body.appendChild(mirror);
+    caretMirrorText.data = el.value.slice(0, pos);
 
-    const lineH = parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 14) * 1.4;
-    const x = rect.left + marker.offsetLeft - el.scrollLeft;
-    const y = rect.top + marker.offsetTop - el.scrollTop;
-    mirror.remove();
+    const lineH = caretMirrorLineH;
+    const x = rect.left + caretMirrorMarker.offsetLeft - el.scrollLeft;
+    const y = rect.top + caretMirrorMarker.offsetTop - el.scrollTop;
 
     return {
       left: Math.max(rect.left, Math.min(rect.right - 16, x)),
@@ -488,9 +498,12 @@ globalThis.WebIme = (() => {
             }
           }
           this.renderPill();
-          if (!this.ac.signal.aborted && this.enabled) {
+          if (!this.ac.signal.aborted && this.enabled
+              && !document.hidden && !globalThis.SessionDockSleep?.sleeping) {
             clearTimeout(this.wsReconnectTimer);
             this.wsReconnectTimer = setTimeout(() => {
+              this.wsReconnectTimer = null;
+              if (document.hidden || globalThis.SessionDockSleep?.sleeping || !this.enabled || this.ac.signal.aborted) return;
               this.wsReconnectDelay = Math.min(8000, this.wsReconnectDelay * 1.6);
               this.connectWs();
             }, this.wsReconnectDelay);
@@ -1210,9 +1223,31 @@ globalThis.WebIme = (() => {
         if (this.kbVisible) this.notifyKeyboardHeight();
       }, { signal });
 
-      window.addEventListener('scroll', () => {
-        if (this.rawKeys && !this.kbVisible) this.positionFloat();
-      }, { signal, capture: true });
+      let scrollPosRaf = 0;
+      window.addEventListener('scroll', ev => {
+        if (!this.rawKeys || this.kbVisible) return;
+        const target = ev.target;
+        if (this.activeEl && target && target !== document && target !== window
+            && target !== this.activeEl && (!target.contains || !target.contains(this.activeEl))) return;
+        if (scrollPosRaf) return;
+        scrollPosRaf = requestAnimationFrame(() => {
+          scrollPosRaf = 0;
+          if (this.rawKeys && !this.kbVisible) this.positionFloat();
+        });
+      }, { signal, capture: true, passive: true });
+
+      const resumeWs = () => {
+        if (document.hidden || globalThis.SessionDockSleep?.sleeping) {
+          clearTimeout(this.wsReconnectTimer);
+          this.wsReconnectTimer = null;
+          return;
+        }
+        if (this.enabled && !this.wsConnected && !this.wsDisabledFallbackHttp && !this.wsReconnectTimer) {
+          this.connectWs();
+        }
+      };
+      document.addEventListener('visibilitychange', resumeWs, { signal });
+      window.addEventListener('sessiondock-sleep-resumed', resumeWs, { signal });
 
       window.addEventListener('blur', () => {
         this.abortSpaceVoiceHold(true);
@@ -2013,7 +2048,8 @@ globalThis.WebIme = (() => {
 
     loadPillPosition() {
       try {
-        const raw = localStorage.getItem(PILL_POS_STORAGE_KEY);
+        const storage = this.opts.storage;
+        const raw = storage ? storage.get(PILL_POS_STORAGE_KEY) : localStorage.getItem(PILL_POS_STORAGE_KEY);
         if (!raw) return null;
         const parsed = JSON.parse(raw);
         if (typeof parsed?.left === 'number' && typeof parsed?.top === 'number'
@@ -2026,8 +2062,15 @@ globalThis.WebIme = (() => {
 
     savePillPosition(pos) {
       try {
-        if (!pos) localStorage.removeItem(PILL_POS_STORAGE_KEY);
-        else localStorage.setItem(PILL_POS_STORAGE_KEY, JSON.stringify(pos));
+        const storage = this.opts.storage;
+        if (!pos) {
+          if (storage) storage.remove(PILL_POS_STORAGE_KEY);
+          else localStorage.removeItem(PILL_POS_STORAGE_KEY);
+        } else {
+          const encoded = JSON.stringify(pos);
+          if (storage) storage.set(PILL_POS_STORAGE_KEY, encoded);
+          else localStorage.setItem(PILL_POS_STORAGE_KEY, encoded);
+        }
       } catch {}
     }
 

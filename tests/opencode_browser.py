@@ -226,10 +226,10 @@ def main():
                 page.locator('#q').fill('')
                 page.locator('#q').press('Enter')
 
-                # ---- Picker: nine sources, one icon row on desktop and phone.
+                # ---- Picker: ten sources, one icon row on desktop and phone.
                 page.locator('#new-session').click()
                 labels = page.locator('#new-session-form .new-source label')
-                expect(labels).to_have_count(9)
+                expect(labels).to_have_count(10)
                 assert len(picker_rows(page)) == 1, picker_rows(page)
                 for label in labels.all():
                     scroll, client = label.locator('span').evaluate('e => [e.scrollWidth, e.clientWidth]')
@@ -318,7 +318,7 @@ def main():
                 page.locator('.dhead-actions [data-report-bug]').click()
                 expect(page.locator('#bug-report-dialog')).to_be_visible()
                 assert page.evaluate("[...document.querySelectorAll('#bug-report-source input')].map(i => i.value)") \
-                    == ['codex', 'kiro', 'codebuddy', 'droid', 'agy', 'grok', 'claude', 'opencode']
+                    == ['codex', 'kiro', 'codebuddy', 'droid', 'omp', 'agy', 'grok', 'claude', 'opencode']
                 page.keyboard.press('Escape')
                 expect(page.locator('#bug-report-dialog')).to_be_hidden()
 

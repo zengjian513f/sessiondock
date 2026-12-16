@@ -9,6 +9,14 @@ pub async fn inventory(registry: &Registry, client: &Client) -> Result<Value, Pr
         .map_err(|e| ProxyError::Invalid(e.message().into()))
 }
 
+/// Read-only inventory for `/api/sessions/relations` and `/api/session/info`:
+/// uses each node's cached session index instead of forcing full disk re-scans.
+pub async fn read_inventory(registry: &Registry, client: &Client) -> Result<Value, ProxyError> {
+    aggregate::sessions(registry, client, &[])
+        .await
+        .map_err(|e| ProxyError::Invalid(e.message().into()))
+}
+
 pub async fn prepare(
     registry: &Registry,
     client: &Client,

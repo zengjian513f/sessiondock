@@ -7,6 +7,7 @@ use tokio::time::{Duration, Instant, timeout, timeout_at};
 use crate::{Error, HostEvent, Result, TerminalSize};
 
 const HEADER_BYTES: usize = 5;
+const READ_CHUNK: usize = 64 * 1024;
 const FRAME_DATA: u8 = 1;
 const FRAME_RESIZE: u8 = 2;
 const FRAME_EXIT: u8 = 3;
@@ -33,12 +34,14 @@ pub(crate) async fn read_json<R: AsyncRead + Unpin>(
         if buffer.len() > max_line {
             return Err(Error::LineTooLarge);
         }
-        let mut chunk = [0_u8; 8192];
-        let length = reader.read(&mut chunk).await?;
+        buffer.reserve(READ_CHUNK);
+        let length = (&mut *reader)
+            .take(READ_CHUNK as u64)
+            .read_buf(buffer)
+            .await?;
         if length == 0 {
             return Err(Error::UnexpectedEof);
         }
-        buffer.extend_from_slice(&chunk[..length]);
     }
 }
 
@@ -60,6 +63,7 @@ pub(crate) async fn send_json<W: AsyncWrite + Unpin>(
 pub(crate) struct FrameReader<R> {
     reader: R,
     buffer: Vec<u8>,
+    pos: usize,
     max_frame: usize,
     frame_timeout: Option<Duration>,
     deadline: Option<Instant>,
@@ -76,10 +80,32 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         Self {
             reader,
             buffer,
+            pos: 0,
             max_frame,
             frame_timeout,
             deadline: None,
             ended: false,
+        }
+    }
+
+    fn unread(&self) -> &[u8] {
+        &self.buffer[self.pos..]
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        if self.pos == self.buffer.len() {
+            self.buffer.clear();
+            self.pos = 0;
+            return;
+        }
+        if self.pos >= READ_CHUNK || self.buffer.capacity() - self.buffer.len() < READ_CHUNK {
+            let remaining = self.buffer.len() - self.pos;
+            self.buffer.copy_within(self.pos.., 0);
+            self.buffer.truncate(remaining);
+            self.pos = 0;
         }
     }
 
@@ -98,16 +124,17 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 
     async fn next_inner(&mut self) -> Result<Option<HostEvent>> {
         loop {
-            if !self.buffer.is_empty() && self.deadline.is_none() {
+            if self.pos < self.buffer.len() && self.deadline.is_none() {
                 self.deadline = self.frame_timeout.map(|timeout| Instant::now() + timeout);
             }
-            if self.buffer.len() >= HEADER_BYTES {
-                let kind = self.buffer[0];
+            let unread = self.unread();
+            if unread.len() >= HEADER_BYTES {
+                let kind = unread[0];
                 if !matches!(kind, FRAME_DATA | FRAME_EXIT) {
                     return Err(Error::InvalidFrame);
                 }
                 let length = u32::from_be_bytes(
-                    self.buffer[1..HEADER_BYTES]
+                    unread[1..HEADER_BYTES]
                         .try_into()
                         .map_err(|_| Error::InvalidFrame)?,
                 ) as usize;
@@ -117,9 +144,13 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 let total = HEADER_BYTES
                     .checked_add(length)
                     .ok_or(Error::FrameTooLarge)?;
-                if self.buffer.len() >= total {
-                    let payload = self.buffer[HEADER_BYTES..total].to_vec();
-                    self.buffer.drain(..total);
+                if unread.len() >= total {
+                    let payload = unread[HEADER_BYTES..total].to_vec();
+                    self.pos += total;
+                    if self.pos == self.buffer.len() {
+                        self.buffer.clear();
+                        self.pos = 0;
+                    }
                     self.deadline = None;
                     if kind == FRAME_DATA {
                         return Ok(Some(HostEvent::Data(payload)));
@@ -145,23 +176,31 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                     }));
                 }
             }
-            let mut chunk = [0_u8; 8192];
+            self.compact_if_needed();
+            self.buffer.reserve(READ_CHUNK);
             let count = if let Some(deadline) = self.deadline {
-                timeout_at(deadline, self.reader.read(&mut chunk))
-                    .await
-                    .map_err(|_| Error::Timeout)??
+                timeout_at(
+                    deadline,
+                    (&mut self.reader)
+                        .take(READ_CHUNK as u64)
+                        .read_buf(&mut self.buffer),
+                )
+                .await
+                .map_err(|_| Error::Timeout)??
             } else {
-                self.reader.read(&mut chunk).await?
+                (&mut self.reader)
+                    .take(READ_CHUNK as u64)
+                    .read_buf(&mut self.buffer)
+                    .await?
             };
             if count == 0 {
                 self.ended = true;
-                return if self.buffer.is_empty() {
+                return if self.unread().is_empty() {
                     Ok(None)
                 } else {
                     Err(Error::UnexpectedEof)
                 };
             }
-            self.buffer.extend_from_slice(&chunk[..count]);
         }
     }
 }

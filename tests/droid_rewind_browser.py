@@ -14,13 +14,13 @@ from claude_sdk_browser import open_sdk, receipt
 from trash_interactions_browser import confirm, open_trash
 
 
-def check(f, base, screenshots):
+def check(f, base, screenshots, browser):
     original=f.path.read_text()
     existing=f.cwd/'existing.txt';created=f.cwd/'created.txt'
     existing.write_text('AFTER\n');created.write_text('CREATED\n')
-    with sync_playwright() as p:
-        browser=p.chromium.launch(headless=True)
-        page=browser.new_page(viewport={'width':1280,'height':900})
+    context=browser.new_context(viewport={'width':1280,'height':900})
+    try:
+        page=context.new_page()
         page.goto(base,wait_until='networkidle');uid=page.locator('#side .item[data-uid^="droid:"]').first.get_attribute('data-uid');open_sdk(page,f,expect,uid=uid)
         def dialog():
             page.locator('.sdk-history .msg[data-role="user"], .sdk-live .msg[data-role="user"]').first.get_by_role('button', name='回退对话与文件', exact=True).click()
@@ -62,8 +62,9 @@ def check(f, base, screenshots):
         assert any(row.get('session_id')==result['session_id'] for row in bindings.values()),bindings
         requests=[v for v in f.frames() if v.get('method')=='droid.execute_rewind'];assert len(requests)==2,requests
         assert requests[0]['params']['messageId']=='seed-user-0'
-        browser.close()
         return response.value.request.post_data_json,result['uid']
+    finally:
+        context.close()
 
 
 def seed_long_history(f):
@@ -102,11 +103,11 @@ def seed_long_history(f):
     f.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
 
 
-def check_long_history(f, base, screenshots, label):
+def check_long_history(f, base, screenshots, label, browser):
     original = f.path.read_text()
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page(viewport={'width': 1280, 'height': 900}, color_scheme='light')
+    context = browser.new_context(viewport={'width': 1280, 'height': 900}, color_scheme='light')
+    try:
+        page = context.new_page()
         page.goto(base, wait_until='networkidle')
         uid = page.locator('#side .item[data-uid^="droid:"]').first.get_attribute('data-uid')
         open_sdk(page, f, expect, uid=uid)
@@ -160,10 +161,11 @@ def check_long_history(f, base, screenshots, label):
         expect(history.get_by_text('Last retained question', exact=True)).to_be_in_viewport()
         if screenshots:
             page.screenshot(path=str(screenshots / f'{label}-long-rewind-mobile.png'), full_page=True)
-        browser.close()
+    finally:
+        context.close()
 
 
-def check_deleted_branch(f, branch, cached_list, extra, screenshots):
+def check_deleted_branch(f, branch, cached_list, extra, screenshots, browser):
     ledger = f.root / 'state/native-sdk-sessions.json'
     receipts = json.loads(ledger.read_text())
     branch_path = f.path.with_name(receipts[branch]['sid'] + '.jsonl')
@@ -171,10 +173,10 @@ def check_deleted_branch(f, branch, cached_list, extra, screenshots):
     receipts[branch].pop('sdk_persisted', None)
     ledger.write_text(json.dumps(receipts))
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        with f.server(BINARY, extra) as base:
-            page = browser.new_page(viewport={'width': 1440, 'height': 900}, color_scheme='light')
+    with f.server(BINARY, extra) as base:
+        context = browser.new_context(viewport={'width': 1440, 'height': 900}, color_scheme='light')
+        try:
+            page = context.new_page()
             # The frontend can already know the native row from a cached list
             # while the node has only its pending SDK receipt.
             list_url = re.compile(r'/api/sessions(?:\?|$)')
@@ -222,14 +224,17 @@ def check_deleted_branch(f, branch, cached_list, extra, screenshots):
             expect(page.locator('#trash-list')).to_contain_text(title)
             if screenshots:
                 page.screenshot(path=str(screenshots / 'droid-deleted-branch-wide-light.png'), full_page=True)
-            page.close()
+        finally:
+            context.close()
 
-        # Simulate a node upgraded after the original bug had already occurred.
-        receipts = json.loads(ledger.read_text())
-        receipts[branch].pop('sdk_persisted')
-        ledger.write_text(json.dumps(receipts))
-        with f.server(BINARY, extra) as base:
-            page = browser.new_page(viewport={'width': 390, 'height': 844}, color_scheme='dark')
+    # Simulate a node upgraded after the original bug had already occurred.
+    receipts = json.loads(ledger.read_text())
+    receipts[branch].pop('sdk_persisted')
+    ledger.write_text(json.dumps(receipts))
+    with f.server(BINARY, extra) as base:
+        context = browser.new_context(viewport={'width': 390, 'height': 844}, color_scheme='dark')
+        try:
+            page = context.new_page()
             page.goto(base, wait_until='networkidle')
             pending = page.request.get(base + '/api/term/list?force=1').json()['sdk_sessions']
             assert all(row['uid'] != branch for row in pending), pending
@@ -242,60 +247,69 @@ def check_deleted_branch(f, branch, cached_list, extra, screenshots):
             expect(page.locator('#trash-list')).to_contain_text('没有已删除的会话')
             expect(page.locator(f'#side .item[data-uid="{branch}"]')).to_be_attached()
             assert branch_path.is_file()
-        browser.close()
+        finally:
+            context.close()
 
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--screenshots',type=Path);args=parser.parse_args()
     if args.screenshots:args.screenshots.mkdir(parents=True,exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='sessiondock-droid-rewind-') as root:
-        f=DroidFixture(root)
-        trash = f.root / 'trash'
-        trash.mkdir()
-        extra = {'SESSIONDOCK_TRASH_DIR': str(trash)}
-        with f.server(BINARY,extra,preserve_sdkhosts=True) as base:replay,successor=check(f,base,args.screenshots)
-        attempts=len([v for v in f.frames() if v.get('method')=='droid.execute_rewind'])
-        with f.server(BINARY,extra,preserve_sdkhosts=True) as base,sync_playwright() as p:
-            browser=p.chromium.launch(headless=True);page=browser.new_page();page.goto(base,wait_until='networkidle')
-            result=page.request.post(base+'/api/native-sdk/rewind',data=replay)
-            assert result.ok,result.text()
-            assert receipt(result.json())['uid']==successor
-            assert len([v for v in f.frames() if v.get('method')=='droid.execute_rewind'])==attempts,'restart replay executed native rewind again'
-            cached_list = page.request.get(base + '/api/sessions?force=1').json()
-            assert any(row['uid'] == successor for row in cached_list['sessions'])
-            browser.close()
-        check_deleted_branch(f, successor, cached_list, extra, args.screenshots)
     from node_auth_fixtures import node_env,free_port,TOKEN
     from hub_fixtures import Hub
     from types import SimpleNamespace
-    with tempfile.TemporaryDirectory(prefix='sessiondock-droid-rewind-hub-') as root:
-        f=DroidFixture(root);port=free_port();extra=node_env(Path(root),port,'127.0.0.0/8')
-        with f.server(BINARY,extra):
-            hub_root=Path(root)/'hub';hub_root.mkdir()
-            hub=Hub(BINARY.with_name('sessiondock-hub'),hub_root,[SimpleNamespace(name='DroidNode',token=TOKEN,port=port)])
-            hub.start()
-            try:check(f,f'http://127.0.0.1:{hub.port}',None)
-            finally:hub.stop()
-    with tempfile.TemporaryDirectory(prefix='sessiondock-droid-rewind-history-') as root:
-        for label in ('node', 'hub'):
-            path = Path(root) / label
-            path.mkdir()
-            f = DroidFixture(path)
-            seed_long_history(f)
-            port = free_port()
-            with f.server(BINARY, node_env(path, port, '127.0.0.0/8')) as base:
-                if label == 'node':
-                    check_long_history(f, base, args.screenshots, label)
-                else:
-                    hub_root = path / 'hub'
-                    hub_root.mkdir()
-                    hub = Hub(BINARY.with_name('sessiondock-hub'), hub_root,
-                              [SimpleNamespace(name='DroidNode', token=TOKEN, port=port)])
-                    hub.start()
+    with sync_playwright() as p:
+        browser=p.chromium.launch(headless=True)
+        try:
+            with tempfile.TemporaryDirectory(prefix='sessiondock-droid-rewind-') as root:
+                f=DroidFixture(root)
+                trash = f.root / 'trash'
+                trash.mkdir()
+                extra = {'SESSIONDOCK_TRASH_DIR': str(trash)}
+                with f.server(BINARY,extra,preserve_sdkhosts=True) as base:replay,successor=check(f,base,args.screenshots,browser)
+                attempts=len([v for v in f.frames() if v.get('method')=='droid.execute_rewind'])
+                with f.server(BINARY,extra,preserve_sdkhosts=True) as base:
+                    context=browser.new_context()
                     try:
-                        check_long_history(f, f'http://127.0.0.1:{hub.port}', args.screenshots, label)
+                        page=context.new_page();page.goto(base,wait_until='networkidle')
+                        result=page.request.post(base+'/api/native-sdk/rewind',data=replay)
+                        assert result.ok,result.text()
+                        assert receipt(result.json())['uid']==successor
+                        assert len([v for v in f.frames() if v.get('method')=='droid.execute_rewind'])==attempts,'restart replay executed native rewind again'
+                        cached_list = page.request.get(base + '/api/sessions?force=1').json()
+                        assert any(row['uid'] == successor for row in cached_list['sessions'])
                     finally:
-                        hub.stop()
+                        context.close()
+                check_deleted_branch(f, successor, cached_list, extra, args.screenshots, browser)
+            with tempfile.TemporaryDirectory(prefix='sessiondock-droid-rewind-hub-') as root:
+                f=DroidFixture(root);port=free_port();extra=node_env(Path(root),port,'127.0.0.0/8')
+                with f.server(BINARY,extra):
+                    hub_root=Path(root)/'hub';hub_root.mkdir()
+                    hub=Hub(BINARY.with_name('sessiondock-hub'),hub_root,[SimpleNamespace(name='DroidNode',token=TOKEN,port=port)])
+                    hub.start()
+                    try:check(f,f'http://127.0.0.1:{hub.port}',None,browser)
+                    finally:hub.stop()
+            with tempfile.TemporaryDirectory(prefix='sessiondock-droid-rewind-history-') as root:
+                for label in ('node', 'hub'):
+                    path = Path(root) / label
+                    path.mkdir()
+                    f = DroidFixture(path)
+                    seed_long_history(f)
+                    port = free_port()
+                    with f.server(BINARY, node_env(path, port, '127.0.0.0/8')) as base:
+                        if label == 'node':
+                            check_long_history(f, base, args.screenshots, label, browser)
+                        else:
+                            hub_root = path / 'hub'
+                            hub_root.mkdir()
+                            hub = Hub(BINARY.with_name('sessiondock-hub'), hub_root,
+                                      [SimpleNamespace(name='DroidNode', token=TOKEN, port=port)])
+                            hub.start()
+                            try:
+                                check_long_history(f, f'http://127.0.0.1:{hub.port}', args.screenshots, label, browser)
+                            finally:
+                                hub.stop()
+        finally:
+            browser.close()
     print('Droid file rewind and long branch history Chromium node/Hub: PASS')
 
 

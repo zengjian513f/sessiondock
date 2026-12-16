@@ -46,14 +46,36 @@ macro_rules! dispatch {
 mod models;
 mod worker;
 
-fn blocking_io<T>(f: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(f)
-    } else {
-        f()
+const MAX_PERSISTED_RECEIPTS: usize = 256;
+const PERSISTED_RECEIPT_RETENTION_SECS: i64 = 7 * 24 * 3600;
+
+fn prune_persisted_receipts(rows: &mut BTreeMap<String, Value>) -> bool {
+    let mut persisted: Vec<(i64, String)> = rows
+        .iter()
+        .filter(|(_, row)| row["sdk_persisted"] == true)
+        .map(|(uid, row)| {
+            let created = row["created"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map_or(i64::MAX, |dt| dt.timestamp());
+            (created, uid.clone())
+        })
+        .collect();
+    if persisted.len() <= MAX_PERSISTED_RECEIPTS {
+        return false;
     }
+    persisted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let cutoff = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp()
+        - PERSISTED_RECEIPT_RETENTION_SECS;
+    let excess = persisted.len() - MAX_PERSISTED_RECEIPTS;
+    let mut removed = false;
+    for (created, uid) in persisted.into_iter().take(excess) {
+        if created < cutoff {
+            rows.remove(&uid);
+            removed = true;
+        }
+    }
+    removed
 }
 
 pub struct NativeSdks {
@@ -71,10 +93,10 @@ pub struct NativeSdks {
     profiles: BTreeMap<String, crate::lifecycle::launcher::CliProfile>,
     model_catalogs: Mutex<BTreeMap<String, (String, u64, Value)>>,
     model_refresh_at: Mutex<BTreeMap<String, Instant>>,
-    model_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    model_locks: crate::sdk_common::WeakLocks,
     input_queue: input_queue::Journal,
     queue_workers: Mutex<BTreeSet<String>>,
-    stopped: Mutex<BTreeSet<String>>,
+    stopped: Mutex<crate::sdk_common::BoundedSet>,
     queue_wake: tokio::sync::Notify,
     shutdown: CancellationToken,
 }
@@ -212,10 +234,10 @@ impl NativeSdks {
             profiles,
             model_catalogs: Mutex::new(BTreeMap::new()),
             model_refresh_at: Mutex::new(BTreeMap::new()),
-            model_locks: Mutex::new(BTreeMap::new()),
+            model_locks: crate::sdk_common::WeakLocks::default(),
             input_queue,
             queue_workers: Mutex::new(BTreeSet::new()),
-            stopped: Mutex::new(BTreeSet::new()),
+            stopped: Mutex::new(crate::sdk_common::BoundedSet::new(4096)),
             queue_wake: tokio::sync::Notify::new(),
             shutdown,
         });
@@ -603,7 +625,8 @@ impl NativeSdks {
                 }
             }
         }
-        if let Some(next) = next {
+        if let Some(mut next) = next {
+            prune_persisted_receipts(&mut next);
             self.save(&next)?;
             *rows = next;
         }
@@ -630,7 +653,7 @@ impl NativeSdks {
         let Some(path) = path else {
             return Ok(());
         };
-        blocking_io(|| crate::sdk_common::save_atomic(path, rows))
+        crate::sdk_common::save_atomic(path, rows)
             .map_err(|error| format!("SDK 创建回执保存失败：{error}"))
     }
 
@@ -1017,6 +1040,7 @@ impl NativeSdks {
             let mut rows = self.receipts.lock().expect("SDK receipts");
             let mut next = rows.clone();
             next.insert(uid.to_owned(), row.clone());
+            prune_persisted_receipts(&mut next);
             self.save(&next)?;
             *rows = next;
             let mut result = result;

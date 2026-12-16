@@ -138,6 +138,9 @@ pub(super) async fn handle_local_route(
             &json!({"mode": "hub", "nodes": registry.public(), "machines": registry.machines()}),
         )?));
     }
+    if *method == Method::GET && path == "/api/shell-env" {
+        return Ok(Ok(ok(&aggregate_shell_env(registry, client).await)?));
+    }
     if *method == Method::GET && path == "/api/events" {
         return Ok(Ok(ui_events_response(state, request.uri())));
     }
@@ -226,6 +229,41 @@ fn ui_events_response(state: &HubState, uri: &Uri) -> Response {
     )
 }
 
+async fn aggregate_shell_env(
+    registry: &crate::hub::Registry,
+    client: &crate::hub::Client,
+) -> Value {
+    let nodes = registry
+        .all()
+        .into_iter()
+        .filter(|node| !registry.offline(&node.id));
+    let replies = futures_util::stream::iter(nodes.map(|node| async move {
+        let result = registry
+            .request(
+                client,
+                &node,
+                "/api/shell-env",
+                "GET",
+                None,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+        (node.id, result)
+    }))
+    .buffer_unordered(16)
+    .collect::<Vec<_>>()
+    .await;
+    let mut map = Map::new();
+    for (id, result) in replies {
+        if let Ok((200, value)) = result
+            && value.is_object()
+        {
+            map.insert(id, value);
+        }
+    }
+    json!({"nodes": Value::Object(map)})
+}
+
 pub(super) async fn handle_relations_info(
     state: &HubState,
     path: &str,
@@ -233,7 +271,7 @@ pub(super) async fn handle_relations_info(
 ) -> Result<Response, Reply> {
     let registry = &state.registry;
     let client = &state.client;
-    let inventory = crate::hub::relations::inventory(registry, client).await?;
+    let inventory = crate::hub::relations::read_inventory(registry, client).await?;
     if path == "/api/sessions/relations" {
         return ok(&crate::api::relations::top_level_catalog(inventory));
     }

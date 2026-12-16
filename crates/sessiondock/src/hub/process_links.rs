@@ -34,12 +34,16 @@ async fn tick(
     sent: &BTreeMap<String, serde_json::Value>,
     baselines: &mut BTreeMap<String, (Target, sync::Remote)>,
 ) -> BTreeMap<String, serde_json::Value> {
-    let targets: Vec<_> = registry
+    let all_targets: Vec<_> = registry
         .all()
         .into_iter()
         .filter_map(|n| registry.target(&n).ok().map(|t| (n.id, t)))
         .collect();
-    baselines.retain(|id, _| targets.iter().any(|(current, _)| current == id));
+    baselines.retain(|id, _| all_targets.iter().any(|(current, _)| current == id));
+    let targets: Vec<_> = all_targets
+        .into_iter()
+        .filter(|(id, _)| !registry.offline(id))
+        .collect();
     let fetched: Vec<_> = stream::iter(targets.clone())
         .map(|(id, target)| {
             let baseline = baselines
@@ -138,7 +142,7 @@ async fn fetch(
     }
     let received = async {
         let response = client
-            .open(
+            .open_pooled_with(
                 target,
                 Request {
                     method: "GET",
@@ -148,6 +152,8 @@ async fn fetch(
                     connect: Duration::from_secs(3),
                     idle: Duration::from_secs(3),
                 },
+                true,
+                true,
             )
             .await
             .ok()?;
@@ -160,17 +166,26 @@ async fn fetch(
         // same history on every retry. Legacy node replies retain their limit.
         let limit = if incremental { usize::MAX } else { JSON_LIMIT };
         let pending = response.header(sync::SDK_LAUNCHES) == Some("1");
+        let gzipped = response.is_gzip();
         let raw = response.into_body().read_to_end(limit).await.ok()?;
-        Some((incremental, pending, raw))
+        Some((incremental, pending, gzipped, limit, raw))
     }
     .await;
-    let Some((incremental, pending, raw)) = received else {
+    let Some((incremental, pending, gzipped, limit, raw)) = received else {
         // A failed poll is a gap, never a fresh observation of cached evidence.
         return (baseline, None);
     };
     let id = id.to_owned();
     client
         .work(move || {
+            let raw = if gzipped && !raw.is_empty() {
+                match super::client::decode_gzip_bounded(&raw, limit) {
+                    Ok(decoded) => decoded,
+                    Err(_) => return (baseline, None),
+                }
+            } else {
+                raw
+            };
             let report = if incremental {
                 match serde_json::from_slice::<sync::Update>(&raw) {
                     Ok(update)
