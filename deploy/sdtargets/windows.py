@@ -573,7 +573,7 @@ class WindowsNode(TargetHandler):
         line = f"{self.a.commit} {self.a.short} {self.a.built_at} dirty={int(self.a.dirty)}"
         if re.fullmatch(r"[A-Za-z0-9._:=+ -]+", line):
             self.sh.run(
-                f'if not exist "{self.prefix}\\etc" mkdir "{self.prefix}\\etc" & '
+                f'(if not exist "{self.prefix}\\etc" mkdir "{self.prefix}\\etc") & '
                 f'(echo {line})> "{self.prefix}\\etc\\deployed-commit"',
                 timeout=30, check=True,
             )
