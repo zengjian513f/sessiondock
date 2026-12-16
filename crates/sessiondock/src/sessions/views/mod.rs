@@ -937,6 +937,7 @@ pub(crate) fn parse_candidate_retaining(
             && raw_index.probe_digest() == Some(previous.raw_index.committed_digest())
     });
     let (mut meta, events, provider_error, append_projection) = if candidate.source == "agy"
+        && retain
         && record_batch.sidecars.is_empty()
         && options.agent.is_empty()
         && options.declared_tip.is_none()
@@ -2203,7 +2204,7 @@ fn view_meta(request: &ViewRequest, parsed: &Parsed) -> Result<Value, SessionErr
         if parsed.meta["timeline_pin"].is_object() {
             meta["timeline_pin"] = parsed.meta["timeline_pin"].clone();
         }
-        meta["migration_warnings"] = merged_warnings(&meta, parsed);
+        meta["migration_warnings"] = parsed_warnings(parsed);
         return Ok(meta);
     }
     let item = meta["agent_items"]
@@ -2235,7 +2236,7 @@ fn view_meta(request: &ViewRequest, parsed: &Parsed) -> Result<Value, SessionErr
             meta[field] = value.clone()
         }
     }
-    meta["migration_warnings"] = merged_warnings(&meta, parsed);
+    meta["migration_warnings"] = parsed_warnings(parsed);
     let object = meta.as_object_mut().expect("metadata object");
     object.remove("cursor");
     // A display pin applies to the main transcript only, never to a
@@ -2244,37 +2245,15 @@ fn view_meta(request: &ViewRequest, parsed: &Parsed) -> Result<Value, SessionErr
     Ok(meta)
 }
 
-/// The row's head/tail notes with the projection's whole-file notes merged
-/// in: a note with the same label (text before ` ×`, or the overflow line)
-/// takes the projection's exact count in place, everything else (lineage
-/// truncation) is appended. Only a supported parse reaches here, so both
-/// lists are notes, never a hard reason.
-fn merged_warnings(meta: &Value, parsed: &Parsed) -> Value {
-    fn label(note: &str) -> &str {
-        if note.starts_with("另有 ") {
-            return "另有";
-        }
-        note.rsplit_once(" ×").map_or(note, |(label, _)| label)
-    }
-    let mut merged = meta["migration_warnings"]
+/// Authoritative whole-file non-fatal notes from the completed projection.
+/// Replaces head/tail summary notes so stale warnings cleared by a full parse
+/// never linger on the opened detail view.
+fn parsed_warnings(parsed: &Parsed) -> Value {
+    parsed.meta["migration_warnings"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    for note in parsed.meta["migration_warnings"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        match merged.iter().position(|known| label(known) == label(note)) {
-            Some(index) => merged[index] = note.to_owned(),
-            None => merged.push(note.to_owned()),
-        }
-    }
-    json!(merged)
+        .cloned()
+        .map(Value::Array)
+        .unwrap_or_else(|| json!([]))
 }
 
 struct Built {

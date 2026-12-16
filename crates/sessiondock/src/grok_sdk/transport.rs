@@ -36,6 +36,7 @@ pub(super) struct Connection {
     wake: Notify,
     pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
     live: Arc<Mutex<Live>>,
+    secrets: Vec<String>,
     pub alive: Arc<AtomicBool>,
     pub stop: CancellationToken,
     pub done: CancellationToken,
@@ -51,6 +52,7 @@ impl Connection {
         shutdown: CancellationToken,
         root: &Path,
         checkpoint: PathBuf,
+        secrets: Vec<String>,
     ) -> Result<Arc<Self>, String> {
         let host_dir = root.join("sdkhost");
         private_dir(&host_dir).map_err(error)?;
@@ -86,11 +88,15 @@ impl Connection {
             state.save_checkpoint().map_err(error)?;
         }
         let client = if resumed {
-            Client::attach(&host_dir, &key).await
+            crate::sdk_common::host::attach_after_boot(&host_dir, &key)
+                .await
+                .map_err(error)?
+                .ok_or_else(|| "grok_sdk_recovery_missing".to_owned())?
         } else {
-            Client::launch_or_attach(&host_dir, &key, &command).await
-        }
-        .map_err(error)?;
+            Client::launch_or_attach(&host_dir, &key, &command)
+                .await
+                .map_err(error)?
+        };
         let status = client.status().await.map_err(error)?;
         let journal_path = checkpoint.with_file_name(format!("{key}-transport.json"));
         let journal = match std::fs::read(&journal_path) {
@@ -137,6 +143,7 @@ impl Connection {
             wake: Notify::new(),
             pending: Mutex::new(HashMap::new()),
             live: live.clone(),
+            secrets,
             alive: Arc::new(AtomicBool::new(true)),
             stop: CancellationToken::new(),
             done: CancellationToken::new(),
@@ -270,10 +277,16 @@ impl Connection {
             if message["error"]["message"] == "Authentication required" {
                 Err("grok_sdk_auth_required: Grok 原生认证不可用；请先在 CLI 配置认证，本桥接不启动登录流程".into())
             } else {
-                Err(format!(
-                    "grok_sdk_native_error: code {}",
-                    message["error"]["code"]
-                ))
+                let code = &message["error"]["code"];
+                let detail = message["error"]["message"]
+                    .as_str()
+                    .map(|m| crate::sdk_common::redact(m.to_owned(), &self.secrets))
+                    .map(|m| m.trim().to_owned())
+                    .filter(|m| !m.is_empty());
+                match detail {
+                    Some(detail) => Err(format!("grok_sdk_native_error: code {code}: {detail}")),
+                    None => Err(format!("grok_sdk_native_error: code {code}")),
+                }
             }
         } else {
             Ok(message["result"].clone())
@@ -403,9 +416,15 @@ async fn run(
     let mut last_publish = std::time::Instant::now();
     let outcome:Result<(),String>=async{loop{
         if shutdown.is_cancelled(){detached=true;return Ok(());}
-        if connection.stop.is_cancelled()&&!signal_sent{
-            client.signal(9).await.map_err(error)?;
-            signal_sent=true;deliberate=true;
+        if connection.stop.is_cancelled() && !signal_sent {
+            signal_sent = true;
+            deliberate = true;
+            if let Err(err) = client.signal(9).await {
+                let exited = client.status().await.ok().is_some_and(|s| s.exit.is_some());
+                if !exited {
+                    return Err(error(err));
+                }
+            }
         }
         let entries=connection.journal.lock().unwrap().entries.clone();
         for entry in &entries[sent..]{

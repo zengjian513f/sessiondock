@@ -238,8 +238,11 @@ impl Quotas {
                 // Re-read the account after sending. A failed verification
                 // leaves the original successful snapshot available.
                 let mut completed = self.refresh[slot].lock().await;
-                if let Ok(Ok(fresh)) =
-                    tokio::time::timeout(Duration::from_secs(25), query(profile, None)).await
+                if let Ok(Ok(fresh)) = tokio::time::timeout(
+                    Duration::from_secs(25),
+                    query(profile, self.kiro_home.as_deref()),
+                )
+                .await
                     && save(&path, &fresh).is_ok()
                 {
                     value = fresh;

@@ -1,7 +1,7 @@
 //! Restartable stream transport. Only this adapter interprets CodeBuddy frames.
 use super::*;
 use crate::sdk_common::hosted::{
-    HostedSessionRef, Projection, RetirePolicy, SpawnOutcome, Stdout, fail_write,
+    HostedSessionRef, MilestoneBatch, Projection, RetirePolicy, SpawnOutcome, Stdout, fail_write,
     prepare_hosted_client, reattach_session, recover_session, retire_written_stream_request,
     spawn_hosted_runtime, wait_pending_initialize,
 };
@@ -88,7 +88,9 @@ impl Bridge {
                 live.native_running = false;
                 live.replaying = session.path.is_file() || session.fork_source.is_some();
                 live.background_tasks.clear();
+                live.streaming_message.clear();
                 live.streaming_blocks.clear();
+                live.streaming_rows.clear();
                 live.control_requests.clear();
                 live.save_checkpoint().map_err(error)?;
             }
@@ -121,15 +123,16 @@ impl Bridge {
                     command.arg("--effort").arg(effort);
                 }
             }
-            command.current_dir(&session.cwd);
+            command
+                .env("CODEBUDDY_CONFIG_DIR", self.native_home()?)
+                .current_dir(&session.cwd);
             Client::launch_or_attach(&directory, &key, &command)
                 .await
                 .map_err(error)?
         };
         let projection = SessionProjection {
             session: session.clone(),
-            pending_projection: false,
-            last_publish: std::time::Instant::now(),
+            batch: MilestoneBatch::new(),
         };
         let (status, stop) = match spawn_hosted_runtime(
             "codebuddy",
@@ -206,8 +209,7 @@ impl Live {
 
 struct SessionProjection {
     session: Arc<Session>,
-    pending_projection: bool,
-    last_publish: std::time::Instant,
+    batch: MilestoneBatch,
 }
 
 impl Projection for SessionProjection {
@@ -227,50 +229,24 @@ impl Projection for SessionProjection {
 
     fn stdout(&mut self, batch: Stdout<'_>) -> Result<(), String> {
         let session = &self.session;
-        let mut offset_dirty = false;
         for (next, line) in batch.lines() {
             if line.iter().all(u8::is_ascii_whitespace) {
                 lock(&session.live).stdout_offset = next;
-                offset_dirty = true;
+                self.batch.mark_whitespace();
                 continue;
             }
             let frame: Value = serde_json::from_slice(line)
                 .map_err(|_| "codebuddy_sdk: invalid native stream-json output")?;
-            match protocol::observe_at(session, frame, Some(next), || batch.received_at(next)) {
-                protocol::Observation::OffsetOnly => offset_dirty = true,
-                protocol::Observation::Projected => {
-                    offset_dirty = true;
-                    self.pending_projection = true;
-                }
-                protocol::Observation::Published => {
-                    offset_dirty = false;
-                    self.pending_projection = false;
-                    self.last_publish = std::time::Instant::now();
-                }
-            }
+            let step = protocol::observe_at(session, frame, Some(next), || batch.received_at(next));
+            self.batch.record(step);
             if let Some(error) = lock(&session.live).last_checkpoint_error.clone() {
                 return Err(error);
             }
         }
-        if self.pending_projection
-            && batch.offset >= batch.live_start
-            && (batch.catching_up
-                || batch.offset >= batch.live_end
-                || self.last_publish.elapsed() >= Duration::from_millis(100))
-        {
-            let mut live = lock(&session.live);
-            session.publish_throttled(&mut live);
-            if let Some(error) = &live.last_checkpoint_error {
-                return Err(error.clone());
-            }
-            self.pending_projection = false;
-            self.last_publish = std::time::Instant::now();
-        } else if offset_dirty {
-            lock(&session.live)
-                .save_checkpoint_throttled()
-                .map_err(error)?;
-        }
-        Ok(())
+        self.batch
+            .finish("codebuddy", &batch, &session.live, |live, force| {
+                session.publish_with(live, force);
+            })
     }
 
     fn stderr(&self, line: String) {

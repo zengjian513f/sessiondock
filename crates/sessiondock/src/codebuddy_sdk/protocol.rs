@@ -26,11 +26,7 @@ fn stream_state(live: &mut Live) -> StreamEventState<'_> {
     }
 }
 
-pub(super) enum Observation {
-    OffsetOnly,
-    Projected,
-    Published,
-}
+pub(super) use crate::sdk_common::hosted::StreamStep as Observation;
 
 pub(super) fn observe_at(
     session: &Session,
@@ -99,6 +95,7 @@ pub(super) fn observe_at(
         live.streaming_rows.clear();
     }
     live.message_time = crate::sdk_message_time::MessageTime::new(&frame, received());
+    let mut milestone = false;
     match frame["type"].as_str().unwrap_or("") {
         "control_response" => {
             let response = &frame["response"];
@@ -133,9 +130,12 @@ pub(super) fn observe_at(
                     _ => {}
                 }
             }
-            if let Some(id) = response["request_id"].as_str()
-                && let Some(waiter) = live.controls.remove(id)
-            {
+            let waiter = response["request_id"]
+                .as_str()
+                .and_then(|id| live.controls.remove(id));
+            session.publish(&mut live);
+            drop(live);
+            if let Some(waiter) = waiter {
                 let result = if response["subtype"] == "error" {
                     Err(format!(
                         "codebuddy_sdk_rejected: {}",
@@ -151,13 +151,13 @@ pub(super) fn observe_at(
                 };
                 let _ = waiter.send(result);
             }
-            session.publish(&mut live);
             return Observation::Published;
         }
         "control_request" => {
             let Some(key) = frame["request_id"].as_str() else {
                 return Observation::OffsetOnly;
             };
+            milestone = true;
             let native = &frame["request"];
             if native["subtype"] == "can_use_tool" {
                 live.requests
@@ -176,6 +176,7 @@ pub(super) fn observe_at(
             }
         }
         "control_cancel_request" => {
+            milestone = true;
             if let Some(key) = frame["request_id"].as_str()
                 && let Some(card) = live.requests.remove(key)
             {
@@ -250,6 +251,7 @@ pub(super) fn observe_at(
             stream_state(&mut live).observe_stream_event(&frame["event"]);
         }
         "result" => {
+            milestone = true;
             usage::result(&mut live, &frame);
             let live = &mut *live;
             let fallback_id = live.seq;
@@ -302,6 +304,7 @@ pub(super) fn observe_at(
                     &["task_started", "task_updated", "task_notification"],
                 )
             };
+            milestone |= outcome.milestone;
             if outcome.init_ok && frame["session_id"] == session.sid {
                 live.parent_initialized = Some(true);
             }
@@ -321,7 +324,11 @@ pub(super) fn observe_at(
         }
         _ => {}
     }
-    Observation::Projected
+    if milestone {
+        Observation::Milestone
+    } else {
+        Observation::Delta
+    }
 }
 
 /// The caller answers one native card. CodeBuddy's `can_use_tool` reply is

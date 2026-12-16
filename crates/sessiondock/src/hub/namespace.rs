@@ -174,6 +174,8 @@ pub fn public_payload(mut data: Value, node: &Node, path: &str) -> Value {
             | "/api/codex-sdk/fork"
             | "/api/native-sdk/create"
             | "/api/native-sdk/fork"
+            | "/api/native-sdk/compact"
+            | "/api/native-sdk/rewind"
     ) && let Some(row) = result.get_mut("session").and_then(Value::as_object_mut)
     {
         decorate_row(row, node, false, false);

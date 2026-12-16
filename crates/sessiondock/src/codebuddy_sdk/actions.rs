@@ -86,24 +86,39 @@ impl Bridge {
             lock(&self.state)
                 .sessions
                 .insert(uid.clone(), session.clone());
-            self.ensure(&session).await?;
-            // initialize replies before the native resume/fork finishes. Await the
-            // CLI-created identity, without a fabricated user/model turn.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-            while !session.path.is_file() {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err("codebuddy_sdk: native fork persistence not confirmed".into());
+            let fork_result: Result<Value, String> = async {
+                self.ensure(&session).await?;
+                // initialize replies before the native resume/fork finishes. Await the
+                // CLI-created identity, without a fabricated user/model turn.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                while !session.path.is_file() {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err("codebuddy_sdk: native fork persistence not confirmed".into());
+                    }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                if let Some(before) = before {
+                    Self::preview_rewind(&session, before).await?;
+                    Self::rewind(&session, before).await?;
+                }
+                let mut receipt = session.receipt();
+                receipt["session"] = json!({"uid":uid,"sid":sid,"source":"codebuddy","cwd":session.cwd,
+                    "title":"分支会话","model":lock(&session.live).model});
+                Ok(receipt)
             }
-            if let Some(before) = before {
-                Self::preview_rewind(&session, before).await?;
-                Self::rewind(&session, before).await?;
+            .await;
+            if fork_result.is_err() {
+                let _ = stop_session("CodeBuddy", &session.live, &session.stop).await;
+                let mut state = lock(&self.state);
+                if state
+                    .sessions
+                    .get(&uid)
+                    .is_some_and(|current| Arc::ptr_eq(current, &session))
+                {
+                    state.sessions.remove(&uid);
+                }
             }
-            let mut receipt = session.receipt();
-            receipt["session"] = json!({"uid":uid,"sid":sid,"source":"codebuddy","cwd":session.cwd,
-                "title":"分支会话","model":lock(&session.live).model});
-            Ok(receipt)
+            fork_result
         }
         .await;
         let mut live = lock(&source.live);
@@ -150,7 +165,9 @@ impl Bridge {
         }
         let mut live = lock(&session.live);
         live.items.clear();
+        live.streaming_message.clear();
         live.streaming_blocks.clear();
+        live.streaming_rows.clear();
         live.error = None;
         live.error_kind = None;
         live.last_turn = Value::Null;

@@ -42,7 +42,9 @@ pub async fn plan(
     let (trash, transfer) = services(&state)?;
     let result = tokio::task::spawn_blocking(move || {
         let snapshot = transfer.inventory_snapshot().map_err(error)?;
-        let group = transfer.group_in(&request.uid, &snapshot).map_err(error)?;
+        let group = transfer
+            .tree_delete_group_in(&request.uid, &snapshot)
+            .map_err(error)?;
         Ok::<_, ApiError>(tree::preview(&trash.plan_tree(&group)?))
     })
     .await
@@ -108,7 +110,9 @@ async fn execute(
     let (plan, snapshot) = tokio::task::spawn_blocking(move || {
         let _scope = tr.tree_progress.enter(&id);
         let snapshot = service.inventory_snapshot().map_err(error)?;
-        let group = service.group_in(&uid, &snapshot).map_err(error)?;
+        let group = service
+            .tree_delete_group_in(&uid, &snapshot)
+            .map_err(error)?;
         if tree::members(&group) != expected {
             return Err(error("会话树成员已变化，请重新预览后确认"));
         }
@@ -160,6 +164,9 @@ async fn execute(
     let deleted = deleted?;
     progress.set(95);
     super::trash::retire_deleted_launches(&state, &deleted, &rows).await;
+    if !deleted.is_empty() {
+        state.ui_events.publish_sessions();
+    }
     progress.set(100);
     Ok(deleted)
 }

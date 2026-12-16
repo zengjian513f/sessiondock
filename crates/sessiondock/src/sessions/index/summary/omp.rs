@@ -37,7 +37,7 @@ pub(in crate::sessions) fn model_label(record: &Value) -> Option<String> {
                 .as_str()
                 .filter(|p| !p.is_empty());
             Some(match provider {
-                Some(p) if !model.contains('/') => format!("{p}/{model}"),
+                Some(p) if !model.starts_with(&format!("{p}/")) => format!("{p}/{model}"),
                 _ => model.to_owned(),
             })
         }
@@ -76,6 +76,7 @@ pub(in crate::sessions) fn first_user_title<'a>(
         if v["type"] == "message"
             && v["message"]["role"] == "user"
             && let Ok(text) = flatten_text(&v["message"]["content"])
+            && !text.trim().is_empty()
         {
             let title = title_from_text(&text);
             if !title.is_empty() {
@@ -86,34 +87,32 @@ pub(in crate::sessions) fn first_user_title<'a>(
     None
 }
 
-fn turn_state(records: &Records) -> Option<&'static str> {
-    for record in records.all().rev() {
-        let v = &*record.value;
-        if v["type"] != "message" {
-            continue;
-        }
-        let msg = &v["message"];
-        match msg["role"].as_str()? {
-            "assistant" => {
-                return match msg["stopReason"].as_str() {
-                    Some("aborted") => Some("aborted"),
-                    Some("error") => Some("failed"),
-                    Some("toolUse") => Some("working"),
-                    Some("stop" | "length") => Some("idle"),
-                    _ if msg["errorMessage"]
-                        .as_str()
-                        .is_some_and(|e| !e.trim().is_empty()) =>
-                    {
-                        Some("failed")
-                    }
-                    _ => Some("idle"),
-                };
-            }
-            "user" | "toolResult" => return Some("working"),
-            _ => continue,
-        }
+pub(in crate::sessions::index) fn turn_state_of(v: &Value) -> Option<&'static str> {
+    if v["type"] != "message" {
+        return None;
     }
-    None
+    let msg = &v["message"];
+    match msg["role"].as_str()? {
+        "assistant" => Some(match msg["stopReason"].as_str() {
+            Some("aborted") => "aborted",
+            Some("error") => "failed",
+            Some("toolUse") => "working",
+            Some("stop" | "length") => "idle",
+            _ if msg["errorMessage"]
+                .as_str()
+                .is_some_and(|e| !e.trim().is_empty()) =>
+            {
+                "failed"
+            }
+            _ => "idle",
+        }),
+        "user" | "toolResult" => Some("working"),
+        _ => None,
+    }
+}
+
+fn turn_state(records: &Records) -> Option<&'static str> {
+    records.all().rev().find_map(|record| turn_state_of(&record.value))
 }
 
 pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
@@ -141,6 +140,7 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
         .clone()
         .find(|v| v["type"] == "session_init")
         .and_then(|v| v["task"].as_str())
+        .filter(|t| !t.trim().is_empty())
         .map(title_from_text)
         .filter(|t| !t.is_empty());
 
@@ -170,14 +170,17 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
             .filter_map(|r| r.value.get("id")),
     );
 
-    let parent_session = session
-        .and_then(|s| s["parentSession"].as_str())
-        .filter(|p| !p.is_empty());
+    let parent_session = session.and_then(|s| {
+        s["parentSession"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .or_else(|| s["continuationOf"].as_str().filter(|p| !p.is_empty()))
+    });
     let parent_sid = parent_session.map(|p| stem_sid(Path::new(p)));
     let is_subagent = input.agent_id.is_some()
         || session
             .and_then(|s| s["forkTrigger"].as_str())
-            .is_some_and(|t| t == "subagent");
+            .is_some_and(|t| matches!(t, "subagent" | "task"));
 
     let agent = if is_subagent {
         let agent_id = input

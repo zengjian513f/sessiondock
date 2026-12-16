@@ -456,7 +456,25 @@ def main():
             expect(machine.locator('.quota-cards')).to_have_text(['N/A'])
             expect(page.locator('#quota-refresh')).to_be_enabled()
             page.keyboard.press('Escape');page.unroute('**/api/quotas');page.unroute('**/api/quotas/refresh*')
-            (root/'fail').unlink();(root/'used').write_text('31')
+            (root/'fail').unlink()
+            # Hub standalone quotas.html inherits both bare sessiondock.hub.theme and mount-keyed sessiondock.hub./.theme.
+            for key in ('sessiondock.hub.theme', 'sessiondock.hub./.theme'):
+                for theme in ('dark', 'light'):
+                    page.evaluate("""([key, theme]) => {
+                        localStorage.removeItem('sessiondock.hub.theme');
+                        localStorage.removeItem('sessiondock.hub./.theme');
+                        localStorage.removeItem('sessiondock.theme');
+                        localStorage.setItem(key, JSON.stringify(theme));
+                    }""", [key, theme])
+                    page.goto(hubbase+'/quotas.html')
+                    expect(page.locator('html')).to_have_attribute('data-theme', theme)
+                    expect(page.locator('section[data-source=codex]')).to_contain_text('25%')
+                    assert page.evaluate('SessionDockCapabilities.namespace')=='sessiondock.hub./.'
+                    bg=page.evaluate('() => getComputedStyle(document.body).backgroundColor')
+                    rgb=[int(v) for v in re.findall(r'\d+', bg)[:3]]
+                    if theme=='dark': assert max(rgb)<60, (key, theme, bg)
+                    else: assert min(rgb)>200, (key, theme, bg)
+            (root/'used').write_text('31')
             page.goto(base+'/quotas.html');machine=page;expect(machine.locator('section[data-source=claude]')).to_contain_text('12.5%')
             expect(page.locator('#quota-refresh')).to_be_enabled()
             expect(machine.locator('section[data-source=codex]')).to_contain_text('25%')

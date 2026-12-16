@@ -38,6 +38,7 @@ impl AgentUsage {
             ("droid", &config.roots.droid),
             ("codebuddy", &config.roots.codebuddy),
             ("opencode", &config.opencode_db),
+            ("omp", &config.roots.omp),
         ]
         .into_iter()
         .filter_map(|(name, path)| path.as_ref().map(|p| (name.to_string(), json!(p))))

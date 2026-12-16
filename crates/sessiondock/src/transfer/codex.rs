@@ -524,9 +524,10 @@ pub fn stage(plan: &ClonePlan, destination: &Path) -> Result<StagedClone, Transf
             for (end, mut row) in parsed {
                 if plan.mode == Mode::Clone {
                     rewrite(&mut row, &plan.identities, inherited)?;
-                    bytes.extend_from_slice(&super::json_bytes::rewrite(
+                    bytes.extend_from_slice(&super::json_bytes::rewrite_with_keys(
                         &raw[start..end as usize],
                         &row,
+                        &plan.identities.threads,
                     )?);
                     boundaries.insert(end, bytes.len() as u64);
                 } else {

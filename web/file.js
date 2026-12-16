@@ -1,6 +1,7 @@
 'use strict';
 // Conversation reads stay local; directory management is an optional integration.
 (async () => {
+  globalThis.SessionDockCapabilities?.applyStoredTheme?.();
   const base = new URL('.', location.href), context = new URLSearchParams(location.search);
   const host = document.getElementById('file-content');
   const integration = globalThis.SessionDockCapabilities?.integration('filedock');
@@ -35,10 +36,8 @@
     document.getElementById('file-style').sheet.disabled = true;
     document.getElementById('task-theme').disabled = false;
     document.getElementById('task-font').disabled = false;
-    let theme;
-    try { theme = JSON.parse(SessionDockCapabilities.stored('theme')); } catch {}
-    document.documentElement.dataset.theme = ['light', 'dark'].includes(theme) ? theme
-      : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    globalThis.SessionDockCapabilities?.applyStoredTheme?.();
+    globalThis.SessionDockTypography?.apply?.();
     document.body.classList.add('task-output-page');
     host.removeAttribute('role');
     TaskOutput.mount(host, {uid, ref, task, agent: context.get('agent')});

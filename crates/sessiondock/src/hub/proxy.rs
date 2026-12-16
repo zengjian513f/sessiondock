@@ -355,7 +355,7 @@ pub fn resolve(
                     *uid = Value::String(decode(&reference_text(uid), true)?);
                 }
             }
-            for key in ["uid", "name", "draft_uid", "parent_uid"] {
+            for key in ["uid", "name", "draft_uid", "parent_uid", "resume_uid"] {
                 let scoped = map
                     .get(key)
                     .filter(|value| truthy(value))
@@ -364,6 +364,7 @@ pub fn resolve(
                     && (key == "uid"
                         || key == "draft_uid"
                         || key == "parent_uid"
+                        || key == "resume_uid"
                         || path.starts_with("/api/term/")
                         || matches!(
                             path.as_str(),
@@ -372,7 +373,10 @@ pub fn resolve(
                 {
                     let local = decode(
                         &value,
-                        key == "uid" || key == "draft_uid" || key == "parent_uid",
+                        key == "uid"
+                            || key == "draft_uid"
+                            || key == "parent_uid"
+                            || key == "resume_uid",
                     )?;
                     map.insert(key.to_string(), Value::String(local));
                 }
@@ -395,14 +399,22 @@ pub fn resolve(
                 let local = decode(&value, false)?;
                 map.insert("terminal_name".to_string(), Value::String(local));
             }
-            if path.starts_with("/api/trash/")
-                && let Some(value) = map
+            if path.starts_with("/api/trash/") {
+                if let Some(value) = map
                     .get("id")
                     .filter(|value| truthy(value))
                     .map(reference_text)
-            {
-                let local = decode(&value, false)?;
-                map.insert("id".to_string(), Value::String(local));
+                {
+                    let local = decode(&value, false)?;
+                    map.insert("id".to_string(), Value::String(local));
+                }
+                if path == "/api/trash/purge"
+                    && let Some(Value::Array(ids)) = map.get_mut("ids")
+                {
+                    for id in ids {
+                        *id = Value::String(decode(&reference_text(id), false)?);
+                    }
+                }
             }
         }
     }
@@ -686,6 +698,8 @@ fn has_path_decoration(path: &str) -> bool {
             | "/api/codex-sdk/fork"
             | "/api/native-sdk/create"
             | "/api/native-sdk/fork"
+            | "/api/native-sdk/compact"
+            | "/api/native-sdk/rewind"
             | "/api/term/create"
             | "/api/term/takeover"
             | "/api/session/conversation/restart"
@@ -767,8 +781,19 @@ enum SseDataLine {
     Rewrite(Vec<u8>),
 }
 
-fn try_passthrough_sse_data(mut line: Vec<u8>, path: &str) -> Result<SseDataLine, ProxyError> {
-    let payload = &line[6..];
+fn sse_data_offset(line: &[u8]) -> Option<usize> {
+    if !line.starts_with(b"data:") {
+        return None;
+    }
+    Some(if line.get(5) == Some(&b' ') { 6 } else { 5 })
+}
+
+fn try_passthrough_sse_data(
+    mut line: Vec<u8>,
+    offset: usize,
+    path: &str,
+) -> Result<SseDataLine, ProxyError> {
+    let payload = &line[offset..];
     let trimmed = payload.trim_ascii();
     if trimmed == b"{}" {
         if line == b"data: {}\n" {
@@ -781,10 +806,10 @@ fn try_passthrough_sse_data(mut line: Vec<u8>, path: &str) -> Result<SseDataLine
             .map_err(|error| ProxyError::invalid(error.to_string()))?;
         if passthrough && memchr::memchr2(b'\r', b'\n', trimmed).is_none() {
             let trimmed_len = trimmed.len();
-            if line.ends_with(b"\n") && trimmed_len + 7 == line.len() {
+            if offset == 6 && line.ends_with(b"\n") && trimmed_len + 7 == line.len() {
                 return Ok(SseDataLine::Passthrough(line));
             }
-            if line.ends_with(b"\r\n") && trimmed_len + 8 == line.len() {
+            if offset == 6 && line.ends_with(b"\r\n") && trimmed_len + 8 == line.len() {
                 line.pop();
                 if let Some(last) = line.last_mut() {
                     *last = b'\n';
@@ -1000,14 +1025,25 @@ pub async fn proxy(
     shutdown: CancellationToken,
     forward: Forward<'_>,
 ) -> Result<Response, ProxyError> {
-    let websocket = matches!(forward.path, "/api/term/attach" | "/api/voice/realtime");
+    let websocket = matches!(
+        forward.path,
+        "/api/term/attach" | "/api/voice/realtime" | "/api/ime/ws"
+    );
     let transfer_tree = forward.method == "POST" && forward.path == "/api/session/transfer/tree";
     let idle = if transfer_tree {
         TRANSFER_TREE_IDLE_TIMEOUT
     } else if forward.path == "/api/watch" {
         WATCH_TIMEOUT
-    } else if forward.path == "/api/native-sdk/compact" {
-        // Agy's native request waits for summary generation and a checkpoint.
+    } else if matches!(
+        forward.path,
+        "/api/native-sdk/compact"
+            | "/api/native-sdk/shell"
+            | "/api/codex-sdk/controls/shell"
+    ) {
+        // OMP/Droid compact and native/Codex direct `!command` shell actions can
+        // take up to 240s on the node.
+        Duration::from_secs(250)
+    } else if forward.path == "/api/codex-sdk/compact" {
         Duration::from_secs(135)
     } else if forward.path.starts_with("/api/session/clone")
         || matches!(
@@ -1018,9 +1054,21 @@ pub async fn proxy(
                 | "/api/native-sdk/fork"
                 | "/api/native-sdk/revert"
                 | "/api/native-sdk/rewind"
+                | "/api/native-sdk/stop"
+                | "/api/native-sdk/turn"
+                | "/api/native-sdk/settings"
+                | "/api/native-sdk/rename"
+                | "/api/native-sdk/discard"
                 | "/api/codex-sdk/open"
                 | "/api/codex-sdk/create"
                 | "/api/codex-sdk/models"
+                | "/api/codex-sdk/fork"
+                | "/api/codex-sdk/revert"
+                | "/api/codex-sdk/review"
+                | "/api/codex-sdk/stop"
+                | "/api/term/models"
+                | "/api/quotas/refresh"
+                | "/api/usage/refresh"
                 // Reports create and name a native SDK session before replying.
                 | "/api/bug-report"
                 | "/api/voice/models"
@@ -1189,11 +1237,11 @@ pub async fn proxy(
                     line = body.read_line(SSE_LINE_LIMIT) => line,
                 };
                 let Ok(Some(line)) = line else { break };
-                if !line.starts_with(b"data: ") {
+                let Some(offset) = sse_data_offset(&line) else {
                     yield Ok::<Bytes, std::io::Error>(Bytes::from(line));
                     continue;
-                }
-                match try_passthrough_sse_data(line, &path) {
+                };
+                match try_passthrough_sse_data(line, offset, &path) {
                     Ok(SseDataLine::Passthrough(out)) => {
                         yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
                     }
@@ -1204,7 +1252,12 @@ pub async fn proxy(
                             let nest_registry = nest_registry.clone();
                             match sse_client
                                 .work(move || {
-                                    rewrite_sse_payload(&line[6..], &node, &path, &nest_registry)
+                                    rewrite_sse_payload(
+                                        &line[offset..],
+                                        &node,
+                                        &path,
+                                        &nest_registry,
+                                    )
                                 })
                                 .await
                             {
@@ -1212,7 +1265,7 @@ pub async fn proxy(
                                 Err(_) => break,
                             }
                         } else {
-                            rewrite_sse_payload(&line[6..], &node, &path, &nest_registry)
+                            rewrite_sse_payload(&line[offset..], &node, &path, &nest_registry)
                         };
                         match rewritten {
                             Ok(out) => yield Ok::<Bytes, std::io::Error>(Bytes::from(out)),

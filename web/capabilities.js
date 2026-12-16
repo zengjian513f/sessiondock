@@ -31,13 +31,17 @@ globalThis.SessionDockCapabilities = (() => {
       return url;
     } catch { return null; }
   };
-  const namespace = typeof config.storage_namespace === 'string' && config.storage_namespace
+  const isHub = config.hub === true || document.querySelector('meta[name="sessiondock-mode"]')?.content === 'hub';
+  const rawNamespace = typeof config.storage_namespace === 'string' && config.storage_namespace
     ? config.storage_namespace : 'sessiondock.';
+  const namespace = isHub && rawNamespace.endsWith(location.pathname + '.')
+    ? rawNamespace.slice(0, -location.pathname.length - 1) + location.pathname.replace(/[^/]+\.html$/, '') + '.'
+    : rawNamespace;
   const stored = (key, prefix = namespace) => localStorage.getItem(prefix + key);
   const applyStoredTheme = () => {
-    const prefix = config.hub ? `sessiondock.hub.${new URL('./', location.href).pathname}.` : 'sessiondock.';
     let theme = 'system';
-    try { theme = JSON.parse(stored('theme', prefix)) || 'system'; } catch {}
+    const raw = stored('theme') ?? (isHub ? stored('theme', 'sessiondock.hub.') : null);
+    try { theme = JSON.parse(raw) || 'system'; } catch {}
     document.documentElement.dataset.theme = theme === 'system'
       ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : theme;
   };

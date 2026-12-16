@@ -35,24 +35,6 @@ pub(super) fn validate_sid(sid: &str) -> Result<(), String> {
     }
 }
 
-pub(super) async fn host_predates_boot(dir: &Path) -> bool {
-    use std::time::{Duration, UNIX_EPOCH};
-
-    // sdkhost creates its permanent PID marker once, before starting the CLI.
-    // Linux can reuse either recorded PID after reboot.
-    let Some(boot) = crate::runtime::process::load_clock()
-        .await
-        .map(|clock| clock.boot_time)
-        .filter(|&boot| boot > 0)
-    else {
-        return false;
-    };
-    tokio::fs::metadata(dir.join("host.pid"))
-        .await
-        .and_then(|marker| marker.modified())
-        .is_ok_and(|started| started < UNIX_EPOCH + Duration::from_secs(boot))
-}
-
 impl ProcessConfig {
     pub fn new(
         profile: CliProfile,
@@ -394,11 +376,15 @@ impl Native {
         let (key, recovering, start) = binding.unwrap_or((&transient_key, false, 0));
         let dir = process.host_dir.as_ref().expect("SDK host directory");
         let host = if recovering {
-            sdkhost_client::Client::attach(dir, key).await
+            crate::sdk_common::host::attach_after_boot(dir, key)
+                .await
+                .map_err(|error| format!("agy_sdk_host: {error}"))?
+                .ok_or_else(|| "agy_sdk_host: runtime predates system boot".to_owned())?
         } else {
-            sdkhost_client::Client::launch_or_attach(dir, key, &command).await
-        }
-        .map_err(|error| format!("agy_sdk_host: {error}"))?;
+            sdkhost_client::Client::launch_or_attach(dir, key, &command)
+                .await
+                .map_err(|error| format!("agy_sdk_host: {error}"))?
+        };
         let pid = host
             .status()
             .await

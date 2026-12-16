@@ -260,7 +260,17 @@ impl Bridge {
                         self.transport.api(&session.cwd,"POST",&format!("/api/session/{}/interrupt?resume=false",encoded(&session.sid)),None).await
                     }
                     "respond" => self.respond(&session, input).await,
-                    "models" => self.models(&session.cwd).await,
+                    "models" => {
+                        let result = self.models(&session.cwd).await?;
+                        if let Some(models) = result["models"]
+                            .as_array()
+                            .filter(|rows| !rows.is_empty())
+                            && let Ok(mut state) = session.state.lock()
+                        {
+                            state.catalog = models.clone();
+                        }
+                        Ok(result)
+                    }
                     // Native remove is irreversible. Discard only releases the
                     // browser draft; ordinary delete owns native destruction.
                     "discard" => Err("OpenCode 原生会话没有可撤销 discard；请使用已确认的原生删除操作 (capability discard=false)".into()),

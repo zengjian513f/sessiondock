@@ -1931,11 +1931,11 @@ fn prepare(published: &Arc<Published>, uid: &str, agent: &str) -> Result<Prepare
         .row(uid)
         .cloned()
         .ok_or_else(|| SessionError::new(503, "会话行尚未发布，请重试"))?;
-    if owner.source == "agy" {
+    if matches!(owner.source, "agy" | "opencode") {
         let leaf = selected.unwrap_or(owner);
         row["background_timers"] = json!(leaf.summary.background_timers);
         row["background_commands"] = json!(leaf.summary.background_commands);
-        if selected.is_none() {
+        if owner.source == "agy" && selected.is_none() {
             let agents = row["agent_items"]
                 .as_array()
                 .into_iter()

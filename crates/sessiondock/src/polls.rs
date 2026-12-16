@@ -78,6 +78,7 @@ pub struct LiveKey {
     /// directory.
     pub runtime: Option<Arc<RuntimeSnapshot>>,
     pub generation: Generation,
+    pub remote_generation: u64,
     pub rows: Arc<[SessionRow]>,
     pub sdk_uids: Vec<String>,
     pub sdk_child_uids: Vec<String>,
@@ -93,6 +94,7 @@ impl LiveKey {
                 _ => false,
             }
             && self.generation == other.generation
+            && self.remote_generation == other.remote_generation
             && (Arc::ptr_eq(&self.rows, &other.rows) || self.rows == other.rows)
             && self.sdk_uids == other.sdk_uids
             && self.sdk_child_uids == other.sdk_child_uids

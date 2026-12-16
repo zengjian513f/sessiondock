@@ -191,7 +191,12 @@ pub(super) fn observe_at(
                             {"label":"修改输入","value":"edit_prompt"},{"label":"取消","value":"cancelled"}]}));
                 } else {
                     // Exact per-kind renderer opt-in: never settle an unknown
-                    // kind as a real user dismissal.
+                    // kind as a real user dismissal, but reject the control
+                    // request so the CLI does not block indefinitely.
+                    if let Some(sender) = &live.outbound {
+                        let _ = sender.send(json!({"type":"control_response","response":{"subtype":"error","request_id":key,
+                            "error":"SessionDock does not implement this Claude user dialog kind"}}));
+                    }
                     upsert(
                         &mut live,
                         json!({"id":format!("unsupported:{key}"),"role":"system",

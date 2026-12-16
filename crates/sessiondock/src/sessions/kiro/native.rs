@@ -108,6 +108,19 @@ impl Catalog {
                     ("created", "createdAt"),
                     ("updated", "lastModifiedAt"),
                 ] {
+                    if key == "title" {
+                        if writes.renamed_during_list.contains(&sid) {
+                            continue;
+                        }
+                        if let Some(title) = meta[native]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|title| !title.is_empty())
+                        {
+                            summary["session"][key] = json!(title);
+                        }
+                        continue;
+                    }
                     if !meta[native].is_null() {
                         summary["session"][key] = meta[native].clone();
                     }
@@ -117,6 +130,49 @@ impl Catalog {
             }
         }
         Ok(())
+    }
+}
+
+fn is_image_block(value: &Value) -> bool {
+    matches!(
+        value["type"].as_str(),
+        Some("image" | "input_image" | "image_url")
+    ) || value.get("image_url").is_some()
+}
+
+fn extract_content(value: &Value) -> (String, Vec<Value>) {
+    match value {
+        Value::Null => (String::new(), Vec::new()),
+        Value::String(text) => (text.clone(), Vec::new()),
+        Value::Array(items) => {
+            let mut texts = Vec::new();
+            let mut images = Vec::new();
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    if !text.is_empty() {
+                        texts.push(text.to_owned());
+                    }
+                } else if is_image_block(item) {
+                    images.push(item.clone());
+                } else if let Some(text) = item["text"].as_str() {
+                    if !text.is_empty() {
+                        texts.push(text.to_owned());
+                    }
+                } else if !item.is_null() {
+                    texts.push(item.to_string());
+                }
+            }
+            (texts.join("\n"), images)
+        }
+        Value::Object(_) if is_image_block(value) => (String::new(), vec![value.clone()]),
+        Value::Object(_) => {
+            if let Some(text) = value["text"].as_str() {
+                (text.to_owned(), Vec::new())
+            } else {
+                (value.to_string(), Vec::new())
+            }
+        }
+        _ => (value.to_string(), Vec::new()),
     }
 }
 
@@ -134,31 +190,116 @@ fn project(records: &[Value]) -> Vec<Value> {
                 } else {
                     p["type"].as_str().unwrap()
                 };
-                items.push(json!({"id":id,"message_id":id,"role":role,"text":p["content"],"timestamp":timestamp}));
+                let (text, images) = extract_content(&p["content"]);
+                let mut item = json!({
+                    "id": id,
+                    "message_id": id,
+                    "role": role,
+                    "text": text,
+                    "timestamp": timestamp,
+                });
+                if !images.is_empty() {
+                    item["content"] = Value::Array(images);
+                }
+                items.push(item);
             }
             "tool_call" => {
                 let call = p["toolCallId"].as_str().unwrap_or_default();
                 let item = json!({"id":id,"role":"tool","toolCallId":call,"tool_name":p["toolName"],"name":p["toolName"],
                     "tool_input":p["args"],"input":p["args"],"status":p["status"],"kind":p["kind"],"timestamp":timestamp});
-                if let Some(index) = tools.get(call) {
-                    items[*index] = item;
+                if !call.is_empty() {
+                    if let Some(index) = tools.get(call) {
+                        items[*index] = item;
+                    } else {
+                        tools.insert(call.to_owned(), items.len());
+                        items.push(item);
+                    }
                 } else {
-                    tools.insert(call.to_owned(), items.len());
                     items.push(item);
                 }
             }
             "tool_result" => {
-                if let Some(index) = p["toolCallId"].as_str().and_then(|id| tools.get(id)) {
+                let call = p["toolCallId"].as_str().unwrap_or_default();
+                let (text, images) = extract_content(&p["content"]);
+                let result_text = if text.is_empty() && !images.is_empty() {
+                    "[图片]".to_owned()
+                } else {
+                    text
+                };
+                if !call.is_empty()
+                    && let Some(index) = tools.get(call)
+                {
                     let item = &mut items[*index];
-                    item["tool_result"] = p["content"].clone();
-                    item["result"] = p["content"].clone();
+                    item["tool_result"] = json!(result_text);
+                    item["result"] = item["tool_result"].clone();
                     item["error"] = json!(p["success"] == false);
                     item["status"] = json!(if p["success"] == false {
                         "failed"
                     } else {
                         "completed"
                     });
+                    if !images.is_empty() {
+                        item["content"] = Value::Array(images);
+                    }
+                } else {
+                    let mut item = json!({
+                        "id": id,
+                        "role": "tool_result",
+                        "toolCallId": call,
+                        "call_id": call,
+                        "text": result_text,
+                        "error": p["success"] == false,
+                        "timestamp": timestamp,
+                    });
+                    if !images.is_empty() {
+                        item["content"] = Value::Array(images);
+                    }
+                    items.push(item);
                 }
+            }
+            "error" => {
+                let (text, _) = extract_content(
+                    p.get("message")
+                        .or_else(|| p.get("error"))
+                        .unwrap_or(&p["content"]),
+                );
+                if !text.trim().is_empty() {
+                    items.push(json!({
+                        "id": id,
+                        "role": "system",
+                        "text": text,
+                        "error": true,
+                        "native_type": "error",
+                        "timestamp": timestamp,
+                    }));
+                }
+            }
+            "system" => {
+                let (text, images) = extract_content(&p["content"]);
+                if !text.trim().is_empty() || !images.is_empty() {
+                    let mut item = json!({
+                        "id": id,
+                        "role": "system",
+                        "text": text,
+                        "native_type": "system",
+                        "timestamp": timestamp,
+                    });
+                    if !images.is_empty() {
+                        item["content"] = Value::Array(images);
+                    }
+                    items.push(item);
+                }
+            }
+            "checkpoint" => {
+                let (text, _) = extract_content(p.get("summary").unwrap_or(&p["content"]));
+                items.push(json!({
+                    "id": id,
+                    "role": "event",
+                    "event_kind": "checkpoint",
+                    "counted": false,
+                    "text": if text.trim().is_empty() { "检查点".to_owned() } else { text },
+                    "timestamp": timestamp,
+                }));
             }
             _ => {}
         }

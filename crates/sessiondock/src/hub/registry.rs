@@ -2156,7 +2156,7 @@ pub fn stale_payload(path: &str, cached: Option<(f64, &Value)>) -> Value {
         .map(|(_, data)| data.clone())
         .unwrap_or_else(|| json!({}));
     if let Some((stamp, _)) = cached {
-        for key in ["sessions", "pending"] {
+        for key in ["sessions", "pending", "sdk_sessions"] {
             if let Some(rows) = data.get_mut(key).and_then(Value::as_array_mut) {
                 for row in rows.iter_mut().filter_map(Value::as_object_mut) {
                     row.insert("stale".into(), Value::Bool(true));

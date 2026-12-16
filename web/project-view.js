@@ -19,7 +19,7 @@ const PROJECT_VIEW = (() => {
     .replace(/\r\n?/g, '\n').trim().slice(0, 4000) : '';
   const rows = items => cwd ? items.filter(match) : items;
   const scope = query => { if (cwd) query.set('project', cwd); return query; };
-  const inheritPreference = key => /^(theme|font|newNode|newModel[\w]*\..+|agentStartMode\..+)$/.test(key);
+  const inheritPreference = key => /^(theme|font|interfaceScale|modelFavorites|newNode|newModel[\w]*\..+|agentStartMode\..+)$/.test(key);
   const error = text => cwd ? String(text).replaceAll(cwd, '当前项目') : text;
   const narrow = matchMedia('(max-width: 720px)');
 

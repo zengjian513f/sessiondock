@@ -1515,6 +1515,21 @@ impl LiveState {
         self.items.push(item);
     }
 
+    pub(super) fn record_answer(&mut self, key: &str, text: String) {
+        let id = format!("answer:{key}");
+        if self.item_offset(&id).is_some() {
+            return;
+        }
+        self.push_item(json!({
+            "id": id,
+            "role": "answer",
+            "text": text,
+            "content": text,
+            "counted": false,
+            "received_at": crate::sdk_message_time::now()
+        }));
+    }
+
     pub(super) fn update_steer(&mut self, id: &str, text: Option<&str>, status: &str) {
         if let Some(item) = self.item_mut(id) {
             if item["steered"] == true {

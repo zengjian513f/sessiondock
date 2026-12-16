@@ -52,7 +52,6 @@ impl Bridge {
         let previous = lock(&session.live).actions.get(&key).cloned();
         // Read the durable receipt before launching or reattaching a retired
         // source. A retry after service restart must not execute the action again.
-        #[cfg(unix)]
         let previous = if previous.is_none()
             && self.state_dir.is_some()
             && lock(&session.live).checkpoint.is_none()
@@ -102,7 +101,11 @@ impl Bridge {
             }
             "compact" => {
                 let mut params = json!({});
-                if let Some(instructions) = input.get("custom_instructions") {
+                if let Some(instructions) = input
+                    .get("custom_instructions")
+                    .or_else(|| input.get("instructions"))
+                    .filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+                {
                     params["customInstructions"] = instructions.clone();
                 }
                 params
@@ -166,6 +169,7 @@ impl Bridge {
                         live.compact = json!({"state":"success","native":receipt["native"]});
                         live.context_usage = Value::Null;
                         live.items.clear();
+                        live.streaming_rows.clear();
                     }
                 }
                 Err(error) => {

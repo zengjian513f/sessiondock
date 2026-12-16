@@ -434,7 +434,11 @@ pub fn rewrite(
                                     .into();
                             }
                         }
-                        *source = super::json_bytes::rewrite_text(source, &v)?;
+                        *source = super::json_bytes::rewrite_text_with_keys(
+                            source,
+                            &v,
+                            &map.threads,
+                        )?;
                     }
                 }
                 if matches!(
@@ -466,7 +470,11 @@ pub fn rewrite(
                     } else {
                         codex_ids::item(&mut item, &mut mapper)?;
                     }
-                    let rewritten = super::json_bytes::rewrite_text(text, &item)?;
+                    let rewritten = super::json_bytes::rewrite_text_with_keys(
+                        text,
+                        &item,
+                        &map.threads,
+                    )?;
                     row.insert("item_json".into(), rewritten.into());
                 }
                 if table.name == "thread_turns" {
@@ -597,7 +605,7 @@ fn shared_table(name: &str) -> bool {
 /// Identify empty native index rows recreated after a verified source retirement.
 pub fn retired_placeholders(
     native: &Native,
-    candidates: &BTreeMap<String, PathBuf>,
+    candidates: &BTreeMap<String, BTreeSet<PathBuf>>,
 ) -> Result<BTreeSet<String>, TransferError> {
     let ids: BTreeSet<_> = candidates.keys().cloned().collect();
     if ids.is_empty() {
@@ -628,7 +636,7 @@ pub fn retired_placeholders(
                 let Some(id) = row.get("id").and_then(Value::as_str) else {
                     continue;
                 };
-                let Some(path) = candidates.get(id) else {
+                let Some(paths) = candidates.get(id) else {
                     continue;
                 };
                 let incoming = table.rows.iter().find(|r| r.get("id") == row.get("id"));
@@ -637,7 +645,7 @@ pub fn retired_placeholders(
                         .get("rollout_path")
                         .and_then(Value::as_str)
                         .map(Path::new)
-                        == Some(path.as_path())
+                        .is_some_and(|path| paths.contains(path))
                     && row.iter().all(|(key, value)| match key.as_str() {
                         "id" | "rollout_path" | "source" => true,
                         "created_at" | "updated_at" | "recency_at" | "created_at_ms"

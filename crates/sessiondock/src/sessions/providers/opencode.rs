@@ -46,7 +46,10 @@ pub(super) fn metadata(
         Value::Null => json!(fallback),
         value => value,
     };
-    let mut meta = json!({"sid": sid, "title": clip(&title), "cwd": session["directory"],
+    let cwd = nonempty(&session["directory"])
+        .or_else(|| nonempty(&summary["project"]["worktree"]))
+        .unwrap_or_else(|| "(未知)".to_owned());
+    let mut meta = json!({"sid": sid, "title": clip(&title), "cwd": cwd,
         "created": stamp(&session["time_created"]), "updated": stamp(&session["time_updated"]),
         "model": session["model"]["id"], "branch": session["agent"]});
     let commands = crate::opencode_sdk::background::merge_commands(
@@ -90,7 +93,9 @@ impl Parser<'_> {
             }
             "assistant" => {
                 let items = data["content"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                let last_text = items.iter().rposition(|item| item["type"] == "text");
+                let last_text = items.iter().rposition(|item| {
+                    item["type"] == "text" && !string(&item["text"]).trim().is_empty()
+                });
                 let finished = data["finish"] == "stop";
                 for (index, item) in items.iter().enumerate() {
                     match item["type"].as_str().unwrap_or("") {

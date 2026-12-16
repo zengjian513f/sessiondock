@@ -190,16 +190,19 @@ const CodexSdkControls = {
   async command(view, text) {
     const state = this.states.get(view), input = view.input;
     const handled = await this.execute(view, text);
-    if (handled && this.current(view, state) && view.input === input) view.clearCommandInput(text);
-    return handled;
+    if (handled === true && this.current(view, state) && view.input === input) view.clearCommandInput(text);
+    return Boolean(handled);
   },
 
   async execute(view, text) {
     const value = text.trimEnd();
     if (value.startsWith('!')) {
       const command = value.slice(1).trim();
-      if (!command) throw new Error('用法：!命令 或 /shell 命令');
-      else await this.request(view, 'shell', {command});
+      if (!command) {
+        view.setFeedback('用法：!命令 或 /shell 命令（在会话工作目录直接执行，不经过模型推理）', true);
+        return 'keep';
+      }
+      await this.request(view, 'shell', {command});
       return true;
     }
     const match = /^\/([a-z-]+)(?:\s+([\s\S]*))?$/i.exec(value);
@@ -221,8 +224,11 @@ const CodexSdkControls = {
         if (!(argument in this.approvalNames)) throw new Error('用法：/approval on-request | untrusted | never');
         await this.settings(view, {approval_policy: argument}); return true;
       case 'shell':
-        if (!argument) throw new Error('用法：/shell 命令（或 !命令）');
-        else await this.request(view, 'shell', {command: argument});
+        if (!argument) {
+          view.setFeedback('用法：!命令 或 /shell 命令（在会话工作目录直接执行，不经过模型推理）', true);
+          return 'keep';
+        }
+        await this.request(view, 'shell', {command: argument});
         return true;
       default: return false;
     }

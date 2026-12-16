@@ -36,8 +36,21 @@ pub(crate) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) ->
     let model = records
         .iter()
         .rev()
-        .find_map(|(v, _)| v["message"]["modelId"].as_str())
-        .map_or(Value::Null, |m| json!(m));
+        .find_map(|(v, _)| {
+            let candidate = &v["message"]["modelId"];
+            super::valid_native_model(candidate).then(|| candidate.clone())
+        })
+        .unwrap_or(Value::Null);
+    let title = head["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("新建 Droid 会话");
+    let cwd = head["cwd"]
+        .as_str()
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+        .unwrap_or("(未知)");
     let (mut created, mut updated) = super::boundary_timestamps(records);
     if created.is_null() {
         created = json!(fallback);
@@ -45,7 +58,7 @@ pub(crate) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) ->
     if updated.is_null() {
         updated = created.clone();
     }
-    json!({"sid":sid,"title":head["title"].as_str().unwrap_or("新建 Droid 会话"),"cwd":head["cwd"].as_str().unwrap_or("(未知)"),"created":created,"updated":updated,"model":model,"branch":null})
+    json!({"sid":sid,"title":super::clip(title),"cwd":cwd,"created":created,"updated":updated,"model":model,"branch":null})
 }
 impl Parser<'_> {
     pub(super) fn droid(&mut self, record: &Value, end: u64) -> Result<(), String> {
@@ -66,50 +79,36 @@ impl Parser<'_> {
                 return Ok(());
             }
             let role = message_role(message);
-            let raw_content = &message["content"];
-            let needs_patch = raw_content.as_array().is_some_and(|blocks| {
-                blocks.iter().any(|block| {
-                    block["type"] == "tool_result"
-                        && (block.get("toolUseId").is_some() || block.get("isError").is_some())
-                })
-            });
-            let content = if needs_patch {
-                let mut cloned = raw_content.clone();
-                for block in cloned.as_array_mut().into_iter().flatten() {
-                    if block["type"] == "tool_result" {
-                        if let Some(id) = block.get("toolUseId").cloned() {
-                            block["tool_use_id"] = id;
-                        }
-                        if let Some(error) = block.get("isError").cloned() {
-                            block["is_error"] = error;
-                        }
-                    }
-                }
-                std::borrow::Cow::Owned(cloned)
-            } else {
-                std::borrow::Cow::Borrowed(raw_content)
-            };
             let role = if matches!(role, "user" | "assistant" | "system") {
                 role
             } else {
                 "system"
             };
-            self.content(
-                end,
-                role,
-                &content,
-                &ts,
-                (role == "assistant").then_some(if message["openaiPhase"] == "final_answer" {
-                    "final"
-                } else {
-                    "progress"
-                }),
-            )?;
+            let phase = (role == "assistant")
+                .then(|| {
+                    message["openaiPhase"]
+                        .as_str()
+                        .filter(|phase| !phase.is_empty())
+                        .map(|phase| {
+                            if phase == "final_answer" {
+                                "final"
+                            } else {
+                                "progress"
+                            }
+                        })
+                })
+                .flatten();
+            self.content(end, role, &message["content"], &ts, phase)?;
             // Droid also stores tool results with message.role=user. Only a
             // projected user input starts a turn in the history window.
             let events = &mut self.events[first..];
             if role == "user" && events.iter().any(|event| event.message["role"] == "user") {
-                self.turn = format!("request:{}", string(&record["id"]));
+                let id = string(&record["id"]);
+                self.turn = if id.is_empty() {
+                    format!("offset:{end}")
+                } else {
+                    format!("request:{id}")
+                };
                 for event in events {
                     if event.message.get("turn_id").and_then(Value::as_str)
                         != Some(self.turn.as_str())

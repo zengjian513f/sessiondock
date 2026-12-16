@@ -6,7 +6,11 @@ use serde::{
     de::{MapAccess, Visitor},
 };
 use serde_json::{Value, value::RawValue};
-use std::{collections::BTreeMap, fmt, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    ops::Range,
+};
 
 struct Object<'a>(Vec<(String, &'a RawValue)>);
 impl<'de> Deserialize<'de> for Object<'de> {
@@ -115,6 +119,7 @@ fn string_edits(
     old: &str,
     new: &str,
     base: usize,
+    key_map: &BTreeMap<String, String>,
     edits: &mut Vec<Edit>,
 ) -> Result<(), TransferError> {
     let mut decoded_edits = Vec::new();
@@ -126,7 +131,7 @@ fn string_edits(
     {
         // Native tools sometimes wrap JSON in a string. Preserve both the
         // inner document layout and the outer string's escape spelling.
-        collect(old.as_bytes(), &before, &after, &mut decoded_edits)?;
+        collect(old.as_bytes(), &before, &after, key_map, &mut decoded_edits)?;
     } else {
         let (left, right) = (tokens(old), tokens(new));
         if left.len() == right.len() {
@@ -162,6 +167,7 @@ fn walk(
     raw: &RawValue,
     old: &Value,
     new: &Value,
+    key_map: &BTreeMap<String, String>,
     edits: &mut Vec<Edit>,
 ) -> Result<(), TransferError> {
     if old == new {
@@ -181,7 +187,24 @@ fn walk(
                 .keys()
                 .filter(|key| !before.contains_key(*key))
                 .collect();
-            let renamed: BTreeMap<_, _> = removed.into_iter().zip(added).collect();
+            if removed.len() != added.len() {
+                return Err(shape());
+            }
+            let mut renamed: BTreeMap<&String, &String> = BTreeMap::new();
+            let mut unmatched_removed = Vec::new();
+            let mut used_added = BTreeSet::new();
+            for key in removed {
+                if let Some(mapped) = key_map.get(key)
+                    && let Some(&target) = added.iter().find(|&&candidate| candidate == mapped)
+                    && used_added.insert(target)
+                {
+                    renamed.insert(key, target);
+                } else {
+                    unmatched_removed.push(key);
+                }
+            }
+            let unmatched_added = added.into_iter().filter(|key| !used_added.contains(key));
+            renamed.extend(unmatched_removed.into_iter().zip(unmatched_added));
             let fields: Object<'_> = serde_json::from_str(raw.get())?;
             let bytes = raw.get().as_bytes();
             let mut cursor = 1;
@@ -204,6 +227,7 @@ fn walk(
                         key,
                         next_key,
                         offset + key_start,
+                        key_map,
                         edits,
                     )?;
                 }
@@ -212,6 +236,7 @@ fn walk(
                     value,
                     before.get(key).ok_or_else(shape)?,
                     after.get(next_key).ok_or_else(shape)?,
+                    key_map,
                     edits,
                 )?;
             }
@@ -222,11 +247,11 @@ fn walk(
             }
             let values: Vec<&RawValue> = serde_json::from_str(raw.get())?;
             for ((value, old), new) in values.iter().zip(before).zip(after) {
-                walk(document, value, old, new, edits)?;
+                walk(document, value, old, new, key_map, edits)?;
             }
         }
         (Value::String(before), Value::String(after)) => {
-            string_edits(raw.get(), before, after, offset, edits)?
+            string_edits(raw.get(), before, after, offset, key_map, edits)?
         }
         (Value::Number(_), Value::Number(_)) => edits.push(Edit {
             range: offset..offset + raw.get().len(),
@@ -240,15 +265,23 @@ fn collect(
     raw: &[u8],
     old: &Value,
     new: &Value,
+    key_map: &BTreeMap<String, String>,
     edits: &mut Vec<Edit>,
 ) -> Result<(), TransferError> {
     let value: &RawValue = serde_json::from_slice(raw)?;
-    walk(raw, value, old, new, edits)
+    walk(raw, value, old, new, key_map, edits)
 }
 pub(super) fn rewrite(raw: &[u8], next: &Value) -> Result<Vec<u8>, TransferError> {
+    rewrite_with_keys(raw, next, &BTreeMap::new())
+}
+pub(super) fn rewrite_with_keys(
+    raw: &[u8],
+    next: &Value,
+    key_map: &BTreeMap<String, String>,
+) -> Result<Vec<u8>, TransferError> {
     let original: Value = serde_json::from_slice(raw)?;
     let mut edits = Vec::new();
-    collect(raw, &original, next, &mut edits)?;
+    collect(raw, &original, next, key_map, &mut edits)?;
     edits.sort_by_key(|edit| edit.range.start);
     let mut result = Vec::with_capacity(raw.len());
     let mut cursor = 0;
@@ -265,5 +298,13 @@ pub(super) fn rewrite(raw: &[u8], next: &Value) -> Result<Vec<u8>, TransferError
 }
 
 pub(super) fn rewrite_text(raw: &str, next: &Value) -> Result<String, TransferError> {
-    String::from_utf8(rewrite(raw.as_bytes(), next)?).map_err(|_| shape())
+    rewrite_text_with_keys(raw, next, &BTreeMap::new())
+}
+
+pub(super) fn rewrite_text_with_keys(
+    raw: &str,
+    next: &Value,
+    key_map: &BTreeMap<String, String>,
+) -> Result<String, TransferError> {
+    String::from_utf8(rewrite_with_keys(raw.as_bytes(), next, key_map)?).map_err(|_| shape())
 }

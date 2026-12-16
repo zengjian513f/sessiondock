@@ -240,6 +240,29 @@ pub(crate) fn open_outbox_sender(
     })
 }
 
+fn retire_stale_preboot_host<L: HostedLive>(
+    live_mutex: &Mutex<L>,
+    host_dir: &Path,
+    key: &str,
+    source: &str,
+) -> Result<(), String> {
+    let mut live = lock_live(live_mutex);
+    let _ = super::save_atomic(&host_dir.join(key).join("checkpoint-preboot.json"), &*live);
+    {
+        let fields = live.hosted_mut();
+        *fields.host_key = None;
+        *fields.stdout_offset = 0;
+        *fields.ready = false;
+        *fields.native_running = false;
+        fields.turns.clear();
+        fields.requests.clear();
+        fields.background_tasks.clear();
+    }
+    live.clear_extra_on_retire();
+    live.save_checkpoint()
+        .map_err(|e| format!("{source}_sdk_checkpoint: {e}"))
+}
+
 pub(crate) async fn reattach_session<L, F, Fut>(
     ctx: HostedSessionRef<'_>,
     live_mutex: &Mutex<L>,
@@ -265,9 +288,15 @@ where
     let Some(key) = lock_live(live_mutex).hosted_mut().host_key.clone() else {
         return Ok(serde_json::json!({"attached":false}));
     };
-    Client::attach(&ctx.state_dir.unwrap().join("sdkhost"), &key)
+    let host_dir = ctx.state_dir.unwrap().join("sdkhost");
+    let Some(_) = super::host::attach_after_boot(&host_dir, &key)
         .await
-        .map_err(|e| host_error(ctx.source, e))?;
+        .map_err(|e| host_error(ctx.source, e))?
+    else {
+        // Leave the stale pre-boot host_key visible to cleanup/stop until an
+        // explicit stop or reopen retires it (`droid_ownership_browser`).
+        return Ok(serde_json::json!({"attached":false}));
+    };
     attach_only().await?;
     Ok(serde_json::json!({"attached":lock_live(live_mutex).hosted_mut().host_key.is_some()}))
 }
@@ -320,9 +349,19 @@ where
             publish(&mut live);
             return Err(err_msg);
         }
-        let client = Client::attach(&ctx.state_dir.unwrap().join("sdkhost"), &key)
+        let host_dir = ctx.state_dir.unwrap().join("sdkhost");
+        let Some(client) = super::host::attach_after_boot(&host_dir, &key)
             .await
-            .map_err(|e| host_error(source, e))?;
+            .map_err(|e| host_error(source, e))?
+        else {
+            retire_stale_preboot_host(live_mutex, &host_dir, &key, source)?;
+            if active {
+                return Err(format!(
+                    "{source}_sdk_recovery: runtime predates system boot; not replayed"
+                ));
+            }
+            return Ok(receipt);
+        };
         attach_only().await?;
         if active && let Some(entry) = entry {
             let receipt = client
@@ -712,27 +751,30 @@ impl MilestoneBatch {
     }
 }
 
-pub(crate) fn discard_idle_session<L: HostedLive>(
+pub(crate) async fn discard_idle_session<L: HostedLive>(
     source: &str,
-    uid: &str,
     live_mutex: &Mutex<L>,
     stop: &CancellationToken,
-    sessions: &mut BTreeMap<String, impl Clone>,
-    creates: &mut BTreeMap<String, (Value, Value)>,
+    cleanup: impl FnOnce(),
 ) -> Result<Value, String> {
-    let active = {
+    let mut done = {
         let mut live = lock_live(live_mutex);
         let fields = live.hosted_mut();
-        !fields.turns.is_empty() || *fields.native_running
+        if !fields.turns.is_empty() || *fields.native_running {
+            return Err(format!(
+                "{source}_sdk: active work must be explicitly interrupted before discard"
+            ));
+        }
+        fields.runtime_done.clone()
     };
-    if active {
-        return Err(format!(
-            "{source}_sdk: active work must be explicitly interrupted before discard"
-        ));
-    }
     stop.cancel();
-    sessions.remove(uid);
-    creates.retain(|_, (_, receipt)| receipt["uid"] != uid);
+    if let Some(done) = done.as_mut() {
+        tokio::time::timeout(Duration::from_secs(10), done.wait_for(|done| *done))
+            .await
+            .map_err(|_| format!("{source}_sdk: discard stop confirmation timed out"))?
+            .map_err(|_| format!("{source}_sdk: discard stop channel closed"))?;
+    }
+    cleanup();
     Ok(serde_json::json!({"discarded":true,"native_history_preserved":true}))
 }
 
@@ -829,6 +871,7 @@ impl DeltaBatch {
     pub fn due(&self, batch: &Stdout<'_>) -> bool {
         self.pending
             && (batch.eof
+                || (batch.catching_up && batch.offset >= batch.live_start)
                 || batch.offset >= batch.live_end
                 || self.last_publish.elapsed() >= Duration::from_millis(100))
     }
@@ -1281,11 +1324,15 @@ pub(crate) async fn prepare_hosted_client<L: HostedLive>(
     let directory = session_ref.state_dir.unwrap().join("sdkhost");
     let existing_key = lock_live(live_mutex).hosted_mut().host_key.clone();
     let attached = match &existing_key {
-        Some(key) => Some(
-            Client::attach(&directory, key)
+        Some(key) => {
+            let client = super::host::attach_after_boot(&directory, key)
                 .await
-                .map_err(|e| host_error(session_ref.source, e))?,
-        ),
+                .map_err(|e| host_error(session_ref.source, e))?;
+            if client.is_none() {
+                retire_stale_preboot_host(live_mutex, &directory, key, session_ref.source)?;
+            }
+            client
+        }
         None => None,
     };
     Ok((checkpoint, directory, attached))

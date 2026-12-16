@@ -28,7 +28,7 @@ const PathCompletion = {
     }
     if (cursor === text.length) prefix = decoded;
     // Leading ! belongs to command mode, not the filename.
-    if (/^\s*!/.test(text) && text.slice(0, start).trim() === '' && prefix.startsWith('!')) {
+    if (text.startsWith('!') && start === 0 && prefix.startsWith('!')) {
       start++; prefix = prefix.slice(1);
     }
     if (!prefix || /^(?:[a-z][a-z0-9+.-]*:\/\/|www\.)/i.test(prefix)) return null;

@@ -282,8 +282,7 @@ pub(super) fn describe_preview(
         } else {
             let data = prefix(target, MAX_PREVIEW_BYTES)?;
             let truncated = target.metadata.len() > MAX_PREVIEW_BYTES as u64;
-            if !data.contains(&0) {
-                let text = String::from_utf8_lossy(&data).into_owned();
+            if let Some(text) = text(&data, truncated) {
                 result["preview"] = json!("text");
                 result["text"] = json!(text);
                 result["truncated"] = json!(truncated);
@@ -396,14 +395,23 @@ pub(super) fn read(
         let mut entries = Vec::new();
         for entry in directory.entries().map_err(FileError::io)? {
             let entry = entry.map_err(FileError::io)?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_directory = target.path().join(&name).is_dir();
+            let raw_name = entry.file_name();
+            let name = raw_name.to_string_lossy().into_owned();
+            let is_directory = entry.file_type().map_or_else(
+                |_| {
+                    directory
+                        .symlink_metadata(&raw_name)
+                        .is_ok_and(|meta| meta.is_dir())
+                },
+                |kind| kind.is_dir(),
+            );
             entries.push(format!("{name}{}", if is_directory { "/" } else { "" }));
             if entries.len() >= 2000 {
                 entries.push("…（最多显示 2000 项）".into());
                 break;
             }
         }
+        target.verify()?;
         entries.sort();
         let listing = format!(
             "{}/\n\n{}",

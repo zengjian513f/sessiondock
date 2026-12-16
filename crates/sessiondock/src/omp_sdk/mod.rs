@@ -361,7 +361,14 @@ impl Bridge {
             return Ok(false);
         };
         stop_session("OMP", &session.live, &session.stop).await?;
-        lock(&self.state).sessions.remove(uid);
+        let mut state = lock(&self.state);
+        if state
+            .sessions
+            .get(uid)
+            .is_some_and(|current| Arc::ptr_eq(current, &session))
+        {
+            state.sessions.remove(uid);
+        }
         Ok(true)
     }
 
@@ -456,7 +463,15 @@ impl Bridge {
             return Ok(session.clone());
         }
         let path = self.find_transcript(uid, sid, &cwd);
-        let mut session = Session::new(uid.into(), sid.into(), cwd, path, &Value::Null);
+        let seed = if !path.is_file() {
+            json!({
+                "model": target["sdk_model"],
+                "effort": target["sdk_effort"],
+            })
+        } else {
+            Value::Null
+        };
+        let mut session = Session::new(uid.into(), sid.into(), cwd, path, &seed);
         session.observed_model = target["observed_model"]
             .as_str()
             .filter(|model| !model.is_empty() && *model != "<synthetic>")
@@ -553,7 +568,7 @@ impl Bridge {
         if method == "create" {
             return self.create(&target, &input).await;
         }
-        if method == "models" && target["uid"].as_str().is_none() {
+        if method == "models" {
             return self.list_models().await;
         }
         let session = self.select(&target)?;
@@ -574,14 +589,24 @@ impl Bridge {
                 Ok(session.receipt())
             }
             "reattach" => self.reattach_hosted(&session).await,
-            "recover_input" => self.recover_hosted(&session, &input).await,
+            "recover" => self.recover_hosted(&session, &input).await,
             "discard" => {
                 let uid = session.current_uid();
-                let mut state = lock(&self.state);
-                let BridgeState { sessions, creates } = &mut *state;
-                discard_idle_session("omp", &uid, &session.live, &session.stop, sessions, creates)
+                discard_idle_session("omp", &session.live, &session.stop, || {
+                    let mut state = lock(&self.state);
+                    if state
+                        .sessions
+                        .get(&uid)
+                        .is_some_and(|current| Arc::ptr_eq(current, &session))
+                    {
+                        state.sessions.remove(&uid);
+                    }
+                    state
+                        .creates
+                        .retain(|_, (_, receipt)| receipt["uid"] != uid);
+                })
+                .await
             }
-            "models" => self.list_models().await,
             "usage" => self.refresh_usage(&session).await,
             "settings" => self.apply_settings(&session, &input).await,
             "turn" => self.send_turn(&session, &input).await,

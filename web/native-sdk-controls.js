@@ -302,7 +302,7 @@ const NativeSdkControls = {
     if(fastReason)text('Fast 不可用原因',fastReason);
     if(view.usageError)text('查询未完成',view.usageError);
     if(!lines.length)text('用量','原生尚未提供用量数据');
-    UsageUI.title(gauges,()=>lines.map(line=>line()).join(''),true);
+    UsageUI.title(gauges,()=>lines.map(line=>line()).join('\n'),true);
     this.rememberUsage(view);
     this.layout(view);
   },
@@ -312,7 +312,7 @@ const NativeSdkControls = {
     const definitions=[];
     if(view.capabilities.mode || (view.capabilities.settings && Array.isArray(modes) && modes.length))definitions.push(['mode','模式',Array.isArray(modes)?modes:[],raw.mode || raw.modes?.currentModeId || raw.settings?.mode || (source==='droid'?raw.settings?.interactionMode:null)]);
     if(source==='droid' && view.capabilities.permission_mode)definitions.push(['autonomy_level','自主权限',['off','low','medium','high'],raw.settings?.autonomy_level || raw.settings?.autonomyLevel]);
-    if(source!=='droid' && source!=='omp' && (view.capabilities.permission_mode || view.capabilities.approval || (source==='kiro' && (view.capabilities.permissions || view.capabilities.settings))))definitions.push(['permission_mode','权限模式',raw.permission_modes || raw.approvals || (source==='kiro'?['default','autopilot']:['default','acceptEdits','plan','dontAsk','auto','bypassPermissions']),raw.permission_mode || raw.settings?.permission_mode || (typeof raw.autopilot==='boolean'?(raw.autopilot?'autopilot':'default'):raw.approval)]);
+    if(source!=='droid' && source!=='omp' && (view.capabilities.permission_mode || Array.isArray(raw.permission_modes) || Array.isArray(raw.approvals) || (source==='kiro' && (view.capabilities.permissions || view.capabilities.settings))))definitions.push(['permission_mode','权限模式',raw.permission_modes || raw.approvals || (source==='kiro'?['default','autopilot']:['default','acceptEdits','plan','dontAsk','auto','bypassPermissions']),raw.permission_mode || raw.settings?.permission_mode || (typeof raw.autopilot==='boolean'?(raw.autopilot?'autopilot':'default'):raw.approval)]);
     if(view.capabilities.fast_mode)definitions.push(['fast_mode','Fast',['false','true'],raw.settings?.fast_mode==null?'':String(raw.settings.fast_mode)]);
     if(view.capabilities.settings && source==='opencode')definitions.push(['native_agent','代理',view.nativeAgents || raw.agents || [],raw.agent]);
     for(const definition of definitions){definition[3]=sdkSettingValue(view,definition[0],definition[3] || '');definition[4]=view.settingChoices.has(definition[0]);}
@@ -441,7 +441,7 @@ const NativeSdkControls = {
       for(const [method,title,extra] of [['queue_cancel','撤销',{}],['queue_update','立即引导',{delivery:'steer'}]])if(view.capabilities[method] && !(method==='queue_update' && item.delivery==='steer'))operation(body,item,method,title,extra);
     }
     const steerLabels={dispatching:'正在提交引导',native_queued:'原生已接收引导',native_received:'原生已登记引导',rejected:'引导被拒绝',uncertain:'引导结果待核对',connection_closed:'引导连接已关闭'};
-    const composerSteer=view.uid.startsWith('droid:') || view.uid.startsWith('agy:') || view.uid.startsWith('omp:');
+    const composerSteer=view.uid.startsWith('droid:') || view.uid.startsWith('agy:') || view.uid.startsWith('omp:') || view.uid.startsWith('kiro:');
     for(const item of steers){
       if(composerSteer && !['dispatching','native_queued'].includes(item.status))continue;
       const waiting=uid.startsWith('agy:') && item.status==='native_queued';
@@ -671,7 +671,8 @@ const NativeSdkControls = {
       if(method==='fork' || droid && ['compact','rewind'].includes(method) && response.uid && response.uid!==sourceUid){
         if(droid && command_text && view.input?.value===command_text){view.input.value='';view.fitInput();CodexSdkCompose.input(view);}
         await SdkUI.openFork(view,response);
-        if(['kiro','droid','agy','codebuddy'].includes(response.session?.source) && SdkView.uid===response.uid){
+        const forkedSource = response.session?.source || String(response.uid || '').split(':')[0];
+        if((['kiro','droid','agy','codebuddy','omp'].includes(forkedSource) || (SdkView.readOnly && !SdkView.connected)) && SdkView.uid===response.uid){
           await SdkView.startSession(response.uid);
           if(SdkView.uid===response.uid && !SdkView.openFailed)
             await SdkView.refreshHistory(SdkView.generation,true);
@@ -730,14 +731,20 @@ const NativeSdkControls = {
     }
   },
   async command(view,text) {
-    const match=/^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trimEnd());if(!match && !text.startsWith('!'))return false;
-    const command=match?.[1] || 'shell',arg=(match?.[2] || (match?'':text.slice(1))).trim();
-    let success=false;
-    const agySwarm = view.uid.startsWith('agy:') && !view.agent;
+    const trimmed = text.trimEnd();
+    const isBang = trimmed.startsWith('!');
+    // A leading slash can be part of a path or ordinary prose.
+    const match = !isBang ? /^\/([a-z][a-z0-9_-]*)(?:\s+([\s\S]*))?$/i.exec(trimmed) : null;
+    if (!match && !isBang) return false;
+    const command = (match?.[1] || 'shell').toLowerCase();
+    const arg = (match?.[2] || (match ? '' : trimmed.slice(1))).trim();
+    const source = view.uid.split(':')[0];
+    let success = false;
+    const agySwarm = source === 'agy' && !view.agent;
     if (agySwarm && command === 'swarm' && arg && arg !== 'board') return false;
     if(['usage','context','status','help'].includes(command)){
       if(command==='usage' || command==='context')void this.loadUsage(view,true);
-      if(command==='help')view.setNotice('网页命令：/usage、/context、/status、/model ID、/effort 档位、/mode 模式、/plan、/stop、/new、/rename 名称、/fork、/compact、/revert、/rewind；!命令（或 /shell 命令）直接执行 Shell。会话操作按原生能力开放。'
+      if(command==='help')view.setNotice('网页命令：/usage、/context、/status、/model [ID]、/effort [档位]、/mode 模式、/plan、/stop、/new、/rename 名称、/fork、/compact、/revert、/rewind；!命令（或 /shell 命令）直接执行 Shell。会话操作按原生能力开放。'
         + (agySwarm ? ' Agy：/swarm 任务、/swarm board。' : ''));
       else if(command==='status'){const menu=view.pane.querySelector('#sdk-status-menu');menu.showPopover();ConversationUI.placePopover(menu,view.notice);}
       // /usage and /context refresh the always-visible footer; no menu opens.
@@ -746,7 +753,6 @@ const NativeSdkControls = {
       if(arg==='board'){AgySwarmBoard.open(view);success=true;}
       else view.setFeedback('用法：/swarm 任务，或 /swarm board 打开看板。',true);
     }else if(command==='new'){
-      const source=view.uid.split(':')[0];
       document.querySelector('#new-session')?.click();
       const radio=document.querySelector(`#new-session-form input[name="new-source"][value="${CSS.escape(source)}"]`);
       if(radio && !radio.disabled)radio.click();
@@ -754,18 +760,52 @@ const NativeSdkControls = {
     }else if(command==='rename'){return this.rename(view,text,arg);
     }else if(command==='stop'){await view.interrupt();success=true;}
     else if(['model','effort','mode'].includes(command)){
-      if(!arg)view.setFeedback(`用法：/${command} 值`,true);
-      else {await this.settings(view,{[command]:arg});success=true;}
+      if(!arg){
+        if(command==='model' || command==='effort'){
+          const trigger = command==='model'
+            ? view.pane.querySelector('#sdk-model-pick:not([hidden]), #sdk-model')
+            : view.pane.querySelector('#sdk-effort');
+          if(trigger){
+            const overflow=trigger.closest('#sdk-more-menu');
+            if(overflow && !overflow.matches(':popover-open'))view.pane.querySelector('#sdk-more')?.click();
+            trigger.focus();
+            if(command==='model' && trigger.id==='sdk-model-pick')trigger.click();
+            success=true;
+          }else view.setFeedback(`用法：/${command} 值`,true);
+        }else view.setFeedback(`用法：/${command} 值`,true);
+      }else {await this.settings(view,{[command]:arg});success=true;}
     }else if(command==='plan'){
-      await this.settings(view,{mode:arg || (view.uid.startsWith('droid:')?'spec':'plan')});
-      success=true;
-    }else if(command==='compact' && arg && view.uid.startsWith('agy:')){
+      if(arg){
+        view.setFeedback('/plan 不接受文本参数；切换模式后再发送消息。',true);
+      }else{
+        const payload=(view.capabilities.permission_mode && !view.capabilities.mode && ['claude','codebuddy'].includes(source))
+          ? {permission_mode:'plan'} : {mode:source==='droid'?'spec':'plan'};
+        await this.settings(view,payload);
+        success=true;
+      }
+    }else if(command==='compact' && arg && source==='agy'){
       view.setFeedback('用法：/compact（无需参数）',true);
     }else if(command==='shell'){
       if(!arg)view.setFeedback('用法：!命令 或 /shell 命令（在会话工作目录直接执行，不经过模型推理）',true);
       else success=await this.action(view,'shell',{command:arg});
-    }else if(['fork','compact','revert','rewind'].includes(command))success=await this.action(view,command,{...(command==='fork'&&arg?(view.uid.startsWith('kiro:')?{messageId:arg}:{before:arg}):{}),...(view.uid.startsWith('droid')||command==='revert'&&view.uid.startsWith('agy:')?{command_text:text}:{})});
-    else view.setFeedback(`此网页尚未映射 /${command}，输入已保留。普通文字请去掉开头的 /。`,true);
+    }else if(['fork','compact','revert','rewind'].includes(command)){
+      const extra={};
+      if(command==='fork' && arg){
+        if(source==='kiro')extra.messageId=arg;
+        else if(source==='grok' && /^\d+$/.test(arg))extra.prompt_index=Number(arg);
+        else extra.before=arg;
+      }else if(command==='compact' && arg){
+        if(source==='droid')extra.custom_instructions=arg;
+        else extra.instructions=arg;
+      }else if(command==='revert' && arg){
+        extra.message_id=arg;
+      }else if(command==='rewind' && arg){
+        if(source==='grok' && /^\d+$/.test(arg))extra.prompt_index=Number(arg);
+        else extra.before=arg;
+      }
+      if(source==='droid' || (command==='revert' && source==='agy'))extra.command_text=text;
+      success=await this.action(view,command,extra);
+    }else view.setFeedback(`此网页尚未映射 /${command}，输入已保留。普通文字请去掉开头的 /。`,true);
     if(success)view.clearCommandInput(text);
     return true;
   },

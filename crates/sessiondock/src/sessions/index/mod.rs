@@ -1423,7 +1423,7 @@ fn collect_omp_subagents(
     out: &mut Vec<Discovered>,
 ) {
     for (name, stamp) in listed {
-        if name.starts_with('.') || stamp.size == 0 {
+        if name.starts_with('.') || name == "changes.jsonl" || stamp.size == 0 {
             continue;
         }
         let Some(stem) = name.strip_suffix(".jsonl") else {
@@ -1933,8 +1933,10 @@ fn read_candidate(
         sidecar: sidecar_bytes,
     });
     let mut turn_scan = None;
-    if matches!(candidate.source, "codex" | "claude")
-        && let Some(data_file) = &data_file
+    if matches!(
+        candidate.source,
+        "codex" | "claude" | "omp" | "codebuddy" | "droid"
+    ) && let Some(data_file) = &data_file
     {
         let scan = native_state::read(
             data_file,
@@ -1946,23 +1948,51 @@ fn read_candidate(
         match scan {
             Ok(scan) => {
                 summary.model = scan.model.clone();
-                if candidate.source == "codex" {
-                    if let Some(title) = &scan.first_user_title {
-                        summary.title = summary::clip(title, 110);
-                        if let Some(codex) = &mut summary.codex {
-                            codex.has_user_title = true;
+                match candidate.source {
+                    "codex" => {
+                        if let Some(title) = &scan.first_user_title {
+                            summary.title = summary::clip(title, 110);
+                            if let Some(codex) = &mut summary.codex {
+                                codex.has_user_title = true;
+                            }
+                        }
+                        summary.updated = scan
+                            .activity_at
+                            .clone()
+                            .unwrap_or_else(|| summary.created.clone());
+                        if let Some(agent) = &mut summary.agent {
+                            agent.open_turn = matches!(scan.turn, Some("working" | "waiting"));
+                            agent.turn_at = scan.turn_at.clone();
+                        } else {
+                            summary.turn = scan.turn;
                         }
                     }
-                    summary.updated = scan
-                        .activity_at
-                        .clone()
-                        .unwrap_or_else(|| summary.created.clone());
-                    if let Some(agent) = &mut summary.agent {
-                        agent.open_turn = matches!(scan.turn, Some("working" | "waiting"));
-                        agent.turn_at = scan.turn_at.clone();
-                    } else {
-                        summary.turn = scan.turn;
+                    "claude" => {
+                        if let Some(ts) = &scan.activity_at {
+                            summary.updated = ts.clone();
+                        }
+                        if let Some(agent) = &mut summary.agent {
+                            agent.open_turn = matches!(scan.turn, Some("working" | "waiting"));
+                        } else {
+                            summary.turn = scan.turn;
+                        }
                     }
+                    "omp" => {
+                        if let Some(ts) = &scan.activity_at {
+                            summary.updated = ts.clone();
+                        }
+                        if let Some(agent) = &mut summary.agent {
+                            agent.open_turn = matches!(scan.turn, Some("working"));
+                        } else {
+                            summary.turn = scan.turn;
+                        }
+                    }
+                    "codebuddy" | "droid" => {
+                        if let Some(ts) = &scan.activity_at {
+                            summary.updated = ts.clone();
+                        }
+                    }
+                    _ => {}
                 }
                 turn_scan = Some(scan);
             }

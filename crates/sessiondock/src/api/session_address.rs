@@ -70,8 +70,12 @@ fn first<'a>(query: &'a proxy::Query, key: &str) -> Option<&'a str> {
     query.get(key)?.first().map(String::as_str)
 }
 
-fn supported(path: &str) -> bool {
-    path.starts_with("/api/messages/")
+fn supported(method: &Method, path: &str) -> bool {
+    (method == Method::DELETE
+        && path
+            .strip_prefix("/api/session/")
+            .is_some_and(|tail| !tail.is_empty() && !tail.contains('/')))
+        || path.starts_with("/api/messages/")
         || path.starts_with("/api/native-sdk/")
         || path.starts_with("/api/codex-sdk/")
         || path.starts_with("/api/session/conversation/")
@@ -81,6 +85,9 @@ fn supported(path: &str) -> bool {
             "/api/events"
                 | "/api/watch"
                 | "/api/term/list"
+                | "/api/exec/create"
+                | "/api/bug-report"
+                | "/api/bug-report/capture"
                 | "/api/session/submission"
                 | "/api/session/info"
                 | "/api/session/relations/hints"
@@ -90,8 +97,17 @@ fn supported(path: &str) -> bool {
                 | "/api/session/frozen"
                 | "/api/session/freeze"
                 | "/api/session/tree/plan"
+                | "/api/session/tree/delete"
+                | "/api/session/tree/progress"
                 | "/api/session/transfer/tree"
+                | "/api/session/transfer/start"
+                | "/api/session/transfer/cancel"
+                | "/api/session/transfer/progress"
+                | "/api/session/transfer/clone"
+                | "/api/session/clone"
                 | "/api/session/clone/plan"
+                | "/api/session/clone/cancel"
+                | "/api/session/clone/progress"
                 | "/api/sessions/delete"
                 | "/api/session/runtime"
                 | "/api/session/star"
@@ -172,7 +188,7 @@ impl Target<'_> {
 async fn public(State(owner): State<Owner>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let (explicit, local) = proxy::explicit_node(path).map_or((None, path), |(n, p)| (Some(n), p));
-    if !supported(local) || request.uri().query().is_none() {
+    if !supported(request.method(), local) || request.uri().query().is_none() {
         return next.run(request).await;
     }
     let query = proxy::parse_qs(request.uri().query().unwrap_or(""));
@@ -204,6 +220,10 @@ async fn adapt(
 ) -> Result<Response, ApiError> {
     let (mut parts, mut body) = request.into_parts();
     let history = path.strip_prefix("/api/messages/");
+    let delete_session = (parts.method == Method::DELETE)
+        .then(|| path.strip_prefix("/api/session/"))
+        .flatten()
+        .filter(|tail| !tail.is_empty() && !tail.contains('/'));
     let logical = matches!(
         path,
         "/api/session/info"
@@ -229,9 +249,13 @@ async fn adapt(
         let uid = target.lookup(&json!(proxy::unquote(head)), false).await?;
         let offset = pathname.len() - tail.len();
         pathname.replace_range(offset..offset + head.len(), &proxy::quote(&uid, ":~"));
+    } else if let Some(tail) = delete_session {
+        let uid = target.lookup(&json!(proxy::unquote(tail)), false).await?;
+        let offset = pathname.len() - tail.len();
+        pathname.replace_range(offset..pathname.len(), &proxy::quote(&uid, ":~"));
     }
     if let Some(sid) = first(&query, "sid").map(str::to_owned) {
-        if history.is_some() || query.contains_key("uid") {
+        if history.is_some() || delete_session.is_some() || query.contains_key("uid") {
             return Err(invalid("同一目标只需一个会话引用"));
         }
         let uid = target.lookup(&json!(sid), false).await?;
@@ -251,11 +275,7 @@ async fn adapt(
         if matches!(owner, Owner::Hub(_)) && parts.headers.contains_key(header::TRANSFER_ENCODING) {
             return Err(invalid("chunked requests are not supported"));
         }
-        let limit = if matches!(owner, Owner::Hub(_)) {
-            crate::hub::BODY_LIMIT
-        } else {
-            super::request_body_limit(path)
-        };
+        let limit = super::request_body_limit(path);
         let bytes = axum::body::to_bytes(body, limit).await.map_err(|_| {
             ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -282,6 +302,7 @@ async fn adapt(
         }
         for (field, internal) in [
             ("sid", "uid"),
+            ("resume_sid", "resume_uid"),
             ("parent_sid", "parent_uid"),
             ("launch_parent_sid", "launch_parent_uid"),
             ("continuation_sid", "continuation_uid"),
@@ -296,20 +317,25 @@ async fn adapt(
                     if spec.is_null() {
                         Value::Null
                     } else {
-                        json!(target.lookup(&spec, field != "sid").await?)
+                        json!(target.lookup(&spec, !matches!(field, "sid" | "resume_sid")).await?)
                     },
                 );
             }
         }
-        if let Some(specs) = map.remove("sids") {
-            if map.contains_key("uids") {
-                return Err(invalid("重复的会话集合"));
+        for (field, internal) in [("sids", "uids"), ("selected_sids", "selected_uids")] {
+            if let Some(specs) = map.remove(field) {
+                if map.contains_key(internal) {
+                    return Err(invalid("重复的会话集合"));
+                }
+                let mut ids = Vec::new();
+                for spec in specs
+                    .as_array()
+                    .ok_or_else(|| invalid(format!("{field} 需要数组")))?
+                {
+                    ids.push(target.lookup(spec, false).await?);
+                }
+                map.insert(internal.into(), json!(ids));
             }
-            let mut ids = Vec::new();
-            for spec in specs.as_array().ok_or_else(|| invalid("sids 需要数组"))? {
-                ids.push(target.lookup(spec, false).await?);
-            }
-            map.insert("uids".into(), json!(ids));
         }
         let bytes = serde_json::to_vec(&payload).expect("JSON body");
         parts

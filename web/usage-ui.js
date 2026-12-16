@@ -70,15 +70,35 @@ const UsageUI = (() => {
     }
     this.rememberQuota(uid,{source:'codex',captured_at:capturedAt,buckets});
   },
+  inflightReads: new Map(),
+  lastReads: new Map(),
+  quotaSources: new Set(['codex', 'agy', 'claude', 'kiro', 'droid']),
   async readQuota(uid, signal, refresh=false) {
-    const node=HUB_MODE ? nodeOf(uid) : '';
-    const path=node ? `api/nodes/${encodeURIComponent(node)}/api/quotas` : 'api/quotas';
-    const response=await fetch(appUrl(path + (refresh ? `/refresh?cached=true&source=${encodeURIComponent(String(uid).split(':')[0])}` : '')),{method:refresh?'POST':'GET',cache:'no-store',signal});
-    if(!response.ok)throw new Error('quota snapshot unavailable');
-    const data=await response.json();
-    const quota=data.agents?.find(item=>item.source===String(uid).split(':')[0]);
-    this.rememberQuota(uid,quota);
-    return this.quota(uid);
+    const key = `${this.accountKey(uid)}:${refresh ? 'refresh' : 'read'}`;
+    let task = this.inflightReads.get(key);
+    if (!task) {
+      const node=HUB_MODE ? nodeOf(uid) : '';
+      const source=String(uid).split(':')[0];
+      const path=node ? `api/nodes/${encodeURIComponent(node)}/api/quotas` : 'api/quotas';
+      task = (async () => {
+        const response=await fetch(appUrl(path + (refresh ? `/refresh?cached=true&source=${encodeURIComponent(source)}` : '')),{method:refresh?'POST':'GET',cache:'no-store',signal:AbortSignal.timeout(30000)});
+        if(!response.ok)throw new Error('quota snapshot unavailable');
+        const data=await response.json();
+        const quota=data.agents?.find(item=>item.source===source);
+        this.rememberQuota(uid,quota);
+        this.lastReads.set(key, Date.now());
+        return this.quota(uid);
+      })().finally(() => { if (this.inflightReads.get(key) === task) this.inflightReads.delete(key); });
+      this.inflightReads.set(key, task);
+    }
+    if (!signal) return task;
+    if (signal.aborted) throw signal.reason;
+    return await new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, {once: true});
+      task.then(value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+        error => { signal.removeEventListener('abort', onAbort); reject(error); });
+    });
   },
   minutes(value) {
     if (typeof value === 'number') return value;

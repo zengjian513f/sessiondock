@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{Parser, normalized, string};
+use super::{Parser, clip, image_content, normalized, string};
 use crate::sessions::index::summary::omp::{
     explicit_title, first_user_title, model_label, stem_sid,
 };
+use crate::sessions::text::title_from_text;
 
 pub(crate) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) -> Value {
     let session = records
@@ -23,8 +24,16 @@ pub(crate) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) ->
         .unwrap_or_else(|| stem_sid(path));
 
     let values = records.iter().map(|(v, _)| v);
+    let init_task = values
+        .clone()
+        .find(|v| v["type"] == "session_init")
+        .and_then(|v| v["task"].as_str())
+        .filter(|t| !t.trim().is_empty())
+        .map(title_from_text)
+        .filter(|t| !t.is_empty());
     let title = explicit_title(values.clone())
         .or_else(|| first_user_title(values))
+        .or(init_task)
         .unwrap_or_else(|| "新建 OMP 会话".to_owned());
 
     let model = records
@@ -33,16 +42,32 @@ pub(crate) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) ->
         .find_map(|(v, _)| model_label(v))
         .map_or(Value::Null, Value::String);
 
-    let (mut created, mut updated) = super::boundary_timestamps(records);
-    if created.is_null() {
-        created = json!(fallback);
-    }
-    if updated.is_null() {
-        updated = created.clone();
-    }
+    let record_ts = |row: &Value| {
+        let ts = normalized(&row["timestamp"]);
+        if ts.is_null() {
+            normalized(&row["message"]["timestamp"])
+        } else {
+            ts
+        }
+    };
+    let created = records
+        .iter()
+        .find_map(|(v, _)| {
+            let ts = record_ts(v);
+            (!ts.is_null()).then_some(ts)
+        })
+        .unwrap_or_else(|| json!(fallback));
+    let updated = records
+        .iter()
+        .rev()
+        .find_map(|(v, _)| {
+            let ts = record_ts(v);
+            (!ts.is_null()).then_some(ts)
+        })
+        .unwrap_or_else(|| created.clone());
     json!({
         "sid": sid,
-        "title": title,
+        "title": clip(&title),
         "cwd": session["cwd"].as_str().filter(|c| !c.is_empty()).unwrap_or("(未知)"),
         "created": created,
         "updated": updated,
@@ -112,6 +137,17 @@ impl Parser<'_> {
                                     self.emit(end, "assistant", text, &Value::Null, Value::Null);
                                 }
                             }
+                            Some("toolCall") => {
+                                let name_str = block["name"].as_str().unwrap_or("tool");
+                                let call_id_str = block["id"].as_str().unwrap_or("");
+                                if super::is_question(name_str) {
+                                    let args = block.get("arguments").unwrap_or(&Value::Null);
+                                    self.tool(end, name_str, call_id_str, args, &Value::Null)?;
+                                } else if !call_id_str.is_empty() {
+                                    self.calls
+                                        .insert(call_id_str.to_owned(), name_str.to_owned());
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -119,6 +155,28 @@ impl Parser<'_> {
                     && !text.is_empty()
                 {
                     self.emit(end, "assistant", text, &Value::Null, Value::Null);
+                }
+            }
+            "toolResult" => {
+                let call_id = message["toolCallId"].as_str().unwrap_or("");
+                let explicit_name = message["toolName"].as_str().filter(|n| !n.is_empty());
+                let question = explicit_name
+                    .or_else(|| self.calls.get(call_id).map(String::as_str))
+                    .is_some_and(super::is_question);
+                if question {
+                    if !call_id.is_empty()
+                        && let Some(name) = explicit_name
+                        && !self.calls.contains_key(call_id)
+                    {
+                        self.calls.insert(call_id.to_owned(), name.to_owned());
+                    }
+                    self.output(
+                        end,
+                        call_id,
+                        &message["content"],
+                        message["isError"] == true,
+                        &Value::Null,
+                    )?;
                 }
             }
             _ => {}
@@ -160,6 +218,9 @@ impl Parser<'_> {
                         | "system-prompt-digest"
                         | "tool_execution_start"
                         | "tool_execution_end"
+                        | "job_result"
+                        | "todo_hud_state"
+                        | "session_exit"
                         | ""
                 ) {
                     return Ok(());
@@ -211,6 +272,9 @@ impl Parser<'_> {
                 }
             }
             "custom_message" => {
+                if record["display"] == false {
+                    return Ok(());
+                }
                 let text = content_text(&record["content"]);
                 if !text.trim().is_empty() {
                     let mut extra = json!({"counted": false, "native_type": "custom_message"});
@@ -230,16 +294,23 @@ impl Parser<'_> {
                 };
                 match role {
                     "user" => {
-                        let id = string(&record["id"]);
-                        self.turn = if id.is_empty() {
-                            format!("omp:{end}")
-                        } else {
-                            format!("request:{id}")
-                        };
-                        let text = content_text(&message["content"]);
-                        if !text.is_empty() {
+                        let steering = message["steering"] == true;
+                        if !steering || self.turn.is_empty() {
+                            let id = string(&record["id"]);
+                            self.turn = if id.is_empty() {
+                                format!("omp:{end}")
+                            } else {
+                                format!("request:{id}")
+                            };
+                        }
+                        let (text, media) = image_content::parts_with_media(
+                            &message["content"],
+                            self.media.as_ref(),
+                            &mut self.skipped,
+                        )?;
+                        if !text.trim().is_empty() || !media.is_empty() {
                             let mut extra = json!({});
-                            if message["steering"] == true {
+                            if steering {
                                 extra["steering"] = json!(true);
                             }
                             if let Some(ms) = message["timestamp"].as_u64().or_else(|| {
@@ -249,12 +320,12 @@ impl Parser<'_> {
                             }) {
                                 extra["native_ts"] = json!(format!("ts:{ms}"));
                             }
-                            self.emit(end, "user", text, &msg_ts, extra);
+                            self.emit_media(end, "user", text, &msg_ts, extra, media)?;
                         }
                     }
                     "assistant" => {
                         let stop = message["stopReason"].as_str().unwrap_or("");
-                        let phase = if stop == "toolUse" {
+                        let phase = if matches!(stop, "toolUse" | "aborted") {
                             "progress"
                         } else {
                             "final"
@@ -290,64 +361,59 @@ impl Parser<'_> {
                                     Some("toolCall") => {
                                         let call_id_str = block["id"].as_str().unwrap_or("");
                                         let name_str = block["name"].as_str().unwrap_or("tool");
-                                        if !call_id_str.is_empty() {
-                                            self.calls.insert(
-                                                call_id_str.to_owned(),
-                                                name_str.to_owned(),
-                                            );
-                                        }
-                                        if let Some(old) =
-                                            self.reused_tool(end, name_str, call_id_str)
-                                            && old["ts"] == msg_ts
-                                            && super::same_turn(&old, &self.turn)
-                                            && old.get("native_id") == expected_native_id
-                                        {
-                                            self.events.push(super::Event {
-                                                end,
-                                                message: old,
-                                                media: Vec::new(),
-                                            });
-                                            continue;
-                                        }
-                                        let args =
-                                            block.get("arguments").cloned().unwrap_or(Value::Null);
-                                        let text = serde_json::to_string_pretty(&args)
-                                            .unwrap_or_else(|_| args.to_string());
-                                        self.emit(
-                                            end,
-                                            "tool",
-                                            text,
-                                            &msg_ts,
-                                            json!({
-                                                "name": name_str,
-                                                "call_id": call_id_str,
-                                                "args": args
-                                            }),
-                                        );
+                                        let args = block.get("arguments").unwrap_or(&Value::Null);
+                                        self.tool(end, name_str, call_id_str, args, &msg_ts)?;
                                     }
-                                    _ => {}
+                                    _ => {
+                                        let found = image_content::native_image(
+                                            block,
+                                            self.media.as_ref(),
+                                        );
+                                        if found.is_some() || image_content::image_shape(block) {
+                                            let media = found.into_iter().collect();
+                                            let mut extra = json!({"phase": phase});
+                                            if stop == "aborted" {
+                                                extra["interrupted"] = json!(true);
+                                                extra["interrupt_reason"] = json!("aborted");
+                                            }
+                                            self.emit_media(
+                                                end,
+                                                "assistant",
+                                                "[图片]".into(),
+                                                &msg_ts,
+                                                extra,
+                                                media,
+                                            )?;
+                                        }
+                                    }
                                 }
                             }
                         } else if let Some(text) = message["content"].as_str()
                             && !text.is_empty()
                         {
                             emitted_text = true;
-                            self.emit(end, "assistant", text, &msg_ts, json!({"phase": phase}));
+                            let mut extra = json!({"phase": phase});
+                            if stop == "aborted" {
+                                extra["interrupted"] = json!(true);
+                                extra["interrupt_reason"] = json!("aborted");
+                            }
+                            self.emit(end, "assistant", text, &msg_ts, extra);
                         }
-                        if stop == "aborted" && !emitted_text {
-                            self.emit(
-                                end,
-                                "system",
-                                "[OMP 回合已中断]",
-                                &msg_ts,
-                                json!({
-                                    "interrupted": true,
-                                    "interrupt_reason": "aborted",
-                                    "native_type": "aborted"
-                                }),
-                            );
-                        }
-                        if stop == "error"
+                        if stop == "aborted" {
+                            if !emitted_text {
+                                self.emit(
+                                    end,
+                                    "system",
+                                    "[OMP 回合已中断]",
+                                    &msg_ts,
+                                    json!({
+                                        "interrupted": true,
+                                        "interrupt_reason": "aborted",
+                                        "native_type": "aborted"
+                                    }),
+                                );
+                            }
+                        } else if stop == "error"
                             || message["errorMessage"]
                                 .as_str()
                                 .is_some_and(|e| !e.trim().is_empty())
@@ -366,41 +432,22 @@ impl Parser<'_> {
                         }
                     }
                     "toolResult" => {
-                        let call_id = message["toolCallId"].as_str().unwrap_or("").to_owned();
-                        let name = message["toolName"]
-                            .as_str()
-                            .filter(|n| !n.is_empty())
-                            .map(str::to_owned)
-                            .or_else(|| self.calls.get(&call_id).cloned())
-                            .unwrap_or_else(|| "tool".to_owned());
-                        let is_error = message["isError"] == true;
-                        if let Some(shared) = self.reused_output(
-                            end,
-                            &call_id,
-                            Some(&name),
-                            &message["content"],
-                            is_error,
-                            &msg_ts,
-                        ) && shared.get("native_id") == expected_native_id
+                        let call_id = message["toolCallId"].as_str().unwrap_or("");
+                        let tool_name = message["toolName"].as_str().filter(|n| !n.is_empty());
+                        if !call_id.is_empty()
+                            && let Some(name) = tool_name
+                            && !self.calls.contains_key(call_id)
                         {
-                            self.events.push(super::Event {
-                                end,
-                                message: shared,
-                                media: Vec::new(),
-                            });
-                        } else {
-                            let text = content_text(&message["content"]);
-                            self.emit(
-                                end,
-                                "tool_result",
-                                text,
-                                &msg_ts,
-                                json!({
-                                    "name": name,
-                                    "call_id": call_id,
-                                    "error": is_error
-                                }),
-                            );
+                            self.calls.insert(call_id.to_owned(), name.to_owned());
+                        }
+                        let is_error = message["isError"] == true;
+                        let before = self.events.len();
+                        self.output(end, call_id, &message["content"], is_error, &msg_ts)?;
+                        if let Some(name) = tool_name
+                            && let Some(event) = self.events.get_mut(before)
+                            && event.message["name"].is_null()
+                        {
+                            Arc::make_mut(&mut event.message)["name"] = json!(name);
                         }
                     }
                     "bashExecution" => {
@@ -409,29 +456,7 @@ impl Parser<'_> {
                         let cancelled = message["cancelled"] == true;
                         let is_error = cancelled || exit_code.is_some_and(|c| c != 0);
                         let call_id = format!("bash:{end}");
-                        if let Some(old) = self.reused_tool(end, "bash", &call_id)
-                            && old["ts"] == msg_ts
-                            && super::same_turn(&old, &self.turn)
-                            && old.get("native_id") == expected_native_id
-                        {
-                            self.events.push(super::Event {
-                                end,
-                                message: old,
-                                media: Vec::new(),
-                            });
-                        } else {
-                            self.emit(
-                                end,
-                                "tool",
-                                json!({"command": cmd}).to_string(),
-                                &msg_ts,
-                                json!({
-                                    "name": "bash",
-                                    "call_id": &call_id,
-                                    "args": {"command": cmd}
-                                }),
-                            );
-                        }
+                        self.tool(end, "bash", &call_id, &json!({"command": cmd}), &msg_ts)?;
                         if let Some(shared) = self.reused_output(
                             end,
                             &call_id,
@@ -448,17 +473,15 @@ impl Parser<'_> {
                             });
                         } else {
                             let out = message["output"].as_str().unwrap_or("");
-                            self.emit(
-                                end,
-                                "tool_result",
-                                out,
-                                &msg_ts,
-                                json!({
-                                    "name": "bash",
-                                    "call_id": call_id,
-                                    "error": is_error
-                                }),
-                            );
+                            let mut extra = json!({
+                                "name": "bash",
+                                "call_id": call_id,
+                                "error": is_error,
+                            });
+                            if let Some(code) = exit_code {
+                                extra["exit_code"] = json!(code);
+                            }
+                            self.emit(end, "tool_result", out, &msg_ts, extra);
                         }
                     }
                     "compactionSummary" => {
@@ -475,6 +498,7 @@ impl Parser<'_> {
                             }),
                         );
                     }
+                    "custom" if message["display"] == false => {}
                     other => {
                         let text = content_text(&message["content"]);
                         if !text.trim().is_empty() {
@@ -489,14 +513,8 @@ impl Parser<'_> {
                     }
                 }
             }
-            _ => {
-                self.emit(
-                    end,
-                    "system",
-                    record.to_string(),
-                    &ts,
-                    json!({"native_type": record["type"]}),
-                );
+            other => {
+                self.skipped.note("OMP 记录类型", other);
             }
         }
 
@@ -519,34 +537,49 @@ impl Parser<'_> {
 
     pub(super) fn omp_phases(&mut self) {
         let mut last_assistant_in_turn: Option<usize> = None;
+        let mut trailing_tool = false;
         for idx in 0..self.events.len() {
             let role = self.events[idx].message["role"].as_str().unwrap_or("");
-            if role == "user" {
-                if let Some(prev) = last_assistant_in_turn.take()
-                    && self.events[prev].message["phase"] == "progress"
-                {
-                    let msg = Arc::make_mut(&mut self.events[prev].message);
-                    msg["phase"] = json!("final");
+            match role {
+                "user" if self.events[idx].message["steering"] != true => {
+                    if let Some(prev) = last_assistant_in_turn.take()
+                        && !trailing_tool
+                        && self.events[prev].message["interrupted"] != true
+                        && self.events[prev].message["phase"] == "progress"
+                    {
+                        Arc::make_mut(&mut self.events[prev].message)["phase"] = json!("final");
+                    }
+                    trailing_tool = false;
                 }
-            } else if role == "assistant" {
-                if let Some(prev) = last_assistant_in_turn
-                    && self.events[prev].message["phase"] == "final"
-                {
-                    let msg = Arc::make_mut(&mut self.events[prev].message);
-                    msg["phase"] = json!("progress");
+                "tool" | "tool_result" | "question" => {
+                    trailing_tool = true;
                 }
-                last_assistant_in_turn = Some(idx);
+                "assistant" => {
+                    if let Some(prev) = last_assistant_in_turn
+                        && self.events[prev].message["phase"] == "final"
+                    {
+                        Arc::make_mut(&mut self.events[prev].message)["phase"] = json!("progress");
+                    }
+                    if self.events[idx].message["interrupted"] == true {
+                        if self.events[idx].message["phase"] != "progress" {
+                            Arc::make_mut(&mut self.events[idx].message)["phase"] =
+                                json!("progress");
+                        }
+                        last_assistant_in_turn = None;
+                    } else {
+                        last_assistant_in_turn = Some(idx);
+                        trailing_tool = false;
+                    }
+                }
+                _ => {}
             }
         }
-        if let Some(last) = last_assistant_in_turn {
-            // Keep explicit progress if followed by tool call without subsequent text.
-            let has_trailing_tool = self.events[last + 1..]
-                .iter()
-                .any(|e| matches!(e.message["role"].as_str(), Some("tool" | "tool_result")));
-            if !has_trailing_tool && self.events[last].message["phase"] != "final" {
-                let msg = Arc::make_mut(&mut self.events[last].message);
-                msg["phase"] = json!("final");
-            }
+        if let Some(last) = last_assistant_in_turn
+            && !trailing_tool
+            && self.events[last].message["interrupted"] != true
+            && self.events[last].message["phase"] != "final"
+        {
+            Arc::make_mut(&mut self.events[last].message)["phase"] = json!("final");
         }
     }
 }

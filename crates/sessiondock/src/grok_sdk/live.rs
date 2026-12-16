@@ -569,6 +569,9 @@ impl Live {
             }
             "current_mode_update" => self.modes["currentModeId"] = update["currentModeId"].clone(),
             "turn_completed" => {
+                if !self.running {
+                    self.native_tasks.remove("native-wake");
+                }
                 if let Some(usage) = update.get("usage").filter(|v| !v.is_null()) {
                     // Per-turn usage is distinct from the process-lifetime ledger.
                     self.usage["last_turn"] = scrub_usage(usage);
@@ -632,11 +635,17 @@ impl Live {
         self.items.push(item);
     }
     fn chunk(&mut self, role: &str, content: &Value) {
+        let text = content_text(content);
+        if role == "thinking"
+            && self.items.last().is_none_or(|item| item["role"] != role)
+            && text.trim().is_empty()
+        {
+            return;
+        }
         if self.items.last().is_none_or(|item| item["role"] != role) {
             self.segment += 1;
         }
         let id = format!("grok:{}:{}:{}:{}", self.sid, self.turn, self.segment, role);
-        let text = content_text(content);
         if let Some(index) = self
             .items
             .len()

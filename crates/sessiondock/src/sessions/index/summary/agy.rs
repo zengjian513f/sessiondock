@@ -36,6 +36,7 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
     );
     let session = &info["session"];
     let raw_title = text_if_truthy(&session["title"])
+        .filter(|t| !t.trim().is_empty())
         .or(fallback_title)
         .unwrap_or_else(|| UNTITLED.to_owned());
     if let Some(warning) =
@@ -61,6 +62,15 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
         .cloned()
         .unwrap_or_default();
     row.background_timers =
-        serde_json::from_value(session["background_timers"].clone()).unwrap_or_default();
+        serde_json::from_value::<Vec<crate::sessions::agy::BackgroundTimer>>(
+            session["background_timers"].clone(),
+        )
+        .map(|timers| {
+            timers
+                .into_iter()
+                .filter_map(|timer| serde_json::to_value(timer).ok())
+                .collect()
+        })
+        .unwrap_or_default();
     row
 }

@@ -34,9 +34,17 @@ pub(super) async fn target(state: &AppState, uid: &str, agent: &str) -> Result<V
     if agent.is_empty()
         && let Some(row) = state.native_sdks.receipt(uid)
     {
-        return Ok(state.native_sdks.canonical_target(
-            &json!({"uid":uid,"session_id":row["sid"],"cwd":row["cwd"],"source":row["source"],"agent":"","sdk_fork":row["sdk_fork"]})
-        ));
+        return Ok(state.native_sdks.canonical_target(&json!({
+            "uid": uid,
+            "session_id": row["sid"],
+            "cwd": row["cwd"],
+            "source": row["source"],
+            "agent": "",
+            "sdk_fork": row["sdk_fork"],
+            "sdk_pending": row["sdk_pending"],
+            "sdk_model": row["sdk_model"],
+            "sdk_effort": row["sdk_effort"],
+        })));
     }
     let uid = uid.to_owned();
     let agent = agent.to_owned();
@@ -692,7 +700,15 @@ pub async fn events(
     } else {
         format!("{}:{}", uid, query.agent)
     };
-    let native = if matches!(source, "kiro" | "agy") {
+    let native = if query.observe.as_deref() == Some("1") {
+        // A remote observer can inspect pending input even after the process exits.
+        // Subscribing to an existing bridge cannot race a stop and relaunch it.
+        state.native_sdks.subscribe(source, &key)
+    } else if state.native_sdks.is_stopped(&target) {
+        // An SSE subscription is observation, including after browser reconnect.
+        // Never turn it into a replacement launch for an explicitly stopped session.
+        Err("SDK 会话已停止，请先启动会话".to_owned())
+    } else if matches!(source, "kiro" | "agy") {
         // An SSE subscription is observation, including after process exit or
         // browser reconnection. Never turn it into a replacement native launch.
         match state.native_sdks.subscribe(source, &key) {
@@ -706,17 +722,35 @@ pub async fn events(
                 Err(error) => Err(error),
             },
         }
-    } else if query.observe.as_deref() == Some("1") {
-        // A remote observer can inspect pending input even after the process exits.
-        // Subscribing to an existing bridge cannot race a stop and relaunch it.
-        state.native_sdks.subscribe(source, &key)
+    } else if source == "opencode" {
+        // OpenCode is a multi-client HTTP server with no per-session CLI launch
+        // or reattach endpoint; non-stopped sessions attach an observer on SSE.
+        match state.native_sdks.subscribe(source, &key) {
+            Ok(native) => Ok(native),
+            Err(_) => {
+                state
+                    .native_sdks
+                    .call(source, "open", target.clone(), json!({}))
+                    .await
+                    .map_err(failure)?;
+                state.native_sdks.subscribe(source, &key)
+            }
+        }
     } else {
-        state
-            .native_sdks
-            .call(source, "open", target.clone(), json!({}))
-            .await
-            .map_err(failure)?;
-        state.native_sdks.subscribe(source, &key)
+        match state.native_sdks.subscribe(source, &key) {
+            Ok(native) => Ok(native),
+            Err(_) => match state
+                .native_sdks
+                .call(source, "reattach", target.clone(), json!({}))
+                .await
+            {
+                Ok(attached) if attached["attached"] == true => {
+                    state.native_sdks.subscribe(source, &key)
+                }
+                Ok(_) => Err("SDK 会话尚未启动，请先启动会话".to_owned()),
+                Err(error) => Err(error),
+            },
+        }
     };
     let (snapshot, mut events) = match native {
         Ok((snapshot, events)) => (snapshot, Some(events)),

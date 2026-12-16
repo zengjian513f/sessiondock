@@ -303,10 +303,6 @@ impl Session {
         self.publish_with(live, true);
     }
 
-    fn publish_throttled(&self, live: &mut Live) {
-        self.publish_with(live, false);
-    }
-
     fn publish_with(&self, live: &mut Live, force_checkpoint: bool) {
         publish_live("codebuddy", live, force_checkpoint, |live| {
             self.snapshot_header(live)
@@ -349,10 +345,45 @@ impl Bridge {
     }
 
     pub async fn stop(&self, uid: &str) -> Result<bool, String> {
-        let Some(session) = lock(&self.state).sessions.remove(uid) else {
+        let Some(session) = lock(&self.state).sessions.get(uid).cloned() else {
             return Ok(false);
         };
-        stop_session("CodeBuddy", &session.live, &session.stop).await
+        stop_session("CodeBuddy", &session.live, &session.stop).await?;
+        let mut state = lock(&self.state);
+        if state
+            .sessions
+            .get(uid)
+            .is_some_and(|current| Arc::ptr_eq(current, &session))
+        {
+            state.sessions.remove(uid);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn discard_released_creation(&self, uid: &str) -> Result<Value, String> {
+        let mut state = lock(&self.state);
+        if state.sessions.contains_key(uid) {
+            return Err("codebuddy_sdk_session_busy: SDK 运行时尚未释放，请先停止会话".into());
+        }
+        state
+            .creates
+            .retain(|_, (_, receipt)| receipt["uid"] != uid);
+        Ok(json!({"discarded":true,"native_history_preserved":true}))
+    }
+
+    pub(crate) fn empty_creation_path(&self, uid: &str, sid: &str, cwd: &Path) -> Option<PathBuf> {
+        self.native_home().ok()?;
+        if cwd.canonicalize().ok()?.as_path() != cwd {
+            return None;
+        }
+        let path = self
+            .root
+            .join(project_key(cwd))
+            .join(format!("{sid}.jsonl"));
+        (crate::sessions::uid_for("codebuddy", &path) == uid
+            && std::fs::symlink_metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+        .then_some(path)
     }
 
     pub fn loaded_uids(&self) -> Vec<String> {
@@ -412,15 +443,25 @@ impl Bridge {
             return Ok(session.clone());
         }
         self.native_home()?;
-        let path = resolve_project_transcript(&self.root, "codebuddy", uid, sid, None)?;
-        let mut session = Session::new(
-            uid.into(),
-            sid.into(),
-            cwd,
-            path,
-            &Value::Null,
-            &self.profile,
-        );
+        let (path, seed) = if target["sdk_pending"] == true {
+            let path = resolve_project_transcript(&self.root, "codebuddy", uid, sid, None)
+                .or_else(|err| self.empty_creation_path(uid, sid, &cwd).ok_or(err))?;
+            let seed = if !path.is_file() {
+                json!({
+                    "model": target["sdk_model"],
+                    "effort": target["sdk_effort"],
+                })
+            } else {
+                Value::Null
+            };
+            (path, seed)
+        } else {
+            (
+                resolve_project_transcript(&self.root, "codebuddy", uid, sid, None)?,
+                Value::Null,
+            )
+        };
+        let mut session = Session::new(uid.into(), sid.into(), cwd, path, &seed, &self.profile);
         // Historical evidence is display-only until stream-json reports the
         // runtime's model. Never turn a resumed transcript into a CLI override.
         session.observed_model = target["observed_model"]
@@ -464,6 +505,47 @@ impl Bridge {
         Ok(receipt)
     }
 
+    async fn probe_models(
+        self: &Arc<Self>,
+        refresh: bool,
+        target: &Value,
+    ) -> Result<Value, String> {
+        probe_unattached_models(
+            "codebuddy",
+            refresh,
+            target,
+            &self.profile,
+            capabilities(),
+            || {
+                find_cached_models(lock(&self.state).sessions.values(), |s| {
+                    lock(&s.live).models.clone()
+                })
+            },
+            || self.native_home().map(|_| ()),
+            |sid, cwd| {
+                let path = self
+                    .root
+                    .join(project_key(&cwd))
+                    .join(format!("{sid}.jsonl"));
+                Arc::new(Session::new(
+                    String::new(),
+                    sid,
+                    cwd,
+                    path,
+                    &Value::Null,
+                    &self.profile,
+                ))
+            },
+            |session| async move {
+                self.ensure(&session)
+                    .await
+                    .map(|_| lock(&session.live).models.clone())
+            },
+            |session| session.stop.cancel(),
+        )
+        .await
+    }
+
     pub async fn call(
         self: &Arc<Self>,
         method: &str,
@@ -496,40 +578,7 @@ impl Bridge {
             return self.create(&target, &input);
         }
         if method == "models" && target["uid"].as_str().is_none() {
-            return probe_unattached_models(
-                "codebuddy",
-                input["refresh"] == true,
-                &target,
-                &self.profile,
-                capabilities(),
-                || {
-                    find_cached_models(lock(&self.state).sessions.values(), |s| {
-                        lock(&s.live).models.clone()
-                    })
-                },
-                || self.native_home().map(|_| ()),
-                |sid, cwd| {
-                    let path = self
-                        .root
-                        .join(project_key(&cwd))
-                        .join(format!("{sid}.jsonl"));
-                    Arc::new(Session::new(
-                        String::new(),
-                        sid,
-                        cwd,
-                        path,
-                        &Value::Null,
-                        &self.profile,
-                    ))
-                },
-                |session| async move {
-                    self.ensure(&session)
-                        .await
-                        .map(|_| lock(&session.live).models.clone())
-                },
-                |session| session.stop.cancel(),
-            )
-            .await;
+            return self.probe_models(input["refresh"] == true, &target).await;
         }
         let session = self.select(&target)?;
         let _runtime = session.runtime.read().await;
@@ -556,16 +605,21 @@ impl Bridge {
         match method {
             "fork" | "revert" => self.history_action(&session, method, &input).await,
             "discard" => {
-                let mut state = lock(&self.state);
-                let BridgeState { sessions, creates } = &mut *state;
-                discard_idle_session(
-                    "codebuddy",
-                    &session.uid,
-                    &session.live,
-                    &session.stop,
-                    sessions,
-                    creates,
-                )
+                let uid = session.uid.clone();
+                discard_idle_session("codebuddy", &session.live, &session.stop, || {
+                    let mut state = lock(&self.state);
+                    if state
+                        .sessions
+                        .get(&uid)
+                        .is_some_and(|current| Arc::ptr_eq(current, &session))
+                    {
+                        state.sessions.remove(&uid);
+                    }
+                    state
+                        .creates
+                        .retain(|_, (_, receipt)| receipt["uid"] != uid);
+                })
+                .await
             }
             "open" | "models" | "recover" | "reattach" => {
                 if method == "reattach" {

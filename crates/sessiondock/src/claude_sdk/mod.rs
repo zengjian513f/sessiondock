@@ -359,10 +359,19 @@ impl Bridge {
     }
 
     pub async fn stop(&self, uid: &str) -> Result<bool, String> {
-        let Some(session) = lock(&self.state).sessions.remove(uid) else {
+        let Some(session) = lock(&self.state).sessions.get(uid).cloned() else {
             return Ok(false);
         };
-        stop_session("Claude", &session.live, &session.stop).await
+        stop_session("Claude", &session.live, &session.stop).await?;
+        let mut state = lock(&self.state);
+        if state
+            .sessions
+            .get(uid)
+            .is_some_and(|current| Arc::ptr_eq(current, &session))
+        {
+            state.sessions.remove(uid);
+        }
+        Ok(true)
     }
 
     pub(crate) fn discard_released_creation(&self, uid: &str) -> Result<Value, String> {
@@ -448,8 +457,25 @@ impl Bridge {
             state.sessions.insert(uid.into(), session.clone());
             return Ok(session);
         }
-        let path = resolve_project_transcript(&self.root, "claude", uid, sid, None)?;
-        let mut session = Session::new(uid.into(), sid.into(), cwd, path, &Value::Null);
+        let (path, seed) = if target["sdk_pending"] == true {
+            let path = resolve_project_transcript(&self.root, "claude", uid, sid, None)
+                .or_else(|err| self.empty_creation_path(uid, sid, &cwd).ok_or(err))?;
+            let seed = if !path.is_file() {
+                json!({
+                    "model": target["sdk_model"],
+                    "effort": target["sdk_effort"],
+                })
+            } else {
+                Value::Null
+            };
+            (path, seed)
+        } else {
+            (
+                resolve_project_transcript(&self.root, "claude", uid, sid, None)?,
+                Value::Null,
+            )
+        };
+        let mut session = Session::new(uid.into(), sid.into(), cwd, path, &seed);
         // Historical evidence is display-only until stream-json reports the
         // runtime's model. Never turn a resumed transcript into a CLI override.
         session.observed_model = target["observed_model"]
@@ -492,6 +518,40 @@ impl Bridge {
         Ok(receipt)
     }
 
+    async fn probe_models(
+        self: &Arc<Self>,
+        refresh: bool,
+        target: &Value,
+    ) -> Result<Value, String> {
+        probe_unattached_models(
+            "claude",
+            refresh,
+            target,
+            &self.profile,
+            capabilities(),
+            || {
+                find_cached_models(lock(&self.state).sessions.values(), |s| {
+                    lock(&s.live).models.clone()
+                })
+            },
+            || self.native_home().map(|_| ()),
+            |sid, cwd| {
+                let path = self
+                    .root
+                    .join(project_key(&cwd))
+                    .join(format!("{sid}.jsonl"));
+                Arc::new(Session::new(String::new(), sid, cwd, path, &Value::Null))
+            },
+            |session| async move {
+                self.ensure(&session)
+                    .await
+                    .map(|_| lock(&session.live).models.clone())
+            },
+            |session| session.stop.cancel(),
+        )
+        .await
+    }
+
     pub async fn call(
         self: &Arc<Self>,
         method: &str,
@@ -505,33 +565,7 @@ impl Bridge {
             return self.create(&target, &input);
         }
         if method == "models" && target["uid"].as_str().is_none() {
-            return probe_unattached_models(
-                "claude",
-                input["refresh"] == true,
-                &target,
-                &self.profile,
-                capabilities(),
-                || {
-                    find_cached_models(lock(&self.state).sessions.values(), |s| {
-                        lock(&s.live).models.clone()
-                    })
-                },
-                || self.native_home().map(|_| ()),
-                |sid, cwd| {
-                    let path = self
-                        .root
-                        .join(project_key(&cwd))
-                        .join(format!("{sid}.jsonl"));
-                    Arc::new(Session::new(String::new(), sid, cwd, path, &Value::Null))
-                },
-                |session| async move {
-                    self.ensure(&session)
-                        .await
-                        .map(|_| lock(&session.live).models.clone())
-                },
-                |session| session.stop.cancel(),
-            )
-            .await;
+            return self.probe_models(input["refresh"] == true, &target).await;
         }
         let session = self.select(&target)?;
         let _runtime = session.runtime.read().await;
@@ -562,18 +596,21 @@ impl Bridge {
             "fork" => self.fork_session(&session, &input).await,
             "revert" => self.revert_session(&session, &input).await,
             "discard" => {
-                let mut state = lock(&self.state);
-                let BridgeState {
-                    sessions, creates, ..
-                } = &mut *state;
-                discard_idle_session(
-                    "claude",
-                    &session.uid,
-                    &session.live,
-                    &session.stop,
-                    sessions,
-                    creates,
-                )
+                let uid = session.uid.clone();
+                discard_idle_session("claude", &session.live, &session.stop, || {
+                    let mut state = lock(&self.state);
+                    if state
+                        .sessions
+                        .get(&uid)
+                        .is_some_and(|current| Arc::ptr_eq(current, &session))
+                    {
+                        state.sessions.remove(&uid);
+                    }
+                    state
+                        .creates
+                        .retain(|_, (_, receipt)| receipt["uid"] != uid);
+                })
+                .await
             }
             "open" | "models" | "recover" | "reattach" => {
                 if method == "reattach" {
@@ -670,8 +707,19 @@ impl Bridge {
                 }
                 self.ensure(&session).await?;
                 self.check_conflict(&session).await?;
+                let compact_text;
                 let text = if method == "compact" {
-                    "/compact"
+                    let instructions = input["instructions"]
+                        .as_str()
+                        .or_else(|| input["custom_instructions"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(instr) = instructions {
+                        compact_text = format!("/compact {instr}");
+                        compact_text.as_str()
+                    } else {
+                        "/compact"
+                    }
                 } else {
                     input["text"]
                         .as_str()

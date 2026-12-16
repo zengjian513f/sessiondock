@@ -81,12 +81,53 @@ impl Group {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeriveMode {
+    Move,
+    TreeDelete,
+}
+
+impl DeriveMode {
+    fn supports_source(self, source: &str) -> bool {
+        match self {
+            Self::Move => matches!(source, "claude" | "codex" | "grok" | "droid"),
+            Self::TreeDelete => {
+                matches!(
+                    source,
+                    "claude" | "codex" | "grok" | "droid" | "codebuddy" | "omp"
+                )
+            }
+        }
+    }
+}
+
+fn source_blockers(members: &[Member], mode: DeriveMode) -> Vec<Blocker> {
+    members
+        .iter()
+        .filter(|member| !mode.supports_source(&member.source))
+        .map(|member| Blocker {
+            uid: member.uid.clone(),
+            code: "move_group_unsupported".into(),
+            message: format!("整组包含尚不支持的来源 {}", member.source),
+        })
+        .collect()
+}
+
 pub fn derive(snapshot: &SessionSnapshot, selected: &str) -> Result<Group, TransferError> {
-    Inventory::default().group(
+    derive_for(snapshot, selected, DeriveMode::Move)
+}
+
+pub fn derive_for(
+    snapshot: &SessionSnapshot,
+    selected: &str,
+    mode: DeriveMode,
+) -> Result<Group, TransferError> {
+    Inventory::default().group_for(
         snapshot,
         selected,
         &[],
         &super::references::Cache::default(),
+        mode,
     )
 }
 
@@ -98,7 +139,7 @@ pub(super) fn derive_published(
     cache: &super::references::Cache,
     uids: &BTreeSet<String>,
 ) -> Result<Group, TransferError> {
-    build(snapshot, cache, Some(uids))?.select(selected)
+    build(snapshot, cache, Some(uids))?.select(selected, DeriveMode::Move)
 }
 
 pub(super) fn derive_selected_published(
@@ -107,15 +148,18 @@ pub(super) fn derive_selected_published(
     uids: &BTreeSet<String>,
 ) -> Result<Group, TransferError> {
     let graph = build(snapshot, cache, Some(uids))?;
+    let members: Vec<Member> = graph.members.into_values().collect();
+    let mut blockers: Vec<Blocker> = graph
+        .blockers
+        .into_iter()
+        .filter(|blocker| !super::selection::display_blocker(blocker))
+        .collect();
+    blockers.extend(source_blockers(&members, DeriveMode::Move));
     Ok(Group {
         selected: uids.first().cloned().unwrap_or_default(),
-        members: graph.members.into_values().collect(),
+        members,
         edges: graph.edges.into_iter().collect(),
-        blockers: graph
-            .blockers
-            .into_iter()
-            .filter(|blocker| !super::selection::display_blocker(blocker))
-            .collect(),
+        blockers,
     })
 }
 
@@ -208,10 +252,10 @@ fn build_links(
                 }),
             }
         };
-        if e.source == "droid"
+        if matches!(e.source, "droid" | "omp")
             && let Some(parent) = &e.summary.forked_from_id
         {
-            relate("droid", parent, "fork");
+            relate(e.source, parent, "fork");
         }
         if let Some(c) = &e.summary.codex {
             relate("codex", &c.forked_from_id, "fork");
@@ -258,13 +302,6 @@ fn build_links(
         }
         if e.summary.grok.as_ref().is_some_and(|g| g.unified) {
             blockers.push(Blocker::grok_projection(&e.uid));
-        }
-        if !matches!(e.source, "claude" | "codex" | "grok" | "droid") {
-            blockers.push(Blocker {
-                uid: e.uid.clone(),
-                code: "move_group_unsupported".into(),
-                message: format!("整组包含尚不支持的来源 {}", e.source),
-            });
         }
     }
     // Sidebar attachments connect the whole family across providers. A known
@@ -433,11 +470,16 @@ struct Graph {
     adjacency: BTreeMap<String, Vec<String>>,
 }
 impl Graph {
-    fn select(&self, selected: &str) -> Result<Group, TransferError> {
-        self.select_many(selected, &[])
+    fn select(&self, selected: &str, mode: DeriveMode) -> Result<Group, TransferError> {
+        self.select_many(selected, &[], mode)
     }
 
-    fn select_many(&self, selected: &str, related: &[String]) -> Result<Group, TransferError> {
+    fn select_many(
+        &self,
+        selected: &str,
+        related: &[String],
+        mode: DeriveMode,
+    ) -> Result<Group, TransferError> {
         if !self.members.contains_key(selected) {
             return Err(TransferError::new("not_found", "会话不在当前索引中"));
         }
@@ -460,9 +502,17 @@ impl Graph {
                 );
             }
         }
+        let members: Vec<Member> = seen.iter().map(|uid| self.members[*uid].clone()).collect();
+        let mut blockers: Vec<Blocker> = self
+            .blockers
+            .iter()
+            .filter(|b| seen.contains(b.uid.as_str()))
+            .cloned()
+            .collect();
+        blockers.extend(source_blockers(&members, mode));
         Ok(Group {
             selected: selected.into(),
-            members: seen.iter().map(|uid| self.members[*uid].clone()).collect(),
+            members,
             edges: seen
                 .iter()
                 .flat_map(|uid| {
@@ -478,12 +528,7 @@ impl Graph {
                         .cloned()
                 })
                 .collect(),
-            blockers: self
-                .blockers
-                .iter()
-                .filter(|b| seen.contains(b.uid.as_str()))
-                .cloned()
-                .collect(),
+            blockers,
         })
     }
 }
@@ -520,12 +565,13 @@ pub(super) struct Inventory {
     graph: Option<Graph>,
 }
 impl Inventory {
-    pub fn group(
+    pub fn group_for(
         &mut self,
         snapshot: &SessionSnapshot,
         selected: &str,
         related: &[String],
         cache: &super::references::Cache,
+        mode: DeriveMode,
     ) -> Result<Group, TransferError> {
         let entries: BTreeMap<_, _> = snapshot
             .index()
@@ -575,6 +621,9 @@ impl Inventory {
             self.signature = snapshot.list["sig"].clone();
             self.graph = Some(graph);
         }
-        self.graph.as_ref().unwrap().select_many(selected, related)
+        self.graph
+            .as_ref()
+            .unwrap()
+            .select_many(selected, related, mode)
     }
 }

@@ -118,13 +118,30 @@ async fn catalog(args: &Args, client: &Client) -> Result<Value> {
             args.max_pos(0)?;
             let source = args.option("source")?;
             source_support::model_source(source)?;
+            let refresh = args.flag("refresh");
             match args.value("mode").unwrap_or("sdk") {
-                "cli" => client.get("/api/term/models", &[("source", source)]).await,
-                "sdk" if source == "codex" => client.get("/api/codex-sdk/models", &[]).await,
+                "cli" => {
+                    let mut query = vec![("source", source)];
+                    if refresh {
+                        query.push(("refresh", "1"));
+                    }
+                    client.get("/api/term/models", &query).await
+                }
+                "sdk" if source == "codex" => {
+                    let query = if refresh {
+                        &[("refresh", "1")][..]
+                    } else {
+                        &[][..]
+                    };
+                    client.get("/api/codex-sdk/models", query).await
+                }
                 "sdk" => {
                     let mut body = json!({"source":source});
                     if let Some(cwd) = args.value("cwd") {
                         body["cwd"] = json!(cwd);
+                    }
+                    if refresh {
+                        body["refresh"] = json!(true);
                     }
                     client.post("/api/native-sdk/models", body).await
                 }

@@ -99,8 +99,8 @@ pub(super) async fn launch(
         .await
         .map_err(|e| e.message)?
         .0;
-        // CodeBuddy can process the report with its native title.
-        source != "codebuddy" || opened["capabilities"]["rename"] != false
+        // Skip native naming when the provider explicitly advertises rename:false.
+        opened["capabilities"]["rename"] != false
     };
     update_manifest(
         &report.path,

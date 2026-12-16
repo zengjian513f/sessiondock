@@ -24,6 +24,18 @@ const UNTITLED_TITLE: &str = "新建 Claude 会话";
 /// (`_CLAUDE_TURN_CLOSED`; refusal/stop_sequence are followed by another
 /// assistant record without a stop notice, and a streamed text record may
 /// still carry `stop_reason: null`). No such record means closed.
+pub(in crate::sessions::index) fn sidecar_turn_of(value: &Value) -> Option<&'static str> {
+    match value["type"].as_str()? {
+        "user" => Some("working"),
+        "assistant" => Some(if value["message"]["stop_reason"] == "end_turn" {
+            "idle"
+        } else {
+            "working"
+        }),
+        _ => None,
+    }
+}
+
 fn open_turn(records: &Records) -> bool {
     records
         .tail
@@ -31,11 +43,41 @@ fn open_turn(records: &Records) -> bool {
         .iter()
         .rev()
         .chain(records.head.records.iter().rev())
-        .find(|record| matches!(record.value["type"].as_str(), Some("user" | "assistant")))
-        .is_some_and(|record| {
-            !(record.value["type"] == "assistant"
-                && record.value["message"]["stop_reason"] == "end_turn")
-        })
+        .find_map(|record| sidecar_turn_of(&record.value))
+        .is_some_and(|turn| turn != "idle")
+}
+
+pub(in crate::sessions::index) fn main_turn_of(value: &Value) -> Option<&'static str> {
+    use crate::sessions::providers::{claude_compact, claude_interrupt, question_tool};
+    if truthy(&value["isSidechain"]) {
+        return None;
+    }
+    match value["type"].as_str()? {
+        "system" if value["subtype"] == "turn_duration" || claude_compact(value) => Some("idle"),
+        "user" | "assistant" if truthy(&value["isMeta"]) || truthy(&value["isCompactSummary"]) => {
+            None
+        }
+        "user" if claude_interrupt(value) => Some("aborted"),
+        "user" => turn_input(&value["message"]["content"]).then_some("working"),
+        "assistant" => {
+            let asks = value["message"]["content"].as_array().is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part["type"] == "tool_use"
+                        && part["name"].as_str().is_some_and(question_tool)
+                })
+            });
+            Some(if asks {
+                "waiting"
+            } else if truthy(&value["isApiErrorMessage"]) {
+                "failed"
+            } else if value["message"]["stop_reason"] == "end_turn" {
+                "idle"
+            } else {
+                "working"
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Main-transcript turn state for the list, newest decisive record first,
@@ -46,45 +88,13 @@ fn open_turn(records: &Records) -> bool {
 /// keeps it `working`. Sidechain, meta, injected and `!`-shell records start
 /// no turn and are passed over; nothing decisive means `None`.
 fn main_turn(records: &Records) -> Option<&'static str> {
-    use crate::sessions::providers::{claude_compact, claude_interrupt, question_tool};
     records
         .tail
         .records
         .iter()
         .rev()
         .chain(records.head.records.iter().rev())
-        .map(|record| &*record.value)
-        .filter(|value| !truthy(&value["isSidechain"]))
-        .find_map(|value| match value["type"].as_str()? {
-            "system" if value["subtype"] == "turn_duration" || claude_compact(value) => {
-                Some("idle")
-            }
-            "user" | "assistant"
-                if truthy(&value["isMeta"]) || truthy(&value["isCompactSummary"]) =>
-            {
-                None
-            }
-            "user" if claude_interrupt(value) => Some("aborted"),
-            "user" => turn_input(&value["message"]["content"]).then_some("working"),
-            "assistant" => {
-                let asks = value["message"]["content"].as_array().is_some_and(|parts| {
-                    parts.iter().any(|part| {
-                        part["type"] == "tool_use"
-                            && part["name"].as_str().is_some_and(question_tool)
-                    })
-                });
-                Some(if asks {
-                    "waiting"
-                } else if truthy(&value["isApiErrorMessage"]) {
-                    "failed"
-                } else if value["message"]["stop_reason"] == "end_turn" {
-                    "idle"
-                } else {
-                    "working"
-                })
-            }
-            _ => None,
-        })
+        .find_map(|record| main_turn_of(&record.value))
 }
 
 /// Background tasks of the main transcript still running as the tail shows

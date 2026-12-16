@@ -1,4 +1,4 @@
-//! Scalar Codex activity/turn and Claude/Codex model state, independent of head/tail windows.
+//! Scalar activity/turn and model state, independent of head/tail windows.
 //! Cold reads walk backwards to the latest activity/model/turn boundary; appends
 //! inspect only new complete lines. No message projection is retained.
 
@@ -205,66 +205,193 @@ pub(super) fn read(
                         Cow::Owned(raw)
                     };
                     let relevant = match source {
-                        "claude" => memchr::memmem::find(&raw, b"assistant").is_some(),
                         "codex" => {
                             memchr::memmem::find(&raw, b"event_msg").is_some()
                                 || memchr::memmem::find(&raw, b"response_item").is_some()
                                 || memchr::memmem::find(&raw, b"compacted").is_some()
                                 || memchr::memmem::find(&raw, b"turn_context").is_some()
+                                || memchr::memmem::find(&raw, b"retained_context").is_some()
+                        }
+                        "claude" => {
+                            (activity_at.is_none()
+                                && memchr::memmem::find(&raw, b"timestamp").is_some())
+                                || (model.is_none()
+                                    && memchr::memmem::find(&raw, b"assistant").is_some())
+                                || (boundary.is_none()
+                                    && (memchr::memmem::find(&raw, b"assistant").is_some()
+                                        || memchr::memmem::find(&raw, b"user").is_some()
+                                        || (!sidecar
+                                            && memchr::memmem::find(&raw, b"system").is_some())))
+                        }
+                        "omp" => {
+                            (activity_at.is_none()
+                                && memchr::memmem::find(&raw, b"timestamp").is_some())
+                                || (boundary.is_none()
+                                    && memchr::memmem::find(&raw, b"message").is_some())
+                                || (model.is_none()
+                                    && (memchr::memmem::find(&raw, b"model_change").is_some()
+                                        || memchr::memmem::find(&raw, b"session_init").is_some()
+                                        || memchr::memmem::find(&raw, b"assistant").is_some()))
+                        }
+                        "codebuddy" => {
+                            (activity_at.is_none()
+                                && memchr::memmem::find(&raw, b"timestamp").is_some())
+                                || (model.is_none()
+                                    && memchr::memmem::find(&raw, b"providerData").is_some())
+                        }
+                        "droid" => {
+                            (activity_at.is_none()
+                                && memchr::memmem::find(&raw, b"timestamp").is_some())
+                                || (model.is_none()
+                                    && memchr::memmem::find(&raw, b"modelId").is_some())
                         }
                         _ => false,
                     };
-                    if relevant && let Some(record) = parse_record(&raw) {
-                        // Resuming an already running thread can append settings
-                        // and telemetry without a new turn. Those writes must not
-                        // make simply opening its history change sidebar order.
-                        if source == "codex" && activity_at.is_none() && record.codex_activity() {
-                            activity_at = super::summary::norm_ts(&record.timestamp);
-                        }
-                        let seen = match source {
-                            "codex" if record.kind == "turn_context" => &record.payload.model,
-                            "claude"
-                                if record.kind == "assistant"
-                                    && (sidecar || !super::summary::truthy(&record.sidechain)) =>
-                            {
-                                &record.message.model
-                            }
-                            _ => &Value::Null,
-                        };
-                        if model.is_none() && crate::sessions::providers::valid_native_model(seen) {
-                            model = Some(seen.clone());
-                        }
-                        if source == "codex" && boundary.is_none() && record.kind == "response_item"
-                        {
-                            asking.get_or_insert_with(|| {
-                                matches!(
-                                    record.payload.kind.as_str(),
-                                    "function_call" | "custom_tool_call"
-                                ) && crate::sessions::providers::question_tool(&record.payload.name)
-                            });
-                        } else if source == "codex"
-                            && boundary.is_none()
-                            && record.kind == "event_msg"
-                        {
-                            boundary = match record.payload.kind.as_str() {
-                                "task_started" | "turn_started" => Some("working"),
-                                "task_complete" | "turn_complete" => {
-                                    Some(if super::summary::truthy(&record.payload.error) {
-                                        "failed"
-                                    } else {
-                                        "idle"
-                                    })
+                    if relevant {
+                        match source {
+                            "codex" => {
+                                if let Some(record) = parse_record(&raw) {
+                                    // Resuming an already running thread can append settings
+                                    // and telemetry without a new turn. Those writes must not
+                                    // make simply opening its history change sidebar order.
+                                    if activity_at.is_none() && record.codex_activity() {
+                                        activity_at = super::summary::norm_ts(&record.timestamp);
+                                    }
+                                    if model.is_none()
+                                        && record.kind == "turn_context"
+                                        && crate::sessions::providers::valid_native_model(
+                                            &record.payload.model,
+                                        )
+                                    {
+                                        model = Some(record.payload.model.clone());
+                                    }
+                                    if boundary.is_none() && record.kind == "response_item" {
+                                        asking.get_or_insert_with(|| {
+                                            matches!(
+                                                record.payload.kind.as_str(),
+                                                "function_call" | "custom_tool_call"
+                                            ) && crate::sessions::providers::question_tool(
+                                                &record.payload.name,
+                                            )
+                                        });
+                                    } else if boundary.is_none() && record.kind == "event_msg" {
+                                        boundary = match record.payload.kind.as_str() {
+                                            "task_started" | "turn_started" => Some("working"),
+                                            "task_complete" | "turn_complete" => Some(
+                                                if super::summary::truthy(&record.payload.error) {
+                                                    "failed"
+                                                } else {
+                                                    "idle"
+                                                },
+                                            ),
+                                            "turn_aborted" => Some("aborted"),
+                                            _ => None,
+                                        };
+                                        if boundary.is_some() {
+                                            turn_at = super::summary::norm_ts(&record.timestamp);
+                                        }
+                                    }
                                 }
-                                "turn_aborted" => Some("aborted"),
-                                _ => None,
-                            };
-                            if boundary.is_some() {
-                                turn_at = super::summary::norm_ts(&record.timestamp);
                             }
+                            "claude" if boundary.is_none() => {
+                                if let Ok(value) = crate::sessions::records::decode_summary_record(
+                                    raw.trim_ascii(),
+                                ) {
+                                    if activity_at.is_none() {
+                                        activity_at = super::summary::norm_ts(&value["timestamp"]);
+                                    }
+                                    if model.is_none()
+                                        && value["type"] == "assistant"
+                                        && (sidecar || !super::summary::truthy(&value["isSidechain"]))
+                                        && crate::sessions::providers::valid_native_model(
+                                            &value["message"]["model"],
+                                        )
+                                    {
+                                        model = Some(value["message"]["model"].clone());
+                                    }
+                                    boundary = if sidecar {
+                                        super::summary::claude::sidecar_turn_of(&value)
+                                    } else {
+                                        super::summary::claude::main_turn_of(&value)
+                                    };
+                                }
+                            }
+                            "claude" => {
+                                if let Some(record) = parse_record(&raw) {
+                                    if activity_at.is_none() {
+                                        activity_at = super::summary::norm_ts(&record.timestamp);
+                                    }
+                                    if model.is_none()
+                                        && record.kind == "assistant"
+                                        && (sidecar || !super::summary::truthy(&record.sidechain))
+                                        && crate::sessions::providers::valid_native_model(
+                                            &record.message.model,
+                                        )
+                                    {
+                                        model = Some(record.message.model.clone());
+                                    }
+                                }
+                            }
+                            "omp" => {
+                                if let Ok(value) = crate::sessions::records::decode_summary_record(
+                                    raw.trim_ascii(),
+                                ) {
+                                    if activity_at.is_none() {
+                                        activity_at = super::summary::norm_ts(&value["timestamp"])
+                                            .or_else(|| {
+                                                super::summary::norm_ts(
+                                                    &value["message"]["timestamp"],
+                                                )
+                                            });
+                                    }
+                                    if model.is_none() {
+                                        model = super::summary::omp::model_label(&value)
+                                            .map(Value::String);
+                                    }
+                                    if boundary.is_none() {
+                                        boundary = super::summary::omp::turn_state_of(&value);
+                                    }
+                                }
+                            }
+                            "codebuddy" => {
+                                if let Ok(value) = crate::sessions::records::decode_summary_record(
+                                    raw.trim_ascii(),
+                                ) {
+                                    if activity_at.is_none() {
+                                        activity_at = super::summary::norm_ts(&value["timestamp"]);
+                                    }
+                                    if model.is_none() {
+                                        model = super::summary::codebuddy::model_of(&value)
+                                            .cloned();
+                                    }
+                                }
+                            }
+                            "droid" => {
+                                if let Ok(value) = crate::sessions::records::decode_summary_record(
+                                    raw.trim_ascii(),
+                                ) {
+                                    if activity_at.is_none() {
+                                        activity_at = super::summary::norm_ts(&value["timestamp"]);
+                                    }
+                                    if model.is_none() {
+                                        let candidate = &value["message"]["modelId"];
+                                        if crate::sessions::providers::valid_native_model(candidate)
+                                        {
+                                            model = Some(candidate.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        if model.is_some()
-                            && (source != "codex" || (boundary.is_some() && activity_at.is_some()))
-                        {
+                        let done = match source {
+                            "codex" | "claude" | "omp" => {
+                                model.is_some() && boundary.is_some() && activity_at.is_some()
+                            }
+                            "codebuddy" | "droid" => model.is_some() && activity_at.is_some(),
+                            _ => false,
+                        };
+                        if done {
                             break 'chunks;
                         }
                     }
@@ -282,7 +409,7 @@ pub(super) fn read(
         position = start;
     }
     let mut turn = boundary.or_else(|| previous.and_then(|scan| scan.turn));
-    if matches!(turn, Some("working" | "waiting")) {
+    if source == "codex" && matches!(turn, Some("working" | "waiting")) {
         turn = match asking {
             Some(true) => Some("waiting"),
             Some(false) => Some("working"),

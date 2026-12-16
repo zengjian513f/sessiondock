@@ -576,9 +576,11 @@ impl Bridge {
                 }
             }
 
-            if list.is_empty() {
+            if refresh || list.is_empty() {
                 let (catalog_list, default_m) = self.catalog_or_probe_models(refresh).await;
-                list = catalog_list;
+                if !catalog_list.is_empty() {
+                    list = catalog_list;
+                }
                 if cur_model.is_none() {
                     cur_model = default_m;
                 }
@@ -617,7 +619,7 @@ impl Bridge {
                     .map(str::to_string);
                 if let Some(arr) = metadata.get("configOptions").and_then(|v| v.as_array()) {
                     let (d_list, dm, de) = extract_models_from_config_options(arr, &Value::Null);
-                    if !d_list.is_empty() {
+                    if !d_list.is_empty() && (!refresh || list.is_empty()) {
                         list = d_list;
                     }
                     if catalog_model.is_none() {
@@ -856,7 +858,27 @@ impl Bridge {
                 "content": content_val,
             })
         };
-        session.respond_pending(&key, rpc_res).await?;
+        let pending_card = if key.starts_with("perm-") {
+            None
+        } else {
+            session
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .get(&key)
+                .map(|pending| pending.card.clone())
+        };
+        session.respond_pending(&key, rpc_res.clone()).await?;
+        if let Some(card) = pending_card {
+            let answer_text = format_kiro_answer(&card, &rpc_res);
+            if !answer_text.is_empty() {
+                let mut st = session.state.lock().unwrap();
+                st.record_answer(&key, answer_text);
+                let _ = st.persist();
+                st.broadcast();
+            }
+        }
         Ok(session.snapshot())
     }
 
@@ -1095,6 +1117,75 @@ impl Bridge {
         self.catalog.mark_deleted(uid).await?;
         Ok(json!({"uid":uid,"discarded":true,"native_deleted":true}))
     }
+}
+
+fn format_kiro_answer(card: &Value, rpc_res: &Value) -> String {
+    let fallback_prompt = card["title"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| card["description"].as_str().filter(|s| !s.trim().is_empty()))
+        .unwrap_or("问题");
+    if rpc_res["cancelled"] == true {
+        return format!("{fallback_prompt}\n\n• 已取消");
+    }
+    let val_to_text = |v: &Value| -> String {
+        if let Some(s) = v.as_str() {
+            s.trim().to_owned()
+        } else if let Some(arr) = v.as_array() {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else if v.is_null() {
+            String::new()
+        } else {
+            v.to_string()
+        }
+    };
+    let answers_obj = rpc_res.get("answers").and_then(|v| v.as_object());
+    if let (Some(questions), Some(answers)) = (card["questions"].as_array(), answers_obj)
+        && !questions.is_empty()
+    {
+        let mut parts = Vec::new();
+        for q in questions {
+            let prompt = q["question"]
+                .as_str()
+                .or_else(|| q["title"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback_prompt);
+            let matched = ["id", "key", "question", "title"]
+                .iter()
+                .filter_map(|field| q[*field].as_str())
+                .find_map(|k| answers.get(k))
+                .or_else(|| (questions.len() == 1).then(|| answers.get("answer")).flatten());
+            if let Some(ans) = matched.map(val_to_text).filter(|s| !s.is_empty()) {
+                parts.push(format!("{prompt}\n\n• {ans}"));
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join("\n\n");
+        }
+    }
+    if let Some(ans) = rpc_res["answer"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("{fallback_prompt}\n\n• {ans}");
+    }
+    if let Some(answers) = answers_obj {
+        let parts: Vec<String> = answers
+            .iter()
+            .filter_map(|(k, v)| {
+                let ans = val_to_text(v);
+                (!ans.is_empty()).then(|| format!("{k}: {ans}"))
+            })
+            .collect();
+        if !parts.is_empty() {
+            return format!("{fallback_prompt}\n\n• {}", parts.join("\n• "));
+        }
+    }
+    String::new()
 }
 
 pub(super) fn generate_uuid_v4() -> String {

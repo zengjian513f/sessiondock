@@ -845,6 +845,12 @@ impl Store {
             Ok(())
         })
     }
+    pub fn clear_report(&self, key: &str, id: &str) -> Result<()> {
+        self.update(|doc| {
+            doc.reports.remove(&Self::request_key(key, id));
+            Ok(())
+        })
+    }
     pub fn refresh_report_worker(&self, key: &str, report_id: &str, worker: &Value) -> Result<()> {
         self.update(|doc| {
             let prefix = format!("{key}\0");

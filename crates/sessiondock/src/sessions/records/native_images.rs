@@ -178,10 +178,20 @@ pub(crate) fn prepare_with_replay(
         },
         ("grok", "user" | "assistant" | "system" | "tool_result") => &["content"],
         ("opencode", "user") => &["content"],
+        ("codebuddy", "message") => &["content"],
+        ("codebuddy", "function_call_result") => &["output"],
+        ("droid" | "omp", "message") => &["message", "content"],
+        ("kiro", _) => &["item", "content"],
         _ => &[],
     };
-    let tool =
-        (source == "grok" && kind(&root) == "tool_result") || route.last() == Some(&"output");
+    let tool = (source == "grok" && kind(&root) == "tool_result")
+        || (source == "omp"
+            && kind(&root) == "message"
+            && get(&root, "message")
+                .and_then(|message| get(message, "role"))
+                .and_then(text)
+                == Some("toolResult"))
+        || route.last() == Some(&"output");
     let mut path = Vec::new();
     let mut sidecars = Vec::new();
     fn routed<'a>(

@@ -9,16 +9,22 @@ declined, restore conflict). Desktop and 390px. Synthetic corpus only.
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request
 
 from playwright.sync_api import expect, sync_playwright
-from history_fixtures import BINARY, build_corpus, get_json, isolated_server
+from codebuddy_sdk_fixtures import native_records as codebuddy_records, project_key as codebuddy_key
+from droid_sdk_fixtures import native_records as droid_records, project_key as droid_key
+from history_fixtures import BINARY, Corpus, build_corpus, claude_row, get_json, isolated_server
 from popups import on_popup  # noqa: E402
+from spawned_by_fixtures import START, proc_pid
 
 
 class Dialogs:
@@ -80,6 +86,188 @@ def open_trash(page, narrow):
         page.locator("#header-more-btn").click()
     page.locator("#trash").click()
     expect(page.locator("#trash-dialog")).to_be_visible()
+
+
+def json_response(opener, base, route, method="GET", payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    request = Request(
+        base + route,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+    )
+    try:
+        with opener.open(request, timeout=10) as response:
+            return response.status, json.loads(response.read())
+    except HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+def verify_subagent_liveness_and_extra_artifacts(browser, binary, root):
+    """H12: active subagent blocks single & batch delete with 409 session_running;
+    M4/M14: Droid .snapshots.json and CodeBuddy agent_items trash & restore cleanly."""
+    sub = root / "subagent-and-artifacts"
+    corpus = Corpus(sub)
+    trash = sub / "trash"
+    trash.mkdir(parents=True, mode=0o700)
+    proc = sub / "proc"
+    proc.mkdir(mode=0o700)
+    (proc / "stat").write_text("btime 1700000000\n")
+
+    # 1. Claude session with one indexed subagent file.
+    claude_sid = "33333333-3333-4333-8333-333333333333"
+    subagent_id = "subagent-live-1"
+    corpus.put(
+        claude_sid,
+        "claude",
+        [
+            claude_row(claude_sid, "user", "u1", None, "Parent session with live subagent"),
+            claude_row(claude_sid, "assistant", "a1", "u1", "Parent answer awaiting subagent"),
+        ],
+        [],
+    )
+    claude_sub = corpus.paths[claude_sid].parent / claude_sid / "subagents" / f"agent-{subagent_id}.jsonl"
+    claude_sub.parent.mkdir(parents=True)
+    claude_sub.write_text(
+        json.dumps(claude_row(claude_sid, "user", "su1", None, "Subagent task", isSidechain=True, agentId=subagent_id)) + "\n"
+        + json.dumps(claude_row(claude_sid, "assistant", "sa1", "su1", "Subagent working", isSidechain=True, agentId=subagent_id)) + "\n"
+    )
+    # Only the subagent is held open by an external process; the parent is idle.
+    START[4100] = 410_000
+    proc_pid(proc, 4100, "claude", ["claude", "--resume", subagent_id], 1, fds={3: str(claude_sub)})
+
+    # 2. Droid session with .settings.json AND snapshots/manifests/<sid>.snapshots.json.
+    droid_home = sub / "factory-home"
+    droid_root = droid_home / "sessions"
+    droid_sid = "44444444-4444-4444-8444-444444444444"
+    droid_cwd = sub / "droid-work"
+    droid_cwd.mkdir()
+    droid_jsonl = droid_root / droid_key(droid_cwd) / f"{droid_sid}.jsonl"
+    droid_jsonl.parent.mkdir(parents=True)
+    droid_jsonl.write_text("".join(json.dumps(r) + "\n" for r in droid_records(
+        droid_sid, droid_cwd, [("Droid trash prompt", "Droid trash answer")]
+    )))
+    droid_settings = droid_jsonl.with_suffix(".settings.json")
+    droid_settings.write_text(json.dumps({"modelId": "fake-droid"}))
+    droid_snapshots = droid_home / "snapshots/manifests" / f"{droid_sid}.snapshots.json"
+    droid_snapshots.parent.mkdir(parents=True)
+    droid_snapshots.write_text(json.dumps({"sessionId": droid_sid, "entries": [{"id": "snap-1"}]}))
+    droid_uid = "droid:" + hashlib.sha1(str(droid_jsonl).encode()).hexdigest()[:16]
+    droid_before = {p: p.read_bytes() for p in (droid_jsonl, droid_settings, droid_snapshots)}
+
+    # 3. CodeBuddy session with indexed subagent in agent_items.
+    cb_root = sub / "codebuddy-projects"
+    cb_sid = "55555555-5555-4555-8555-555555555555"
+    cb_cwd = sub / "cb-work"
+    cb_cwd.mkdir()
+    cb_jsonl = cb_root / codebuddy_key(cb_cwd) / f"{cb_sid}.jsonl"
+    cb_jsonl.parent.mkdir(parents=True)
+    cb_jsonl.write_text("".join(json.dumps(r) + "\n" for r in codebuddy_records(
+        cb_sid, cb_cwd, [("CodeBuddy trash prompt", "CodeBuddy trash answer")]
+    )))
+    cb_sub = cb_jsonl.parent / cb_sid / "subagents" / "agent-cb-sub-1.jsonl"
+    cb_sub.parent.mkdir(parents=True)
+    cb_sub.write_text("".join(json.dumps(r) + "\n" for r in codebuddy_records(
+        cb_sid, cb_cwd, [("CodeBuddy subagent prompt", "CodeBuddy subagent answer")]
+    )))
+    cb_uid = "codebuddy:" + hashlib.sha1(str(cb_jsonl).encode()).hexdigest()[:16]
+    cb_before = {p: p.read_bytes() for p in (cb_jsonl, cb_sub)}
+
+    extra_env = {
+        "SESSIONDOCK_PROC_ROOT": str(proc),
+        "SESSIONDOCK_DROID_ROOT": str(droid_root),
+        "SESSIONDOCK_CODEBUDDY_ROOT": str(cb_root),
+    }
+    with isolated_server(corpus, binary, trash_dir=trash, extra_env=extra_env) as (base, opener):
+        claude_uid = corpus.uid(claude_sid)
+        listed = {row["uid"]: row for row in get_json(opener, base, "/api/sessions?force=1")["sessions"]}
+        assert claude_uid in listed and listed[claude_uid].get("agent_items"), listed.get(claude_uid)
+        assert droid_uid in listed, listed.keys()
+        assert cb_uid in listed and listed[cb_uid].get("agent_items"), listed.get(cb_uid)
+
+        # H12: Single DELETE and batch POST /api/sessions/delete must both return 409 session_running.
+        status_single, body_single = json_response(
+            opener, base, "/api/session/" + quote(claude_uid, safe=""), method="DELETE"
+        )
+        assert status_single == 409 and body_single.get("code") == "session_running", (status_single, body_single)
+        status_batch, body_batch = json_response(
+            opener, base, "/api/sessions/delete", method="POST", payload={"uids": [claude_uid]}
+        )
+        assert status_batch == 200 and body_batch.get("deleted") == [], (status_batch, body_batch)
+        assert any(err.get("code") == "session_running" for err in body_batch.get("skipped") or []), body_batch
+        assert any(err.get("code") == "session_running" for err in body_batch.get("errors") or []), body_batch
+        assert corpus.paths[claude_sid].is_file() and claude_sub.is_file()
+        assert not any(trash.iterdir())
+
+        context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+        context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(base + "/") else route.abort())
+        page = context.new_page()
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        dialogs = Dialogs(page)
+        page.goto(base, wait_until="networkidle")
+
+        # UI delete while subagent is live must surface refusal and keep both files.
+        page.locator(f'#side .item[data-uid="{claude_uid}"]').click()
+        expect(page.locator("#msgs")).to_contain_text("Parent answer awaiting subagent")
+        dialogs.expect(("服务端回收站", True), ("仍在运行", True))
+        with page.expect_response(lambda r: r.request.method == "DELETE" and "/api/session/" in r.url) as refused:
+            click_delete(page, narrow=False)
+        assert refused.value.status == 409, refused.value.text()
+        expect(page.locator("dialog.app-popup[open]")).to_have_count(0)
+        page.wait_for_timeout(100)
+        dialogs.drained()
+        assert corpus.paths[claude_sid].is_file() and claude_sub.is_file()
+        assert not any(trash.iterdir())
+
+        # Once the subagent process exits, UI delete succeeds and trashes both files.
+        shutil.rmtree(proc / "4100")
+        # Wait briefly past procscan TTL so the exited subagent is observed cleanly.
+        page.wait_for_timeout(3200)
+        dialogs.expect(("服务端回收站", True))
+        click_delete(page, narrow=False)
+        expect(page.locator("#detail")).to_contain_text("已移入回收站")
+        dialogs.drained()
+        assert not corpus.paths[claude_sid].exists() and not claude_sub.exists()
+
+        # M4/M14: Droid delete moves .jsonl, .settings.json, and snapshots/manifests/<sid>.snapshots.json.
+        page.locator(f'#side .item[data-uid="{droid_uid}"]').click()
+        expect(page.locator("#msgs")).to_contain_text("Droid trash answer")
+        dialogs.expect(("服务端回收站", True))
+        click_delete(page, narrow=False)
+        expect(page.locator("#detail")).to_contain_text("已移入回收站")
+        dialogs.drained()
+        assert all(not p.exists() for p in droid_before), "Droid transcript, settings, and snapshots manifest must move to trash"
+
+        # M4/M14: CodeBuddy delete moves main .jsonl AND agent_items subagent file into trash.
+        page.locator(f'#side .item[data-uid="{cb_uid}"]').click()
+        expect(page.locator("#msgs")).to_contain_text("CodeBuddy trash answer")
+        dialogs.expect(("服务端回收站", True))
+        click_delete(page, narrow=False)
+        expect(page.locator("#detail")).to_contain_text("已移入回收站")
+        dialogs.drained()
+        assert all(not p.exists() for p in cb_before), "CodeBuddy transcript and subagent file must move to trash"
+
+        # Restore both Droid and CodeBuddy entries through the trash dialog and verify byte-exact files.
+        page.locator("#detail-open-trash").click()
+        expect(page.locator("#trash-dialog")).to_be_visible()
+        items = {item["uid"]: item["id"] for item in get_json(opener, base, "/api/trash")["items"]}
+        assert droid_uid in items and cb_uid in items, items
+        for uid_to_restore in (droid_uid, cb_uid):
+            row = page.locator(f'.trash-item[data-id="{items[uid_to_restore]}"]')
+            expect(row).to_be_visible()
+            row.locator('button[data-act="restore"]').click()
+            expect(page.locator("#trash-note")).to_contain_text("已恢复「")
+        page.locator("#trash-done").click()
+        for path, original in {**droid_before, **cb_before}.items():
+            assert path.read_bytes() == original, path
+        assert not errors, errors
+        context.close()
+    print(
+        "PASS trash browser H12/M4/M14: active subagent blocks single+batch+UI delete (409 session_running), "
+        "Droid .snapshots.json and CodeBuddy agent_items trash & restore intact",
+        flush=True,
+    )
 
 
 def main():
@@ -316,6 +504,7 @@ def main():
                 for name, path in corpus.paths.items():
                     if name not in {"claude-branch", "claude-agent-one", *cleared}:
                         assert path.read_bytes() == native_before[name], name
+                verify_subagent_liveness_and_extra_artifacts(browser, args.binary, Path(temporary))
             finally:
                 browser.close()
     print("PASS trash browser: delete needs explicit force while run state is unknown, detail receipt → trash dialog → restore, "

@@ -66,19 +66,24 @@ pub(in crate::sessions) fn parse_append(
     let mut meta = metadata(summary.unwrap_or(&Value::Null), records, fallback);
     // The validated record ends are monotone, including across skipped lines.
     // Do not walk the old ASTs to find the first new record.
-    let prefix = prefix.filter(|prefix| {
-        records.partition_point(|(_, end)| *end <= prefix.committed) == prefix.state.records
-    });
+    let prefix = (!options.unretained)
+        .then_some(prefix)
+        .flatten()
+        .filter(|prefix| {
+            records.partition_point(|(_, end)| *end <= prefix.committed) == prefix.state.records
+        });
     let start = prefix.as_ref().map_or(0, |prefix| prefix.state.records);
     let mut parser = match prefix {
         Some(prefix) => Parser {
             events: prefix.events.to_vec(),
             turn: prefix.state.turn.clone(),
             skipped: prefix.state.skipped.clone(),
+            unretained: options.unretained,
             source: "agy".to_owned(),
             ..Default::default()
         },
         None => Parser {
+            unretained: options.unretained,
             source: "agy".to_owned(),
             ..Default::default()
         },
@@ -96,7 +101,7 @@ pub(in crate::sessions) fn parse_append(
             return (meta, Vec::new(), Some(reason), None);
         }
     }
-    let state = media_free.then(|| AppendProjection {
+    let state = (!options.unretained && media_free).then(|| AppendProjection {
         records: records.len(),
         turn: parser.turn,
         // Record-only notes: never keep an old summary availability warning.
@@ -130,8 +135,18 @@ pub(super) fn metadata(summary: &Value, records: &[(Value, u64)], fallback: &str
         Value::Null => json!(fallback),
         v => v,
     };
+    let updated = match (
+        normalized(&session["time_updated"]).as_str().map(str::to_owned),
+        normalized(&session["transcript_updated"])
+            .as_str()
+            .map(str::to_owned),
+    ) {
+        (Some(a), Some(b)) => json!(a.max(b)),
+        (Some(a), None) | (None, Some(a)) => json!(a),
+        (None, None) => json!(fallback),
+    };
     json!({"sid": session["id"], "title": clip(&title), "cwd": session["directory"],
-        "created": stamp(&session["time_created"]), "updated": stamp(&session["time_updated"]),
+        "created": stamp(&session["time_created"]), "updated": updated,
         "model": session["model"]["id"], "branch": session["agent"],
         "background_logs": session["background_logs"],
         "_is_subagent": session["parent_id"].as_str().is_some_and(|id| !id.trim().is_empty())})
@@ -165,6 +180,26 @@ fn tool_fields(call: &Value) -> Value {
                 "new_string":args["ReplacementContent"],
             }),
         ),
+        "multi_replace_file_content" => {
+            let edits = args["ReplacementChunks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|chunk| {
+                    chunk["TargetContent"].is_string() && chunk["ReplacementContent"].is_string()
+                })
+                .map(|chunk| {
+                    json!({
+                        "old_string": chunk["TargetContent"],
+                        "new_string": chunk["ReplacementContent"],
+                    })
+                })
+                .collect::<Vec<_>>();
+            (
+                "MultiEdit",
+                json!({"file_path": args["TargetFile"], "edits": edits}),
+            )
+        }
         "write_to_file" => (
             "Write",
             json!({"file_path":args["TargetFile"],
@@ -178,7 +213,10 @@ fn tool_fields(call: &Value) -> Value {
             .filter(|text| !text.trim().is_empty())
             .map(clip)
     };
-    let summary = if matches!(name, "replace_file_content" | "write_to_file") {
+    let summary = if matches!(
+        name,
+        "replace_file_content" | "multi_replace_file_content" | "write_to_file"
+    ) {
         let verb = if name == "write_to_file" {
             "写入"
         } else {
@@ -208,6 +246,10 @@ fn tool_fields(call: &Value) -> Value {
         && ((name == "replace_file_content"
             && args["TargetContent"].is_string()
             && args["ReplacementContent"].is_string())
+            || (name == "multi_replace_file_content"
+                && input["edits"]
+                    .as_array()
+                    .is_some_and(|edits| !edits.is_empty()))
             || (name == "write_to_file" && args["CodeContent"].is_string()))
     {
         match tools::changes(kind, &input) {
@@ -286,7 +328,7 @@ impl Parser<'_> {
                     self.emit_media(
                         end,
                         "user",
-                        text.to_owned(),
+                        super::image_content::placeholder(text.to_owned(), &media),
                         &ts,
                         json!({"native_type":"USER_INPUT", "native_metadata":metadata,"native_files":files}),
                         media,
@@ -318,7 +360,14 @@ impl Parser<'_> {
                 let (text, mut extra) = system_message(&string(&record["content"]));
                 extra["native_files"] = json!(files);
                 if !text.trim().is_empty() || !media.is_empty() || !files.is_empty() {
-                    self.emit_media(end, "system", text, &ts, extra, media)?;
+                    self.emit_media(
+                        end,
+                        "system",
+                        super::image_content::placeholder(text, &media),
+                        &ts,
+                        extra,
+                        media,
+                    )?;
                 }
             }
             "PLANNER_RESPONSE" => {
@@ -341,7 +390,7 @@ impl Parser<'_> {
                     self.emit_media(
                         end,
                         "assistant",
-                        text,
+                        super::image_content::placeholder(text, &media),
                         &ts,
                         json!({"native_type":"PLANNER_RESPONSE", "native_files":files,"phase":if calls.is_empty() && record["status"] == "DONE" { "final" } else { "progress" }}),
                         media,
@@ -393,7 +442,7 @@ impl Parser<'_> {
                     self.emit_media(
                         end,
                         "assistant",
-                        text.to_owned(),
+                        super::image_content::placeholder(text.to_owned(), &media),
                         &ts,
                         json!({"native_type":"ERROR_MESSAGE", "phase":"progress","error":true,"native_files":files}),
                         media,
@@ -436,6 +485,7 @@ impl Parser<'_> {
                         let exit_code = (other == "GENERIC")
                             .then(|| command_exit_code(&content))
                             .flatten();
+                        let content = super::image_content::placeholder(content, &media);
                         self.emit_media(end, "tool_result", content, &ts,
                             json!({"native_type":other,"native_files":files,"name":if other == "GENERIC" { "工具结果" } else { other },
                                 "call_id":record["sessiondock_call_id"],

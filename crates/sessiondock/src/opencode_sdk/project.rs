@@ -26,19 +26,28 @@ pub(super) fn messages(record: &Value) -> Vec<Value> {
                 for (index, part) in parts.iter().enumerate() {
                     let suffix = format!(":{index}");
                     match part["type"].as_str().unwrap_or_default() {
-                        "text" | "reasoning" => emit(
-                            &suffix,
-                            if part["type"] == "reasoning" {
-                                "thinking"
-                            } else {
-                                "assistant"
-                            },
-                            part["text"].clone(),
-                            json!({"phase":if record["finish"]=="stop" && Some(index)==last_text {"final"} else {"progress"},
-                                "sdk_streaming":record["time"]["completed"].is_null() && record["finish"].is_null()
-                                    && part["time"]["end"].is_null(),
-                                "interrupted":record["error"]["type"]=="aborted"}),
-                        ),
+                        "text" | "reasoning" => {
+                            if part["type"] == "reasoning"
+                                && part["text"]
+                                    .as_str()
+                                    .is_none_or(|t| t.trim().is_empty())
+                            {
+                                continue;
+                            }
+                            emit(
+                                &suffix,
+                                if part["type"] == "reasoning" {
+                                    "thinking"
+                                } else {
+                                    "assistant"
+                                },
+                                part["text"].clone(),
+                                json!({"phase":if record["finish"]=="stop" && Some(index)==last_text {"final"} else {"progress"},
+                                    "sdk_streaming":record["time"]["completed"].is_null() && record["finish"].is_null()
+                                        && part["time"]["end"].is_null(),
+                                    "interrupted":record["error"]["type"]=="aborted"}),
+                            );
+                        }
                         "tool" => {
                             let state = &part["state"];
                             let failed = state["status"] == "error";

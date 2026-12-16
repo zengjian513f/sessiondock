@@ -154,6 +154,11 @@ impl StreamEventState<'_> {
                 } else {
                     index as u64
                 };
+                if is_empty_thinking(block) {
+                    let empty_id = format!("thinking:{id}:{index}");
+                    self.items.retain(|row| row["id"] != empty_id);
+                    continue;
+                }
                 let mut row = block_row(id, index, block, frame["uuid"].as_str());
                 if let Some(parent) = frame.get("parent_tool_use_id") {
                     row["parent_tool_use_id"] = parent.clone();
@@ -177,6 +182,7 @@ impl StreamEventState<'_> {
                 *self.streaming_message =
                     event["message"]["id"].as_str().unwrap_or("stream").into();
                 self.streaming_blocks.clear();
+                self.streaming_rows.clear();
                 if let Some(model) = event["message"]["model"].as_str() {
                     *self.model = Some(model.into());
                 }
@@ -184,9 +190,13 @@ impl StreamEventState<'_> {
             "content_block_start" => {
                 if let Some(index) = event["index"].as_u64() {
                     let block = event["content_block"].clone();
-                    let row = streaming_block_row(self.streaming_message, index, &block);
+                    let defer = is_empty_thinking(&block);
+                    let row = (!defer)
+                        .then(|| streaming_block_row(self.streaming_message, index, &block));
                     self.streaming_blocks.insert(index, block);
-                    upsert_row(self.items, self.message_time, row);
+                    if let Some(row) = row {
+                        upsert_row(self.items, self.message_time, row);
+                    }
                 }
             }
             "content_block_delta" => {
@@ -226,8 +236,14 @@ impl StreamEventState<'_> {
                     {
                         block["input"] = input;
                     }
-                    let row = block_row(self.streaming_message, index, block, None);
-                    upsert_row(self.items, self.message_time, row);
+                    if is_empty_thinking(block) {
+                        let empty_id = format!("thinking:{}:{index}", self.streaming_message);
+                        self.items.retain(|row| row["id"] != empty_id);
+                        self.streaming_rows.remove(&index);
+                    } else {
+                        let row = block_row(self.streaming_message, index, block, None);
+                        upsert_row(self.items, self.message_time, row);
+                    }
                 }
             }
             _ => {}
@@ -321,6 +337,9 @@ fn apply_stream_delta(state: StreamDeltaState<'_>, index: u64, field: &'static s
     } else {
         block[field] = json!(part);
     }
+    if is_empty_thinking(block) && !state.streaming_rows.contains_key(&index) {
+        return;
+    }
     if can_append
         && let Some(path) = paths
         && let Some((offset, id, previous_field)) = state.streaming_rows.get(&index)
@@ -383,6 +402,11 @@ fn replace_stream_row(existing: &mut Value, mut row: Value) -> bool {
         existing["request_id"] = request_id;
     }
     true
+}
+
+fn is_empty_thinking(block: &Value) -> bool {
+    block["type"] == "thinking"
+        && block["thinking"].as_str().unwrap_or_default().trim().is_empty()
 }
 
 fn block_row(message: &str, index: u64, block: &Value, native_id: Option<&str>) -> Value {

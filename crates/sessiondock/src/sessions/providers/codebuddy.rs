@@ -20,7 +20,12 @@ const BOOKKEEPING: [&str; 6] = [
     "resend-fork-notice",
 ];
 
-pub(super) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) -> Value {
+pub(super) fn metadata(
+    path: &Path,
+    records: &[(Value, u64)],
+    fallback: &str,
+    active: Option<&std::collections::HashSet<String>>,
+) -> Value {
     let stem = path
         .file_stem()
         .unwrap_or_default()
@@ -29,12 +34,28 @@ pub(super) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) ->
     let mut sid = stem.clone();
     let mut sid_seen = false;
     let mut cwd = String::new();
-    let (mut created, mut updated) = super::boundary_timestamps(records);
+    let mut created = Value::Null;
+    let mut updated = Value::Null;
     let mut model_ref: Option<&Value> = None;
     let mut first_user = String::new();
     let mut custom = String::new();
     let mut ai = String::new();
     for (record, _) in records {
+        let on_active_branch = active.is_none_or(|ids| {
+            record["id"]
+                .as_str()
+                .is_none_or(|id| ids.contains(id))
+        });
+        if !on_active_branch {
+            continue;
+        }
+        let ts = normalized(&record["timestamp"]);
+        if !ts.is_null() {
+            if created.is_null() {
+                created = ts.clone();
+            }
+            updated = ts;
+        }
         if !sid_seen && let Some(value) = record["sessionId"].as_str().filter(|s| !s.is_empty()) {
             sid = value.to_owned();
             sid_seen = true;
@@ -64,7 +85,7 @@ pub(super) fn metadata(path: &Path, records: &[(Value, u64)], fallback: &str) ->
         .iter()
         .rev()
         .filter(|(row, _)| row["type"] == "session-meta")
-        .find_map(|(row, _)| row["sessionId"].as_str())
+        .find_map(|(row, _)| row["sessionId"].as_str().filter(|s| !s.is_empty()))
     {
         sid = identity.to_owned();
     }
@@ -240,10 +261,16 @@ impl Parser<'_> {
                     }
                     let flat = super::visible_text(&record["content"]);
                     if flat.trim_start().starts_with("<turn_aborted>") {
+                        self.interrupt_last_assistant("本轮在最终答复前被中断");
                         self.status(end, "aborted", &ts, json!({"reason":"用户中断"}));
                         return Ok(());
                     }
-                    self.turn = format!("request:{}", string(&provider["conversationRequestId"]));
+                    let req_id = string(&provider["conversationRequestId"]);
+                    self.turn = if req_id.is_empty() {
+                        format!("offset:{end}")
+                    } else {
+                        format!("request:{req_id}")
+                    };
                 }
                 let phase = (role == "assistant").then_some("progress");
                 self.content(end, role, &record["content"], &ts, phase)?;
@@ -303,6 +330,13 @@ impl Parser<'_> {
                 }
                 "tool" | "question" => later_tool = true,
                 "assistant" => {
+                    if event.message["interrupted"] == true {
+                        if event.message["phase"].as_str() != Some("progress") {
+                            Arc::make_mut(&mut event.message)["phase"] = json!("progress");
+                        }
+                        final_seen = true;
+                        continue;
+                    }
                     let last = !later_tool && !final_seen;
                     let phase = if last { "final" } else { "progress" };
                     if event.message["phase"].as_str() != Some(phase) {

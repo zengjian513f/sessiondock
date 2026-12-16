@@ -365,15 +365,19 @@ impl Bridge {
                 .as_ref()
                 .ok_or("droid_sdk_session_busy: SDK 宿主目录未知")?
                 .join("sdkhost");
-            let client = sdkhost_client::Client::attach(&directory, &key)
+            if let Some(client) = crate::sdk_common::host::attach_after_boot(&directory, &key)
                 .await
-                .map_err(|_| "droid_sdk_session_busy: SDK 宿主失联，尚未确认退出")?;
-            let status = client
-                .status()
-                .await
-                .map_err(|_| "droid_sdk_session_busy: SDK 宿主状态未知")?;
-            if status.exit.is_none() || !status.stdout_eof || !status.stderr_eof {
-                return Err("droid_sdk_session_busy: SDK 执行者尚未退出，请先停止 SDK 会话".into());
+                .map_err(|_| "droid_sdk_session_busy: SDK 宿主失联，尚未确认退出")?
+            {
+                let status = client
+                    .status()
+                    .await
+                    .map_err(|_| "droid_sdk_session_busy: SDK 宿主状态未知")?;
+                if status.exit.is_none() || !status.stdout_eof || !status.stderr_eof {
+                    return Err(
+                        "droid_sdk_session_busy: SDK 执行者尚未退出，请先停止 SDK 会话".into(),
+                    );
+                }
             }
         }
         Ok(())
@@ -432,6 +436,37 @@ impl Bridge {
         }
         lock(&self.state).sessions.remove(&session.uid);
         Ok(true)
+    }
+
+    pub(crate) fn discard_released_creation(&self, uid: &str) -> Result<Value, String> {
+        let mut state = lock(&self.state);
+        let native_uid = state
+            .aliases
+            .get(uid)
+            .cloned()
+            .unwrap_or_else(|| uid.to_owned());
+        if state.sessions.contains_key(&native_uid) {
+            return Err("droid_sdk_session_busy: SDK 运行时尚未释放，请先停止会话".into());
+        }
+        state.creates.retain(|_, (_, receipt)| {
+            receipt["uid"] != uid && receipt["uid"] != native_uid.as_str()
+        });
+        Ok(json!({"discarded":true,"native_history_preserved":true}))
+    }
+
+    pub(crate) fn empty_creation_path(&self, uid: &str, sid: &str, cwd: &Path) -> Option<PathBuf> {
+        self.native_home().ok()?;
+        if cwd.canonicalize().ok()?.as_path() != cwd {
+            return None;
+        }
+        let path = self
+            .root
+            .join(project_key(cwd))
+            .join(format!("{sid}.jsonl"));
+        (crate::sessions::uid_for("droid", &path) == uid
+            && std::fs::symlink_metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+        .then_some(path)
     }
 
     async fn stop_host(&self, key: &str) -> Result<(), String> {
@@ -640,8 +675,25 @@ impl Bridge {
         }
         self.native_home()?;
         let legacy = self.root.join(format!("{sid}.jsonl"));
-        let path = resolve_project_transcript(&self.root, "droid", uid, sid, Some(legacy))?;
-        let mut session = Session::new(uid.into(), sid.into(), cwd, path, &Value::Null);
+        let (path, seed) = if target["sdk_pending"] == true {
+            let path = resolve_project_transcript(&self.root, "droid", uid, sid, Some(legacy))
+                .or_else(|err| self.empty_creation_path(uid, sid, &cwd).ok_or(err))?;
+            let seed = if !path.is_file() {
+                json!({
+                    "model": target["sdk_model"],
+                    "effort": target["sdk_effort"],
+                })
+            } else {
+                Value::Null
+            };
+            (path, seed)
+        } else {
+            (
+                resolve_project_transcript(&self.root, "droid", uid, sid, Some(legacy))?,
+                Value::Null,
+            )
+        };
+        let mut session = Session::new(uid.into(), sid.into(), cwd, path, &seed);
         // Historical evidence is display-only until JSON-RPC reports the
         // runtime's model. Never turn a resumed transcript into a CLI override.
         session.observed_model = target["observed_model"]
@@ -753,6 +805,37 @@ impl Bridge {
                 .await?;
             return Ok(json!({"interrupted":true,"session_id":session.sid,"raw":result}));
         }
+        if method == "usage" {
+            // Read only the owned transport; a quota read must never take a TUI
+            // or block explicit stop behind a stdin-blocked turn.
+            if lock(&session.live).outbound.is_some() {
+                let result = session
+                    .control(json!({"method":"droid.get_context_stats","params":{}}))
+                    .await;
+                let mut live = lock(&session.live);
+                match result {
+                    Ok(value)
+                        if value["used"].is_number()
+                            && value["limit"].as_f64().is_some_and(|n| n > 0.) =>
+                    {
+                        live.context_usage = json!({"used_tokens":value["used"],"max_tokens":value["limit"],
+                            "remaining_tokens":value["remaining"],"percent":value["used"].as_f64().unwrap()*100./value["limit"].as_f64().unwrap(),
+                            "basis":if value["accuracy"] == "estimated" {"原生估计"} else {"原生统计"},
+                            "accuracy":value["accuracy"],"updated_at":value["updatedAt"]});
+                        live.usage_errors.remove("context");
+                    }
+                    _ => {
+                        live.usage_errors
+                            .insert("context".into(), "上下文查询失败，保留上次结果".into());
+                    }
+                }
+                session.publish(&mut live);
+            }
+            let live = lock(&session.live);
+            return Ok(
+                json!({"usage":live.usage,"context_usage":live.context_usage,"usage_errors":live.usage_errors}),
+            );
+        }
         let _operation = session.operations.lock().await;
         match method {
             "rename" | "fork" | "compact" | "rewind" => self.action(&session, method, &input).await,
@@ -765,49 +848,22 @@ impl Bridge {
                 let result = session.control(json!({"method":"droid.get_rewind_info", "params":{"sessionId":session.sid,"messageId":before}})).await?;
                 Ok(json!({"uid":session.uid,"rewind_info":result}))
             }
-            "usage" => {
-                // Read only the owned transport; a quota read must never take a TUI.
-                if lock(&session.live).outbound.is_some() {
-                    let result = session
-                        .control(json!({"method":"droid.get_context_stats","params":{}}))
-                        .await;
-                    let mut live = lock(&session.live);
-                    match result {
-                        Ok(value)
-                            if value["used"].is_number()
-                                && value["limit"].as_f64().is_some_and(|n| n > 0.) =>
-                        {
-                            live.context_usage = json!({"used_tokens":value["used"],"max_tokens":value["limit"],
-                                "remaining_tokens":value["remaining"],"percent":value["used"].as_f64().unwrap()*100./value["limit"].as_f64().unwrap(),
-                                "basis":if value["accuracy"] == "estimated" {"原生估计"} else {"原生统计"},
-                                "accuracy":value["accuracy"],"updated_at":value["updatedAt"]});
-                            live.usage_errors.remove("context");
-                        }
-                        _ => {
-                            live.usage_errors
-                                .insert("context".into(), "上下文查询失败，保留上次结果".into());
-                        }
-                    }
-                    session.publish(&mut live);
-                }
-                let live = lock(&session.live);
-                Ok(
-                    json!({"usage":live.usage,"context_usage":live.context_usage,"usage_errors":live.usage_errors}),
-                )
-            }
             "discard" => {
-                let mut state = lock(&self.state);
-                let BridgeState {
-                    sessions, creates, ..
-                } = &mut *state;
-                discard_idle_session(
-                    "droid",
-                    &session.uid,
-                    &session.live,
-                    &session.stop,
-                    sessions,
-                    creates,
-                )
+                let uid = session.uid.clone();
+                discard_idle_session("droid", &session.live, &session.stop, || {
+                    let mut state = lock(&self.state);
+                    if state
+                        .sessions
+                        .get(&uid)
+                        .is_some_and(|current| Arc::ptr_eq(current, &session))
+                    {
+                        state.sessions.remove(&uid);
+                    }
+                    state
+                        .creates
+                        .retain(|_, (_, receipt)| receipt["uid"] != uid);
+                })
+                .await
             }
             "open" | "models" | "recover" | "reattach" => {
                 if method == "reattach" {
@@ -818,6 +874,11 @@ impl Bridge {
                 }
                 self.ensure(&session).await?;
                 if method == "models" {
+                    if input["refresh"] == true {
+                        let _ = session
+                            .control(json!({"method":"droid.list_models","params":{}}))
+                            .await?;
+                    }
                     return Ok(
                         json!({"models":lock(&session.live).models,"capabilities":capabilities()}),
                     );
@@ -868,6 +929,9 @@ impl Bridge {
                 Ok(receipt)
             }
             "turn" | "steer" => {
+                if session.stop.is_cancelled() {
+                    return Err("droid_sdk: session stopped".into());
+                }
                 self.ensure(&session).await?;
                 let request_id = input["request_id"]
                     .as_str()

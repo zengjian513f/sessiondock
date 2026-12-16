@@ -193,7 +193,7 @@ pub struct RowSummary {
     /// backgrounded Bash commands) the tail shows started and not yet
     /// ended; the main turn waits on them (docs/read-model.md).
     pub background: usize,
-    pub(crate) background_timers: Vec<crate::sessions::agy::BackgroundTimer>,
+    pub(crate) background_timers: Vec<Value>,
     pub(crate) background_commands: Vec<Value>,
 }
 
@@ -345,6 +345,7 @@ pub(super) fn summarize_mirror(
         None => Records::empty(),
     };
     let title = text_if_truthy(&session["title"])
+        .filter(|title| !title.trim().is_empty())
         .or_else(|| user_title(&records))
         .unwrap_or_else(|| spec.untitled.to_owned());
     let fallback = fallback_iso(input.data.as_ref(), summary_stamp);
@@ -622,9 +623,8 @@ pub fn cursor_head(data: &DataFile<'_>, end: u64) -> Option<String> {
 pub(super) fn record_time_bounds(records: &Records, mtime_ns: u128) -> (String, String) {
     let fallback = iso_seconds(mtime_ns);
     let ts_of = |record: &Record| {
-        crate::sessions::text::normalized(&record.value["timestamp"])
-            .as_str()
-            .map(str::to_owned)
+        norm_ts(&record.value["timestamp"])
+            .or_else(|| norm_ts(&record.value["message"]["timestamp"]))
     };
     let Some(created) = records.all().find_map(ts_of) else {
         return (fallback.clone(), fallback);
@@ -675,6 +675,7 @@ pub fn skipped_warnings(source: &str, records: &Records) -> Vec<String> {
                         "queued_command",
                         "compact_file_reference",
                         "total_tokens_reminder",
+                        "session_cron_carry",
                     ]
                     .contains(&attachment)
                     {
@@ -689,6 +690,9 @@ pub fn skipped_warnings(source: &str, records: &Records) -> Vec<String> {
                 "event_msg" => match value["payload"]["type"].as_str().unwrap_or("") {
                     "task_started" | "task_complete" | "turn_aborted" | "user_message"
                     | "agent_message" | "agent_reasoning" | "token_count" => {}
+                    "item_completed"
+                        if value["payload"]["item"]["type"] == "Extension"
+                            && value["payload"]["item"]["kind"] == "image_gen.generation" => {}
                     other => skipped.note("Codex event_msg", other),
                 },
                 "response_item" => match value["payload"]["type"].as_str().unwrap_or("") {
@@ -733,7 +737,9 @@ pub fn skipped_warnings(source: &str, records: &Records) -> Vec<String> {
                 | "file-history-snapshot"
                 | "custom-title"
                 | "ai-title"
-                | "topic" => {}
+                | "topic"
+                | "session-meta"
+                | "resend-fork-notice" => {}
                 other => skipped.note("CodeBuddy 记录类型", other),
             },
             "omp" => match kind {

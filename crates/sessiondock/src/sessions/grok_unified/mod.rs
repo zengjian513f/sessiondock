@@ -133,16 +133,34 @@ pub(crate) fn project_session(home: &Path, root: &Path, sid: &str) -> io::Result
     let listing = native_item(&tx, "agentHost:listingProjection")?.unwrap_or_default();
     let model = native_item(&tx, "agentHost:turnModel")?.unwrap_or_default();
     tx.commit().map_err(io::Error::other)?;
+    fn nonempty_str(value: &Value) -> Option<String> {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    }
+    fn present(value: Option<&Value>) -> Option<&Value> {
+        value.filter(|v| !v.is_null() && v.as_str().is_none_or(|text| !text.trim().is_empty()))
+    }
     let model_file = dir.join("grok-session-model");
-    let initial_model = if model["modelId"].is_null() && optional_stamp(&model_file)?.is_some() {
-        Some(fs::read_to_string(model_file)?)
-    } else {
-        None
+    let model_id = match nonempty_str(&model["modelId"]) {
+        Some(id) => Some(id),
+        None if optional_stamp(&model_file)?.is_some() => {
+            let text = fs::read_to_string(model_file)?;
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        None => None,
     };
+    let updated_at = present(listing.get("updatedAtMs"))
+        .or_else(|| present(meta.get("updatedAtMs")))
+        .unwrap_or(&manifest["createdAtMs"]);
+    let generated_title = nonempty_str(&listing["title"]).or_else(|| nonempty_str(&meta["title"]));
     let summary = json!({"format":FORMAT,"info":{"id":sid,"cwd":cwd},
-        "created_at":manifest["createdAtMs"],"updated_at": listing.get("updatedAtMs").or(meta.get("updatedAtMs")).unwrap_or(&manifest["createdAtMs"]),
-        "generated_title":listing.get("title").or(meta.get("title")),
-        "current_model_id":model["modelId"].as_str().or_else(||initial_model.as_deref().map(str::trim))});
+        "created_at":manifest["createdAtMs"],"updated_at":updated_at,
+        "generated_title":generated_title,
+        "current_model_id":model_id});
     let projected = root.join("sessions").join(sid);
     fs::create_dir_all(&projected)?;
     super::agy::publish(&projected.join("chat_history.jsonl"), &history, true)?;

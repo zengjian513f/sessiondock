@@ -192,7 +192,7 @@ impl SearchService {
                     if error.status == 499 {
                         return Scanned::Error(error);
                     }
-                    let mut error = json!({"uid":uid, "source":row["source"],
+                    let mut error = json!({"uid":uid, "sid":row["sid"], "source":row["source"],
                         "name":agent.unwrap_or(row)["title"], "status":error.status,
                         "code":super::session_error_code(error.status),
                         "error":error.message});
@@ -296,6 +296,7 @@ impl SearchService {
             let text = body(&view);
             drop(view);
             let cached = Cached::Text(Arc::new(text));
+            let _producer = self.cache.inflight(uid);
             let built_folded = if self.store.search_version(pool, uid)? == *version {
                 self.cache.put(uid, version, &cached)
             } else {

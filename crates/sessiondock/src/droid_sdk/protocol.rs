@@ -145,12 +145,15 @@ fn stream_delta(live: &mut Live, id: &str, n: &Value, thinking: bool) {
         }
         *old = row;
     } else {
-        let mut row = json!({"id":id,"native_id":n["messageId"],
-            "role":role,"phase":"progress","sdk_streaming":true});
         let mut content = index
             .map(|i| text(&live.items[i]["text"]))
             .unwrap_or_default();
         content.push_str(part);
+        if thinking && content.trim().is_empty() {
+            return;
+        }
+        let mut row = json!({"id":id,"native_id":n["messageId"],
+            "role":role,"phase":"progress","sdk_streaming":true});
         row["content"] = json!(content);
         row["text"] = row["content"].clone();
         let index = upsert_index(live, row);
@@ -270,12 +273,17 @@ pub(super) fn observe_at(
                 match request["method"].as_str().unwrap_or("") {
                     "droid.initialize_session" | "droid.load_session" | "droid.list_models" => {
                         settings(&mut live, &result["settings"]);
-                        live.models = result
+                        if let Some(models) = result
                             .get("models")
                             .or_else(|| result.get("availableModels"))
+                            .filter(|v| !v.is_null())
                             .cloned()
-                            .unwrap_or(Value::Null);
-                        normalize_models(&mut live.models);
+                        {
+                            live.models = models;
+                            normalize_models(&mut live.models);
+                        } else if request["method"] != "droid.list_models" {
+                            live.models = Value::Null;
+                        }
                         if let Some(total) = result.get("tokenUsage").filter(|v| v.is_object()) {
                             live.usage = usage(total);
                         }

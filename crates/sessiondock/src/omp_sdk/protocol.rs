@@ -62,10 +62,24 @@ fn format_model(model: &Value) -> Option<String> {
     if let Some(s) = model.as_str().filter(|s| !s.is_empty()) {
         return Some(s.to_owned());
     }
-    let id = model["id"].as_str().filter(|s| !s.is_empty())?;
-    let provider = model["provider"].as_str().filter(|s| !s.is_empty());
+    let (id, provider) = if let Some(inner) = model.get("model") {
+        if let Some(s) = inner.as_str().filter(|s| !s.is_empty()) {
+            (s, model["provider"].as_str().filter(|s| !s.is_empty()))
+        } else {
+            let id = inner["id"].as_str().filter(|s| !s.is_empty())?;
+            let provider = inner["provider"]
+                .as_str()
+                .or_else(|| model["provider"].as_str())
+                .filter(|s| !s.is_empty());
+            (id, provider)
+        }
+    } else {
+        let id = model["id"].as_str().filter(|s| !s.is_empty())?;
+        let provider = model["provider"].as_str().filter(|s| !s.is_empty());
+        (id, provider)
+    };
     Some(match provider {
-        Some(p) if !id.contains('/') => format!("{p}/{id}"),
+        Some(p) if !id.starts_with(&format!("{p}/")) => format!("{p}/{id}"),
         _ => id.to_owned(),
     })
 }
@@ -215,7 +229,8 @@ pub(super) fn observe_at(
                                 .and_then(|v| u64::try_from(v).ok())
                         })
                         .map(|ms| format!("ts:{ms}"));
-                    if message["steering"] == true {
+                    let is_steering = message["steering"] == true;
+                    if is_steering {
                         for receipt in live.accepted.values_mut() {
                             if receipt["operation"] == "steer" && receipt["consumed"] != true {
                                 receipt["consumed"] = json!(true);
@@ -224,21 +239,23 @@ pub(super) fn observe_at(
                         }
                     }
                     let mut matched_optimistic = false;
-                    for i in (0..live.items.len()).rev() {
-                        if live.items[i]["role"] == "user"
-                            && live.items[i]["optimistic"] == true
-                            && live.items[i]["text"].as_str() == Some(text.as_str())
-                        {
-                            if let Some(item) = live.items.get_mut(i) {
-                                item["native_id"] = json!(msg_id);
-                                if let Some(ts_key) = &native_ts {
-                                    item["native_ts"] = json!(ts_key);
+                    if !is_steering {
+                        for i in 0..live.items.len() {
+                            if live.items[i]["role"] == "user"
+                                && live.items[i]["optimistic"] == true
+                                && live.items[i]["text"].as_str() == Some(text.as_str())
+                            {
+                                if let Some(item) = live.items.get_mut(i) {
+                                    item["native_id"] = json!(msg_id);
+                                    if let Some(ts_key) = &native_ts {
+                                        item["native_ts"] = json!(ts_key);
+                                    }
+                                    item["optimistic"] = json!(false);
+                                    item["native_echo"] = json!(true);
                                 }
-                                item["optimistic"] = json!(false);
-                                item["native_echo"] = json!(true);
+                                matched_optimistic = true;
+                                break;
                             }
-                            matched_optimistic = true;
-                            break;
                         }
                     }
                     if !matched_optimistic && !text.is_empty() {
@@ -248,7 +265,8 @@ pub(super) fn observe_at(
                             "role": "user",
                             "text": text,
                             "content": text,
-                            "steering": message["steering"] == true,
+                            "native_echo": true,
+                            "steering": is_steering,
                             "received_at": received_at
                         });
                         if let Some(ts_key) = native_ts {
@@ -341,7 +359,7 @@ pub(super) fn observe_at(
                         match block["type"].as_str() {
                             Some("thinking") => {
                                 let t = block["thinking"].as_str().unwrap_or("");
-                                if !t.is_empty() {
+                                if !t.trim().is_empty() {
                                     upsert_item(
                                         &mut live,
                                         json!({
@@ -683,7 +701,12 @@ fn observe_content_delta(
     };
     live.streaming_blocks
         .insert(idx, json!({"type": kind, "text": next_text}));
-    if !next_text.is_empty() {
+    let has_content = if is_thinking {
+        !next_text.trim().is_empty()
+    } else {
+        !next_text.is_empty()
+    };
+    if has_content {
         let mut item = json!({
             "id": item_id.clone(),
             "role": role,

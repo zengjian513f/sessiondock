@@ -711,7 +711,7 @@ fn decode_gzip_bounded(raw: &[u8], limit: usize) -> Result<Vec<u8>, ClientError>
     use std::io::Read;
     let mut decoder = flate2::read::MultiGzDecoder::new(raw);
     let mut out = Vec::with_capacity(raw.len().saturating_mul(2).min(limit.min(4 * 1024 * 1024)));
-    let mut limited = decoder.by_ref().take(limit as u64 + 1);
+    let mut limited = decoder.by_ref().take((limit as u64).saturating_add(1));
     limited
         .read_to_end(&mut out)
         .map_err(|_| ClientError::Invalid("bad gzip response"))?;
@@ -1442,7 +1442,7 @@ impl Body {
         };
         if self.pending_pos < self.pending.len() {
             let slice = &self.pending[self.pending_pos..];
-            if out.len() + slice.len() > limit {
+            if slice.len() > limit - out.len() {
                 return Err(ClientError::Invalid("节点响应过大"));
             }
             out.extend_from_slice(slice);
@@ -1455,7 +1455,7 @@ impl Body {
                 Framing::Length(mut remaining) => {
                     if self.available() > 0 {
                         let take = (self.available() as u64).min(remaining) as usize;
-                        if out.len() + take > limit {
+                        if take > limit - out.len() {
                             return Err(ClientError::Invalid("节点响应过大"));
                         }
                         out.extend_from_slice(&self.buffer[self.pos..self.pos + take]);
@@ -1493,7 +1493,7 @@ impl Body {
                 Framing::UntilClose => {
                     if self.available() > 0 {
                         let take = self.available();
-                        if out.len() + take > limit {
+                        if take > limit - out.len() {
                             return Err(ClientError::Invalid("节点响应过大"));
                         }
                         out.extend_from_slice(&self.buffer[self.pos..self.pos + take]);
@@ -1506,7 +1506,7 @@ impl Body {
                     let Some(stream) = self.stream.as_mut() else {
                         break;
                     };
-                    let max_read = (limit - out.len() + 1).min(READ_CHUNK) as u64;
+                    let max_read = (limit - out.len()).saturating_add(1).min(READ_CHUNK) as u64;
                     out.reserve(max_read as usize);
                     let count =
                         match timeout(self.idle, stream.take(max_read).read_buf(&mut out)).await {
@@ -1541,7 +1541,7 @@ impl Body {
                         return Err(ClientError::ConnectionClosed);
                     }
                     let take = (self.available() as u64).min(remaining) as usize;
-                    if out.len() + take > limit {
+                    if take > limit - out.len() {
                         return Err(ClientError::Invalid("节点响应过大"));
                     }
                     out.extend_from_slice(&self.buffer[self.pos..self.pos + take]);

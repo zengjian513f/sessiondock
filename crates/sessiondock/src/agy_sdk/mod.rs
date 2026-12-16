@@ -304,7 +304,7 @@ pub fn new(
     })))
 }
 
-fn capabilities() -> Value {
+pub(crate) fn capabilities() -> Value {
     json!({"send":true,"create":true,"resume":true,"stream":true,
         "rename":true,"interrupt":true,"steer":true,"respond":false,"approvals":false,"questions":false,
         "fork":true,"fork_before":true,"revert":true,"compact":true,
@@ -384,13 +384,8 @@ impl Bridge {
     }
 
     pub async fn stop(&self, uid: &str) -> Result<bool, String> {
-        let live = {
-            let mut sessions = self.sessions.lock().unwrap();
-            let Some(live) = sessions.keys.remove(uid) else {
-                return Ok(false);
-            };
-            sessions.native.remove(&live.sid);
-            live
+        let Some(live) = self.sessions.lock().unwrap().keys.get(uid).cloned() else {
+            return Ok(false);
         };
         let _ = live
             .events
@@ -399,6 +394,23 @@ impl Bridge {
         tokio::time::timeout(std::time::Duration::from_secs(10), live.done.cancelled())
             .await
             .map_err(|_| "Agy SDK 停止尚未确认")?;
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            if sessions
+                .keys
+                .get(uid)
+                .is_some_and(|current| Arc::ptr_eq(current, &live))
+            {
+                sessions.keys.remove(uid);
+            }
+            if sessions
+                .native
+                .get(&live.sid)
+                .is_some_and(|current| Arc::ptr_eq(current, &live))
+            {
+                sessions.native.remove(&live.sid);
+            }
+        }
         if let Some(path) = self.binding_path(&live.sid) {
             match std::fs::remove_file(path) {
                 Ok(()) => {}
@@ -407,6 +419,15 @@ impl Bridge {
             }
         }
         Ok(true)
+    }
+
+    pub(crate) async fn discard_released_creation(&self, uid: &str) -> Result<Value, String> {
+        if self.sessions.lock().unwrap().keys.contains_key(uid) {
+            return Err("agy_sdk_session_busy: SDK 运行时尚未释放，请先停止会话".into());
+        }
+        let mut creates = self.creates.lock().await;
+        creates.retain(|_, result| result.as_ref().ok().and_then(|v| v["uid"].as_str()) != Some(uid));
+        Ok(json!({"discarded":true,"native_history_preserved":true}))
     }
 
     pub fn loaded_uids(&self) -> Vec<String> {
@@ -616,8 +637,8 @@ impl Bridge {
                     &binding.turn.runtime_id
                 };
                 let key = host_key(&sid, runtime);
-                match sdkhost_client::Client::attach(dir, &key).await {
-                    Ok(host) => {
+                match crate::sdk_common::host::attach_after_boot(dir, &key).await {
+                    Ok(Some(host)) => {
                         let status = host
                             .status()
                             .await
@@ -627,14 +648,12 @@ impl Bridge {
                         }
                         recover = true;
                     }
-                    Err(error) => {
-                        if error.kind() != io::ErrorKind::ConnectionRefused
-                            || !transport::host_predates_boot(&dir.join(key)).await
-                        {
-                            return Err(format!("agy_sdk_recovery_missing: {error}"));
-                        }
+                    Ok(None) => {
                         // Keep the original checkpoint and receipts as evidence.
                         // The next explicit turn will use a new runtime key.
+                    }
+                    Err(error) => {
+                        return Err(format!("agy_sdk_recovery_missing: {error}"));
                     }
                 }
             }

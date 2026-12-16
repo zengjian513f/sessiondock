@@ -202,6 +202,9 @@ pub(super) fn parse_options_with_media<'a>(
     options: ParseOptions<'a>,
     sidecars: &'a BTreeMap<u64, Vec<Sidecar>>,
 ) -> (Value, Vec<Event>, Option<String>) {
+    let buddy_lineage = (source == "codebuddy")
+        .then(|| codebuddy::active_ids(records))
+        .flatten();
     let media = if sidecars.is_empty() {
         None
     } else {
@@ -209,17 +212,14 @@ pub(super) fn parse_options_with_media<'a>(
             Ok(context) => Some(context),
             Err(error) => {
                 return (
-                    metadata(source, path, records, summary, fallback),
+                    metadata(source, path, records, summary, fallback, buddy_lineage.as_ref()),
                     Vec::new(),
                     Some(error),
                 );
             }
         }
     };
-    let mut meta = metadata(source, path, records, summary, fallback);
-    let buddy_lineage = (source == "codebuddy")
-        .then(|| codebuddy::active_ids(records))
-        .flatten();
+    let mut meta = metadata(source, path, records, summary, fallback, buddy_lineage.as_ref());
     let lineage = (source == "claude").then(|| claude::lineage(records, options));
     if let Some(lineage) = &lineage {
         meta["_timeline_tip"] = json!(lineage.tip);
@@ -251,9 +251,11 @@ pub(super) fn parse_options_with_media<'a>(
         );
         meta["title"] = meta["_agent_title"].clone();
     }
+    let unified_grok = summary.is_some_and(|s| s["format"] == super::grok_unified::FORMAT);
     let (previous_events, previous_committed) = options.previous_events.unwrap_or((&[], 0));
     let mut parser = Parser {
         source: source.to_owned(),
+        unified_grok,
         media,
         unretained: options.unretained,
         previous_events,
@@ -270,7 +272,6 @@ pub(super) fn parse_options_with_media<'a>(
     for note in lineage.iter().flat_map(|lineage| &lineage.warnings) {
         parser.skipped.warn(note.clone());
     }
-    let unified_grok = summary.is_some_and(|s| s["format"] == super::grok_unified::FORMAT);
     for (record, end) in records {
         if let Some(active) = &buddy_lineage
             && let Some(id) = record["id"].as_str()
@@ -315,7 +316,7 @@ pub(super) fn parse_options_with_media<'a>(
             return (meta, Vec::new(), Some(reason));
         }
     }
-    if source == "codebuddy" {
+    if source == "codebuddy" || (source == "grok" && unified_grok && !parser.unretained) {
         parser.codebuddy_phases();
     }
     if source == "omp" && !parser.unretained {
@@ -379,6 +380,7 @@ fn metadata(
     records: &[(Value, u64)],
     summary: Option<&Value>,
     fallback: &str,
+    buddy_active: Option<&HashSet<String>>,
 ) -> Value {
     if source == "grok" {
         return grok::metadata(path, summary.unwrap_or(&Value::Null), fallback);
@@ -393,7 +395,7 @@ fn metadata(
         return kiro::metadata(path, summary.unwrap_or(&Value::Null), records, fallback);
     }
     if source == "codebuddy" {
-        return codebuddy::metadata(path, records, fallback);
+        return codebuddy::metadata(path, records, fallback, buddy_active);
     }
     if source == "droid" {
         return droid::metadata(path, records, fallback);
@@ -568,6 +570,7 @@ fn metadata(
 struct Parser<'a> {
     events: Vec<Event>,
     calls: HashMap<String, String>,
+    question_calls: HashSet<String>,
     turn: String,
     previous_title: String,
     codex_meta_seen: bool,
@@ -575,6 +578,7 @@ struct Parser<'a> {
     codex_active_turn: String,
     codex_local_turns: HashSet<String>,
     codex_user_turns: HashSet<String>,
+    unified_grok: bool,
     unretained: bool,
     previous_events: &'a [Event],
     previous_committed: u64,
@@ -960,7 +964,7 @@ impl Parser<'_> {
                         };
                     }
                     let extra = if kind == "assistant" {
-                        json!({"phase": if record["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty()) { "progress" } else { "final" }})
+                        json!({"phase": if unified || record["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty()) { "progress" } else { "final" }})
                     } else {
                         json!({})
                     };
@@ -1045,6 +1049,7 @@ impl Parser<'_> {
                         self.emit(end, "thinking", text, ts, json!({}))
                     }
                 }
+                "redacted_thinking" => {}
                 "tool_use" => self.tool(
                     end,
                     &first_nonempty([&part["name"]], "tool"),
@@ -1052,11 +1057,22 @@ impl Parser<'_> {
                     &part["input"],
                     ts,
                 )?,
+                "tool_call" => self.tool(
+                    end,
+                    &first_nonempty([&part["name"], &part["toolName"]], "tool"),
+                    &first_nonempty([&part["id"], &part["call_id"], &part["toolCallId"]], ""),
+                    if part["input"].is_null() {
+                        &part["arguments"]
+                    } else {
+                        &part["input"]
+                    },
+                    ts,
+                )?,
                 "tool_result" => self.output(
                     end,
-                    &string(&part["tool_use_id"]),
+                    &first_nonempty([&part["tool_use_id"], &part["toolUseId"]], ""),
                     &part["content"],
-                    part["is_error"] == true,
+                    part["is_error"] == true || part["isError"] == true,
                     ts,
                 )?,
                 // Non-image blocks of an unknown kind are skipped like the
@@ -1202,7 +1218,10 @@ impl Parser<'_> {
         }
         let decoded = tools::decoded(input);
         if let Some((text, questions)) = tools::question_decoded(name, &decoded) {
-            let fields = if self.source == "grok" {
+            if !call_id.is_empty() {
+                self.question_calls.insert(call_id.to_owned());
+            }
+            let fields = if self.source == "grok" && !self.unified_grok {
                 json!({"questions": questions})
             } else {
                 json!({"name": name, "call_id": call_id, "questions": questions})
@@ -1289,7 +1308,12 @@ impl Parser<'_> {
         ts: &Value,
     ) -> Result<(), String> {
         let name = self.calls.get(call_id).cloned();
-        let answer = self.source != "grok" && name.as_deref().is_some_and(is_question);
+        let answer = (self.source != "grok" || self.unified_grok)
+            && name.as_deref().is_some_and(|name| {
+                is_question(name)
+                    && (!name.eq_ignore_ascii_case("question")
+                        || self.question_calls.contains(call_id))
+            });
         if self.unretained && !answer {
             if self.source == "codex" {
                 match output {
@@ -1350,7 +1374,10 @@ impl Parser<'_> {
             fields["exit_code"] = json!(code);
         }
         if answer {
-            if self.source == "codex" {
+            if self.source == "codex"
+                || self.unified_grok
+                || matches!(self.source.as_str(), "droid" | "opencode" | "omp")
+            {
                 let (cleaned, _) = tools::sanitize_output_with_media(output, None)?;
                 let (answer, cancelled) = tools::answer(&cleaned)?;
                 text = answer;

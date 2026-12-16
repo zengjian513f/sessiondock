@@ -375,7 +375,7 @@ where
         if tokio::time::Instant::now() >= deadline {
             // These editors can be replaced by a picker while processing a paste.
             // Its Enter would select an option instead of submitting the draft.
-            if matches!(source, "kiro" | "codebuddy" | "droid") {
+            if matches!(source, "kiro" | "codebuddy" | "droid" | "omp") {
                 return status.result();
             }
             return Ok(());

@@ -10,6 +10,7 @@ import shutil
 import time
 from types import SimpleNamespace
 from playwright.sync_api import expect, sync_playwright
+from droid_sdk_fixtures import native_records, native_uid as droid_native_uid, project_key as droid_project_key
 from history_fixtures import BINARY, isolated_server
 from session_clone_browser import prepare
 from session_cli_browser import cli
@@ -66,6 +67,19 @@ def main():
     with tempfile.TemporaryDirectory(prefix='sessiondock-tree-browser-') as tmp, tempfile.TemporaryDirectory(prefix='sessiondock-tree-trash-',dir='/dev/shm') as recycle, sync_playwright() as pw:
         root=Path(tmp);corpus=prepare(root/'node');trash=Path(recycle)
         roots,claude,_,_=fixture(root/'files')
+        droid_root=root/'files/droid/sessions'
+        droid_cwd=root/'droid-work'; droid_cwd.mkdir(parents=True,exist_ok=True)
+        droid_sid='20000000-0000-4000-8000-000000000001'
+        droid_path=droid_root/droid_project_key(droid_cwd)/(droid_sid+'.jsonl')
+        droid_path.parent.mkdir(parents=True,exist_ok=True)
+        droid_rows=native_records(droid_sid,droid_cwd,[('Droid tree delete fixture','Droid tree answer')])
+        droid_rows[0]['title']='Droid tree delete fixture'
+        droid_bytes=b''.join((json.dumps(r,ensure_ascii=False)+'\n').encode() for r in droid_rows)
+        droid_settings=droid_path.with_suffix('.settings.json')
+        droid_settings_bytes=json.dumps({'modelId':'fake-droid'}).encode()
+        droid_path.write_bytes(droid_bytes); droid_settings.write_bytes(droid_settings_bytes)
+        droid_local_uid=droid_native_uid(droid_path)
+        roots['droid']=str(droid_root)
         metadata=corpus.root/'state/session-metadata.json'
         document=json.loads(metadata.read_text())
         document['sessions'][file_uid('claude',claude[2])]={'nest_parent':{'source':'codex','sid':ident(2)},'starred':True}
@@ -97,6 +111,41 @@ def main():
                     on_popup(page,lambda d:d.accept())
                     uid=scoped(node.nid,corpus.uid('a'))
                     if not restart:
+                        hub_sources = page.evaluate('SessionDockCapabilities.config.session_delete_tree_sources')
+                        assert isinstance(hub_sources, list) and all(s in hub_sources for s in ('claude', 'codex', 'grok', 'droid', 'codebuddy', 'omp')), hub_sources
+                        droid_uid = scoped(node.nid, droid_local_uid)
+                        droid_item = page.locator(f'#side .item[data-uid="{droid_uid}"]')
+                        expect(droid_item).to_be_visible()
+                        droid_item.click()
+                        expect(page.locator('#a-delete-tree')).not_to_have_attribute('aria-disabled', 'true')
+                        expect(page.locator('#a-delete-tree')).to_have_attribute('title', '删除会话树')
+                        droid_item.click(button='right')
+                        expect(page.locator('#item-menu [data-act="delete-tree"]')).not_to_have_attribute('aria-disabled', 'true')
+                        page.locator('#item-menu [data-act="delete-tree"]').click()
+                        droid_dialog = page.locator('#delete-tree-dialog')
+                        expect(droid_dialog.locator('.tree-confirm')).to_be_enabled(timeout=20000)
+                        expect(droid_dialog.locator('.clone-status')).to_contain_text('1 个会话')
+                        droid_dialog.locator('.tree-confirm').click()
+                        expect(droid_dialog.locator('.transfer-progress-label')).to_have_text('整棵会话树已移入回收站', timeout=20000)
+                        assert not droid_path.exists() and not droid_settings.exists()
+                        droid_dialog.locator('.tree-close').click()
+                        page.locator('#trash').click()
+                        droid_trash = page.locator('.trash-item')
+                        expect(droid_trash).to_have_count(1)
+                        droid_trash.locator('[data-act="restore"]').click()
+                        expect(droid_trash).to_have_count(0, timeout=20000)
+                        page.locator('#trash-done').click()
+                        assert droid_path.read_bytes() == droid_bytes and droid_settings.read_bytes() == droid_settings_bytes
+                        local_page = context.new_page()
+                        try:
+                            local_page.goto(local, wait_until='networkidle')
+                            node_sources = local_page.evaluate('SessionDockCapabilities.config.session_delete_tree_sources')
+                            assert isinstance(node_sources, list) and 'droid' in node_sources, node_sources
+                            assert local_page.evaluate("uid => treeDeleteUnavailable({uid, source: 'droid'})", droid_local_uid) == ''
+                            assert local_page.evaluate("() => treeDeleteUnavailable({uid: 'opencode:ses_x', source: 'opencode'})") != ''
+                        finally:
+                            local_page.close()
+                        print('PASS Droid & capabilities.session_delete_tree_sources unlock tree delete and restore cleanly', flush=True)
                         leaf_uid=scoped(node.nid,corpus.uid('unrelated'))
                         page.locator(f'#side .item[data-uid="{leaf_uid}"]').click()
                         expect(page.locator('#a-session-action')).to_have_attribute('aria-label','删除当前会话')

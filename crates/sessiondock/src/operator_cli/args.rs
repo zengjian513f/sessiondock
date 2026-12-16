@@ -29,6 +29,7 @@ const FLAGS: &[&str] = &[
     "regex",
     "case",
     "word",
+    "refresh",
 ];
 const VALUES: &[&str] = &[
     "hub",
@@ -66,7 +67,7 @@ const VALUES: &[&str] = &[
 pub(super) fn command_options(cmd: &str, tree: bool) -> Result<&'static str> {
     Ok(match cmd {
         "nodes" => "",
-        "models" => "mode source cwd",
+        "models" => "mode source cwd refresh",
         "list" => "source project force active since",
         "search" => "source limit regex case word",
         "resolve" => "source sid record exact",
@@ -250,7 +251,7 @@ impl Args {
                 if self.value("mode") == Some("cli")
                     || matches!(
                         self.value("source"),
-                        Some("codex" | "kiro" | "agy" | "shell")
+                        Some("codex" | "kiro" | "agy" | "omp" | "shell")
                     ) =>
             {
                 self.reject(

@@ -533,7 +533,7 @@ def main():
     args.output.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sessiondock-usage-') as tmp, ExitStack() as stack:
         root=Path(tmp);state=root/'state';state.mkdir();now=time.time();roots={}
-        for source in ('codex','claude','grok','agy','kiro','droid','codebuddy'):
+        for source in ('codex','claude','grok','agy','kiro','droid','codebuddy','omp'):
             roots[source]=str(root/source);(root/source).mkdir()
         cp=root/'codex/2026/11/15/rollout-usage.jsonl'
         trash=root/'trash';retired=trash/'move-out-codex/files/0'
@@ -583,6 +583,30 @@ def main():
         db=root/'opencode.db';roots['opencode']=str(db);con=sqlite3.connect(db)
         con.execute('create table session_message(id text,session_id text,type text,time_created int,time_updated int,data text)')
         con.execute('insert into session_message values(?,?,?,?,?,?)',('oc1','sid','assistant',int((now-60)*1000),1,json.dumps({'model':{'id':'claude-sonnet-5-5'},'time':{'completed':int(now*1000)},'tokens':{'input':1000000,'output':100000,'cache':{'read':0,'write':0}}})));con.commit();con.close()
+        omp_proj=root/'omp/-synthetic-proj'
+        omp_parent_stem='2026-12-10T08-00-00-000Z_omp-parent'
+        omp_parent=omp_proj/f'{omp_parent_stem}.jsonl'
+        omp_m1={'type':'message','id':'omp-m1','timestamp':iso(now-60),'message':{'role':'assistant',
+            'provider':'vercel-ai-gateway','model':'deepseek/deepseek-v4.1-flash-1017-ultrafast',
+            'usage':{'input':10000,'output':2000,'cacheRead':0,'cacheWrite':0,'cost':{'total':0.25}},
+            'content':[{'type':'text','text':'PRIVATE-BODY-OMP-MUST-NOT-ENTER-LEDGER'}]}}
+        omp_m2={'type':'message','id':'omp-m2','timestamp':iso(now-55),'message':{'role':'assistant',
+            'provider':'openai','model':'gpt-6-luna',
+            'usage':{'input':100000,'output':100000,'cacheRead':0,'cacheWrite':0},
+            'content':[{'type':'text','text':'ok'}]}}
+        omp_mu={'type':'model_usage','id':'omp-mu1','timestamp':iso(now-50),'purpose':'title',
+            'provider':'vercel-ai-gateway','model':'deepseek/deepseek-v4.1-flash-1017-ultrafast',
+            'usage':{'input':500,'output':50,'cacheRead':0,'cacheWrite':0,'cost':{'total':0.05}}}
+        omp_m3={'type':'message','id':'omp-m3','timestamp':iso(now-45),'message':{'role':'assistant',
+            'provider':'vercel-ai-gateway','model':'deepseek/deepseek-v4.1-flash-1017-ultrafast',
+            'usage':{'input':5000,'output':1000,'cacheRead':0,'cacheWrite':0,'cost':{'total':0.10}},
+            'content':[{'type':'text','text':'fork continuation'}]}}
+        append(omp_parent,{'type':'session','version':3,'id':'omp-parent','timestamp':iso(now-65),'cwd':'/synthetic/proj'},
+               omp_m1,omp_m2,omp_mu)
+        append(omp_proj/'2026-12-10T08-05-00-000Z_omp-fork.jsonl',
+               {'type':'session','version':3,'id':'omp-fork','timestamp':iso(now-48),'cwd':'/synthetic/proj','parentSession':str(omp_parent)},
+               omp_m1,omp_m2,omp_m3)
+        append(omp_proj/omp_parent_stem/'changes.jsonl',{'type':'change','file':'README.md','timestamp':iso(now-52)})
         quotas(state,now,used=15)
         directory=state/'agent-usage';directory.mkdir()
         dump(directory/'settings.json',{'enabled':False,'interval_seconds':1,'sources':{}})
@@ -612,7 +636,7 @@ def main():
             browser=pw.chromium.launch(**options);browser_stack.callback(browser.close)
             port=free_port();env=node_env(root,port,'127.0.0.0/8');env['SESSIONDOCK_USAGE_PYTHON']=sys.executable
             (root/'agy-native').mkdir()
-            env.update(SESSIONDOCK_AGY_HOME=str(root/'agy'),SESSIONDOCK_AGY_ROOT=str(root/'agy-native'),SESSIONDOCK_DROID_ROOT=str(root/'droid'))
+            env.update(SESSIONDOCK_AGY_HOME=str(root/'agy'),SESSIONDOCK_AGY_ROOT=str(root/'agy-native'),SESSIONDOCK_DROID_ROOT=str(root/'droid'),SESSIONDOCK_OMP_ROOT=str(root/'omp'))
             base,_=stack.enter_context(isolated_server(Corpus(root),args.binary.resolve(),state_dir=state,trash_dir=trash,extra_env=env))
             (state/'accounting-transfers').rename(state/'transfers')
             hr=root/'hub';hr.mkdir();hub=Hub(args.binary.resolve().with_name('sessiondock-hub'),hr,[SimpleNamespace(port=port,token=TOKEN,name='Usage Node')]);hub.start();stack.callback(hub.stop)
@@ -636,11 +660,20 @@ def main():
             expect(droid_cell).to_have_text('$22.20–$28.20整轮 ≈ $148.00–$188.00')
             assert '5 分钟至 1 小时' in droid_cell.get_attribute('title')
             expect(page.locator('[data-source="kiro"] tbody .quota-api')).to_have_text('N/A')
+            def assert_omp(usage_report):
+                omp_row=next(r for r in usage_report['rows'] if r['source']=='omp')
+                assert omp_row['requests']==4 and omp_row['unpriced']==0 and abs(omp_row['api_usd']-0.46)<1e-8,omp_row
+                by_model={m['model']:m for m in omp_row['models']}
+                gw=by_model['vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1017-ultrafast']
+                assert gw['requests']==3 and abs(gw['api_usd']-0.40)<1e-8,gw
+                luna=by_model['openai/gpt-6-luna']
+                assert luna['requests']==1 and abs(luna['api_usd']-0.06)<1e-8,luna
             report=page.evaluate("fetch('api/usage').then(r=>r.json())")
             values={r['source']:r for r in report['rows']}
             assert abs(values['codebuddy']['api_usd']-33.44)<1e-8
             assert abs(values['opencode']['api_usd']-3)<1e-8
             assert abs(values['grok']['api_usd']-.185)<1e-8
+            assert_omp(report)
             for url,mode in [(base,'node'),(f'http://127.0.0.1:{hub.port}','hub')]:
                 for width in (1280,390):
                     for theme in ('light','dark'):
@@ -672,6 +705,7 @@ def main():
                 wait_snapshot(lambda r:r.get('captured_at')!=before)
                 page.reload();expect(current).to_be_visible()
             refresh();expect(current).to_contain_text('$475.97')
+            assert_omp(page.evaluate("fetch('api/usage',{cache:'no-store'}).then(r=>r.json())"))
             # Refresh reprices the existing Neon calls, including a legacy display name.
             for url,mode in ((base,'node'),(f'http://127.0.0.1:{hub.port}','hub')):
                 page.goto(url+'/quotas.html')

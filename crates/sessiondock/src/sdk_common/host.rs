@@ -163,18 +163,27 @@ pub(crate) async fn attach_after_boot(dir: &Path, key: &str) -> io::Result<Optio
 
 #[cfg(target_os = "linux")]
 async fn status_before_boot(directory: &Path) -> bool {
-    let Ok(status) = tokio::fs::metadata(directory.join("status.json")).await else {
+    let Some(clock) = crate::runtime::process::load_clock().await else {
         return false;
     };
-    let Ok(written) = status.modified().and_then(|time| {
-        time.duration_since(std::time::UNIX_EPOCH)
-            .map_err(io::Error::other)
-    }) else {
+    if clock.boot_time == 0 {
         return false;
-    };
-    crate::runtime::process::load_clock()
-        .await
-        .is_some_and(|clock| written.as_secs() < clock.boot_time)
+    }
+    for marker in ["status.json", "host.pid"] {
+        let Ok(meta) = tokio::fs::metadata(directory.join(marker)).await else {
+            continue;
+        };
+        let Ok(written) = meta.modified().and_then(|time| {
+            time.duration_since(std::time::UNIX_EPOCH)
+                .map_err(io::Error::other)
+        }) else {
+            continue;
+        };
+        if written.as_secs() < clock.boot_time {
+            return true;
+        }
+    }
+    false
 }
 
 /// Bind an explicitly requested Codex listener to one hosted process.
@@ -200,7 +209,7 @@ pub(crate) async fn instance_spec(
     prefix: &str,
     spec: sdkhost_client::LaunchSpec,
 ) -> io::Result<Client> {
-    bind_instance(root, directory, prefix, spec, false).await
+    bind_instance(root, directory, prefix, spec, true).await
 }
 
 async fn bind_instance(

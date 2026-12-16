@@ -50,6 +50,51 @@ def seed(f):
                  'message': {'role': 'user', 'systemNotice': True, 'visibility': 'user_only',
                              'content': [{'type': 'text', 'text': 'Droid system notice'}]}})
     f.path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    ask_rows = [
+        {'type': 'session_start', 'id': 'droid-anthropic-askuser',
+         'title': 'Droid Anthropic AskUser session', 'owner': 'synthetic',
+         'version': 2, 'cwd': str(f.cwd)},
+        {'type': 'message', 'id': 'ask-u1', 'timestamp': '2026-11-08T01:00:00Z',
+         'message': {'role': 'user',
+                     'content': [{'type': 'text', 'text': 'Check config and ask before deploying'}]}},
+        {'type': 'message', 'id': 'ask-a1', 'timestamp': '2026-11-08T01:00:01Z',
+         'message': {'role': 'assistant', 'modelId': 'claude-sonnet-5-5',
+                     'content': [
+                         {'type': 'thinking', 'thinking': 'Inspecting config before asking user.'},
+                         {'type': 'text', 'text': 'Let me inspect the configuration first.'},
+                         {'type': 'tool_use', 'id': 'toolu_read_1', 'name': 'Read',
+                          'input': {'file_path': '/synthetic/config.toml'}},
+                     ]}},
+        {'type': 'message', 'id': 'ask-tr1', 'timestamp': '2026-11-08T01:00:02Z',
+         'message': {'role': 'user',
+                     'content': [{'type': 'tool_result', 'tool_use_id': 'toolu_read_1',
+                                  'content': 'mode = "staging"'}]}},
+        {'type': 'message', 'id': 'ask-a2', 'timestamp': '2026-11-08T01:00:03Z',
+         'message': {'role': 'assistant', 'modelId': 'claude-sonnet-5-5',
+                     'content': [
+                         {'type': 'tool_use', 'id': 'toolu_ask_1', 'name': 'AskUser',
+                          'input': {'questions': [{
+                              'header': 'Environment',
+                              'question': 'Which target should we deploy to?',
+                              'options': [
+                                  {'label': 'Staging', 'description': 'Pre-prod'},
+                                  {'label': 'Production', 'description': 'Live'},
+                              ],
+                          }]}},
+                     ]}},
+        {'type': 'message', 'id': 'ask-tr2', 'timestamp': '2026-11-08T01:00:04Z',
+         'message': {'role': 'user',
+                     'content': [{'type': 'tool_result', 'tool_use_id': 'toolu_ask_1',
+                                  'content': 'User answered:\n- Environment: Staging\n- Note: verify smoke checks first'}]}},
+        {'type': 'message', 'id': 'ask-final', 'timestamp': '2026-11-08T01:00:05Z',
+         'message': {'role': 'assistant', 'modelId': 'claude-sonnet-5-5',
+                     'content': [{'type': 'text',
+                                  'text': 'Non-OpenAI Droid final conclusion stays visible outside folded process.'}]}},
+        {'type': 'agent_turn_outcome', 'turnId': 'turn-ask-1',
+         'reason': 'completed', 'resultKind': 'text'},
+    ]
+    f.ask_path = f.path.parent / 'droid-anthropic-askuser.jsonl'
+    f.ask_path.write_text(''.join(json.dumps(row) + '\n' for row in ask_rows))
     (f.root / 'replay-history').touch()
 
 
@@ -58,11 +103,54 @@ def check(browser, base, f, label, shots):
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.goto(base, wait_until='networkidle')
-    card = page.locator('#side .item[data-uid^="droid:"]').first
+    pane = page.locator('.native-sdk-pane')
+
+    # Non-OpenAI Droid session (no openaiPhase): final conclusion stays visible
+    # outside the folded process, while AskUser emits structured question/answer
+    # bubbles revealed when expanding the turn process.
+    ask_card = page.locator('#side .item').filter(has_text='Droid Anthropic AskUser session').first
+    expect(ask_card).to_be_visible()
+    ask_uid = ask_card.get_attribute('data-uid')
+    ask_card.click()
+    final_text = 'Non-OpenAI Droid final conclusion stays visible outside folded process.'
+    expect(pane).to_contain_text(final_text)
+    assert page.evaluate('S.compactTurns') is True
+    fold_toggle = pane.get_by_role('button', name='展开本轮过程')
+    expect(fold_toggle).to_have_count(1)
+    expect(fold_toggle).to_have_attribute('aria-expanded', 'false')
+    expect(pane.get_by_text(final_text, exact=True)).to_be_visible()
+    expect(pane.locator('.turn-process-body')).to_be_hidden()
+    expect(pane.locator('.msg[data-role="question"]')).to_have_count(0)
+    fold_toggle.click()
+    expect(pane.locator('.turn-process-body')).to_be_visible()
+    q_bubble = pane.locator('.msg[data-role="question"]')
+    expect(q_bubble).to_have_count(1)
+    expect(q_bubble).to_be_visible()
+    expect(q_bubble).to_contain_text('Which target should we deploy to?')
+    a_bubble = pane.locator('.msg[data-role="answer"]')
+    expect(a_bubble).to_have_count(1)
+    expect(a_bubble).to_be_visible()
+    expect(a_bubble).to_contain_text('Environment: Staging')
+    expect(a_bubble).to_contain_text('verify smoke checks first')
+    expect(pane.get_by_text(final_text, exact=True)).to_have_count(1)
+    expect(pane.get_by_text(final_text, exact=True)).to_be_visible()
+    ask_wire = page.request.get(base + '/api/messages/' + quote(ask_uid, safe='')).json()
+    ask_msgs = ask_wire['messages']
+    q_msg = next(m for m in ask_msgs if m['role'] == 'question')
+    assert q_msg['name'] == 'AskUser' and q_msg['questions'][0]['question'] == 'Which target should we deploy to?', q_msg
+    a_msg = next(m for m in ask_msgs if m['role'] == 'answer')
+    assert 'Environment: Staging' in a_msg['text'] and 'verify smoke checks first' in a_msg['text'], a_msg
+    final_idx, final_msg = next((i, m) for i, m in enumerate(ask_msgs) if m.get('text') == final_text)
+    assert final_msg['role'] == 'assistant' and final_msg.get('phase') is None, final_msg
+    span_complete = ask_wire['presentation']['spans'][0]['complete']
+    folded_items = [idx for item in span_complete if 'turn' in item for idx in item['turn']['items']]
+    assert final_idx not in folded_items, (final_idx, span_complete)
+    assert any(item.get('m', {}).get('index') == final_idx for item in span_complete), span_complete
+
+    card = page.locator('#side .item').filter(has_text='Droid isolated browser session').first
     expect(card).to_be_visible()
     uid = card.get_attribute('data-uid')
     card.click()
-    pane = page.locator('.native-sdk-pane')
     expect(pane).to_contain_text('earlier Droid answer')
     page.locator('#a-turns').click()
 

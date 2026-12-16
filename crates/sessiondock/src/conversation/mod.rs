@@ -1077,7 +1077,7 @@ impl Conversations {
                 .map_err(driver_error)?;
             if matches!(
                 identity.source.as_str(),
-                "claude" | "codex" | "agy" | "kiro" | "codebuddy" | "droid"
+                "claude" | "codex" | "agy" | "kiro" | "codebuddy" | "droid" | "omp"
             ) {
                 input::wait_for_pasted_editor(&identity.source, &prompt, &before_paste, || async {
                     self.driver.capture(lease).await.map_err(driver_error)

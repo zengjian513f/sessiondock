@@ -60,7 +60,7 @@ impl Bridge {
             }
         }
         if let Err(error) = &result {
-            if error == "grok_sdk_native_error: code -32601" {
+            if super::is_native_error_code(error, -32601) {
                 state.extensions.insert("steer".into(), false);
             }
         } else {
@@ -75,10 +75,8 @@ impl Bridge {
                 }
             }
             Err(error) => {
-                let rejected = matches!(
-                    error.as_str(),
-                    "grok_sdk_native_error: code -32601" | "grok_sdk_native_error: code -32602"
-                );
+                let rejected = super::is_native_error_code(error, -32601)
+                    || super::is_native_error_code(error, -32602);
                 receipt["status"] = json!(if rejected { "rejected" } else { "uncertain" });
                 receipt["accepted"] = if rejected { json!(false) } else { Value::Null };
                 receipt["error"] = json!(error);

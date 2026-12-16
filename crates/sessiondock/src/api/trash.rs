@@ -1,6 +1,9 @@
 //! Session recycle-bin HTTP routes, using delete protection.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use axum::{
     Json,
@@ -78,7 +81,43 @@ pub(super) async fn observe_liveness(
     rows: &[Value],
     catalog: &crate::runtime::NativeCatalog,
 ) -> Result<Liveness, ApiError> {
-    let document = json!({"sessions": rows});
+    let mut check_rows = rows.to_vec();
+    let mut agent_owners: HashMap<String, String> = HashMap::new();
+    let mut agent_uids: HashMap<String, String> = HashMap::new();
+    let mut next_agent = 0usize;
+    for row in rows {
+        let Some(owner_uid) = row["uid"].as_str().filter(|uid| !uid.is_empty()) else {
+            continue;
+        };
+        let Some(source) = row["source"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        for item in row["agent_items"].as_array().into_iter().flatten() {
+            let agent_id = item["id"].as_str().unwrap_or_default();
+            let agent_path = item["path"].as_str().unwrap_or_default();
+            if agent_id.is_empty() && agent_path.is_empty() {
+                continue;
+            }
+            let synthetic = format!("__agent__{next_agent}");
+            next_agent += 1;
+            agent_owners.insert(synthetic.clone(), owner_uid.to_owned());
+            if !agent_id.is_empty() {
+                agent_uids.insert(format!("{owner_uid}:{agent_id}"), owner_uid.to_owned());
+            }
+            if !agent_path.is_empty() {
+                let derived =
+                    crate::sessions::uid_for(source, std::path::Path::new(agent_path));
+                agent_uids.insert(derived, owner_uid.to_owned());
+            }
+            check_rows.push(json!({
+                "uid": synthetic,
+                "source": source,
+                "sid": agent_id,
+                "path": agent_path,
+            }));
+        }
+    }
+    let document = json!({"sessions": check_rows});
     let managed = async {
         Ok::<_, ApiError>(if let Some(runtime) = &state.runtime {
             let _permit = state
@@ -114,10 +153,21 @@ pub(super) async fn observe_liveness(
         managed
     )?;
     liveness.configured = true;
+    let managed_subagent_owners: Vec<(String, RunState)> = agent_uids
+        .iter()
+        .filter_map(|(sub_uid, owner_uid)| match liveness.states.get(sub_uid) {
+            Some(state @ RunState::Running(_)) => Some((owner_uid.clone(), state.clone())),
+            _ => None,
+        })
+        .collect();
+    for (owner_uid, run_state) in managed_subagent_owners {
+        liveness.states.insert(owner_uid, run_state);
+    }
     for (uid, running) in external {
         if running {
+            let target = agent_owners.get(&uid).cloned().unwrap_or(uid);
             liveness.states.insert(
-                uid,
+                target,
                 crate::trash::RunState::Running("native_process".into()),
             );
         }
@@ -126,9 +176,18 @@ pub(super) async fn observe_liveness(
         let loaded = sdk.writing_threads().await;
         for row in rows {
             if row["source"] == "codex"
-                && row["sid"]
+                && (row["sid"]
                     .as_str()
                     .is_some_and(|sid| loaded.iter().any(|id| id == sid))
+                    || row["agent_items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|item| {
+                            item["id"]
+                                .as_str()
+                                .is_some_and(|sid| loaded.iter().any(|id| id == sid))
+                        }))
             {
                 liveness.states.insert(
                     row["uid"].as_str().unwrap_or_default().to_owned(),
@@ -138,6 +197,11 @@ pub(super) async fn observe_liveness(
         }
     }
     for uid in state.native_sdks.loaded_uids() {
+        if let Some(owner_uid) = agent_uids.get(&uid) {
+            liveness
+                .states
+                .insert(owner_uid.clone(), RunState::Running("sdk_thread".into()));
+        }
         liveness
             .states
             .insert(uid, RunState::Running("sdk_thread".into()));
@@ -436,15 +500,14 @@ pub(super) async fn retire_deleted_launches(
         return;
     };
     let deleted_uids: HashSet<String> = deleted.iter().map(|item| item.uid.clone()).collect();
-    let deleted_sids: HashSet<String> = rows
+    let deleted_sids: HashSet<(String, String)> = rows
         .iter()
         .filter_map(|row| {
             let uid = row["uid"].as_str()?;
-            deleted_uids
-                .contains(uid)
-                .then(|| row["sid"].as_str().unwrap_or(""))
-                .filter(|sid| !sid.is_empty())
-                .map(str::to_owned)
+            let source = row["source"].as_str()?;
+            let sid = row["sid"].as_str()?;
+            (deleted_uids.contains(uid) && !source.is_empty() && !sid.is_empty())
+                .then(|| (source.to_owned(), sid.to_owned()))
         })
         .collect();
     let mut extra = Vec::new();
@@ -467,15 +530,16 @@ pub(super) async fn retire_deleted_launches(
         if record.discarded() || !record.discardable() {
             continue;
         }
+        let source = crate::bug_report::source_name(record.spec().source());
         let linked = record
             .declared_uid()
             .is_some_and(|uid| deleted_uids.contains(uid))
             || record
                 .declared_sid()
-                .is_some_and(|sid| deleted_sids.contains(sid))
+                .is_some_and(|sid| deleted_sids.contains(&(source.to_owned(), sid.to_owned())))
             || record
                 .session_id()
-                .is_some_and(|sid| deleted_sids.contains(sid))
+                .is_some_and(|sid| deleted_sids.contains(&(source.to_owned(), sid.to_owned())))
             || record.binding().is_some_and(|binding| {
                 binding.state() == BindingState::Confirmed
                     && deleted_uids.contains(binding.spec().uid())
@@ -508,10 +572,66 @@ pub(super) async fn trash_new_assigned(state: &AppState, record: &crate::lifecyc
     let Some(sid) = record.declared_sid() else {
         return;
     };
+    let source = crate::bug_report::source_name(record.spec().source());
+    if source == "opencode" {
+        let Some(lifecycle) = &state.lifecycle else {
+            return;
+        };
+        let Ok((rows, liveness)) = frozen_liveness(state).await else {
+            return;
+        };
+        let matching: Vec<Value> = rows
+            .iter()
+            .filter(|row| {
+                row["source"].as_str() == Some("opencode") && row["sid"].as_str() == Some(sid)
+            })
+            .cloned()
+            .collect();
+        let running = if matching.is_empty() {
+            super::runtime::observe_external_all(
+                state,
+                &json!({"sessions": [{"uid": "opencode:check", "source": "opencode", "sid": sid}]}),
+            )
+            .await
+            .map(|states| states.values().any(|&live| live))
+            .unwrap_or(true)
+        } else {
+            matching.iter().any(|row| {
+                matches!(
+                    liveness.state(row["uid"].as_str().unwrap_or_default()),
+                    RunState::Running(_)
+                )
+            })
+        };
+        if running {
+            return;
+        }
+        let cwd = record.spec().cwd().to_path_buf();
+        if lifecycle.opencode_remove(sid.to_owned(), cwd).await.is_ok() {
+            if let Some(root) = &state.opencode_root {
+                for row in &matching {
+                    if let Some(path) = row["path"].as_str() {
+                        let path = std::path::Path::new(path);
+                        if path.starts_with(root) && path != root.as_path() {
+                            let _ = std::fs::remove_dir_all(path);
+                        }
+                    }
+                }
+            }
+            let _ = state
+                .reader
+                .run_wait(&state.shutdown, |store| {
+                    let _ = store.list(true);
+                    Ok(())
+                })
+                .await;
+            state.ui_events.publish_sessions();
+        }
+        return;
+    }
     let Some(trash) = state.trash.clone() else {
         return;
     };
-    let source = crate::bug_report::source_name(record.spec().source());
     let Ok((rows, liveness)) = frozen_liveness(state).await else {
         return;
     };
@@ -526,16 +646,20 @@ pub(super) async fn trash_new_assigned(state: &AppState, record: &crate::lifecyc
     if uids.is_empty() {
         return;
     }
-    let _ = state
+    let deleted = state
         .reader
         .run_wait(&state.shutdown, move |store| {
             let outcome = trash.delete(&rows, &liveness, &uids, true);
             if !outcome.deleted.is_empty() {
                 let _ = store.list(true);
             }
-            Ok(outcome)
+            Ok(!outcome.deleted.is_empty())
         })
-        .await;
+        .await
+        .unwrap_or(false);
+    if deleted {
+        state.ui_events.publish_sessions();
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -580,8 +704,9 @@ pub async fn delete_session(
         .ok_or_else(encoding)?;
     let status = match refused.code {
         "not_found" => StatusCode::NOT_FOUND,
-        "agy_delete_unsupported" => StatusCode::CONFLICT,
-        "already_trashed"
+        "agy_delete_unsupported"
+        | "kiro_native_delete_required"
+        | "already_trashed"
         | "session_running"
         | "changed_since_inventory"
         | "destination_exists"
@@ -590,8 +715,10 @@ pub async fn delete_session(
         | "root_unconfigured"
         | "path_missing"
         | "unknown_source" => StatusCode::CONFLICT,
-        "not_regular_file" => StatusCode::FORBIDDEN,
-        "stat_failed" => StatusCode::SERVICE_UNAVAILABLE,
+        "not_regular_file" | "not_directory" => StatusCode::FORBIDDEN,
+        "stat_failed" | "liveness_unavailable" | "trash_unreadable" => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     let mut body = serde_json::to_value(&refused).map_err(|_| encoding())?;

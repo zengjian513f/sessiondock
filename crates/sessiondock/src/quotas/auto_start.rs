@@ -196,6 +196,7 @@ async fn prepare(
     account: &str,
 ) -> Result<Command, ()> {
     let mut command = background_cli(profile);
+    command.args(&profile.args);
     command
         .current_dir(work)
         .stdin(Stdio::null())
@@ -286,6 +287,7 @@ async fn prepare(
                     .stdin(Stdio::null());
             };
             let mut catalog = background_cli(profile);
+            catalog.args(&profile.args);
             configure(&mut catalog);
             let output = catalog.arg("models").output().await.map_err(|_| ())?;
             // Agy otherwise falls back to its default when a model disappears.

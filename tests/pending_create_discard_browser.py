@@ -401,6 +401,88 @@ def run_saved_transition(page, context, base, corpus, work):
     passed("saved native record enables stop and resume of the same session")
 
 
+def run_empty_sdk_stop_discard(browser, binary, root):
+    """H7 / #22: Empty non-Claude/non-OMP SDK create -> stop -> discard returns 200 (not 502)."""
+    from sdk_start_stop_fixtures import provider
+    for source in ("droid", "codebuddy", "grok"):
+        sub = root / f"sdk-empty-{source}"
+        sub.mkdir(mode=0o700)
+        trash = sub / "trash"
+        trash.mkdir(mode=0o700)
+        if source == "droid":
+            (sub / "defer-native-history").touch()
+        with provider(source, sub, binary, extra_env={"SESSIONDOCK_TRASH_DIR": str(trash)}) as (base, peer, _):
+            cwd = getattr(peer, "work", getattr(peer, "cwd", sub))
+            context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+            context.route(
+                "**/*",
+                lambda route: route.continue_() if route.request.url.startswith(base + "/") else route.abort(),
+            )
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            on_popup(page, lambda dialog: dialog.accept())
+            try:
+                page.goto(base, wait_until="networkidle")
+                page.wait_for_function("T.listLoaded")
+                page.locator("#new-session").click()
+                expect(page.locator("#new-session-dialog")).to_be_visible()
+                page.locator(f'#new-session-form input[name="new-source"][value="{source}"]').check()
+                page.locator("#new-cwd").fill(str(cwd))
+                with page.expect_response(lambda r: urlsplit(r.url).path == "/api/native-sdk/create") as created:
+                    page.locator("#new-session-go").click()
+                if created.value.status != 200:
+                    fail(f"{source} sdk create", f"HTTP {created.value.status}", created.value.text())
+                uid = created.value.json()["uid"]
+                expect(page.locator("#sdk-input")).to_be_visible(timeout=15000)
+                row = page.locator(f'#side .item[data-uid="{uid}"]')
+                expect(row).to_be_visible(timeout=10000)
+
+                # Stop the empty SDK session before discarding (previously caused 502 on discard).
+                stopped = page.request.post(base + "/api/native-sdk/stop", data={"uid": uid}, timeout=15000)
+                if stopped.status != 200:
+                    fail(f"{source} sdk stop", f"HTTP {stopped.status}", stopped.text())
+                page.evaluate("""async () => {
+                    if (typeof refreshLive === 'function') await refreshLive(true);
+                    if (typeof loadSessions === 'function') await loadSessions(true);
+                }""")
+                if source == "grok":
+                    # FakeGrok persists an empty summary.json on create, so once indexed
+                    # the creation receipt is retired and the header action removes it via
+                    # DELETE /api/session/{uid} after stop.
+                    row.click()
+                    page.wait_for_function("uid => S.sel === uid", arg=uid, timeout=10000)
+                    action = page.locator("#a-session-action")
+                    if not action.is_visible():
+                        page.locator("#a-more").click()
+                    expect(action).not_to_have_attribute("aria-disabled", "true", timeout=10000)
+                    with page.expect_response(
+                        lambda r: r.request.method == "DELETE" and "/api/session/" in r.url
+                    ) as deleted:
+                        action.click()
+                    if deleted.value.status != 200:
+                        fail("grok native delete after stop", f"HTTP {deleted.value.status}", deleted.value.text())
+                else:
+                    row.click()
+                    page.wait_for_function("uid => S.sel === uid", arg=uid, timeout=10000)
+                    action = page.locator("#a-session-action")
+                    if not action.is_visible():
+                        page.locator("#a-more").click()
+                    with page.expect_response(lambda r: urlsplit(r.url).path == "/api/native-sdk/discard") as discarded:
+                        action.click()
+                    if discarded.value.status != 200:
+                        fail(f"{source} sdk discard after stop", f"HTTP {discarded.value.status}", discarded.value.text())
+                expect(row).to_have_count(0, timeout=10000)
+                page.reload(wait_until="networkidle")
+                page.wait_for_function("T.listLoaded")
+                expect(page.locator(f'#side .item[data-uid="{uid}"]')).to_have_count(0)
+                if errors:
+                    fail(f"{source} sdk empty stop+discard pageerror", errors)
+                passed(f"{source}: empty SDK create -> stop -> discard returns 200 and stays gone")
+            finally:
+                context.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=DEFAULT_BINARY)
@@ -411,10 +493,13 @@ def main():
     if os.name != "posix":
         print("SKIP pending_create_discard_browser: POSIX required", flush=True)
         return
-    if not PTYHOST.is_file():
-        print("SKIP pending_create_discard_browser: target/debug/ptyhost is not built", flush=True)
-        return
     binary = args.binary.resolve()
+    host_binary = binary.with_name("ptyhost")
+    if not host_binary.is_file():
+        host_binary = PTYHOST
+    if not host_binary.is_file():
+        print("SKIP pending_create_discard_browser: ptyhost is not built", flush=True)
+        return
     with tempfile.TemporaryDirectory(prefix="sessiondock-create-discard-") as tmp, private_hosts(Path(tmp)):
         root = Path(tmp).resolve()
         for name in ("host", "work", "ledger", "delivery", "bin", "claude", "codex", "grok", "state", "trash", "home"):
@@ -427,7 +512,7 @@ def main():
         cfg.touch(mode=0o600)
         cfg.write_text(json.dumps({
             "schema": 2,
-            "host_binary": str(PTYHOST.resolve()),
+            "host_binary": str(host_binary.resolve()),
             "host_dir": str(root / "host"),
             "adapters": [],
             "profiles": [
@@ -482,9 +567,10 @@ def main():
                 run_saved_transition(page, context, base, corpus, root / "work")
                 if errors:
                     fail("pageerror", errors)
+                run_empty_sdk_stop_discard(browser, binary, root)
             finally:
                 browser.close()
-    print("PASS pending_create_discard_browser: claude, codex, grok, shell create+discard stay gone",
+    print("PASS pending_create_discard_browser: claude, codex, grok, shell CLI + droid, codebuddy, grok empty SDK create->stop->discard stay gone",
           flush=True)
 
 

@@ -743,7 +743,16 @@ async fn create_owned(
                     "续接会话的数据源与请求来源不一致",
                 ));
             }
-            if matches!(body.source, Source::Kiro | Source::Droid) {
+            if matches!(
+                body.source,
+                Source::Kiro
+                    | Source::Droid
+                    | Source::Claude
+                    | Source::Omp
+                    | Source::Codebuddy
+                    | Source::Grok
+                    | Source::Agy
+            ) {
                 _mode = Some(
                     state
                         .native_sdks
@@ -772,6 +781,22 @@ async fn create_owned(
                     StatusCode::CONFLICT,
                     "sdk_session_busy",
                     "该 Kiro 会话正在 SDK 模式中运行，请先停止 SDK 会话再切换到 CLI 终端。",
+                ));
+            }
+            if matches!(
+                body.source,
+                Source::Claude
+                    | Source::Omp
+                    | Source::Codebuddy
+                    | Source::Grok
+                    | Source::Agy
+                    | Source::Droid
+            ) && state.native_sdks.loaded_uids().contains(&scope.uid)
+            {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "sdk_session_busy",
+                    "此会话正在 SDK 模式运行，请先停止会话，再启动 CLI",
                 ));
             }
             if body.source == Source::Kiro {
@@ -1021,7 +1046,17 @@ async fn takeover_owned(
     };
     let (scope, cwd, native_model, receipt) = resolve_resume(&state, body.uid, true).await?;
     let source = source_of(&scope).ok_or_else(invalid)?;
-    let _mode = if matches!(source, Source::Kiro | Source::Droid) {
+    let _mode = if _claude_mode.is_none()
+        && matches!(
+            source,
+            Source::Kiro
+                | Source::Droid
+                | Source::Claude
+                | Source::Omp
+                | Source::Codebuddy
+                | Source::Grok
+                | Source::Agy
+        ) {
         Some(
             state
                 .native_sdks
@@ -1051,7 +1086,12 @@ async fn takeover_owned(
     }
     if matches!(
         source,
-        Source::Claude | Source::Grok | Source::Agy | Source::Codebuddy | Source::Droid
+        Source::Claude
+            | Source::Omp
+            | Source::Grok
+            | Source::Agy
+            | Source::Codebuddy
+            | Source::Droid
     ) && (state.native_sdks.loaded_uids().contains(&scope.uid)
         || (receipt.is_some() && state.native_sdks.claude_sdk_bound(&scope.uid)))
     {
@@ -1450,10 +1490,16 @@ pub async fn stop(
         }
     })?;
     let uid = body.uid;
-    let _kiro_mode = if uid.starts_with("kiro:") {
-        Some(state.native_sdks.kiro_mode_lock(&uid).lock_owned().await)
-    } else {
-        None
+    let _mode = match uid.split_once(':') {
+        Some((src, _))
+            if matches!(
+                src,
+                "kiro" | "droid" | "claude" | "omp" | "codebuddy" | "grok" | "agy"
+            ) =>
+        {
+            Some(state.native_sdks.mode_lock(src, &uid).lock_owned().await)
+        }
+        _ => None,
     };
     // Index catalog: an unknown UID is 404 ("会话不存在").
     // Subagent/unsupported/ambiguous rows proceed to the runtime lookup, which
@@ -1472,11 +1518,6 @@ pub async fn stop(
     };
     if !known {
         if uid.starts_with("claude:") && body.mode.as_deref() == Some("cli") {
-            let _mode = state
-                .native_sdks
-                .mode_lock("claude", &uid)
-                .lock_owned()
-                .await;
             let records = shared_records(&state, service, true).await?;
             let mut matches = records.iter().filter(|record| {
                 record.declared_uid() == Some(uid.as_str())

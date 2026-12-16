@@ -482,7 +482,7 @@ const CodexSdkView = {
     const modelName = sdkSettingValue(this, 'model', currentModel);
     const model = this.models.find(row => row.model === modelName);
     SdkUI.paintModelEffortPickers(this, {
-      models: this.models.map(row => row.model), modelId: modelName,
+      models: this.models.map(row => ({id: row.model, name: row.displayName || row.model})), modelId: modelName,
       efforts: model?.supportedReasoningEfforts || [],
       chosenEffort: sdkSettingValue(this, 'effort', this.summary?.settings?.effort || ''),
       switchingModel: modelName !== currentModel,
@@ -1007,7 +1007,7 @@ const CodexSdkView = {
     const send = this.pane.querySelector('#sdk-send');
     sdkSyncSettings(this);
     SdkUI.setSendButtonMode(send, active ? 'queue' : 'send');
-    send.title = active ? '当前回合结束后发送；排队消息可撤销或立即引导；Ctrl+Enter 直接引导' : '开始新回合';
+    if (!send.disabled) send.title = active ? '当前回合结束后发送；排队消息可撤销或立即引导；Ctrl+Enter 直接引导' : '开始新回合';
     SdkUI.paintSend(this);
     this.paintQueue();
     this.paintGauges();
@@ -1145,15 +1145,18 @@ const CodexSdkView = {
     await this.runSend(async generation => {
       let steerRequest, steerOutcome;
       try {
+        const rawText = this.input.value;
+        if (!steer && rawText.trim()) {
+          if (await this.command(rawText)) return;
+          // A leading slash can be part of a path or ordinary prose.
+          if (/^\/[a-z][a-z0-9_-]*(?:\s|$)/i.test(rawText)) {
+            this.setFeedback('不支持的命令。输入 /help 查看可用命令；草稿已保留。', true);
+            return;
+          }
+        }
         const payload = await CodexSdkCompose.collect(this);
         if (!payload || !this.current(generation)) return;
         const text = payload.text;
-        if (!steer && await this.command(text)) return;
-        // A leading slash can be part of a path or ordinary prose.
-        if (!steer && /^\/[a-z][a-z0-9_-]*(?:\s|$)/i.test(text)) {
-          this.setFeedback('不支持的命令。输入 /help 查看可用命令；草稿已保留。', true);
-          return;
-        }
         const request_id = await CodexSdkCompose.submission(payload, null, null, this.agent, steer ? 'steer' : undefined);
         if (steer) {
           steerRequest = request_id;
@@ -1175,11 +1178,15 @@ const CodexSdkView = {
 
   async command(text) {
     if (await CodexSdkActions.command(this, text) || await CodexSdkControls.command(this, text)) return true;
-    const match = text.trimEnd().match(/^\/(help|model|effort|status|stop|new)(?:\s+([\s\S]*))?$/);
+    const match = text.trimEnd().match(/^\/(help|model|effort|usage|context|status|stop|new)(?:\s+([\s\S]*))?$/);
     if (!match) return false;
     const [, command, value] = match;
     switch (command) {
-      case 'help': this.setNotice('可用命令：/model [模型]、/effort [强度]、/plan、/default、/permissions、/shell 命令（或 !命令）、/rename [名称]、/goal（目标设置）、/goal resume、/goal pause、/goal clear、/fork、/revert、/compact、/review、/status、/stop、/new。'); break;
+      case 'help': this.setNotice('可用命令：/usage、/context、/model [模型]、/effort [强度]、/plan、/default、/permissions、/shell 命令（或 !命令）、/rename [名称]、/goal（目标设置）、/goal resume、/goal pause、/goal clear、/fork、/revert、/compact、/review、/status、/stop、/new。'); break;
+      case 'usage': case 'context':
+        void this.loadLimits();
+        this.paintGauges();
+        break;
       case 'model': case 'effort': {
         const select = this.pane.querySelector(`#sdk-${command}`);
         if (value) {
@@ -1196,7 +1203,12 @@ const CodexSdkView = {
       }
       case 'status': this.setNotice(`模型：${this.summary?.settings?.model || '未返回'}；推理强度：${this.summary?.settings?.effort || '未返回'}；${this.turn ? '运行中' : '空闲'}`); break;
       case 'stop': await this.interrupt(); break;
-      case 'new': document.querySelector('#new-session')?.click(); break;
+      case 'new': {
+        document.querySelector('#new-session')?.click();
+        const radio = document.querySelector('#new-session-form input[name="new-source"][value="codex"]');
+        if (radio && !radio.disabled) radio.click();
+        break;
+      }
     }
     this.clearCommandInput(text);
     return true;

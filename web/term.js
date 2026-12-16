@@ -1752,7 +1752,16 @@ const BugReportModels = createModelPicker('bug-report', {
 
 let newContinueOrigin = null;
 function continueSessionEnabled() {
-  return T.enabled && SessionDockCapabilities.allows('terminal_create') && conversationSendEnabled();
+  if (!conversationSendEnabled()) return false;
+  if (T.enabled && SessionDockCapabilities.allows('terminal_create')) return true;
+  if (HUB_MODE) {
+    return Nodes.list.some(node => node.online !== false && (
+      Nodes.capabilities[node.id]?.codex_sdk === true
+      || Object.values(Nodes.capabilities[node.id]?.native_sdks || {}).some(Boolean)
+    ));
+  }
+  return SessionDockCapabilities.config.codex_sdk === true
+    || Object.values(SessionDockCapabilities.config.native_sdks || {}).some(Boolean);
 }
 
 function nextContinuationTitle(title) {
@@ -2023,7 +2032,10 @@ function pendingSelectionGone(name) {
   const info = T.pending.find(row => row.name === name) || { name };
   discardAbandonedNewSession(info);
   const detail = $('#detail');
-  if (detail && !S.sel) detail.innerHTML = '<div class="empty">该会话已被删除。</div>';
+  if (detail && !S.sel) {
+    SessionContentView.close();
+    detail.innerHTML = '<div class="empty">该会话已被删除。</div>';
+  }
 }
 
 const pendingReceiptPayload = row => ({
@@ -2143,6 +2155,7 @@ function discardAbandonedNewSession(info) {
     S.sel = null;
     T.uid = null;
     store.set('sel', null);
+    SessionContentView.close();
     $('#composer').classList.add('hidden');
     $('#detail').innerHTML = '<div class="empty">从左侧选择一个会话</div>';
     ensureConsolePlaceholder();
@@ -2302,6 +2315,19 @@ async function createNewSession(e) {
     await openPendingSession(d);
     if (origin && composerDraftOwner(S.sel) === composerDraftOwner(pendingUid(d.name)))
       await submitComposer({initial: true});
+    else if (!origin && PROJECT_VIEW.prompt && d.source !== 'shell'
+        && composerDraftOwner(S.sel) === composerDraftOwner(pendingUid(d.name))) {
+      const uid = pendingUid(d.name), draft = composerDraft(uid);
+      if (draft && !draft.text && !draft.requestId) {
+        draft.text = PROJECT_VIEW.prompt + '\n\n';
+        const input = $('#cinput');
+        if (input && composerUid === uid && !input.value.trim()) {
+          input.value = draft.text;
+          autoGrow(input);
+        }
+        void persistComposerDraft(uid);
+      }
+    }
 
     // The backend instance is ready; list refresh must not block the conversation.
     void loadTermList();

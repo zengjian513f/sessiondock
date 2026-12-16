@@ -21,7 +21,7 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
             "nodes",
         ),
         ("models", _) => (
-            "models --source SOURCE [--mode sdk|cli]",
+            "models --source SOURCE [--mode sdk|cli] [--refresh]",
             "SDK（默认）或交互式 CLI。",
             "查询指定来源在目标节点公布的模型与设置。claude、grok、opencode、codebuddy 和 droid 的 SDK 可指定探测目录。",
             "models --node NODE --source claude --mode sdk",
@@ -191,7 +191,7 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("fork", _) => (
             "fork SID [--before POINT]",
             "经 SDK 原生分支接口，需要来源支持。",
-            "从原会话创建有独立身份的分支。--before 选择来源接受的历史点，例如 Codex 的轮次 ID、Grok 的提示序号或 Kiro 的消息 ID。",
+            "从原会话创建有独立身份的分支。--before 选择来源接受的历史点，例如 Codex 的轮次 ID、Grok 的提示序号、Kiro 的消息 ID 或 OMP 的条目 ID。",
             "fork SID",
         ),
         ("compact", _) => (
@@ -203,7 +203,7 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("rewind", _) => (
             "rewind SID --before POINT [--last-seen UUID] [--confirm]",
             "经 SDK 操作，需要来源提供回退或分支能力。",
-            "默认预览目标点，加 --confirm 执行。Codex 用轮次 ID，Grok 用提示序号，Claude 用消息 UUID，Kiro 从指定消息分支并调整原会话可见性。该操作须用户授权。",
+            "默认预览目标点，加 --confirm 执行。Codex 用轮次 ID，Grok 用提示序号，Claude 用消息 UUID，Kiro 从指定消息分支并调整原会话可见性。OMP 不支持回退，请用 fork --before <entry_id>。该操作须用户授权。",
             "rewind SID --before POINT",
         ),
         ("tree", _) => (
@@ -251,13 +251,13 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("move", _) => (
             "move SID --to NODE [--plan [--members SID,SID] | (--apply | --status | --cancel) --operation-id ID]",
             "跨机 Hub 操作，支持已停止的 Claude、Codex、旧版目录格式的 Grok 和 Droid 会话。Grok Unified 的 SQLite 会话暂不支持迁移。",
-            "默认准备迁移计划并登记操作。--members 选择源节点成员。Kiro、Agy、OpenCode 和 CodeBuddy 无可选迁移成员时，预览会拒绝。未提交的预览连续 60 秒无活动会被回收，--status 可刷新有效期。过期后重新 --plan 并核对清单。查询或重试时沿用预览的源会话 SID 或记录链接、--to 和 --operation-id，迁移完成后也可查询。目标节点保留原生 SID。准备或执行迁移须用户授权。",
+            "默认准备迁移计划并登记操作。--members 选择源节点成员。Kiro、Agy、OpenCode、CodeBuddy 和 OMP 无可选迁移成员时，预览会拒绝。未提交的预览连续 60 秒无活动会被回收，--status 可刷新有效期。过期后重新 --plan 并核对清单。查询或重试时沿用预览的源会话 SID 或记录链接、--to 和 --operation-id，迁移完成后也可查询。目标节点保留原生 SID。准备或执行迁移须用户授权。",
             "move SID --to NODE --status --operation-id OP_ID",
         ),
         ("delete", _) => (
             "delete SID [--confirm] | delete SID --tree [--confirm --members SID,SID | --status] [--request-id ID]",
             "有记录的会话；单项删除效果取决于来源。",
-            "默认预览。单项删除时，OpenCode 永久删除并包含原生子会话，Agy/Kiro 永久删除，Claude、Codex、Grok、Droid 和 CodeBuddy 移入回收站。Grok Unified 的 SQLite 会话也可按单项移入回收站。--tree 适用于 Claude、Codex、旧版目录格式的 Grok 和 Droid 的完整原生树。预览范围限所属节点，可能包含祖先、同级和隐藏历史。预览拒绝的来源没有可确认的成员清单。执行时原样传回预览的 request_id、完整 members 和 --confirm。用 --tree --status --request-id 查询进度。执行删除须用户授权。",
+            "默认预览。单项删除时，OpenCode 永久删除并包含原生子会话，Agy/Kiro 永久删除，Claude、Codex、Grok、Droid、CodeBuddy 和 OMP 移入回收站。Grok Unified 的 SQLite 会话也可按单项移入回收站。--tree 适用于 Claude、Codex、旧版目录格式的 Grok、Droid、CodeBuddy 和 OMP 的完整原生树。预览范围限所属节点，可能包含祖先、同级和隐藏历史。预览拒绝的来源没有可确认的成员清单。执行时原样传回预览的 request_id、完整 members 和 --confirm。用 --tree --status --request-id 查询进度。执行删除须用户授权。",
             "delete SID --tree",
         ),
         ("trash", Some("list")) => (
@@ -269,7 +269,7 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ("trash", Some("restore")) => (
             "trash restore ENTRY_ID",
             "可恢复的回收站条目。",
-            "可恢复 Claude、Codex、Grok、Droid、CodeBuddy 的回收站条目。使用 list 返回的条目 ID 恢复，命令提交后立即执行，须事先取得用户授权。",
+            "可恢复 Claude、Codex、Grok、Droid、CodeBuddy、OMP 的回收站条目。使用 list 返回的条目 ID 恢复，命令提交后立即执行，须事先取得用户授权。",
             "trash restore ENTRY_ID --node NODE",
         ),
         ("trash", Some("purge")) => (
@@ -368,6 +368,7 @@ fn option(cmd: &str, key: &str) -> Result<&'static str> {
             "--force                强制接管已有终端控制权，须用户授权。与 --link、--json 互斥。"
         }
         "force" => "--force                强制刷新会话清单。",
+        "refresh" => "--refresh              忽略缓存，强制目标节点重新探测模型目录。",
         "link" => "--link                 只输出浏览器入口，不申请终端控制权。",
         "regex" => "--regex                把 QUERY 按正则表达式匹配。",
         "case" => "--case                 区分大小写。",
@@ -469,7 +470,7 @@ fn write_help(args: &Args, mut out: impl Write) -> Result<()> {
         if sub.is_none() || sub == Some("exec") {
             writeln!(
                 out,
-                "exec 验收（2026-12-06）  Codex 普通及无痕作业已通过真实订阅。Claude 已验证执行接口，本次未取得订阅回复。Grok、OpenCode、Agy、Kiro、Droid、CodeBuddy 均不支持普通或无痕 exec。"
+                "exec 验收（2026-12-06）  Codex 普通及无痕作业已通过真实订阅。Claude 已验证执行接口，本次未取得订阅回复。Grok、OpenCode、Agy、Kiro、Droid、CodeBuddy、OMP 均不支持普通或无痕 exec。"
             )?;
         }
     }

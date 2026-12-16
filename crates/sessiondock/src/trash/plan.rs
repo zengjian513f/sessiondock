@@ -179,12 +179,19 @@ impl Plan {
                     FileRole::AgentMeta,
                     OptionalFile::DroidSettings,
                 )?;
+                if super::file_name_is_valid(sid)
+                    && let Some(home) = root.parent()
+                {
+                    Self::push_if_exists(
+                        &mut files,
+                        home.join("snapshots/manifests")
+                            .join(format!("{sid}.snapshots.json")),
+                        FileRole::AgentMeta,
+                        OptionalFile::SessionExtra,
+                    )?;
+                }
             }
-            "codebuddy" => {
-                // CodeBuddy trash moves the main transcript only.
-                Self::push_file(&mut files, origin.clone(), FileRole::Data)?;
-            }
-            "claude" | "codex" | "omp" => {
+            "claude" | "codex" | "omp" | "codebuddy" => {
                 Self::push_file(&mut files, origin.clone(), FileRole::Data)?;
                 for item in row["agent_items"].as_array().into_iter().flatten() {
                     let path = PathBuf::from(text(item, "path"));

@@ -174,7 +174,70 @@ def main():
         ]))
         ghost.with_suffix(".meta.json").write_text(json.dumps({
             "description": "Ghost child title", "agentType": "reviewer"}, ensure_ascii=False))
-        with isolated_server(corpus, args.binary) as (base, opener), sync_playwright() as playwright:
+
+        # Track 2 zero-warning native records:
+        # 1. Codex item_completed (Extension/image_gen.generation) + retained_context/verified_answer
+        png_1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        codex_clean = "codex-clean-warnings"
+        corpus.put(codex_clean, "codex", [
+            batch35_meta(codex_clean, "2026-09-11T09:00:00.000Z"),
+            {"type": "event_msg", "timestamp": "2026-09-11T09:00:01.000Z",
+             "payload": {"type": "task_started", "turn_id": "t-clean-1"}},
+            {"type": "response_item", "timestamp": "2026-09-11T09:00:01.500Z",
+             "payload": {"type": "message", "role": "user", "turn_id": "t-clean-1",
+                         "content": [{"type": "input_text", "text": "Generate a tiny icon and confirm"}]}},
+            {"type": "event_msg", "timestamp": "2026-09-11T09:00:02.000Z",
+             "payload": {"type": "item_completed", "turn_id": "t-clean-1",
+                         "item": {"id": "ig-1", "type": "Extension", "kind": "image_gen.generation",
+                                  "status": "completed", "result": png_1x1}}},
+            {"type": "response_item", "timestamp": "2026-09-11T09:00:03.000Z",
+             "payload": {"type": "message", "role": "assistant", "phase": "final_answer", "turn_id": "t-clean-1",
+                         "content": [{"type": "output_text", "text": "Generated icon ready."}]}},
+            {"type": "event_msg", "timestamp": "2026-09-11T09:00:04.000Z",
+             "payload": {"type": "task_complete", "turn_id": "t-clean-1", "duration_ms": 12}},
+            {"type": "retained_context", "timestamp": "2026-09-11T09:05:00.000Z",
+             "payload": {"type": "verified_answer", "turn_id": "t-clean-1", "call_id": "call-va-1",
+                         "questions": [{"question": "Proceed with migration?",
+                                        "answer": "Yes, run zero-warning check"}]}},
+        ], [])
+        # 2. Claude session_cron_carry attachment
+        claude_cron = "claude-cron-carry"
+        corpus.put(claude_cron, "claude", [
+            claude_row(claude_cron, "user", "cron-u0", None, "Keep nightly cron carried"),
+            claude_row(claude_cron, "assistant", "cron-a0", "cron-u0", "Claude cron carry answer"),
+            {"type": "attachment", "uuid": "cron-carry-1", "parentUuid": "cron-a0",
+             "isSidechain": False, "timestamp": "2026-09-11T10:05:00.000Z",
+             "cwd": "/synthetic/history", "sessionId": claude_cron,
+             "attachment": {
+                 "type": "session_cron_carry",
+                 "wakeup": None,
+                 "ended": ["old-cron-task"],
+                 "tasks": [{
+                     "id": "carry-cron-1",
+                     "prompt": "Check nightly status",
+                     "cron": "*/15 * * * *",
+                     "recurring": True,
+                     "createdAt": 1789120800000,
+                 }],
+             }},
+        ], [])
+        # 3. CodeBuddy session-meta native fork identity
+        cb_root = corpus.root / "codebuddy"
+        cb_path = cb_root / "synthetic-history" / "cb-session-meta.jsonl"
+        cb_path.parent.mkdir(parents=True, exist_ok=True)
+        cb_path.write_bytes(b"".join(encoded(row) for row in [
+            {"type": "message", "id": "cb-u0", "parentId": None, "sessionId": "cb-parent-old",
+             "cwd": "/synthetic/history", "timestamp": "2026-09-11T10:00:00.000Z", "role": "user",
+             "content": [{"type": "input_text", "text": "CodeBuddy session-meta question"}]},
+            {"type": "message", "id": "cb-a0", "parentId": "cb-u0", "sessionId": "cb-parent-old",
+             "cwd": "/synthetic/history", "timestamp": "2026-09-11T10:00:01.000Z", "role": "assistant",
+             "content": [{"type": "output_text", "text": "CodeBuddy session-meta answer"}],
+             "providerData": {"model": "gpt-6.1-sol"}},
+            {"type": "session-meta", "sessionId": "cb-session-meta",
+             "cwd": "/synthetic/history", "timestamp": "2026-09-11T10:00:02.000Z",
+             "forkedFrom": "cb-parent-old"},
+        ]))
+        with isolated_server(corpus, args.binary, extra_env={"SESSIONDOCK_CODEBUDDY_ROOT": str(cb_root)}) as (base, opener), sync_playwright() as playwright:
             launch = {"headless": True}
             if os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE"):
                 launch["executable_path"] = os.environ["PLAYWRIGHT_CHROMIUM_EXECUTABLE"]
@@ -615,6 +678,64 @@ def main():
                 select("claude-branch", "Claude selected answer")
                 select("codex-fork", "Codex browser leaf append")
                 expect(page.locator("#msgs")).to_contain_text("Codex parent prefix NEW")
+
+                # Track 2 zero-warning native records: Codex image_gen + retained_context
+                # activity timestamp, Claude session_cron_carry, and CodeBuddy session-meta.
+                listed = get_json(opener, base, "/api/sessions")["sessions"]
+                by_uid = {row["uid"]: row for row in listed}
+                codex_row = by_uid[corpus.uid(codex_clean)]
+                assert codex_row["updated"] == "2026-09-11T09:05:00.000Z", codex_row
+                assert not codex_row.get("migration_warnings"), codex_row
+                select(codex_clean, "Generated icon ready.")
+                expect(page.locator("#msgs")).to_contain_text("Proceed with migration?")
+                expect(page.locator("#msgs")).to_contain_text("Yes, run zero-warning check")
+                img = page.locator("#msgs img").first
+                expect(img).to_be_visible()
+                page.wait_for_function("() => { const i = document.querySelector('#msgs img'); return i && i.complete && i.naturalWidth > 0; }")
+                codex_wire = get_json(opener, base, "/api/messages/" + corpus.uid(codex_clean))
+                assert not codex_wire["meta"].get("migration_warnings"), codex_wire["meta"]
+                assert any(m.get("role") == "event" and m.get("event_kind") == "generated_image" and m.get("media")
+                           for m in codex_wire["messages"]), codex_wire["messages"]
+                assert any(m.get("role") == "answer" and "Yes, run zero-warning check" in m.get("text", "")
+                           for m in codex_wire["messages"]), codex_wire["messages"]
+                page.wait_for_function("_es && _es.readyState === EventSource.OPEN")
+                with corpus.paths[codex_clean].open("ab") as stream:
+                    stream.write(encoded({
+                        "type": "retained_context", "timestamp": "2026-09-11T09:06:30.000Z",
+                        "payload": {"type": "verified_answer", "turn_id": "t-clean-1", "call_id": "call-va-2",
+                                    "questions": [{"question": "Live append check?",
+                                                   "answer": "Confirmed live append"}]},
+                    }))
+                # Two trailing verified_answer items fold into a process block in compact mode;
+                # wait for the live SSE fold toggle and expand it to inspect the appended answer.
+                fold_btn = page.locator("#msgs").get_by_role("button", name="展开本轮过程")
+                expect(fold_btn).to_be_visible(timeout=10000)
+                fold_btn.click()
+                expect(page.locator("#msgs")).to_contain_text("Confirmed live append", timeout=10000)
+                updated_rows = get_json(opener, base, "/api/sessions")["sessions"]
+                codex_after = next(row for row in updated_rows if row["uid"] == corpus.uid(codex_clean))
+                assert codex_after["updated"] == "2026-09-11T09:06:30.000Z", codex_after
+                assert not codex_after.get("migration_warnings"), codex_after
+
+                cron_row = by_uid[corpus.uid(claude_cron)]
+                assert not cron_row.get("migration_warnings"), cron_row
+                select(claude_cron, "Claude cron carry answer")
+                cron_wire = get_json(opener, base, "/api/messages/" + corpus.uid(claude_cron))
+                assert not cron_wire["meta"].get("migration_warnings"), cron_wire["meta"]
+                timers = cron_wire.get("background_timers") or cron_wire.get("meta", {}).get("background_timers") or []
+                assert any(t.get("task") == "carry-cron-1" and t.get("prompt") == "Check nightly status"
+                           for t in timers), cron_wire
+
+                cb_row = next(row for row in listed if row.get("source") == "codebuddy" and row.get("sid") == "cb-session-meta")
+                assert not cb_row.get("migration_warnings"), cb_row
+                page.locator(f'#side .item[data-uid="{cb_row["uid"]}"]').click()
+                expect(page.locator("#msgs")).to_contain_text("CodeBuddy session-meta answer")
+                expect(page.locator("#migration-read-error")).to_have_count(0)
+                cb_wire = get_json(opener, base, "/api/messages/" + cb_row["uid"])
+                assert cb_wire["meta"]["sid"] == "cb-session-meta", cb_wire["meta"]
+                assert not cb_wire["meta"].get("migration_warnings"), cb_wire["meta"]
+                print("PASS zero-warning native records: Codex image_gen + retained_context activity/live append, Claude session_cron_carry, CodeBuddy session-meta")
+
                 assert not errors, errors
                 assert all(url.startswith(base + "/") for url in requests), "browser escaped isolated loopback origin"
                 for suffix in ("/api/audit/browser", "/api/session/outbox", "/api/session/resolve-files"):

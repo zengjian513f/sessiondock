@@ -149,8 +149,13 @@ impl Bridge {
         if let Some(next) = input["model"]
             .as_str()
             .filter(|next| !next.is_empty() && cur_model.as_deref() != Some(*next))
-            && let Some((provider, model_id)) = next.split_once('/')
         {
+            let (provider, model_id) = match next.split_once('/') {
+                Some((p, m)) if !p.is_empty() && !m.is_empty() => (p, m),
+                _ => {
+                    return Err("omp_sdk: model must use provider/model format".into());
+                }
+            };
             session
                 .control(json!({"type": "set_model", "provider": provider, "modelId": model_id}))
                 .await?;
@@ -288,9 +293,38 @@ impl Bridge {
             .ok_or("omp_sdk: native transport disconnected")?;
         let frame = protocol::ui_response(&card, &input["result"])?;
         sender
-            .send(frame)
+            .send(frame.clone())
             .map_err(|_| "omp_sdk: native transport disconnected")?;
         live.requests.remove(key);
+        if card["type"] != "approval" {
+            let answer = if frame["cancelled"] == true {
+                Some("已取消".to_owned())
+            } else if let Some(val) = frame["value"].as_str().filter(|s| !s.trim().is_empty()) {
+                Some(val.to_owned())
+            } else if let Some(ok) = frame["confirmed"].as_bool() {
+                Some(if ok { "确认" } else { "拒绝" }.to_owned())
+            } else {
+                None
+            };
+            if let Some(answer) = answer {
+                let prompt = card["description"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| card["title"].as_str().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or("问题");
+                let text = format!("{prompt}\n\n• {answer}");
+                let mut item = json!({
+                    "id": format!("answer:{key}"),
+                    "role": "answer",
+                    "text": text,
+                    "content": text,
+                    "counted": false,
+                    "received_at": crate::sdk_message_time::now()
+                });
+                live.message_time.stamp(&mut item);
+                live.items.push(item);
+            }
+        }
         session.publish(&mut live);
         Ok(json!({"responded": true, "key": key}))
     }
@@ -347,7 +381,9 @@ impl Bridge {
             }
             "compact" => {
                 let mut cmd = json!({"type": "compact"});
-                if let Some(instr) = input["custom_instructions"].as_str()
+                if let Some(instr) = input["custom_instructions"]
+                    .as_str()
+                    .or_else(|| input["instructions"].as_str())
                     && !instr.is_empty()
                 {
                     cmd["customInstructions"] = json!(instr);
@@ -360,6 +396,7 @@ impl Bridge {
                 }))
             }
             "fork" => {
+                let old_uid = session.current_uid();
                 let raw = if let Some(entry_id) = input["before"].as_str().filter(|s| !s.is_empty())
                 {
                     session
@@ -378,16 +415,44 @@ impl Bridge {
                 let new_file = raw["sessionFile"]
                     .as_str()
                     .or_else(|| state.as_ref().and_then(|s| s["sessionFile"].as_str()));
-                let new_uid = new_file
-                    .map(|p| crate::sessions::uid_for("omp", Path::new(p)))
-                    .unwrap_or_else(|| session.current_uid());
-                Ok(json!({
+                let new_path = new_file.map(|p| {
+                    let pb = PathBuf::from(p);
+                    if let Some(parent) = pb.parent()
+                        && let (Ok(canon_parent), Some(name)) =
+                            (parent.canonicalize(), pb.file_name())
+                    {
+                        return canon_parent.join(name);
+                    }
+                    pb
+                });
+                let new_uid = new_path
+                    .as_deref()
+                    .map(|p| crate::sessions::uid_for("omp", p))
+                    .unwrap_or_else(|| old_uid.clone());
+                let reported_model = {
+                    let live = lock(&session.live);
+                    live.model
+                        .as_ref()
+                        .map(|m| Value::String(m.clone()))
+                        .unwrap_or(Value::Null)
+                };
+                let mut receipt = json!({
                     "uid": new_uid,
                     "session_id": new_sid,
                     "cwd": session.cwd,
-                    "source_uid": session.current_uid(),
+                    "source_uid": old_uid,
                     "native": raw
-                }))
+                });
+                if new_uid != old_uid || new_sid != session.sid {
+                    receipt["session"] = pending_session_value(
+                        &new_uid,
+                        "omp",
+                        &new_sid,
+                        &session.cwd,
+                        &reported_model,
+                    );
+                }
+                Ok(receipt)
             }
             "shell" => {
                 let command = input["command"]
@@ -457,6 +522,29 @@ impl Bridge {
             }
             let _ = live.save_checkpoint();
             session.publish(&mut live);
+        }
+        // OMP `fork` / `branch` switches the running RPC process to the new
+        // session file. Retire that switched process so the source Session does
+        // not keep writing to the forked transcript or block opening the fork.
+        if method == "fork"
+            && let Ok(receipt) = &result
+        {
+            let old_uid = session.current_uid();
+            let switched = receipt["uid"].as_str().is_some_and(|u| u != old_uid)
+                || receipt["session_id"]
+                    .as_str()
+                    .is_some_and(|s| s != session.sid);
+            if switched {
+                let _ = stop_session("OMP", &session.live, &session.stop).await;
+                let mut state = lock(&self.state);
+                if state
+                    .sessions
+                    .get(&old_uid)
+                    .is_some_and(|current| Arc::ptr_eq(current, session))
+                {
+                    state.sessions.remove(&old_uid);
+                }
+            }
         }
         result
     }

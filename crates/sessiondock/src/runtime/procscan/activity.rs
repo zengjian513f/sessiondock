@@ -16,7 +16,9 @@ fn infrastructure(tree: &ProcTree, pid: u32, cmd: &str) -> bool {
     let mut iter = cmd.split_ascii_whitespace();
     let _first = iter.next();
     let mut prev = match iter.next() {
-        Some(second) if name == "opencode" && second == "serve" => return true,
+        Some(second) if name == "opencode" && matches!(second, "serve" | "service") => {
+            return true;
+        }
         Some(second) => second,
         None => return false,
     };
@@ -70,11 +72,13 @@ fn stat_proc_uid(tree: &ProcTree, pid: u32) -> Option<u32> {
 }
 
 #[cfg(unix)]
-fn pid_matches_uid(tree: &ProcTree, pid: u32, expected_uid: u32) -> bool {
+fn pid_matches_uid(tree: &ProcTree, pid: u32, expected_uid: u32, cmd_hash: u64) -> bool {
     let ticks = tree.start_ticks_of(pid);
     if let (Some(shared), Some(ticks)) = (&tree.shared_memo, ticks)
-        && let Some(&(cached_ticks, cached_uid)) = super::lock(shared).pid_uids.get(&pid)
+        && let Some(&(cached_ticks, cached_cmd_hash, cached_uid)) =
+            super::lock(shared).pid_uids.get(&pid)
         && cached_ticks == ticks
+        && cached_cmd_hash == cmd_hash
     {
         return cached_uid == expected_uid;
     }
@@ -84,18 +88,18 @@ fn pid_matches_uid(tree: &ProcTree, pid: u32, expected_uid: u32) -> bool {
     if let (Some(shared), Some(ticks)) = (&tree.shared_memo, ticks) {
         let mature = tree
             .started_at(pid)
-            .is_none_or(|started| tree.opened_epoch - started >= 2.0);
+            .is_some_and(|started| tree.opened_epoch - started >= 2.0);
         if actual_uid == expected_uid || mature {
             super::lock(shared)
                 .pid_uids
-                .insert(pid, (ticks, actual_uid));
+                .insert(pid, (ticks, cmd_hash, actual_uid));
         }
     }
     actual_uid == expected_uid
 }
 
 #[cfg(not(unix))]
-fn pid_matches_uid(_tree: &ProcTree, _pid: u32, _expected_uid: u32) -> bool {
+fn pid_matches_uid(_tree: &ProcTree, _pid: u32, _expected_uid: u32, _cmd_hash: u64) -> bool {
     true
 }
 
@@ -240,7 +244,7 @@ impl ProcTree {
             .filter(|row| {
                 live.contains(row.uid.as_str())
                     && !row.sid.is_empty()
-                    && matches!(row.source.as_str(), "claude" | "codex" | "grok")
+                    && matches!(row.source.as_str(), "claude" | "codex" | "grok" | "opencode")
             })
             .map(|row| ((row.source.as_str(), row.sid_lower()), row.uid.as_str()))
             .collect();
@@ -259,7 +263,10 @@ impl ProcTree {
             let Some(cmd) = self.cmdline(pid).filter(|cmd| !cmd.trim().is_empty()) else {
                 continue; // Includes zombies, whose command line is empty.
             };
-            if infrastructure(self, pid, &cmd) {
+            if infrastructure(self, pid, &cmd)
+                || super::is_kiro_acp_cmd(&cmd)
+                || super::is_grok_agent_host_stdio_cmd(&cmd)
+            {
                 continue;
             }
             // Nearest positively owned CLI wins over inherited root identity.
@@ -279,7 +286,7 @@ impl ProcTree {
                 AncestorOutcome::Transport => {}
                 AncestorOutcome::Blocked => {
                     if !by_sid.is_empty() && !super::is_cli(&cmd) {
-                        detached_candidates.push(pid);
+                        detached_candidates.push((pid, super::hash_str(&cmd)));
                     }
                 }
             }
@@ -289,9 +296,9 @@ impl ProcTree {
             && !by_sid.values().all(|uid| working.contains(uid))
         {
             let filter_uid = real_proc_nonroot_euid(self.root());
-            for pid in detached_candidates {
+            for (pid, cmd_hash) in detached_candidates {
                 if let Some(expected_uid) = filter_uid
-                    && !pid_matches_uid(self, pid, expected_uid)
+                    && !pid_matches_uid(self, pid, expected_uid, cmd_hash)
                 {
                     continue;
                 }

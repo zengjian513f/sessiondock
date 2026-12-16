@@ -777,7 +777,6 @@ struct CachedSnapshot {
 pub struct ManagedRuntime {
     client: HostClient,
     limits: RuntimeLimits,
-    clock: tokio::sync::OnceCell<Option<ProcClock>>,
     memory: std::sync::Mutex<IdentityMemory>,
     refresh: tokio::sync::Mutex<()>,
     cached: std::sync::Mutex<Option<CachedSnapshot>>,
@@ -813,7 +812,6 @@ impl ManagedRuntime {
         Ok(Self {
             client,
             limits,
-            clock: tokio::sync::OnceCell::new(),
             memory: std::sync::Mutex::default(),
             refresh: tokio::sync::Mutex::new(()),
             cached: std::sync::Mutex::new(None),
@@ -825,7 +823,7 @@ impl ManagedRuntime {
     }
 
     async fn clock(&self) -> Option<ProcClock> {
-        *self.clock.get_or_init(process::load_clock).await
+        process::load_clock().await
     }
 
     /// The last shared observation if it is younger than the cache TTL and

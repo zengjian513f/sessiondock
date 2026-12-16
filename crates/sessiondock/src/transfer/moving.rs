@@ -328,19 +328,29 @@ impl TransferService {
         if op.incoming_digest.is_none() || op.new_ids() {
             return Ok(BTreeSet::new());
         }
+        let Some(staged) = &op.staged else {
+            return Ok(BTreeSet::new());
+        };
         let retired: BTreeSet<_> = self
             .journal_summaries()?
             .iter()
             .filter(|old| old.retired_source)
             .flat_map(|old| old.locked_uids.iter().cloned())
             .collect();
-        let candidates = op
-            .group()
-            .members
-            .iter()
-            .filter(|m| m.source == "codex" && retired.contains(&m.uid) && !m.path.exists())
-            .map(|m| (m.sid.clone(), m.path.clone()))
-            .collect();
+        let mut candidates = BTreeMap::<String, BTreeSet<PathBuf>>::new();
+        for member in op.group().members.iter().filter(|m| m.source == "codex") {
+            let Some(file) = staged.files.iter().find(|f| f.source == member.path) else {
+                continue;
+            };
+            let target_path = self.home.join(&file.relative);
+            let target_uid = super::service::uid(&target_path);
+            if retired.contains(&target_uid) && fs::symlink_metadata(&target_path).is_err() {
+                candidates
+                    .entry(member.sid.clone())
+                    .or_default()
+                    .insert(target_path);
+            }
+        }
         super::native::retired_placeholders(op.rewritten.as_ref().unwrap(), &candidates)
     }
 

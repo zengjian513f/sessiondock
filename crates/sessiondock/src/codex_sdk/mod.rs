@@ -611,13 +611,20 @@ impl CodexSdk {
     }
 
     pub async fn models(&self, thread_id: Option<&str>, refresh: bool) -> Result<Value, RpcError> {
+        let bin = self
+            .inner
+            .endpoint
+            .launcher
+            .as_ref()
+            .map(|p| p.executable.as_path())
+            .unwrap_or(std::path::Path::new("codex"));
         let fp = crate::model_cache::endpoint_fingerprint(
             &format!(
                 "{}:{}",
                 self.inner.endpoint.socket.display(),
                 self.inner.endpoint.explicit
             ),
-            Some(std::path::Path::new("codex")),
+            Some(bin),
         );
         if thread_id.is_none() && !refresh {
             let live_gen = self
@@ -670,7 +677,22 @@ impl CodexSdk {
         }
         if let Some(id) = thread_id {
             let connection = self.inner.thread_connection(id).await?;
-            return self.inner.fetch_models(connection, refresh, None).await;
+            let is_default_provider = self
+                .inner
+                .providers
+                .lock()
+                .await
+                .get("openai")
+                .is_some_and(|c| c.generation() == connection.generation())
+                || self
+                    .inner
+                    .connection
+                    .try_lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|c| c.generation()))
+                    == Some(connection.generation());
+            let disk_fp = is_default_provider.then_some(fp.as_str());
+            return self.inner.fetch_models(connection, refresh, disk_fp).await;
         }
         let mut refresh_guard = self.inner.model_refresh.lock().await;
         *refresh_guard = Some(Instant::now());
@@ -700,7 +722,7 @@ impl Inner {
             return Ok(value);
         }
         let value = connection.request("model/list", json!({})).await?;
-        if fingerprint.is_some() && !crate::model_cache::has_models(&value) {
+        if !crate::model_cache::has_models(&value) {
             return Ok(value);
         }
         let mut cache = self.models.lock().expect("models");

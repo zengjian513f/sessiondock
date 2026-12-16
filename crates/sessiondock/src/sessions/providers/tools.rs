@@ -234,7 +234,7 @@ pub(super) fn summary_decoded(name: &str, data: &Value) -> Option<String> {
     }
     if ["task", "agent"].contains(&key.as_str()) {
         let title = first(data, &["description", "prompt"]);
-        let kind = first(data, &["subagent_type", "agentType"]);
+        let kind = first(data, &["subagent_type", "agentType", "agent"]);
         if truthy(title) {
             return Some(clip(
                 &format!(
@@ -248,6 +248,23 @@ pub(super) fn summary_decoded(name: &str, data: &Value) -> Option<String> {
                 ),
                 200,
             ));
+        }
+        if let Some(tasks) = data["tasks"].as_array().filter(|tasks| !tasks.is_empty()) {
+            let shown = tasks
+                .iter()
+                .take(2)
+                .filter_map(|task| {
+                    let label = first(task, &["description", "id", "assignment"]);
+                    truthy(label).then(|| clip(&scalar(label), 60))
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let label = if shown.is_empty() {
+                format!("子代理 ×{}", tasks.len())
+            } else {
+                format!("子代理 ×{}: {shown}", tasks.len())
+            };
+            return Some(clip(&label, 200));
         }
     }
     if key == "todowrite" || key == "update_plan" {
@@ -320,7 +337,13 @@ pub(super) fn question_decoded(name: &str, data: &Value) -> Option<(String, Vec<
             } else { None }
         }).collect::<Vec<_>>();
         questions.push(json!({
-            "header": if truthy(&row["header"]) { scalar(&row["header"]) } else { String::new() },
+            "header": if truthy(&row["header"]) {
+                scalar(&row["header"])
+            } else if truthy(&row["topic"]) {
+                scalar(&row["topic"])
+            } else {
+                String::new()
+            },
             "question": scalar(&row["question"]), "options": options,
             "multiple": truthy(&row["multiSelect"]) || truthy(&row["multiple"]),
         }));
@@ -680,32 +703,60 @@ pub(super) fn answer(value: &Value) -> Result<(String, bool), String> {
         return Ok(("已取消回答".to_owned(), true));
     }
     let data = decoded(value);
-    let Some(answers) = data["answers"].as_object() else {
+    if data["outcome"].as_str() == Some("cancelled") {
+        return Ok(("已取消回答".to_owned(), true));
+    }
+    let rows: Vec<String> = if let Some(answers) = data["answers"].as_object() {
+        answers
+            .values()
+            .filter_map(|answer| {
+                let values = if answer.is_object() {
+                    &answer["answers"]
+                } else {
+                    answer
+                };
+                let shown = if let Some(items) = values.as_array() {
+                    items
+                        .iter()
+                        .map(scalar)
+                        .filter(|item| !item.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                } else if truthy(values) {
+                    scalar(values).trim().to_owned()
+                } else {
+                    String::new()
+                };
+                (!shown.is_empty()).then_some(shown)
+            })
+            .collect()
+    } else if let Some(answers) = data["answers"].as_array().or_else(|| data.as_array()) {
+        answers
+            .iter()
+            .filter_map(|entry| {
+                let value = if entry.is_object() {
+                    entry.get("answer").or_else(|| entry.get("answers"))?
+                } else {
+                    entry
+                };
+                let shown = if let Some(items) = value.as_array() {
+                    items
+                        .iter()
+                        .map(scalar)
+                        .filter(|item| !item.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                } else if truthy(value) {
+                    scalar(value).trim().to_owned()
+                } else {
+                    String::new()
+                };
+                (!shown.is_empty()).then_some(shown)
+            })
+            .collect()
+    } else {
         return Ok((text, false));
     };
-    let rows = answers
-        .values()
-        .filter_map(|answer| {
-            let values = if answer.is_object() {
-                &answer["answers"]
-            } else {
-                answer
-            };
-            let shown = if let Some(items) = values.as_array() {
-                items
-                    .iter()
-                    .map(scalar)
-                    .filter(|item| !item.trim().is_empty())
-                    .collect::<Vec<_>>()
-                    .join("、")
-            } else if truthy(values) {
-                scalar(values).trim().to_owned()
-            } else {
-                String::new()
-            };
-            (!shown.is_empty()).then_some(shown)
-        })
-        .collect::<Vec<_>>();
     Ok((
         if rows.is_empty() {
             text

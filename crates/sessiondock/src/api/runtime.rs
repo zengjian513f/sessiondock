@@ -345,6 +345,7 @@ pub(crate) async fn live_document(state: &AppState, force: bool) -> Result<Value
         },
         runtime: shared.as_ref().map(|shared| shared.snapshot.clone()),
         generation,
+        remote_generation: crate::runtime::process_links::remote_generation(),
         sdk_uids: sdk_uids.into_iter().collect(),
         sdk_child_uids: sdk_child_uids.into_iter().collect(),
         retained_sdk_uids: retained_sdk_uids.into_iter().collect(),
@@ -471,6 +472,21 @@ async fn assemble(
             let native_sdks = state.native_sdks.clone();
             let handle = tokio::runtime::Handle::current();
             let remote = crate::runtime::process_links::remote_bindings(state).await;
+            let sdk_uids = key.sdk_uids.clone();
+            let sdk_process_owners: Vec<(String, u32)> = if sdk_uids
+                .iter()
+                .any(|uid| !uid.starts_with("codex:") && !uid.starts_with("opencode:"))
+            {
+                state
+                    .native_sdks
+                    .resource_process_owners(&sessions)
+                    .await
+                    .into_iter()
+                    .map(|(uid, process)| (uid, process.pid))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             // Pairing and ancestry walks read the process table: off the reactor.
             let merged = tokio::task::spawn_blocking(move || {
                 let active = polls.active_processes(&scan, &sessions);
@@ -570,15 +586,22 @@ async fn assemble(
                         merged.started.insert(uid.clone(), at);
                     }
                 }
-                merged.working_uids = if managed_pids.is_empty() {
-                    scan.tree.working_uids(&sessions, &active.owned, &live)
-                } else {
-                    let mut owners = active.owned.clone();
-                    for (uid, pids) in managed_pids {
-                        owners.entry(uid).or_default().extend(pids);
-                    }
-                    scan.tree.working_uids(&sessions, &owners, &live)
-                };
+                let mut working_live = live;
+                working_live.extend(sdk_uids.iter().map(String::as_str));
+                merged.working_uids =
+                    if managed_pids.is_empty() && sdk_process_owners.is_empty() {
+                        scan.tree
+                            .working_uids(&sessions, &active.owned, &working_live)
+                    } else {
+                        let mut owners = active.owned.clone();
+                        for (uid, pids) in managed_pids {
+                            owners.entry(uid).or_default().extend(pids);
+                        }
+                        for (uid, pid) in sdk_process_owners {
+                            owners.entry(uid).or_default().push(i64::from(pid));
+                        }
+                        scan.tree.working_uids(&sessions, &owners, &working_live)
+                    };
                 merged.remote_working = scan.tree.remote_working(&remote);
                 merged
             })

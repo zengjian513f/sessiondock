@@ -410,6 +410,8 @@ fn build_app(
                     &config.roots.codex,
                     &config.roots.grok,
                     &config.roots.kiro,
+                    &config.roots.codebuddy,
+                    &config.roots.droid,
                     &config.roots.omp,
                 ]
                 .into_iter()
@@ -474,16 +476,26 @@ fn build_app(
         "omp"
     ]);
     capabilities["conversation_path_completion"] = capabilities["conversation_send"].clone();
-    capabilities["session_delete_tree"] = serde_json::json!(
-        trash.is_some()
-            && cfg!(target_os = "linux")
-            && config.state_dir.is_some()
-            && (config.roots.codex.is_some()
-                || config.roots.claude.is_some()
-                || config.roots.grok.is_some()
-                || config.roots.droid.is_some()
-                || config.roots.omp.is_some())
-    );
+    let tree_delete_sources: Vec<&'static str> = if trash.is_some()
+        && cfg!(target_os = "linux")
+        && config.state_dir.is_some()
+    {
+        [
+            ("claude", config.roots.claude.is_some()),
+            ("codex", config.roots.codex.is_some()),
+            ("grok", config.roots.grok.is_some()),
+            ("droid", config.roots.droid.is_some()),
+            ("codebuddy", config.roots.codebuddy.is_some()),
+            ("omp", config.roots.omp.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(source, enabled)| enabled.then_some(source))
+        .collect()
+    } else {
+        Vec::new()
+    };
+    capabilities["session_delete_tree"] = serde_json::json!(!tree_delete_sources.is_empty());
+    capabilities["session_delete_tree_sources"] = serde_json::json!(tree_delete_sources);
     let voice = voice::VoiceService::from_env();
     capabilities["voice_input"] = serde_json::json!(voice.is_some());
     capabilities["voice_providers"] = serde_json::json!(
@@ -543,7 +555,9 @@ fn build_app(
         && (config.roots.codex.is_some()
             || config.roots.claude.is_some()
             || config.roots.grok.is_some()
-            || config.roots.droid.is_some())
+            || config.roots.droid.is_some()
+            || config.roots.codebuddy.is_some()
+            || config.roots.omp.is_some())
     {
         config
             .state_dir
@@ -750,6 +764,7 @@ fn build_app(
             routes,
             api::session_address::Owner::Node(std::sync::Arc::new(state.clone())),
         )
+        .layer(middleware::from_fn(api::gzip_middleware))
         .layer(middleware::from_fn(log::requests))
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn_with_state(
@@ -769,6 +784,7 @@ fn build_app(
         router,
         api::session_address::Owner::Node(std::sync::Arc::new(state.clone())),
     )
+    .layer(middleware::from_fn(api::gzip_middleware))
     .layer(middleware::from_fn(log::requests))
     .layer(DefaultBodyLimit::disable())
     .layer(middleware::from_fn_with_state(

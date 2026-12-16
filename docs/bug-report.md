@@ -59,7 +59,7 @@ otherwise the capability stays `false` and the route `501`.
 ### Which CLI the worker runs
 
 The report dialog shares the new-session client's choices for Codex, Kiro,
-CodeBuddy, Droid, Agy, Grok, Claude and OpenCode. Availability follows the
+CodeBuddy, Droid, Agy, Grok, Claude, OpenCode and OMP. Availability follows the
 chosen machine and the client's SDK or CLI preference.
 
 Agy is accepted by the current backend and legacy report-source picker. It
@@ -105,7 +105,7 @@ values retain the bug-report behavior. Internal report IDs and storage paths kee
 existing `BUG-…` format for both types; this identifier does not imply diagnostic capture.
 
 Body: `{report_type, description (required, ≤ 50000 chars), uid, page_id|_page_id,
-_trace_id, _build, source ∈ codex|kiro|codebuddy|droid|agy|grok|claude|opencode (default codex), model, effort, service_tier, terminal_name,
+_trace_id, _build, source ∈ codex|kiro|codebuddy|droid|agy|grok|claude|opencode|omp (default codex), model, effort, service_tier, terminal_name,
 snapshot (object), attachments: [{path, number, name, kind, mime, size,
 attachment_id}], cols (40–300), rows (12–120), origin ({node_id, node_name,
 uid}, optional), captured (object, optional)}`; unknown fields are ignored,

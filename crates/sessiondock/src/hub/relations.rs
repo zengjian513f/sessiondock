@@ -59,11 +59,28 @@ pub async fn prepare(
     Ok(())
 }
 
+fn target_node<'a>(
+    body: &'a Map<String, Value>,
+    explicit: Option<&'a str>,
+    query_node: Option<&'a str>,
+) -> Option<&'a str> {
+    explicit
+        .filter(|node| !node.is_empty())
+        .or_else(|| {
+            body.get("_node")
+                .and_then(Value::as_str)
+                .filter(|node| !node.is_empty())
+        })
+        .or_else(|| query_node.filter(|node| !node.is_empty()))
+}
+
 /// Resolve the source before the destination has a native identity.
 pub async fn prepare_continuation(
     registry: &Registry,
     client: &Client,
     body: &mut Map<String, Value>,
+    explicit: Option<&str>,
+    query_node: Option<&str>,
 ) -> Result<(), ProxyError> {
     body.remove("remote_continuation");
     let Some(uid) = body
@@ -72,12 +89,22 @@ pub async fn prepare_continuation(
     else {
         return Ok(());
     };
-    let target = body.get("_node").and_then(Value::as_str).unwrap_or("");
+    let scoped_uid = if let Some(nid) = explicit
+        && !uid.contains('~')
+    {
+        namespace::qualify(nid, &uid, true).map_err(|e| ProxyError::Invalid(e.to_string()))?
+    } else {
+        uid
+    };
+    let target = target_node(body, explicit, query_node).unwrap_or("");
     let inventory = inventory(registry, client).await?;
     let source = inventory["sessions"]
         .as_array()
-        .and_then(|rows| rows.iter().find(|r| r["uid"] == uid && r["stale"] != true))
+        .and_then(|rows| rows.iter().find(|r| r["uid"] == scoped_uid && r["stale"] != true))
         .ok_or_else(|| ProxyError::Invalid("前序会话不存在或机器离线".into()))?;
+    if !relations::top_level(source) {
+        return Err(ProxyError::Invalid("前后序关系仅用于顶级会话".into()));
+    }
     body.insert(
         "remote_continuation".into(),
         json!(relations::descriptor(source, &json!({"node_id":target}))),
@@ -92,6 +119,7 @@ pub(crate) async fn prepare_launch_parent(
     client: &Client,
     body: &mut Map<String, Value>,
     explicit: Option<&str>,
+    query_node: Option<&str>,
 ) -> Result<(), ProxyError> {
     body.remove("remote_launch_parent");
     let Some(value) = body.remove("launch_parent_uid") else {
@@ -103,7 +131,16 @@ pub(crate) async fn prepare_launch_parent(
     if body.get("no_parent") == Some(&Value::Bool(true)) {
         return Err(ProxyError::Invalid("不能同时指定父会话与 no_parent".into()));
     }
-    let (node, local) = namespace::split(uid, true)?;
+    let (node, local) = if let Some(nid) = explicit
+        && !uid.contains('~')
+    {
+        if !uid.contains(':') {
+            return Err(ProxyError::Invalid("missing session source".into()));
+        }
+        (nid.to_owned(), uid.to_owned())
+    } else {
+        namespace::split(uid, true)?
+    };
     let source = registry
         .get(&node)
         .ok_or_else(|| ProxyError::Invalid("父会话所在节点不可用".into()))?;
@@ -124,7 +161,7 @@ pub(crate) async fn prepare_launch_parent(
     if status != 200 || identity["sid"].as_str().is_none() {
         return Err(ProxyError::Invalid("父会话不存在或机器离线".into()));
     }
-    if explicit.or_else(|| body.get("_node").and_then(Value::as_str)) != Some(&node) {
+    if target_node(body, explicit, query_node) != Some(node.as_str()) {
         identity["node_id"] = json!(node);
     }
     let through = registry

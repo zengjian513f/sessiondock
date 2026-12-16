@@ -165,7 +165,13 @@ impl Bridge {
                 .host
                 .as_deref()
                 .ok_or("kiro_sdk_stop_unknown: no host directory")?;
-            Session::attach_existing(dir, &key, uid, "", "", self.shutdown.clone()).await?
+            let Some(session) =
+                Session::attach_existing(dir, &key, uid, "", "", self.shutdown.clone()).await?
+            else {
+                self.catalog.bind_host(uid, None).await?;
+                return Ok(false);
+            };
+            session
         };
         session.kill().await?;
         self.catalog.bind_host(uid, None).await?;
@@ -260,9 +266,19 @@ impl Bridge {
                         .as_deref()
                         .ok_or("kiro_sdk_recovery_unknown: no host directory")?;
                     let sid = self.resolve_sid(uid);
-                    let session =
+                    let Some(session) =
                         Session::attach_existing(dir, &key, uid, &sid, &cwd, self.shutdown.clone())
-                            .await?;
+                            .await?
+                    else {
+                        self.catalog.bind_host(uid, None).await?;
+                        if method == "recover" {
+                            return Err(
+                                "kiro_sdk_recovery_unknown: runtime predates system boot; not replayed"
+                                    .into(),
+                            );
+                        }
+                        return Ok(json!({"attached": false}));
+                    };
                     session.set_projection(self.catalog.clone()).await?;
                     self.sessions
                         .lock()
@@ -473,6 +489,10 @@ impl Bridge {
                 self.shutdown.clone(),
             )
             .await?
+            .ok_or_else(|| {
+                "kiro_sdk_recovery_unknown: mutation host predates system boot; inspect session list before retrying"
+                    .to_string()
+            })?
         };
         self.creating
             .lock()
@@ -587,7 +607,12 @@ impl Bridge {
                 .host
                 .as_deref()
                 .ok_or("Kiro 创建结果待核对，缺少持久宿主")?;
-            Session::attach_existing(dir, &host_key, "", "", cwd, self.shutdown.clone()).await?
+            Session::attach_existing(dir, &host_key, "", "", cwd, self.shutdown.clone())
+                .await?
+                .ok_or_else(|| {
+                    "kiro_sdk_recovery_unknown: create host predates system boot; inspect session list before retrying"
+                        .to_string()
+                })?
         };
         self.creating
             .lock()
@@ -781,7 +806,7 @@ impl Bridge {
             None
         };
         let session = if let Some(session) = existing {
-            session
+            Some(session)
         } else {
             Session::attach_existing(
                 dir,
@@ -793,7 +818,9 @@ impl Bridge {
             )
             .await?
         };
-        session.kill().await?;
+        if let Some(session) = session {
+            session.kill().await?;
+        }
         if is_current {
             self.sessions.lock().unwrap().remove(uid);
             self.catalog.bind_host(uid, None).await?;
@@ -968,7 +995,7 @@ impl Bridge {
                 .host
                 .as_deref()
                 .ok_or("kiro_sdk_recovery_unknown: no host directory")?;
-            let session = Session::attach_existing(
+            if let Some(session) = Session::attach_existing(
                 dir,
                 key,
                 uid,
@@ -976,8 +1003,9 @@ impl Bridge {
                 &entry.cwd,
                 self.shutdown.clone(),
             )
-            .await?;
-            if !session.dead.load(Ordering::Acquire) {
+            .await?
+                && !session.dead.load(Ordering::Acquire)
+            {
                 self.sessions
                     .lock()
                     .unwrap()

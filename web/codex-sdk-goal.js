@@ -129,12 +129,12 @@ const CodexSdkGoal = {
       if (!this.current(view, state)) return true;
       this.accept(view, state, action === 'clear' ? null : data.raw.goal, action === 'save' || action === 'clear');
       const message = {save:'目标已保存。', resume:'目标已恢复；后续执行由 Codex 调度。', pause:'目标已暂停。', clear:'目标已清除。'}[action];
-      this.result(state, message); view.setNotice(message);
+      this.result(state, message); view.setFeedback(message);
       return true;
     } catch (error) {
       if (this.current(view, state)) {
         this.result(state, `目标操作失败：${error.message}`, true);
-        view.setNotice(`目标操作失败：${error.message}`, 'blocked');
+        view.setFeedback(`目标操作失败：${error.message}`, true);
       }
       return false;
     } finally {

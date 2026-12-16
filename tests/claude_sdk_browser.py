@@ -131,6 +131,7 @@ def confirm_permission_after_receipt(page, mode, capture, layout):
         assert receipt['configured'] and receipt['settings']['permission_mode'] == mode, receipt
         expect(permission).to_be_disabled()
         expect(send_button).to_be_disabled()
+        expect(send_button).to_have_attribute('title', '正在确认设置，确认后可以发送。')
         expect(feedback).to_have_text('设置已交给原生确认')
         close_more(page)
         capture(page, f'claude-sdk-{layout}-settings-pending.png')
@@ -144,6 +145,7 @@ def confirm_permission_after_receipt(page, mode, capture, layout):
     expect(permission).to_be_enabled()
     expect(permission).to_have_value(mode)
     expect(send_button).to_be_enabled()
+    assert '正在确认设置' not in (send_button.get_attribute('title') or ''), send_button.get_attribute('title')
     expect(feedback).to_be_hidden()
     expect(editor).to_have_value(draft)
     capture(page, f'claude-sdk-{layout}-settings-confirmed.png')
@@ -213,17 +215,30 @@ def browser_check(fixture, base, screenshots):
         page.on('pageerror', lambda error: errors.append(str(error)))
         turns = []
         settings = []
+        usage_requests = []
         page.on("request", lambda request: turns.append(request.post_data_json)
                 if request.method == "POST" and "/api/native-sdk/turn" in request.url else None)
         page.on("request", lambda request: settings.append(request.post_data_json)
                 if request.method == "POST" and "/api/native-sdk/settings" in request.url else None)
+        page.on("request", lambda request: usage_requests.append(request.post_data_json)
+                if request.method == "POST" and "/api/native-sdk/usage" in request.url else None)
         page.route('**/api/native-sdk/models', lambda route: route.fulfill(json={'ok': True, 'raw': {'models': [
             {'id': 'fake-claude', 'name': 'Synthetic Claude', 'efforts': ['low', 'high']},
             {'id': 'fake-claude-alt', 'name': 'Synthetic Claude Alternate', 'efforts': ['low', 'high']},
         ]}}))
         page.goto(base, wait_until="networkidle")
+        page.locator(f'#side .item[data-uid="{fixture.uid}"]').click()
+        expect(page.locator('#a-sdk')).to_be_visible()
+        page.locator('#a-sdk').click()
+        page.wait_for_function('!SdkView.discovering')
+        expect(page.locator('#sdk-send')).to_be_disabled()
+        expect(page.locator('#sdk-send')).to_have_attribute('title', 'SDK 未运行，请先启动。')
         open_sdk(page, fixture, expect)
         assert len(fixture.frames("spawn")) == 1
+        deadline = time.monotonic() + 10
+        while not any((req or {}).get('refresh') == 'auto' for req in usage_requests):
+            assert time.monotonic() < deadline, f'Claude initial open did not request usage refresh=auto: {usage_requests}'
+            page.wait_for_timeout(50)
         select_sdk_model(page, 'fake-claude-alt')
         select_sdk_model(page, 'fake-claude')
         expect(page.locator('#sdk-model')).to_be_enabled()
@@ -286,6 +301,23 @@ def browser_check(fixture, base, screenshots):
         expect(page.locator(".sdk-live")).to_contain_text("Claude interrupted")
         wait_snapshot(page, fixture.uid, lambda raw: not raw["running"])
         assert any(frame["request"]["subtype"] == "interrupt" for frame in fixture.frames("control_request"))
+
+        # Slash command /plan sets Claude's permission_mode; Unix paths send as normal prompts.
+        send(page, '/plan extra text')
+        expect(page.locator('.native-sdk-pane .sdk-input-feedback')).to_contain_text('/plan')
+        expect(page.locator('#sdk-input')).to_have_value('/plan extra text')
+        with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/settings') and response.request.method == 'POST') as plan_response:
+            send(page, '/plan')
+        assert plan_response.value.ok, plan_response.value.text()
+        assert plan_response.value.request.post_data_json.get('permission_mode') == 'plan', plan_response.value.request.post_data_json
+        wait_snapshot(page, fixture.uid, lambda raw: raw.get('settings', {}).get('permission_mode') == 'plan')
+        expect(page.locator('#sdk-input')).to_have_value('')
+
+        send(page, '/tmp/workspace/a.txt')
+        expect(page.locator('.sdk-live')).to_contain_text('Claude synthetic final /tmp/workspace/a.txt')
+        wait_snapshot(page, fixture.uid, lambda raw: not raw['running'])
+        expect(page.locator('#sdk-input')).to_have_value('')
+        assert fixture.frames('user')[-1]['message']['content'] == '/tmp/workspace/a.txt'
 
         send(page, "approval")
         request = wait_snapshot(page, fixture.uid, lambda raw: bool(raw["requests"]))["raw"]["requests"][0]
@@ -368,6 +400,14 @@ def browser_check(fixture, base, screenshots):
         assert len([f for f in fixture.frames('user') if f['message']['content'] == '/compact']) == 1
         post(page, 'compact', compacts[-1])
         assert len([f for f in fixture.frames('user') if f['message']['content'] == '/compact']) == 1, 'retried compact ran twice'
+
+        with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/compact') and response.request.method == 'POST') as compact_with_arg:
+            send(page, '/compact 保留结论')
+        assert compact_with_arg.value.ok, compact_with_arg.value.text()
+        assert compact_with_arg.value.request.post_data_json.get('instructions') == '保留结论', compact_with_arg.value.request.post_data_json
+        expect(page.locator('#sdk-input')).to_have_value('')
+        wait_snapshot(page, fixture.uid, lambda raw: not raw['running'])
+        assert any(f['message']['content'] == '/compact 保留结论' for f in fixture.frames('user'))
 
         send(page, 'usage-unavailable')
         expect(page.locator('.sdk-live')).to_contain_text('Claude synthetic final usage-unavailable')

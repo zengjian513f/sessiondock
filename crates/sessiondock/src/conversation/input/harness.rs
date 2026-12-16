@@ -154,15 +154,26 @@ fn omp(rows: &[String], raw: &[&str], cursor: usize, x: u16) -> Option<String> {
         .trim_start()
         .strip_prefix(marker)?
         .trim_end();
+    let leading_ws = rows[start].chars().take_while(|ch| ch.is_whitespace()).count();
+    let prefix_chars = leading_ws + marker.chars().count();
+    let max_hint_x = u16::try_from(leading_ws)
+        .unwrap_or(u16::MAX)
+        .saturating_add(min_x)
+        .saturating_add(2);
     // Strip right-aligned dim shortcut hints such as `⇧⇥  to change thinking effort`
     // when the cursor is at the start of an empty editor row.
     let first_clean = if cursor == start
-        && x <= min_x + 2
+        && x <= max_hint_x
         && first_rest.contains("to change thinking effort")
-        && raw
-            .get(start)
-            .is_some_and(|line| driver::styled_cells(line, |_, s| s.dim || s.foreground).iter().any(|&v| v))
-    {
+        && raw.get(start).is_some_and(|line| {
+            let cells = driver::styled_cells(line, |ch, s| (ch, s.dim || s.foreground));
+            let mut hint_cells = cells
+                .iter()
+                .skip(prefix_chars)
+                .filter(|(ch, _)| !ch.is_whitespace())
+                .peekable();
+            hint_cells.peek().is_some() && hint_cells.all(|(_, styled)| *styled)
+        }) {
         ""
     } else {
         first_rest

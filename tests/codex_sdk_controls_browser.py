@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 
 from playwright.sync_api import expect, sync_playwright
@@ -17,7 +21,7 @@ from playwright.sync_api import expect, sync_playwright
 from codex_sdk_browser import THREAD, build, server
 from sdk_ui_fixtures import start_sdk
 from codex_sdk_fixtures import FakeAppServer
-from history_fixtures import BINARY, codex_message, encoded
+from history_fixtures import BINARY, REPO, codex_message, encoded
 
 
 class ControlsServer(FakeAppServer):
@@ -40,6 +44,17 @@ class ControlsServer(FakeAppServer):
                          "serviceTier": self.settings.get("serviceTier"),
                          "collaborationMode": self.settings["collaborationMode"]})
         elif method == "model/list":
+            extra = [
+                {"id": "fake-nova", "model": "fake-nova", "displayName": "Nova Spark Preview", "isDefault": False,
+                 "supportedReasoningEfforts": [{"reasoningEffort": "medium"}],
+                 "defaultReasoningEffort": "medium", "serviceTiers": []},
+                *[
+                    {"id": f"fake-extra-{i}", "model": f"fake-extra-{i}", "displayName": f"Fake Extra {i}", "isDefault": False,
+                     "supportedReasoningEfforts": [{"reasoningEffort": "low"}],
+                     "defaultReasoningEffort": "low", "serviceTiers": []}
+                    for i in range(1, 9)
+                ],
+            ]
             await reply({"data": [
                 {"id": "fake-sol", "model": "fake-sol", "displayName": "Fake Sol", "isDefault": True,
                  "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "high"}],
@@ -48,7 +63,8 @@ class ControlsServer(FakeAppServer):
                                   {"id": "ultrafast", "name": "Ultrafast", "description": "Fastest responses"}]},
                 {"id": "fake-luna", "model": "fake-luna", "displayName": "Fake Luna", "isDefault": False,
                  "supportedReasoningEfforts": [{"reasoningEffort": "medium"}],
-                 "defaultReasoningEffort": "medium", "serviceTiers": []}], "nextCursor": None})
+                 "defaultReasoningEffort": "medium", "serviceTiers": []},
+                *extra], "nextCursor": None})
         elif method == "thread/settings/update":
             if self.reject_policy:
                 await self.send(writer, {"id": mid, "error": {"code": -32000, "message": "Synthetic policy rejected"}})
@@ -94,8 +110,10 @@ def exercise(browser, base, corpus, fake, width, theme, screenshots):
     context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(base + "/") else route.abort())
     page = context.new_page()
     page.set_default_timeout(10000)
-    errors = []
+    errors, uploads = [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("request", lambda request: uploads.append(request.url)
+            if "/api/session/conversation/attachment" in request.url else None)
     page.goto(base, wait_until="domcontentloaded")
     page.locator(f'#side .item[data-uid="{corpus.uid("sdk")}"]').click()
     start_sdk(page)
@@ -218,6 +236,67 @@ def exercise(browser, base, corpus, fake, width, theme, screenshots):
                 and row['method'] != 'thread/goal/get']
     send('/help')
     expect(page.locator('.sdk-input-feedback')).to_contain_text('/goal resume')
+    expect(page.locator('.sdk-input-feedback')).to_contain_text('/usage')
+    expect(page.locator('.sdk-input-feedback')).to_contain_text('/context')
+
+    # Model picker preserves displayName and supports multi-keyword search by displayName.
+    model_pick = page.locator('#sdk-model-pick')
+    if not model_pick.is_visible():
+        page.locator('#sdk-more').click()
+    expect(model_pick).to_contain_text('Fake Sol')
+    model_pick.click()
+    model_menu = page.locator('#sdk-model-menu')
+    expect(model_menu).to_be_visible()
+    model_search = model_menu.locator('.new-model-search')
+    expect(model_search).to_be_visible()
+    model_search.fill('preview nova')
+    matches = model_menu.locator('.new-model-options [role="option"]')
+    expect(matches).to_have_count(1)
+    expect(matches.first).to_contain_text('Nova Spark Preview')
+    expect(matches.first).to_contain_text('fake-nova')
+    model_search.fill('')
+    page.keyboard.press('Escape')
+    if page.locator('#sdk-more-menu').is_visible():
+        page.keyboard.press('Escape')
+
+    # /usage and /context refresh limits without sending a turn or erroring.
+    for cmd in ('/usage', '/context'):
+        with page.expect_response(lambda r: '/api/codex-sdk/limits' in r.url) as limits_res:
+            send(cmd)
+        assert limits_res.value.ok, limits_res.value.text()
+        expect(box).to_have_value('')
+        expect(page.locator('.sdk-input-feedback')).not_to_contain_text('不支持的命令')
+
+    # Slash commands execute before draft attachment upload and leave staged files untouched.
+    page.route('**/api/session/conversation/attachment*', lambda route: route.fulfill(status=503, body='paused'))
+    try:
+        page.locator('#sdk-add').click()
+        with page.expect_file_chooser() as chooser:
+            page.locator('#sdk-attach-menu [data-attach=image]').click()
+        pixel = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+        chooser.value.set_files({'name': 'slash-draft.png', 'mimeType': 'image/png', 'buffer': pixel})
+        expect(page.locator('#sdk-compose-items')).to_contain_text('slash-draft.png')
+        expect(page.locator('#sdk-compose-items .draft-card.failed')).to_have_count(1)
+        page.evaluate("""() => {
+            window.__collectCalls = 0;
+            if (!CodexSdkCompose.__origCollect) CodexSdkCompose.__origCollect = CodexSdkCompose.collect;
+            CodexSdkCompose.collect = function(...args) {
+                window.__collectCalls++;
+                return CodexSdkCompose.__origCollect.apply(this, args);
+            };
+        }""")
+        uploads_before = len(uploads)
+        send('/status')
+        expect(box).to_have_value('')
+        expect(page.locator('.sdk-input-feedback')).to_contain_text('模型：')
+        assert len(uploads) == uploads_before, f'slash command uploaded staged draft attachment: {uploads[uploads_before:]}'
+        assert page.evaluate('window.__collectCalls') == 0, 'slash command invoked CodexSdkCompose.collect'
+        expect(page.locator('#sdk-compose-items')).to_contain_text('slash-draft.png')
+        page.locator('#sdk-compose-items .draft-remove').first.click()
+        expect(page.locator('#sdk-compose-items .draft-card')).to_have_count(0)
+    finally:
+        page.evaluate('() => { if (CodexSdkCompose.__origCollect) CodexSdkCompose.collect = CodexSdkCompose.__origCollect; }')
+        page.unroute('**/api/session/conversation/attachment*')
     normal_color = box.evaluate('(el) => getComputedStyle(el).color')
     box.fill('!')
     expect(box).to_have_class('shell-mode')
@@ -247,6 +326,10 @@ def exercise(browser, base, corpus, fake, width, theme, screenshots):
     expect(box).to_have_value("")
     expect(approval).to_have_value('on-request')
     page.keyboard.press('Escape')
+    page.wait_for_function("""uid => {
+        const draft = typeof composerDrafts !== 'undefined' && composerDrafts.get(composerDraftOwner(uid));
+        return !draft || (draft.text === '' && draft.editVersion === draft.savedVersion);
+    }""", arg=corpus.uid("sdk"))
     page.reload(wait_until="domcontentloaded")
     expect(page.locator("#sdk-input")).to_be_visible()
     expect(page.locator("#sdk-mode")).to_have_value("default")
@@ -282,8 +365,29 @@ def main():
         envelope = "<user_shell_command>\n<command>\n命令为什么不让它直接在composer里，而要专门开一个窗口？\n</command>\n<result>\nExit code: 127\nDuration: 0.1262 seconds\nOutput:\nzsh:1: command not found: 命令为什么不让它直接在composer里，而要专门开一个窗口？\n</result>\n</user_shell_command>"
         with corpus.paths['sdk'].open('ab') as file:
             file.write(encoded(codex_message('user', envelope)))
+        for name in ('state', 'host', 'ledger'):
+            (root / name).mkdir(mode=0o700)
+        config = root / 'launcher.json'
+        config.write_text(json.dumps({
+            'schema': 2,
+            'host_binary': str(args.binary.resolve().with_name('ptyhost')),
+            'host_dir': str(root / 'host'),
+            'profiles': [{'id': 'codex-cli', 'source': 'codex', 'executable': sys.executable,
+                          'args': [str(REPO / 'tests/fake_model_cli.py')]}],
+        }))
+        config.chmod(0o600)
+        subprocess.run([str(args.binary.resolve()), '--initialize-lifecycle', str(root / 'ledger')],
+                       check=True, capture_output=True, timeout=20)
+        extra_env = {
+            'SESSIONDOCK_STATE_DIR': str(root / 'state'),
+            'SESSIONDOCK_PTYHOST_DIR': str(root / 'host'),
+            'SESSIONDOCK_LIFECYCLE_DIR': str(root / 'ledger'),
+            'SESSIONDOCK_LAUNCHER_CONFIG': str(config),
+            'SESSIONDOCK_FILE_ROOTS': str(root),
+            'SESSIONDOCK_FILE_WRITE_ROOTS': str(root),
+        }
         app_socket = root / "app.sock"
-        with ControlsServer(app_socket, corpus.paths["sdk"], THREAD) as fake, server(corpus, args.binary, app_socket) as base:
+        with ControlsServer(app_socket, corpus.paths["sdk"], THREAD) as fake, server(corpus, args.binary, app_socket, extra_env) as base:
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(headless=True)
                 try:

@@ -755,6 +755,12 @@ pub async fn remote_bindings(state: &AppState) -> Vec<Binding> {
         })
         .unwrap_or_default()
 }
+static REMOTE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn remote_generation() -> u64 {
+    REMOTE_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub async fn publish(state: &AppState, published: Published) -> Result<usize, ApiError> {
     if let Some(path) = agent_socket(state) {
         let payload = published.clone();
@@ -765,11 +771,13 @@ pub async fn publish(state: &AppState, published: Published) -> Result<usize, Ap
             && Some(report.node_id.as_str()) == state.local_node_id.as_deref()
         {
             remember_agent_parents(state, &report, None).await?;
+            REMOTE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(report.bindings.len());
         }
     }
     let count = legacy_publish(state, published).await?;
     report(state).await?;
+    REMOTE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(count)
 }
 pub async fn demand_pss(state: &AppState, session: &process_links::Session, inclusive: bool) {

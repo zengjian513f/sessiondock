@@ -16,7 +16,7 @@ const SPEC: MirrorSpec = MirrorSpec {
 };
 
 pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
-    summarize_mirror(
+    let (mut row, info, _) = summarize_mirror(
         input,
         &SPEC,
         |_| None,
@@ -26,6 +26,23 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
                 .find(|record| record.value["type"] == "user")
                 .and_then(|record| text_if_truthy(&record.value["data"]["text"]))
         },
-    )
-    .0
+    );
+    if row.cwd.is_empty()
+        && let Some(worktree) = text_if_truthy(&info["project"]["worktree"])
+    {
+        row.cwd = worktree;
+    }
+    row.forked_from_id = info["session"]["fork_session_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    row.background_commands = info["background_commands"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    row.background_timers = info["background_timers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    row
 }

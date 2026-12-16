@@ -105,7 +105,9 @@ impl Bridge {
                 live.status = Value::Null;
                 live.native_running = false;
                 live.background_tasks.clear();
+                live.streaming_message.clear();
                 live.streaming_blocks.clear();
+                live.streaming_rows.clear();
                 live.control_requests.clear();
                 live.save_checkpoint().map_err(error)?;
                 (live.model.clone(), live.effort.clone())

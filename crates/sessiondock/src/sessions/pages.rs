@@ -38,6 +38,7 @@ pub(crate) struct PageGrant {
     uid: String,
     agent: String,
     checkpoint: MessageQuery,
+    rename: Option<(usize, String)>,
     next: usize,
     stop: usize,
     total: usize,
@@ -54,6 +55,8 @@ struct PageResume {
     anchor: String,
     stop: usize,
     total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rename: Option<(usize, String)>,
 }
 /// Continuation of one message's typed images. Binds the exact event by its
 /// non-status index, checkpoint and content identity; holds no payloads.
@@ -62,6 +65,7 @@ pub(crate) struct MediaGrant {
     pub(super) uid: String,
     pub(super) agent: String,
     pub(super) checkpoint: MessageQuery,
+    pub(super) rename: Option<(usize, String)>,
     pub(super) index: usize,
     pub(super) identity: String,
     pub(super) offset: usize,
@@ -260,6 +264,7 @@ impl PageStore {
                         anchor: resume.anchor,
                         ..Default::default()
                     },
+                    rename: resume.rename,
                     next: next.ok_or_else(|| SessionError::new(400, "历史分页恢复范围缺失"))?,
                     stop: resume.stop,
                     total: resume.total,
@@ -436,10 +441,13 @@ pub(super) fn window(
     if start == stop {
         return Ok((total, total, Value::Null));
     }
+    let checkpoint = snapshot.checkpoint();
+    let rename = snapshot.checkpoint_rename_state(&checkpoint);
     let grant = PageGrant {
         uid: snapshot.view.meta["uid"].as_str().unwrap_or("").into(),
         agent: snapshot.view.meta["agent_id"].as_str().unwrap_or("").into(),
-        checkpoint: snapshot.checkpoint(),
+        checkpoint,
+        rename: rename.clone(),
         next: start,
         stop,
         total,
@@ -453,6 +461,7 @@ pub(super) fn window(
         anchor: grant.checkpoint.anchor.clone(),
         stop,
         total,
+        rename,
     };
     let token = pages.issue_page(grant)?;
     Ok((
@@ -481,17 +490,22 @@ pub(super) fn media_more(
         return Ok(None);
     }
     let cursor = match pages {
-        Some(pages) => Value::String(pages.issue_media(MediaGrant {
-            uid: snapshot.view.meta["uid"].as_str().unwrap_or("").into(),
-            agent: snapshot.view.meta["agent_id"].as_str().unwrap_or("").into(),
-            checkpoint: snapshot.checkpoint(),
-            index: selected.index,
-            identity: event_identity(selected.event),
-            offset: DISPLAY_LIMIT,
-            total,
-            issued: Instant::now(),
-            next: None,
-        })?),
+        Some(pages) => {
+            let checkpoint = snapshot.checkpoint();
+            let rename = snapshot.checkpoint_rename_state(&checkpoint);
+            Value::String(pages.issue_media(MediaGrant {
+                uid: snapshot.view.meta["uid"].as_str().unwrap_or("").into(),
+                agent: snapshot.view.meta["agent_id"].as_str().unwrap_or("").into(),
+                checkpoint,
+                rename,
+                index: selected.index,
+                identity: event_identity(selected.event),
+                offset: DISPLAY_LIMIT,
+                total,
+                issued: Instant::now(),
+                next: None,
+            })?)
+        }
         None => Value::Null,
     };
     Ok(Some(json!({
@@ -509,15 +523,36 @@ impl ViewSnapshot {
             ..Default::default()
         }
     }
+    fn checkpoint_rename_state(&self, checkpoint: &MessageQuery) -> Option<(usize, String)> {
+        let at = self.view.rename_at?;
+        let rename = self.view.rename.as_ref()?;
+        let encoded = &self.view.parsed.encoded;
+        let leaf = if checkpoint.start == self.view.parsed.committed as u64 {
+            encoded.message_count()
+        } else {
+            encoded.message_count_through(checkpoint.start)
+        };
+        let base = self.view.inherited_encoded.message_count() + leaf;
+        Some((
+            at.min(base),
+            format!(
+                "{}\0{}",
+                rename.message["event_id"].as_str().unwrap_or(""),
+                rename.message["text"].as_str().unwrap_or(""),
+            ),
+        ))
+    }
     fn validate_grant_scope(
         &self,
         uid: &str,
         agent: &str,
         checkpoint: &MessageQuery,
+        rename: &Option<(usize, String)>,
     ) -> Result<(), SessionError> {
         if self.view.meta["uid"].as_str() != Some(uid)
             || self.view.meta["agent_id"].as_str().unwrap_or("") != agent
             || !self.valid_checkpoint(checkpoint)
+            || self.checkpoint_rename_state(checkpoint) != *rename
         {
             return Err(SessionError::new(
                 409,
@@ -576,6 +611,7 @@ impl ViewSnapshot {
             });
             return Ok(serde_json::to_vec(&body).expect("JSON values serialize"));
         }
+        let rename = self.checkpoint_rename_state(&checkpoint);
         let grant = PageGrant {
             uid: self.view.meta["uid"].as_str().unwrap_or_default().into(),
             agent: self.view.meta["agent_id"]
@@ -583,6 +619,7 @@ impl ViewSnapshot {
                 .unwrap_or_default()
                 .into(),
             checkpoint,
+            rename,
             next: 0,
             stop: total,
             total,
@@ -602,7 +639,7 @@ impl ViewSnapshot {
         pages: &PageStore,
         options: &HistoryPageOptions,
     ) -> Result<Vec<u8>, SessionError> {
-        self.validate_grant_scope(&grant.uid, &grant.agent, &grant.checkpoint)?;
+        self.validate_grant_scope(&grant.uid, &grant.agent, &grant.checkpoint, &grant.rename)?;
         let total = self.checkpoint_message_count(&grant.checkpoint);
         if total != grant.total || grant.next >= grant.stop || grant.stop > total {
             return Err(SessionError::new(409, "历史页范围已变化，请重新载入会话"));
@@ -693,7 +730,7 @@ impl ViewSnapshot {
         files: Option<&FileService>,
         pages: &PageStore,
     ) -> Result<Vec<u8>, SessionError> {
-        self.validate_grant_scope(&grant.uid, &grant.agent, &grant.checkpoint)
+        self.validate_grant_scope(&grant.uid, &grant.agent, &grant.checkpoint, &grant.rename)
             .map_err(|_| SessionError::new(409, "图片分页对应的时间线已变化，请重新载入会话"))?;
         let total = self.checkpoint_message_count(&grant.checkpoint);
         let Some(Selected { event, .. }) = self.checkpoint_message(grant.index, total) else {
@@ -730,6 +767,7 @@ impl ViewSnapshot {
                             && linked.checkpoint.start == grant.checkpoint.start
                             && linked.checkpoint.head == grant.checkpoint.head
                             && linked.checkpoint.anchor == grant.checkpoint.anchor
+                            && linked.rename == grant.rename
                     })
             });
             match linked {

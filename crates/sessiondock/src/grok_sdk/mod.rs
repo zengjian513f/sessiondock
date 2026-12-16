@@ -38,6 +38,45 @@ struct Session {
     steer_gate: AsyncMutex<()>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum AttemptRecord {
+    WithInput {
+        input: Value,
+        result: Result<Value, String>,
+    },
+    Legacy(Result<Value, String>),
+}
+
+impl AttemptRecord {
+    pub(super) fn check(&self, expected: &Value) -> Result<Result<Value, String>, String> {
+        match self {
+            Self::WithInput { input, result } => {
+                if input != expected {
+                    return Err("grok_sdk: request_id already used with different input".into());
+                }
+                Ok(result.clone())
+            }
+            Self::Legacy(result) => Ok(result.clone()),
+        }
+    }
+
+    pub(super) fn uid(&self) -> Option<&str> {
+        let result = match self {
+            Self::WithInput { result, .. } | Self::Legacy(result) => result,
+        };
+        result.as_ref().ok().and_then(|v| v["uid"].as_str())
+    }
+}
+
+pub(super) fn is_native_error_code(error: &str, code: i64) -> bool {
+    let prefix = format!("grok_sdk_native_error: code {code}");
+    error == prefix
+        || error
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| rest.starts_with(':') || rest.starts_with(' '))
+}
+
 pub struct Bridge {
     root: PathBuf,
     unified: Option<PathBuf>,
@@ -50,8 +89,8 @@ pub struct Bridge {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     // Serialize native attach/create, including retries of lost HTTP receipts.
     attach: AsyncMutex<()>,
-    creates: AsyncMutex<HashMap<String, Result<Value, String>>>,
-    mutations: AsyncMutex<HashMap<String, Result<Value, String>>>,
+    creates: AsyncMutex<HashMap<String, AttemptRecord>>,
+    mutations: AsyncMutex<HashMap<String, AttemptRecord>>,
 }
 
 /// Configuration only: a read root without a Grok launcher profile never
@@ -104,7 +143,7 @@ pub fn new(config: &Config, shutdown: CancellationToken) -> io::Result<Option<Ar
         .grok_active
         .clone()
         .unwrap_or_else(|| home.join("active_sessions.json"));
-    let saved_attempts = |name: &str| -> io::Result<HashMap<String, Result<Value, String>>> {
+    let saved_attempts = |name: &str| -> io::Result<HashMap<String, AttemptRecord>> {
         let Some(root) = &config.state_dir else {
             return Ok(HashMap::new());
         };
@@ -148,7 +187,7 @@ impl Bridge {
     fn save_attempts(
         &self,
         name: &str,
-        attempts: &HashMap<String, Result<Value, String>>,
+        attempts: &HashMap<String, AttemptRecord>,
     ) -> Result<(), String> {
         if self.state_dir.is_none() {
             return Ok(());
@@ -230,7 +269,7 @@ impl Bridge {
     }
     pub async fn stop(&self, uid: &str) -> Result<bool, String> {
         let _gate = self.attach.lock().await;
-        let session = self.sessions.lock().unwrap().remove(uid);
+        let session = self.sessions.lock().unwrap().get(uid).cloned();
         let Some(session) = session else {
             return Ok(false);
         };
@@ -247,7 +286,31 @@ impl Bridge {
         )
         .await
         .map_err(|_| "Grok SDK 停止尚未确认")?;
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions
+            .get(uid)
+            .is_some_and(|current| Arc::ptr_eq(current, &session))
+        {
+            sessions.remove(uid);
+        }
         Ok(true)
+    }
+
+    pub(crate) async fn discard_released_creation(&self, uid: &str) -> Result<Value, String> {
+        let _gate = self.attach.lock().await;
+        if self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .any(|s| s.uid == uid && s.connection.alive.load(Ordering::Acquire))
+        {
+            return Err("grok_sdk_session_busy: SDK 运行时尚未释放，请先停止会话".into());
+        }
+        let mut attempts = self.creates.lock().await;
+        attempts.retain(|_, record| record.uid() != Some(uid));
+        self.save_attempts("creates.json", &attempts)?;
+        Ok(json!({"discarded":true,"native_preserved":true}))
     }
 
     pub fn loaded_uids(&self) -> Vec<String> {
@@ -330,37 +393,7 @@ impl Bridge {
                 }
             }
             let cwd = required(&target, "cwd")?;
-            let live = Arc::new(Mutex::new(Live::new(String::new())));
-            let connection = self.connection(cwd, live.clone(), None).await?;
-            let initialized = connection.initialized.lock().unwrap().clone();
-            let mut models = initialized["_meta"]["modelState"].clone();
-            if models["availableModels"]
-                .as_array()
-                .is_some_and(|rows| rows.len() <= 1)
-            {
-                // A fresh GROK_HOME follows initialize with `_x.ai/models/update`.
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-                while tokio::time::Instant::now() < deadline {
-                    let update = live.lock().unwrap().models.clone();
-                    if update["availableModels"]
-                        .as_array()
-                        .is_some_and(|rows| rows.len() > 1)
-                    {
-                        models = update;
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            }
-            connection.stop.cancel();
-            if models.is_null() {
-                return Err(
-                    "grok_sdk_models_unsupported: initialize did not advertise modelState".into(),
-                );
-            }
-            return Ok(
-                json!({"models":models["availableModels"],"native":models,"capabilities":{"models":true}}),
-            );
+            return self.probe_models(cwd).await;
         }
         if !matches!(
             method,
@@ -385,12 +418,11 @@ impl Bridge {
         }
         if method == "discard" {
             let _gate = self.attach.lock().await;
-            return self.discard(&target);
+            return self.discard(&target).await;
         }
         let session = self.open(&target).await?;
         match method {
-            "rename" => session.connection.request("x.ai/session/rename",
-                json!({"sessionId":session.sid,"cwd":session.cwd,"title":required(&input,"title")?})).await,
+            "rename" => self.mutate(session, "rename", &input).await,
             "open" => Ok(self.receipt(&session)),
             "models" => {
                 let live = session.live.lock().unwrap();
@@ -460,6 +492,40 @@ impl Bridge {
         Ok(command)
     }
 
+    async fn probe_models(&self, cwd: &str) -> Result<Value, String> {
+        let live = Arc::new(Mutex::new(Live::new(String::new())));
+        let connection = self.connection(cwd, live.clone(), None).await?;
+        let initialized = connection.initialized.lock().unwrap().clone();
+        let mut models = initialized["_meta"]["modelState"].clone();
+        if models["availableModels"]
+            .as_array()
+            .is_some_and(|rows| rows.len() <= 1)
+        {
+            // A fresh GROK_HOME follows initialize with `_x.ai/models/update`.
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                let update = live.lock().unwrap().models.clone();
+                if update["availableModels"]
+                    .as_array()
+                    .is_some_and(|rows| rows.len() > 1)
+                {
+                    models = update;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        connection.stop.cancel();
+        if models.is_null() {
+            return Err(
+                "grok_sdk_models_unsupported: initialize did not advertise modelState".into(),
+            );
+        }
+        Ok(
+            json!({"models":models["availableModels"],"native":models,"capabilities":{"models":true}}),
+        )
+    }
+
     async fn connection(
         &self,
         cwd: &str,
@@ -468,12 +534,14 @@ impl Bridge {
     ) -> Result<Arc<Connection>, String> {
         let root = self.state_dir.as_ref().expect("SDK host state");
         let checkpoint = self.checkpoint_path(identity.unwrap_or(&fresh_id()))?;
+        let secrets = crate::sdk_common::diagnostic_secrets(&self.profile);
         let connection = Connection::spawn(
             self.command(cwd)?,
             live.clone(),
             self.shutdown.clone(),
             root,
             checkpoint,
+            secrets,
         )
         .await?;
         if connection.resumed {
@@ -562,7 +630,40 @@ impl Bridge {
                 Err(e) => return Err(format!("grok_sdk_checkpoint: {e}")),
             }
         }
-        let hosted = live.lock().unwrap().host_key.is_some();
+        let mut hosted = live.lock().unwrap().host_key.is_some();
+        if hosted {
+            let host_key = live.lock().unwrap().host_key.clone().unwrap();
+            let host_dir = self
+                .state_dir
+                .as_deref()
+                .ok_or("grok_sdk_host: state directory unavailable")?
+                .join("sdkhost");
+            if crate::sdk_common::host::attach_after_boot(&host_dir, &host_key)
+                .await
+                .map_err(|e| format!("grok_sdk_host: {e}"))?
+                .is_none()
+            {
+                let mut state = live.lock().unwrap();
+                if let Some(cp) = state.checkpoint.clone() {
+                    let stem = cp
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("checkpoint");
+                    let preboot = cp.with_file_name(format!("{stem}-preboot.json"));
+                    let _ = std::fs::copy(&cp, preboot);
+                }
+                state.host_key = None;
+                state.stdout_offset = 0;
+                state.running = false;
+                state.prompt_started = false;
+                state.requests.clear();
+                state.native_tasks.clear();
+                state.incomplete_tasks = false;
+                state.background = Default::default();
+                let _ = state.save_checkpoint();
+                hosted = false;
+            }
+        }
         if !hosted && !allow_spawn {
             return Err("grok_sdk_recovery_missing".into());
         }
@@ -631,19 +732,31 @@ impl Bridge {
             .map(str::to_owned)
             .unwrap_or_else(fresh_id);
         let cwd = required(target, "cwd")?;
+        let identity = json!({"cwd": cwd, "input": input});
         let mut attempts = self.creates.lock().await;
-        if let Some(result) = attempts.get(&request_id) {
-            return result.clone();
+        if let Some(record) = attempts.get(&request_id) {
+            return record.check(&identity)?;
         }
         // The full outcome, including an uncertain native error, is cached:
         // retrying a lost response never creates a second native session.
         attempts.insert(
             request_id.clone(),
-            Err("grok_sdk_create_unknown: operation dispatched before service restart".into()),
+            AttemptRecord::WithInput {
+                input: identity.clone(),
+                result: Err(
+                    "grok_sdk_create_unknown: operation dispatched before service restart".into(),
+                ),
+            },
         );
         self.save_attempts("creates.json", &attempts)?;
         let result = self.create_once(cwd, input).await;
-        attempts.insert(request_id, result.clone());
+        attempts.insert(
+            request_id,
+            AttemptRecord::WithInput {
+                input: identity,
+                result: result.clone(),
+            },
+        );
         self.save_attempts("creates.json", &attempts)?;
         result
     }
@@ -829,6 +942,7 @@ impl Bridge {
         // Persist that boundary so recovery never invents an accepted prompt.
         {
             let mut state = session.live.lock().unwrap();
+            state.native_tasks.remove("native-wake");
             state.running = true;
             state.prompt_started = false;
             state.cancel_requested = false;
@@ -960,25 +1074,41 @@ impl Bridge {
         Ok(json!({"accepted":true}))
     }
 
-    fn discard(&self, target: &Value) -> Result<Value, String> {
+    async fn discard(&self, target: &Value) -> Result<Value, String> {
         let key = target_key(target)?;
-        let mut sessions = self.sessions.lock().unwrap();
-        let Some(session) = sessions.get(&key) else {
-            return Ok(json!({"discarded":true,"native_preserved":true}));
+        let session = {
+            let sessions = self.sessions.lock().unwrap();
+            let Some(session) = sessions.get(&key).cloned() else {
+                return Ok(json!({"discarded":true,"native_preserved":true}));
+            };
+            {
+                let state = session.live.lock().unwrap();
+                if state.running
+                    || !state.requests.is_empty()
+                    || state.has_pending_steers()
+                    || !state.native_tasks.is_empty()
+                    || state.incomplete_tasks
+                    || state.background.has_tasks()
+                {
+                    return Err("grok_sdk_busy".into());
+                }
+            }
+            session
         };
-        let state = session.live.lock().unwrap();
-        if state.running
-            || !state.requests.is_empty()
-            || state.has_pending_steers()
-            || !state.native_tasks.is_empty()
-            || state.incomplete_tasks
-            || state.background.has_tasks()
-        {
-            return Err("grok_sdk_busy".into());
-        }
         session.connection.stop.cancel();
-        drop(state);
-        sessions.remove(&key);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.connection.done.cancelled(),
+        )
+        .await
+        .map_err(|_| "grok_sdk: discard stop confirmation timed out")?;
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, &session))
+        {
+            sessions.remove(&key);
+        }
         Ok(json!({"discarded":true,"native_preserved":true}))
     }
 
@@ -999,7 +1129,11 @@ impl Bridge {
         let unified_home = projected.then(|| self.home.clone());
         let sid = sid.to_owned();
         let path = path.to_path_buf();
-        tokio::task::spawn_blocking(move || {
+        let sid_portable = sid.to_owned();
+        let path_portable = path.to_path_buf();
+        let proc_root_portable = self.proc_root.clone();
+        let own_pids: std::collections::BTreeSet<u32> = own.into_iter().collect();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
             use crate::runtime::procscan::{self, ProcTree};
             let tree = Arc::new(ProcTree::open(proc_root));
             let roots = procscan::SessionRoots::new([root.as_path()]).with_grok_home(unified_home.as_deref());
@@ -1029,7 +1163,17 @@ impl Bridge {
                 }
             }
             Ok(())
-        }).await.map_err(|_|"grok_sdk_process_scan_failed".to_owned())?
+        }).await.map_err(|_|"grok_sdk_process_scan_failed".to_owned())??;
+        let check_path = path_portable.clone();
+        crate::sdk_common::host::check_portable_writer_conflict(
+            "grok",
+            "grok_sdk_session_busy: 原生会话正在由独立 Grok 进程使用；本桥接不接管该进程",
+            proc_root_portable,
+            path_portable,
+            own_pids,
+            move |process| process.is_cli("grok") && process.session_matches(&sid_portable, &check_path),
+        )
+        .await
     }
 }
 

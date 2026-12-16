@@ -185,10 +185,18 @@ impl Session {
         if let (Some(dir), Some(key)) = (host_dir, host_key) {
             let key = sanitize_host_key(key);
             let path = checkpoint::path(dir, &key);
-            if checkpoint::exists(&path) || Client::attach(dir, &key).await.is_ok() {
-                return Self::attach_existing(dir, &key, uid, sid, cwd, shutdown)
+            if checkpoint::exists(&path)
+                || crate::sdk_common::host::attach_after_boot(dir, &key)
                     .await
-                    .map(SpawnedSession::Reused);
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                if let Some(existing) =
+                    Self::attach_existing(dir, &key, uid, sid, cwd, shutdown.clone()).await?
+                {
+                    return Ok(SpawnedSession::Reused(existing));
+                }
             }
             let mut state = LiveState::new();
             state.uid = uid.into();
@@ -213,8 +221,15 @@ impl Session {
         sid: &str,
         cwd: &str,
         shutdown: CancellationToken,
-    ) -> Result<Arc<Self>, String> {
-        let path = checkpoint::path(dir, &sanitize_host_key(key));
+    ) -> Result<Option<Arc<Self>>, String> {
+        let clean_key = sanitize_host_key(key);
+        let Some(client) = crate::sdk_common::host::attach_after_boot(dir, &clean_key)
+            .await
+            .map_err(|e| format!("kiro_sdk_recovery_unknown: host: {e}"))?
+        else {
+            return Ok(None);
+        };
+        let path = checkpoint::path(dir, &clean_key);
         let mut state = checkpoint::load(&path)
             .map_err(|e| format!("kiro_sdk_recovery_unknown: checkpoint: {e}"))?;
         if (!uid.is_empty() && !state.uid.is_empty() && uid != state.uid)
@@ -225,7 +240,7 @@ impl Session {
         if state.cwd.is_empty() {
             state.cwd = cwd.into();
         }
-        let stdout = dir.join(sanitize_host_key(key)).join("stdout");
+        let stdout = dir.join(&clean_key).join("stdout");
         let mut state = tokio::task::spawn_blocking(move || {
             state.upgrade_transcript(&stdout)?;
             state.upgrade_steer_evidence(&stdout);
@@ -236,10 +251,9 @@ impl Session {
         .await
         .map_err(|e| format!("kiro_sdk_projection_upgrade: {e}"))??;
         state.checkpoint = Some(path);
-        let client = Client::attach(dir, &sanitize_host_key(key))
+        Self::from_host_client(client, state, shutdown)
             .await
-            .map_err(|e| format!("kiro_sdk_recovery_unknown: host: {e}"))?;
-        Self::from_host_client(client, state, shutdown).await
+            .map(Some)
     }
 
     fn make(state: LiveState, pid: u32, client: Client) -> Arc<Self> {

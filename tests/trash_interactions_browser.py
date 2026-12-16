@@ -38,7 +38,7 @@ def main():
             data.put(sid,'codex',[codex_row('session_meta',{'id':sid,'cwd':'/synthetic/trash'}),codex_message('user',f'Trash fixture {i}')],[])
         trash=root/'trash';trash.mkdir();native={sid:p.read_bytes() for sid,p in data.paths.items()}
         proc=root/'proc';proc.mkdir();(proc/'stat').write_text('btime 1700000000\n')
-        with isolated_server(data,args.binary,trash_dir=trash,extra_env={'SESSIONDOCK_PROC_ROOT':str(proc)}) as (base,opener):
+        with isolated_server(data,args.binary,trash_dir=trash,extra_env={'SESSIONDOCK_PROC_ROOT':str(proc),'SESSIONDOCK_CODEX_APP_SERVER':str(root/'unused-codex.sock')}) as (base,opener):
             browser=pw.chromium.launch(headless=True)
             try:
                 page=browser.new_page(viewport={'width':1280,'height':800})
@@ -47,13 +47,21 @@ def main():
                     if page.locator('#detail .mobile-back').is_visible() and not page.locator('#side').is_visible():
                         page.locator('#detail .mobile-back').click()
                     page.locator('#side .item[data-uid="'+data.uid(f'trash-ui-{i}')+'"]').click()
+                    expect(page.locator('.sdk-pane')).to_be_visible()
+                    assert page.evaluate("SessionContentView.kind === 'sdk'")
                     if not page.locator('#a-session-action').is_visible():page.locator('#a-more').click()
                     page.locator('#a-session-action').click();confirm(page,accept)
                     if accept:
+                        expect(page.locator('.sdk-pane')).to_have_count(0)
+                        assert page.evaluate('!SessionContentView.kind')
                         expect(page.locator('#detail')).to_contain_text('已移入回收站')
+                        if page.viewport_size['width'] >= 720:
+                            expect(page.locator('#detail-open-trash')).to_be_visible()
                         expect(page).to_have_title('会话管理')
                         assert not data.paths[f'trash-ui-{i}'].exists()
-                    else:assert data.paths[f'trash-ui-{i}'].read_bytes()==native[f'trash-ui-{i}']
+                    else:
+                        expect(page.locator('.sdk-pane')).to_be_visible()
+                        assert data.paths[f'trash-ui-{i}'].read_bytes()==native[f'trash-ui-{i}']
                 delete(0,False);delete(0)
                 page.locator('#detail-open-trash').click()
                 expect(page.locator('.trash-item')).to_have_count(1)

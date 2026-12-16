@@ -105,6 +105,15 @@ pub(crate) fn readonly(path: &str) -> bool {
                 | "/api/session/conversation/complete-path"
                 | "/api/native-sdk/background_tasks"
                 | "/api/native-sdk/background_output"
+                | "/api/native-sdk/swarm_board"
+                | "/api/native-sdk/models"
+                | "/api/native-sdk/usage"
+                | "/api/native-sdk/billing"
+                | "/api/native-sdk/agents"
+                | "/api/native-sdk/commands"
+                | "/api/native-sdk/rewind_points"
+                | "/api/codex-sdk/turns"
+                | "/api/codex-sdk/goal/get"
                 | "/api/resources/probe"
                 | "/api/session/resources/probe"
                 | "/api/resources/compact"
@@ -113,6 +122,23 @@ pub(crate) fn readonly(path: &str) -> bool {
                 | "/api/bug-report/capture"
                 | "/api/term/check-dirs"
         )
+}
+
+pub(crate) fn path_identities(
+    method: &axum::http::Method,
+    path: &str,
+    uids: &mut BTreeSet<String>,
+) {
+    if *method == axum::http::Method::DELETE
+        && let Some(rest) = path.strip_prefix("/api/session/")
+        && !rest.is_empty()
+        && !rest.contains('/')
+    {
+        let uid = crate::json_compat::unquote(rest);
+        if !uid.is_empty() {
+            uids.insert(uid);
+        }
+    }
 }
 
 pub(crate) fn identities(value: &Value, uids: &mut BTreeSet<String>) {
@@ -158,6 +184,7 @@ pub async fn middleware(State(state): State<AppState>, request: Request, next: N
     }
     let (parts, body) = request.into_parts();
     let mut uids = BTreeSet::new();
+    path_identities(&parts.method, parts.uri.path(), &mut uids);
     if let Ok(axum::extract::Query(query)) =
         axum::extract::Query::<std::collections::BTreeMap<String, String>>::try_from_uri(&parts.uri)
     {

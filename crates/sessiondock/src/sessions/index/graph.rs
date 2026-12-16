@@ -440,8 +440,15 @@ impl<'a> Graph<'a> {
             let Some(agent) = &entry.summary.agent else {
                 continue;
             };
-            let owner = if matches!(entry.source, "claude" | "codebuddy" | "omp") {
+            let owner = if matches!(entry.source, "claude" | "codebuddy") {
                 project_owner(&project_paths, entry)
+            } else if entry.source == "omp" {
+                match project_owner(&project_paths, entry) {
+                    Err(Unowned::Missing(_)) if agent.parent_sid.is_some() => {
+                        graph.agent_owner(entry)
+                    }
+                    other => other,
+                }
             } else {
                 graph.agent_owner(entry)
             };

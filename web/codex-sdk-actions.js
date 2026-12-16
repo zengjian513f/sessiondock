@@ -45,7 +45,7 @@ const CodexSdkActions = {
       if (current()) view.setFeedback(`${failPrefix}：${error.message}`, true);
     } finally {
       if (this.pending === operation) this.pending = false;
-      this.paint(view);
+      if (current()) this.paint(view);
       if (operation.timelineUid) void followSelectedTimeline(false);
     }
   },

@@ -2150,7 +2150,7 @@ async function applyDiffPacket(uid, data, bytes = 0, agent = null) {
     // 问题和回答可能分属两次增量读取，第二次已没有 call_id 映射。
     const answerAt = data.messages.findIndex(m => m.role === 'tool_result');
     data.messages = data.messages.map((m, i) => i === answerAt && m.role === 'tool_result'
-      ? { ...m, role: 'answer' } : m);
+      ? { ...m, role: 'answer', text: normalizedQuestionAnswer(m.text) } : m);
     e.activity = { role: 'status', state: 'working', text: 'working', ts: new Date().toISOString() };
   }
   if (!data.messages.length) {
@@ -2630,14 +2630,15 @@ function sessionBackgroundWorking(uid, includeActivity = true) {
     || (row?.agent_items || []).some(item => agentRunning(uid, item));
 }
 
-function attachedDroidTurn(uid) {
+function attachedNativeSdkTurn(uid) {
   const view = NativeSdkView;
-  if (!uid?.startsWith('droid:') || view.uid !== uid || view.agent || !view.connected || !view.raw)
+  if (!uid || uid.startsWith('codex:') || view.uid !== uid || view.agent || !view.connected || !view.raw)
     return '';
   if (view.raw.requests?.length)
     return view.raw.requests.some(request => request.type === 'approval') ? 'approval' : 'waiting';
   if (view.raw.running) return 'working';
-  if (view.raw.background_commands?.length || sessionBackgroundWorking(uid, !Array.isArray(view.raw.background_commands)))
+  if (view.raw.background_commands?.length
+      || (uid.startsWith('droid:') && sessionBackgroundWorking(uid, !Array.isArray(view.raw.background_commands))))
     return 'background';
   return 'idle';
 }
@@ -2646,8 +2647,8 @@ function attachedDroidTurn(uid) {
  *  正在看的会话用最新的对话 activity 和 CLI 画面（cli.instance.busy，docs/cli-state.md），
  *  其他行用列表的 turn（docs/read-model.md）。缺字段的旧节点返回空串，只显示运行点。 */
 function sessionTurn(uid) {
-  const droidTurn = attachedDroidTurn(uid);
-  if (droidTurn) return {background: 'working', approval: 'waiting'}[droidTurn] || droidTurn;
+  const nativeTurn = attachedNativeSdkTurn(uid);
+  if (nativeTurn) return {background: 'working', approval: 'waiting'}[nativeTurn] || nativeTurn;
   if (!uid || !S.live.has(uid)) return '';
   const entry = S.sel === uid ? cache.get(viewKey(uid)) : null;
   const row = indexedSessions().byUid.get(uid);
@@ -2660,9 +2661,9 @@ function sessionTurn(uid) {
   return ['working', 'waiting'].includes(state) ? state : (state ? 'idle' : '');
 }
 function turnLabel(turn, uid) {
-  const droidTurn = attachedDroidTurn(uid);
-  if (turn === 'working' && droidTurn === 'background') return ' · 后台运行';
-  if (turn === 'waiting' && droidTurn === 'approval') return ' · 等待批准';
+  const nativeTurn = attachedNativeSdkTurn(uid);
+  if (turn === 'working' && nativeTurn === 'background') return ' · 后台运行';
+  if (turn === 'waiting' && nativeTurn === 'approval') return ' · 等待批准';
   if (NativeSdkView.uid === uid && !NativeSdkView.agent && NativeSdkView.connected && NativeSdkView.running
       && uid.startsWith('agy:') && NativeSdkView.raw?.foreground_idle && !NativeSdkView.raw?.error)
     return ' · 前台就绪，等待回执';
@@ -2747,6 +2748,7 @@ function paintHeaderBadge(h, uid, liveIndex = null) {
   h.classList.toggle('turn-working', turn === 'working' && !attention);
   h.classList.toggle('turn-waiting', turn === 'waiting');
   const running = status.children && !status.sdk ? '原生子代理仍在运行'
+    : S.liveExternalSdk.has(uid) ? '外部 ACP 会话运行中'
     : status.sdk ? '运行于受管 SDK' : tmux ? '运行于受管终端' : '运行中';
   h.title = h.ariaLabel = frozen ? '会话已暂停' : retained ? '已停止，等待原生卸载'
     : !SessionDockCapabilities.allows('live') ? '运行状态未知，尚未实现进程探测'
@@ -4340,9 +4342,10 @@ async function deleteSessions(uids) {
     S.sessions = S.sessions.filter(x => !gone.has(x.uid));
     if (S.results) S.results = S.results.filter(x => !gone.has(x.uid));
     if (gone.has(S.sel)) {
-      const discarded = pending.some(row => row.uid === S.sel && row.sdk_pending);
+      const discarded = pendingIds.has(S.sel);
       S.sel = null;
       store.set('sel', null);
+      SessionContentView.close();
       const trashed = !discarded && !opencode.includes(watched || '') && !agy.includes(watched || '') && !kiro.includes(watched || '');
       $('#detail').innerHTML = discarded ? '<div class="empty">已丢弃会话</div>'
         : trashed ? '<div class="empty">已移入回收站'
@@ -4808,7 +4811,8 @@ function closeItemMenu() {
 
 function paintPickMenu() {
   const picked = pickedSessions.size;
-  const pending = pendingTmuxSessions().filter(row => pickedSessions.has(row.uid)).length;
+  const pendingRows = [...pendingTmuxSessions(), ...(typeof T !== 'undefined' ? T.sdkSessions.filter(row => SdkView.pending(row.uid)) : [])];
+  const pending = pendingRows.filter(row => pickedSessions.has(row.uid)).length;
   const action = pending ? (pending === picked ? '丢弃' : '删除 / 丢弃') : '删除';
   const busy = sessionStopBusy || sessionDeleteBusy ? '正在停止或删除会话。' : '';
   const group = globalThis.SessionDockGroups;
@@ -7504,8 +7508,9 @@ async function openSelectedSession(uid, selectedAgent, {historyMode, follow, sid
     if (ac.signal.aborted || inflight !== ac || S.sel !== uid || S.agent !== selectedAgent) return;
     progressDone();
     $('#detail').innerHTML = `<div class="empty">读取失败: ${esc(e.message)}</div>`;
+    const fallbackSource = SOURCES[sessionSourceOf(uid)]?.name;
     ensureConsolePlaceholder(SdkView.defaultFor(uid, selectedAgent)
-      ? S.sessions.find(row => row.uid === uid)?.title || 'Codex SDK' : '控制台');
+      ? S.sessions.find(row => row.uid === uid)?.title || `${fallbackSource || 'Agent'} SDK` : '控制台');
     if (!reportReadFailure(uid, selectedAgent, e)) scheduleOpenRetry(uid, selectedAgent, ac);
     auditDetailRendered('load-failed', {error: String(e.message || e).slice(0, 300)});
     return;
@@ -8993,7 +8998,7 @@ function head(m, total) {
   const hasAgents = (m.agent_items || []).length > 0;
   const canToggleRun = !m.agent_id
     || (SdkView.available(m.uid, m.agent_id) && !SdkView.historyOnlyReason(m.uid, m.agent_id));
-  const displayTitle = m.title || (m.source === 'kiro' ? '新建 Kiro 会话' : '');
+  const displayTitle = m.title || (SOURCES[m.source]?.name ? `新建 ${SOURCES[m.source].name} 会话` : '');
   setSessionPageTitle(displayTitle);
   const parent = !m.agent_id && nestSpecParent(m)?.parent;
   const parentNode = parent?.node_id || m.node_id || '';
@@ -12716,10 +12721,23 @@ function renderConversationUsage(row, uid) {
   };
   UsageUI.watchQuota(row,UsageUI.accountKey(uid),paint);
   paint(UsageUI.quota(uid));
+  if (!source || source === 'shell' || source === 'tmux') return;
+  const account = UsageUI.accountKey(uid);
+  const now = Date.now();
+  const readKey = `${account}:read`, refreshKey = `${account}:refresh`;
+  if (row._quotaFetchedFor === uid && now - (UsageUI.lastReads.get(readKey) || 0) < 15000) return;
+  row._quotaFetchedFor = uid;
   void (async()=>{
-    for(const refresh of [false,true]) {
+    let observed = UsageUI.quota(uid);
+    if (now - (UsageUI.lastReads.get(readKey) || 0) >= 15000) {
       if(!row.isConnected || uid !== S.sel)return;
-      try { paint(await UsageUI.readQuota(uid,AbortSignal.timeout(30000),refresh)); }
+      try { observed = await UsageUI.readQuota(uid,AbortSignal.timeout(30000),false); paint(observed); }
+      catch(error) { paint(UsageUI.quota(uid)); }
+    }
+    if ((UsageUI.quotaSources.has(source) || observed)
+        && Date.now() - (UsageUI.lastReads.get(refreshKey) || 0) >= 15000) {
+      if(!row.isConnected || uid !== S.sel)return;
+      try { paint(await UsageUI.readQuota(uid,AbortSignal.timeout(30000),true)); }
       catch(error) { paint(UsageUI.quota(uid)); }
     }
   })();
@@ -12945,7 +12963,7 @@ function renderConversationQuestion(uid = S.sel) {
 
 function renderConversationTail(activity, uid = S.sel) {
   const box = $('#msgs');
-  if (!box || SessionContentView.kind === 'sdk') return;
+  if (!box || SessionContentView.kind) return;
   $('#activity')?.remove();
   renderConversationQuestion(uid);
   renderActivity($('#conversation-question.live-question') ? {state: 'waiting'} : activity);
@@ -16279,7 +16297,10 @@ if (HUB_MODE) {
 function treeDeleteUnavailable(row) {
   if (sessionTransferFrozen(row?.uid)) return transferFrozenReason;
   if (SessionDockCapabilities.config.session_delete_tree !== true) return '此节点尚未启用删除会话树。';
-  if (!row || row.pending || !['claude','codex','grok'].includes(row.source)) return '此会话来源尚不支持整棵树移入回收站。';
+  const allowedSources = Array.isArray(SessionDockCapabilities.config.session_delete_tree_sources)
+    ? SessionDockCapabilities.config.session_delete_tree_sources
+    : ['claude', 'codex', 'grok', 'droid'];
+  if (!row || row.pending || !allowedSources.includes(row.source)) return '此会话来源尚不支持整棵树移入回收站。';
   if (sessionStoppable(row.uid)) return '会话正在运行，请先停止后再删除会话树。';
   return '';
 }

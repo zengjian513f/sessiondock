@@ -22,7 +22,7 @@ fn uids(rows: &[Value]) -> BTreeSet<String> {
 }
 
 fn native_member(row: &Value, rows: &[Value]) -> bool {
-    Path::new(text(row, "path")).exists()
+    fs::symlink_metadata(text(row, "path")).is_ok()
         && rows
             .iter()
             .any(|current| identity(current) == identity(row) && current["path"] == row["path"])
@@ -162,7 +162,7 @@ impl TrashService {
             .map(|f| f.origin.clone())
             .collect::<BTreeSet<_>>();
         for row in rows {
-            if !Path::new(text(row, "path")).exists() {
+            if fs::symlink_metadata(text(row, "path")).is_err() {
                 continue;
             }
             for file in Plan::derive(row, &self.roots)?.files {
@@ -399,7 +399,7 @@ impl TrashService {
         loop {
             let remaining = rows
                 .iter()
-                .filter(|r| Path::new(text(r, "path")).exists())
+                .filter(|r| fs::symlink_metadata(text(r, "path")).is_ok())
                 .cloned()
                 .collect::<Vec<_>>();
             let mut collected = false;

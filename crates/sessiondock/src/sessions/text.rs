@@ -213,8 +213,15 @@ pub fn norm_ts(value: &Value) -> Option<String> {
             DateTime::from_timestamp_micros(micros as i64)?
         }
         Value::String(text) => {
-            if let Some(formatted) = fast_utc_millis(text, true, false) {
+            if let Some(formatted) = fast_utc_millis(text, true, true) {
                 return Some(formatted);
+            }
+            if let Ok(parsed) = DateTime::parse_from_rfc3339(text) {
+                return Some(
+                    parsed
+                        .to_utc()
+                        .to_rfc3339_opts(SecondsFormat::Millis, true),
+                );
             }
             let replaced: Cow<'_, str> = if text.contains('Z') {
                 Cow::Owned(text.replace('Z', "+00:00"))
@@ -229,25 +236,7 @@ pub fn norm_ts(value: &Value) -> Option<String> {
 }
 
 pub(in crate::sessions) fn normalized(value: &Value) -> Value {
-    if let Some(text) = value.as_str() {
-        if let Some(formatted) = fast_utc_millis(text, false, true) {
-            return Value::String(formatted);
-        }
-        return DateTime::parse_from_rfc3339(text)
-            .ok()
-            .map(|dt| Value::String(dt.to_utc().to_rfc3339_opts(SecondsFormat::Millis, true)))
-            .unwrap_or(Value::Null);
-    }
-    let date = value.as_f64().and_then(|number| {
-        let seconds = if number > 1e11 {
-            number / 1000.0
-        } else {
-            number
-        };
-        DateTime::from_timestamp_millis((seconds * 1000.0) as i64)
-    });
-    date.map(|dt| Value::String(dt.to_rfc3339_opts(SecondsFormat::Millis, true)))
-        .unwrap_or(Value::Null)
+    norm_ts(value).map(Value::String).unwrap_or(Value::Null)
 }
 
 /// The subset of `datetime.fromisoformat` shapes native records use.
@@ -699,6 +688,12 @@ pub(in crate::sessions) fn output_exit_code(text: &str) -> Option<i64> {
 pub(in crate::sessions) fn is_question(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower == "askuserquestion"
+        || lower == "ask_user_question"
+        || lower.ends_with("/ask_user_question")
+        || lower == "askuser"
+        || lower == "ask_user"
+        || lower.ends_with(".ask_user")
+        || lower == "question"
         || lower == "request_user_input"
         || lower.ends_with(".request_user_input")
         || lower.ends_with("__request_user_input")

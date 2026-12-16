@@ -125,6 +125,7 @@ fn compress_gzip_fast(raw: &[u8]) -> Option<Vec<u8>> {
 /// 101 upgrades, HEAD, and already-encoded or binary media pass through untouched.
 pub(crate) async fn gzip_middleware(request: Request, next: Next) -> Response {
     let wants_gzip = *request.method() != Method::HEAD
+        && request.uri().path().starts_with("/api/")
         && !request.headers().contains_key(header::UPGRADE)
         && crate::assets::accepts_gzip(request.headers());
     let response = next.run(request).await;
@@ -499,7 +500,6 @@ pub fn router() -> Router<AppState> {
             std::sync::Arc::new(crate::list_sync::Store::default()),
             crate::list_sync::middleware,
         ))
-        .layer(axum::middleware::from_fn(gzip_middleware))
 }
 
 /// The node listener's tree: `/api` only, so the hub can proxy every session,

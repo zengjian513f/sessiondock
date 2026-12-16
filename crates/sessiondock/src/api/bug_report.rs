@@ -284,6 +284,30 @@ async fn report_inner(
             "另一页面已更新报告草稿，未发布附件和创建诊断",
         ));
     }
+    let cols = dimension(&body["cols"], 120, 40, 300)?;
+    let rows = dimension(&body["rows"], 36, 12, 120)?;
+    let description = text(&body["description"], MAX_DESCRIPTION_CHARS + 1);
+    let trimmed_description = description.trim();
+    if trimmed_description.is_empty() {
+        return Ok(json_body(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "请描述遇到的问题", "code": "bug_report_invalid"}),
+        ));
+    }
+    if trimmed_description.chars().count() > MAX_DESCRIPTION_CHARS {
+        return Ok(json_body(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "问题描述不能超过 50000 字", "code": "bug_report_invalid"}),
+        ));
+    }
+    if !feature
+        && body["captured"].is_object()
+        && text(&body["captured"]["hostname"], 256).is_empty()
+        && text(&body["captured"]["error"], 2000).is_empty()
+    {
+        // A capture answer without a host is not one this route produced.
+        return Err(invalid("captured.hostname 缺失"));
+    }
     let private = body["attachments"]
         .as_array()
         .is_some_and(|a| a.iter().any(|v| v["upload_id"].is_string()));
@@ -302,9 +326,6 @@ async fn report_inner(
             })?;
         body["attachments"] = json!(published);
     }
-    let cols = dimension(&body["cols"], 120, 40, 300)?;
-    let rows = dimension(&body["rows"], 36, 12, 120)?;
-    let description = text(&body["description"], MAX_DESCRIPTION_CHARS + 1);
     let attachments = match ctx.service.resolve_attachments(&body["attachments"]) {
         Ok(attachments) => attachments,
         Err(message) => {
@@ -431,10 +452,13 @@ async fn report_inner(
         Ok(report) => report,
         Err(error) => {
             return Ok(match error.report {
-                None => json_body(
-                    StatusCode::BAD_REQUEST,
-                    json!({"error": error.message, "code": "bug_report_invalid"}),
-                ),
+                None => {
+                    let _ = conversations.store.clear_report(&identity.key, &request_id);
+                    json_body(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": error.message, "code": "bug_report_invalid"}),
+                    )
+                }
                 Some((report_id, path)) => {
                     let _ =
                         update_manifest(&path, json!({"status": "failed", "error": error.message}));

@@ -6,13 +6,14 @@ import tempfile
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote
 
 from claude_sdk_browser import open_sdk, post, send, snapshot, wait_snapshot
 from history_fixtures import BINARY
 from hub_fixtures import Hub
 from new_session_model_browser import open_dialog
 from node_auth_fixtures import TOKEN, free_port, node_env
-from omp_sdk_fixtures import GATEWAY_MODELS, MODELS, OmpFixture
+from omp_sdk_fixtures import GATEWAY_MODELS, MODELS, OmpFixture, native_uid
 from sdk_usage_fixtures import close_more, reveal
 
 
@@ -116,7 +117,148 @@ def check_model_refresh(page, fixture, expect, screenshots):
     close_more(page)
 
 
-def verify_sdk_and_cli(fixture, base, screenshots):
+def seed_readmodel_cases(fixture):
+    # Non-session <session_dir>/changes.jsonl alongside subagents must be ignored.
+    change_row = json.dumps({'type': 'change', 'file': 'README.md', 'timestamp': '2026-12-10T08:01:04.000Z'}) + '\n'
+    (fixture.subagent_path.parent / 'changes.jsonl').write_text(change_row)
+
+    # Top-level forkTrigger="task" subagent must attach to its parent rather than appearing as a standalone session.
+    task_sub_sid = '22222222-2222-4222-8222-222222222222'
+    task_sub_path = fixture.path.parent / f'2026-12-10T08-01-04-000Z_{task_sub_sid}.jsonl'
+    task_sub_rows = [
+        {'type': 'title', 'v': 1, 'title': 'TaskForkWorker', 'updatedAt': '2026-12-10T08:01:04.000Z'},
+        {'type': 'session', 'version': 3, 'id': task_sub_sid, 'timestamp': '2026-12-10T08:01:04.000Z',
+         'cwd': str(fixture.cwd), 'parentSession': str(fixture.path), 'forkTrigger': 'task'},
+        {'type': 'session_init', 'id': 'tsi1', 'parentId': None, 'timestamp': '2026-12-10T08:01:04.100Z',
+         'agent': 'researcher', 'task': 'Verify top-level task fork subagent',
+         'resolvedModel': 'google-ai-ultra/gemini-4-neon'},
+        {'type': 'message', 'id': 'tsu1', 'parentId': 'tsi1', 'timestamp': '2026-12-10T08:01:04.200Z',
+         'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'Verify top-level task fork subagent'}],
+                     'attribution': 'user'}},
+        {'type': 'message', 'id': 'tsa1', 'parentId': 'tsu1', 'timestamp': '2026-12-10T08:01:04.500Z',
+         'message': {'role': 'assistant', 'provider': 'google-ai-ultra', 'model': 'gemini-4-neon',
+                     'stopReason': 'stop',
+                     'content': [{'type': 'text', 'text': 'Top-level task subagent report ready.'}]}},
+    ]
+    task_sub_path.write_text(''.join(json.dumps(r) + '\n' for r in task_sub_rows))
+
+    # Multi-segment provider/model + mid-turn steering + aborted with errorMessage.
+    edge_sid = '33333333-3333-4333-8333-333333333333'
+    edge_path = fixture.path.parent / f'2026-12-10T07-50-00-000Z_{edge_sid}.jsonl'
+    full_model = 'vercel-ai-gateway/deepseek/deepseek-v4.1-flash-1017-ultrafast'
+    edge_rows = [
+        {'type': 'title', 'v': 1, 'title': 'OMP ReadModel Edge Session', 'updatedAt': '2026-12-10T07:55:00.000Z'},
+        {'type': 'session', 'version': 3, 'id': edge_sid, 'timestamp': '2026-12-10T07:50:00.000Z',
+         'cwd': str(fixture.cwd)},
+        {'type': 'message', 'id': 'eu1', 'parentId': None, 'timestamp': '2026-12-10T07:50:01.000Z',
+         'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'Investigate gateway model truncation'}],
+                     'attribution': 'user', 'timestamp': 1796889001000}},
+        {'type': 'message', 'id': 'ea1', 'parentId': 'eu1', 'timestamp': '2026-12-10T07:50:02.000Z',
+         'message': {'role': 'assistant', 'provider': 'vercel-ai-gateway',
+                     'model': 'deepseek/deepseek-v4.1-flash-1017-ultrafast', 'stopReason': 'toolUse',
+                     'content': [
+                         {'type': 'text', 'text': 'Narration before steering should stay progress'},
+                         {'type': 'toolCall', 'id': 'tc_edge_1', 'name': 'read', 'arguments': {'path': 'config.yml'}},
+                     ],
+                     'timestamp': 1796889002000}},
+        {'type': 'message', 'id': 'etr1', 'parentId': 'ea1', 'timestamp': '2026-12-10T07:50:03.000Z',
+         'message': {'role': 'toolResult', 'toolCallId': 'tc_edge_1', 'toolName': 'read',
+                     'content': [{'type': 'text', 'text': 'gateway ok'}], 'isError': False,
+                     'timestamp': 1796889003000}},
+        {'type': 'message', 'id': 'eu_steer', 'parentId': 'etr1', 'timestamp': '2026-12-10T07:50:04.000Z',
+         'message': {'role': 'user', 'steering': True,
+                     'content': [{'type': 'text', 'text': 'Mid-turn steering nudge'}],
+                     'attribution': 'user', 'timestamp': 1796889004000}},
+        {'type': 'message', 'id': 'ea2', 'parentId': 'eu_steer', 'timestamp': '2026-12-10T07:50:05.000Z',
+         'message': {'role': 'assistant', 'provider': 'vercel-ai-gateway',
+                     'model': 'deepseek/deepseek-v4.1-flash-1017-ultrafast', 'stopReason': 'stop',
+                     'content': [{'type': 'text', 'text': 'Steered turn final conclusion'}],
+                     'timestamp': 1796889005000}},
+        {'type': 'message', 'id': 'eu2', 'parentId': 'ea2', 'timestamp': '2026-12-10T07:52:00.000Z',
+         'message': {'role': 'user', 'content': [{'type': 'text', 'text': 'Start long run then abort'}],
+                     'attribution': 'user', 'timestamp': 1796889120000}},
+        {'type': 'message', 'id': 'ea3', 'parentId': 'eu2', 'timestamp': '2026-12-10T07:52:05.000Z',
+         'message': {'role': 'assistant', 'provider': 'vercel-ai-gateway',
+                     'model': 'deepseek/deepseek-v4.1-flash-1017-ultrafast', 'stopReason': 'aborted',
+                     'errorMessage': 'Request was aborted by user',
+                     'content': [{'type': 'text', 'text': 'Partial aborted OMP output'}],
+                     'timestamp': 1796889125000}},
+    ]
+    edge_path.write_text(''.join(json.dumps(r) + '\n' for r in edge_rows))
+    return {
+        'task_sub_sid': task_sub_sid,
+        'task_sub_uid': native_uid(task_sub_path),
+        'edge_sid': edge_sid,
+        'edge_uid': native_uid(edge_path),
+        'full_model': full_model,
+    }
+
+
+def verify_readmodel_cases(page, base, fixture, cases, expect):
+    listed = page.request.get(base + '/api/sessions').json()['sessions']
+    assert all(
+        row.get('sid') != 'changes' and not str(row.get('path', '')).endswith('changes.jsonl')
+        for row in listed
+    ), listed
+    assert all(
+        item.get('id') != 'changes' and not str(item.get('path', '')).endswith('changes.jsonl')
+        for row in listed for item in (row.get('agent_items') or [])
+    ), listed
+    expect(page.locator('#side')).not_to_contain_text('changes')
+
+    # Top-level forkTrigger="task" subagent attaches under parent rather than standing alone.
+    assert all(row['uid'] != cases['task_sub_uid'] for row in listed), listed
+    expect(page.locator(f'#side .item[data-uid="{cases["task_sub_uid"]}"]')).to_have_count(0)
+    owner = next(row for row in listed if row['uid'] == fixture.uid)
+    agents = {item['id']: item for item in (owner.get('agent_items') or [])}
+    assert 'ScoutWorker' in agents and cases['task_sub_sid'] in agents, agents
+    assert agents[cases['task_sub_sid']]['type'] == 'researcher', agents[cases['task_sub_sid']]
+
+    page.locator(f'#side .item[data-uid="{fixture.uid}"]').click()
+    expect(page.locator('.native-sdk-pane')).to_contain_text('earlier OMP answer')
+    page.locator('#a-view-switch').click()
+    task_btn = page.locator(f'#session-view-menu button[data-agent="{cases["task_sub_sid"]}"]')
+    expect(task_btn).to_be_visible()
+    task_btn.click()
+    expect(page.locator('#msgs')).to_contain_text('Top-level task subagent report ready.')
+    page.locator('#a-view-switch').click()
+    page.locator('#session-view-menu button[data-agent=""]').click()
+    expect(page.locator('.native-sdk-pane')).to_contain_text('earlier OMP answer')
+
+    # Multi-segment model, mid-turn steering, and aborted turn without duplicate error bubble.
+    edge_row = next(row for row in listed if row['uid'] == cases['edge_uid'])
+    assert edge_row['model'] == cases['full_model'], edge_row
+    edge_wire = page.request.get(base + '/api/messages/' + quote(cases['edge_uid'], safe='')).json()
+    assert edge_wire['meta']['model'] == cases['full_model'], edge_wire['meta']
+    msgs = edge_wire['messages']
+    u1 = next(m for m in msgs if m.get('text') == 'Investigate gateway model truncation')
+    a1 = next(m for m in msgs if m.get('text') == 'Narration before steering should stay progress')
+    u_steer = next(m for m in msgs if m.get('text') == 'Mid-turn steering nudge')
+    a2 = next(m for m in msgs if m.get('text') == 'Steered turn final conclusion')
+    a3 = next(m for m in msgs if m.get('text') == 'Partial aborted OMP output')
+    assert u1['turn_id'] == a1['turn_id'] == u_steer['turn_id'] == a2['turn_id'], (u1, a1, u_steer, a2)
+    assert u_steer.get('steering') is True, u_steer
+    assert a1.get('phase') == 'progress', a1
+    assert a2.get('phase') == 'final', a2
+    assert a3.get('phase') == 'progress' and a3.get('interrupted') is True and a3.get('interrupt_reason') == 'aborted', a3
+    assert not any('[OMP 错误]' in (m.get('text') or '') for m in msgs), msgs
+
+    page.locator(f'#side .item[data-uid="{cases["edge_uid"]}"]').click()
+    pane = page.locator('.native-sdk-pane')
+    expect(pane).to_contain_text('Steered turn final conclusion')
+    expect(pane).not_to_contain_text('[OMP 错误]')
+    expect(page.locator('#detail')).to_contain_text(cases['full_model'])
+    toggles = pane.get_by_role('button', name='展开本轮过程')
+    assert toggles.count() >= 1
+    for idx in range(toggles.count()):
+        toggles.first.click()
+    expect(pane).to_contain_text('Mid-turn steering nudge')
+    expect(pane).to_contain_text('Narration before steering should stay progress')
+    expect(pane).to_contain_text('Partial aborted OMP output')
+    expect(pane).not_to_contain_text('[OMP 错误]')
+
+
+def verify_sdk_and_cli(fixture, base, screenshots, readmodel=None):
     from playwright.sync_api import expect, sync_playwright
 
     with sync_playwright() as p:
@@ -128,6 +270,9 @@ def verify_sdk_and_cli(fixture, base, screenshots):
         row = page.locator(f'#side .item[data-uid="{fixture.uid}"]')
         expect(row).to_be_visible()
         expect(row.locator('.source-icon[data-source="omp"]')).to_be_visible()
+
+        if readmodel:
+            verify_readmodel_cases(page, base, fixture, readmodel, expect)
 
         # 2. Open SDK view, verify seeded history (thinking + tool + final answer + sleek system-reminder cards)
         open_sdk(page, fixture, expect)
@@ -461,8 +606,9 @@ def main():
         verify_stopped_discard(OmpFixture(Path(tmp)), args.screenshots)
     with tempfile.TemporaryDirectory(prefix='sessiondock-omp-test-') as tmp:
         fixture = OmpFixture(Path(tmp))
+        readmodel = seed_readmodel_cases(fixture)
         with fixture.server(BINARY) as base:
-            verify_sdk_and_cli(fixture, base, args.screenshots)
+            verify_sdk_and_cli(fixture, base, args.screenshots, readmodel=readmodel)
     with tempfile.TemporaryDirectory(prefix='sessiondock-omp-restart-') as tmp:
         fixture = OmpFixture(Path(tmp))
         verify_sdkhost_restart(fixture)

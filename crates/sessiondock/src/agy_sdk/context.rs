@@ -79,9 +79,12 @@ async fn read(process: &ProcessConfig, live: &Live) -> Result<(Value, bool), Str
         &binding.turn.runtime_id
     };
     let key = host_key(&live.sid, runtime);
-    let host = sdkhost_client::Client::attach(host_dir, &key)
+    let Some(host) = crate::sdk_common::host::attach_after_boot(host_dir, &key)
         .await
-        .map_err(|_| "无法连接当前 Agy 实例以读取上下文。")?;
+        .map_err(|_| "无法连接当前 Agy 实例以读取上下文。")?
+    else {
+        return Ok((json!({}), false));
+    };
     let status = host.status().await.map_err(|_| "无法读取 Agy 实例状态。")?;
     if status.exit.is_some() {
         return Ok((json!({}), false));

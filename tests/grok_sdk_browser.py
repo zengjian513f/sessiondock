@@ -193,6 +193,14 @@ def exercise(browser, base, fixture, screenshots):
     expect(tool_card.locator('.tool-status')).to_contain_text('✓ 完成')
     expect(tool_card.locator('.tool-out')).to_contain_text('Grok native tool result')
     expect(page.locator(".sdk-live")).to_contain_text("Grok final answer")
+    # Absolute Unix paths starting with "/" must send as ordinary prompts, not unknown slash commands.
+    expect(page.locator("#sdk-send")).to_be_enabled()
+    page.locator("#sdk-input").fill("/tmp/workspace/example.rs")
+    page.locator("#sdk-send").click()
+    page.wait_for_function("window.__grokSnapshot && !window.__grokSnapshot.running && window.__grokSnapshot.items.some(i=>i.content==='/tmp/workspace/example.rs')")
+    expect(page.locator("#sdk-input")).to_have_value("")
+    expect(page.locator(".native-sdk-pane .sdk-input-feedback")).to_be_hidden()
+    assert fixture.received("session/prompt")[-1]["params"]["prompt"][0]["text"] == "/tmp/workspace/example.rs"
     if screenshots:
         for width in (1280,390,320):
             page.set_viewport_size({'width':width,'height':900})
@@ -264,7 +272,11 @@ def exercise(browser, base, fixture, screenshots):
     assert_usage_outside_menu(page)
     assert fixture.received("x.ai/session/usage") and fixture.received("x.ai/billing")
     capture_state(page,screenshots,"usage")
-    reveal(page,"#native-sdk-mode").select_option("plan")
+    mode_select = reveal(page,"#native-sdk-mode")
+    # Grok advertises approval/mode controls but must never mount a bogus Claude permission_mode select.
+    expect(page.locator("#native-sdk-permission_mode")).to_have_count(0)
+    expect(page.locator("#sdk-send")).to_be_enabled()
+    mode_select.select_option("plan")
     page.wait_for_function("window.__grokSnapshot?.mode === 'plan'")
     assert fixture.received("session/set_mode")[-1]["params"]["modeId"] == "plan"
     close_more(page)

@@ -16,21 +16,29 @@ impl CodexSdk {
         let thread = self.inner.ensure(thread_id).await?;
         let connection = self.inner.thread_connection(thread_id).await?;
         let mut params = json!({"threadId":thread_id});
-        if let Some(model) = model_effort.0 {
+        let (next_model, next_effort) = model_effort;
+        if let Some(model) = &next_model {
             params["model"] = json!(model);
         }
-        if let Some(effort) = model_effort.1 {
+        if let Some(effort) = &next_effort {
             params["effort"] = json!(effort);
         }
         if let Some(mode) = mode {
             let summary = thread.summary();
-            let model = summary["settings"]["model"]
-                .as_str()
+            let model = next_model
+                .as_deref()
+                .or_else(|| summary["settings"]["model"].as_str())
                 .or_else(|| summary["resume"]["model"].as_str())
                 .ok_or(RpcError::Disconnected)?;
-            let effort = summary["settings"]
-                .get("effort")
-                .unwrap_or(&summary["resume"]["reasoningEffort"]);
+            let effort = next_effort
+                .as_deref()
+                .map(Value::from)
+                .unwrap_or_else(|| {
+                    summary["settings"]
+                        .get("effort")
+                        .unwrap_or(&summary["resume"]["reasoningEffort"])
+                        .clone()
+                });
             params["collaborationMode"] = json!({"mode":mode,"settings":{
                 "model":model,"reasoning_effort":effort,"developer_instructions":null}});
         }

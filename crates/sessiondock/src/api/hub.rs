@@ -68,6 +68,8 @@ pub const HUB_ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/trash/purge"),
     ("POST", "/api/audit/browser"),
     ("GET", "/api/session/file"),
+    ("POST", "/api/syntax/highlight"),
+    ("POST", "/api/session/clone"),
     ("POST", "/api/session/transfer/clone"),
     ("POST", "/api/session/transfer/start"),
     ("POST", "/api/session/transfer/cancel"),
@@ -108,7 +110,7 @@ const NOT_REGISTERED: &str = "机器未注册或已移除";
 /// `/api/nodes/<nid>/api/media/…` source before its hub check when set.
 pub fn hub_capabilities() -> Value {
     json!({
-        "backend": "rust", "hub": true, "cleanup_counts": true, "session_stop": true, "session_delete_tree": true, "session_clone_local_codex": true, "session_clone_remote": false, "session_move_remote": true, "transfer_confirm_mode": true, "session_link_lineage": true, "session_relations": true, "conversation_send": true, "conversation_path_completion": true, "voice_input": true, "codex_sdk": true, "native_sdks": {"grok":true,"agy":true,"opencode":true,"claude":true,"kiro":true,"codebuddy":true,"droid":true,"omp":true}, "storage_namespace": HUB_STORAGE_NAMESPACE,
+        "backend": "rust", "hub": true, "cleanup_counts": true, "session_stop": true, "session_delete_tree": true, "session_delete_tree_sources": ["claude","codex","grok","droid","codebuddy","omp"], "session_clone_local_codex": true, "session_clone_remote": false, "session_move_remote": true, "transfer_confirm_mode": true, "session_link_lineage": true, "session_relations": true, "conversation_send": true, "conversation_path_completion": true, "voice_input": true, "codex_sdk": true, "native_sdks": {"grok":true,"agy":true,"opencode":true,"claude":true,"kiro":true,"codebuddy":true,"droid":true,"omp":true}, "storage_namespace": HUB_STORAGE_NAMESPACE,
         "history_pages": true, "unread_batch": true, "media_continuation": true, "ui_events": true, "list_delta": true,
         "history_semantics": "limited_native"
     })
@@ -601,9 +603,9 @@ async fn dispatch(
     }
 }
 
-/// `HubHandler.read_body`: at most `BODY_LIMIT` bytes of one JSON object;
+/// `HubHandler.read_body`: at most `limit` bytes of one JSON object;
 /// chunked bodies are refused; an empty body is `{}`.
-async fn read_body(request: Request) -> Result<Map<String, Value>, Reply> {
+async fn read_body(request: Request, limit: usize) -> Result<Map<String, Value>, Reply> {
     if request.headers().contains_key(header::TRANSFER_ENCODING) {
         return Err(Reply::Invalid("chunked requests are not supported".into()));
     }
@@ -615,10 +617,10 @@ async fn read_body(request: Request) -> Result<Map<String, Value>, Reply> {
         .transpose()
         .map_err(|_| Reply::Invalid("request too large".into()))?
         .unwrap_or(0);
-    if size > BODY_LIMIT as u64 {
+    if size > limit as u64 {
         return Err(Reply::Invalid("request too large".into()));
     }
-    let bytes = axum::body::to_bytes(request.into_body(), BODY_LIMIT)
+    let bytes = axum::body::to_bytes(request.into_body(), limit)
         .await
         .map_err(|_| Reply::Invalid("request too large".into()))?;
     if bytes.is_empty() {
@@ -722,6 +724,54 @@ fn select_voice_node(
         .find(|row| row["online"] == true)
         .and_then(|row| row["id"].as_str())
         .map(str::to_string)
+}
+
+fn select_ime_node(
+    registry: &Registry,
+    explicit: Option<&str>,
+    node_param: Option<&str>,
+) -> Option<String> {
+    let public = registry.public();
+    let is_online = |id: &str| -> bool {
+        public
+            .iter()
+            .any(|row| row["id"].as_str() == Some(id) && row["online"] == true)
+    };
+    if let Some(id) = explicit {
+        return is_online(id).then(|| id.to_string());
+    }
+    let preferred = node_param
+        .map(str::trim)
+        .filter(|nid| crate::hub::identity::is_node_id(nid));
+    let pick = |allow: &dyn Fn(&Value) -> bool| -> Option<String> {
+        if let Some(loopback_id) = public.iter().find_map(|row| {
+            if row["online"] != true || !allow(row) {
+                return None;
+            }
+            let id = row["id"].as_str()?;
+            let node = registry.find(id)?;
+            let target = registry.target(&node).ok()?;
+            target.addr.ip().is_loopback().then(|| id.to_string())
+        }) {
+            return Some(loopback_id);
+        }
+        if let Some(id) = preferred
+            && public
+                .iter()
+                .any(|row| row["id"].as_str() == Some(id) && row["online"] == true && allow(row))
+        {
+            return Some(id.to_string());
+        }
+        public
+            .iter()
+            .find(|row| row["online"] == true && allow(row))
+            .and_then(|row| row["id"].as_str())
+            .map(str::to_string)
+    };
+    // Prefer nodes advertising `capabilities.web_ime == true`; fall back only to
+    // online nodes whose `web_ime` capability is not yet reported.
+    pick(&|row| row["capabilities"]["web_ime"] == true)
+        .or_else(|| pick(&|row| row["capabilities"].get("web_ime").is_none()))
 }
 
 async fn upgrade_local_ws<F, Fut>(
@@ -837,7 +887,7 @@ async fn handle(
     }
     if method == Method::POST && path == "/api/session/resources/probe" {
         let body: super::process_links::SessionProbeBody =
-            serde_json::from_value(Value::Object(read_body(request).await?))
+            serde_json::from_value(Value::Object(read_body(request, BODY_LIMIT).await?))
                 .map_err(|_| Reply::Invalid("需要会话、统计范围和探测开关".into()))?;
         let inclusive =
             crate::hub::resources::inclusive(body.scope.as_deref()).map_err(Reply::Invalid)?;
@@ -856,7 +906,7 @@ async fn handle(
     }
     if method == Method::POST && path == "/api/sessions/resolve" {
         let body = serde_json::from_value::<crate::session_links::Request>(Value::Object(
-            read_body(request).await?,
+            read_body(request, BODY_LIMIT).await?,
         ))
         .map_err(|e| Reply::Invalid(e.to_string()))?;
         return ok(
@@ -879,7 +929,7 @@ async fn handle(
         return ok(&state.groups.sync(registry, client, None).await);
     }
     if method == Method::POST && path == "/api/groups" {
-        let body = read_body(request).await?;
+        let body = read_body(request, BODY_LIMIT).await?;
         let catalog: crate::metadata::GroupCatalogUpdate =
             serde_json::from_value(Value::Object(body))
                 .map_err(|_| Reply::Invalid("需要有效的分组集合".into()))?;
@@ -971,13 +1021,13 @@ async fn handle(
         ));
     }
     if method == Method::POST && path == "/api/nodes/order" {
-        let body = read_body(request).await?;
+        let body = read_body(request, BODY_LIMIT).await?;
         return set_order(&state, &body, &headers);
     }
     if method == Method::POST
         && let Some(nid) = proxy::display_route(&path).map(str::to_string)
     {
-        let body = read_body(request).await?;
+        let body = read_body(request, BODY_LIMIT).await?;
         return set_display(&state, &nid, &body, &headers);
     }
     let mut explicit: Option<String> = None;
@@ -1044,7 +1094,7 @@ async fn handle(
         return voice_unconfigured();
     }
     if method == Method::POST && path == "/api/voice/transcribe" {
-        let mut body = read_body(request).await?;
+        let mut body = read_body(request, super::request_body_limit(&path)).await?;
         let scoped_uid = body.get("uid").and_then(Value::as_str);
         if let Some(nid) = voice_forward_node(&state, explicit.as_deref(), &query, scoped_uid) {
             body.remove("uid");
@@ -1105,7 +1155,9 @@ async fn handle(
         return voice_unconfigured();
     }
     if method == Method::GET && path == "/api/ime/ws" {
-        if let Some(ime) = state.ime.clone() {
+        if explicit.is_none()
+            && let Some(ime) = state.ime.clone()
+        {
             let shutdown = state.shutdown.clone();
             return upgrade_local_ws(
                 request,
@@ -1116,7 +1168,8 @@ async fn handle(
             )
             .await;
         }
-        if let Some(nid) = select_voice_node(registry, explicit.as_deref(), None, None) {
+        if let Some(nid) = select_ime_node(registry, explicit.as_deref(), query_str(&query, "node"))
+        {
             return forward_selected_node(
                 &state,
                 &nid,
@@ -1130,7 +1183,9 @@ async fn handle(
         return ime_unconfigured();
     }
     if let Some(upstream_path) = crate::ime::map_upstream_path(&path) {
-        if let Some(ime) = &state.ime {
+        if explicit.is_none()
+            && let Some(ime) = &state.ime
+        {
             let bytes = axum::body::to_bytes(request.into_body(), crate::ime::IME_BODY_LIMIT)
                 .await
                 .map_err(|_| Reply::Invalid("输入法请求体过大".into()))?;
@@ -1153,9 +1208,10 @@ async fn handle(
                 Err(err) => Ok(err.into_response()),
             };
         }
-        if let Some(nid) = select_voice_node(registry, explicit.as_deref(), None, None) {
+        if let Some(nid) = select_ime_node(registry, explicit.as_deref(), query_str(&query, "node"))
+        {
             let body_obj = if matches!(method, Method::POST | Method::PUT | Method::DELETE) {
-                let map = read_body(request).await?;
+                let map = read_body(request, crate::ime::IME_BODY_LIMIT).await?;
                 if map.is_empty() { None } else { Some(map) }
             } else {
                 None
@@ -1233,7 +1289,10 @@ async fn handle(
     }
     let attachment = ATTACHMENT_PATHS.contains(&path.as_str());
     let (mut body, upload) = if method == Method::POST && !attachment {
-        (Some(read_body(request).await?), None)
+        (
+            Some(read_body(request, super::request_body_limit(&path)).await?),
+            None,
+        )
     } else if method == Method::POST {
         (
             None,
@@ -1248,11 +1307,23 @@ async fn handle(
     // with descriptors that the receiving node cannot fence locally.
     if method != Method::GET && !super::transfer_fence::readonly(&path) {
         let mut uids = std::collections::BTreeSet::new();
+        super::transfer_fence::path_identities(&method, &path, &mut uids);
         if let Some(body) = &body {
             super::transfer_fence::identities(&Value::Object(body.clone()), &mut uids);
         }
         for (key, value) in &pairs {
             super::transfer_fence::identities(&json!({key:value}), &mut uids);
+        }
+        if let Some(nid) = explicit.as_deref() {
+            let scoped: Vec<String> = uids
+                .iter()
+                .filter_map(|uid| {
+                    (!uid.contains('~'))
+                        .then(|| namespace::qualify(nid, uid, true).ok())
+                        .flatten()
+                })
+                .collect();
+            uids.extend(scoped);
         }
         if state.transfers.frozen()["uids"]
             .as_array()
@@ -1277,9 +1348,23 @@ async fn handle(
             | "/api/exec/create"
     ) && let Some(body) = body.as_mut()
     {
-        crate::hub::relations::prepare_launch_parent(registry, client, body, explicit.as_deref())
-            .await?;
-        crate::hub::relations::prepare_continuation(registry, client, body).await?;
+        let query_node = query_str(&query, "node");
+        crate::hub::relations::prepare_launch_parent(
+            registry,
+            client,
+            body,
+            explicit.as_deref(),
+            query_node,
+        )
+        .await?;
+        crate::hub::relations::prepare_continuation(
+            registry,
+            client,
+            body,
+            explicit.as_deref(),
+            query_node,
+        )
+        .await?;
     }
     if path == "/api/session/predecessor"
         && let Some(body) = body.as_mut()

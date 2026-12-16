@@ -335,12 +335,14 @@ function paintAgentHistoryStatus(notice, uid, agent, item, reason) {
   }, Math.min(Math.max(1, delay), 0x7fffffff));
 }
 
+const READ_ONLY_SUBAGENT_SOURCES = new Set(['agy', 'claude', 'kiro', 'codebuddy', 'omp']);
+
 const NativeSdkView = {
   ...SdkUI.methods,
   uid: '', agent: null, pane: null, generation: 0, connected: false,
   available(uid, agent) {
     const source = String(uid || '').split(':')[0];
-    return !(agent && ['claude', 'kiro', 'codebuddy', 'omp'].includes(source))
+    return !(agent && READ_ONLY_SUBAGENT_SOURCES.has(source) && source !== 'agy')
       && (HUB_MODE ? hubSdkViewAvailable(source, nodeOf(uid)) : nativeSdkAvailable(source));
   },
   layoutToolbar() { NativeSdkControls.layout(this); },
@@ -354,6 +356,7 @@ const NativeSdkView = {
     this.lastSnapshotAt = 0; this.clearPendingSnapshot();
     this.nativeAgents = null; this.loadingUsage = false; this.raw = {}; this.usageData = {}; this.usageError = null;
     this.models = []; this.capabilities = {}; this.running = false; this.seq = -1;
+    this.reconnectDelay = 1000;
     this.stopRequest = null;
     this.historyActionReason = this.historyRevertReason = '';
     this.initialLastTurn = this.usageHistoryModel = undefined;
@@ -389,7 +392,9 @@ const NativeSdkView = {
       this.setNotice('外部只读：ACP 会话由原程序控制，历史自动更新。', 'neutral');
     } else if (this.externalObserved) {
       this.externalObserved = false;
-      this.input.placeholder = '通过 Kiro SDK 发送';
+      const source = String(this.uid || '').split(':')[0];
+      const name = SOURCES[source]?.name || NATIVE_SDK_SOURCES[source]?.title || 'Agent';
+      this.input.placeholder = `通过 ${name} SDK 发送`;
       CodexSdkCompose.paint(this);
       this.setNotice('未运行', 'idle');
     }
@@ -455,11 +460,13 @@ const NativeSdkView = {
       }
       this.capabilities = data.capabilities || data.raw?.capabilities || {};
       this.openFailed = false;
+      this.reconnectDelay = 1000;
       if (this.historyData) this.paintHistory();
       NativeSdkControls.paint(this);
+      this.fitInput();
       void this.loadModels(generation);
       if (this.capabilities.agents) void this.request('api/native-sdk/agents',{uid:this.uid}).then(response => {if(this.current(generation)){this.nativeAgents=response.agents || response.raw?.agents || response.raw?.data || response.raw;NativeSdkControls.paintSettings(this);}}).catch(()=>{});
-      void NativeSdkControls.loadUsage(this, /^(agy|kiro|droid):/.test(this.uid) ? 'auto' : true);
+      void NativeSdkControls.loadUsage(this, /^(agy|claude|kiro|droid):/.test(this.uid) ? 'auto' : true);
       this.connectEvents(generation);
     } catch (error) {
       if (this.current(generation)) {
@@ -470,7 +477,8 @@ const NativeSdkView = {
               || (typeof findTermForSession === 'function' && !!findTermForSession(this.uid))));
         if (kiroBusy) {
           this.readOnly = true;
-          this.syncComposer?.();
+          sdkSyncSettings(this);
+          NativeSdkControls.paint(this);
           this.setNotice(error.message || 'CLI 终端会话正在运行，请先停止 CLI 终端会话后再启动 SDK 模式。', 'blocked');
         } else {
           this.setNotice(`无法打开 SDK 模式：${error.message}`, 'blocked');
@@ -485,6 +493,7 @@ const NativeSdkView = {
     if (this.es || this.readOnly) return;
     let {raw: snapshotRaw, version: snapshotVersion} = this.wireSnapshot || {};
     this.openSdkEventStream(generation, 'api/native-sdk/events', {snapshot_delta: '1'}, {
+      onResumed: () => { this.reconnectDelay = 1000; },
       onStall: () => this.reconnect(true),
       onPacket: (packet, event) => {
         if (packet.method === 'bridge/stopped') {
@@ -579,11 +588,12 @@ const NativeSdkView = {
       this.setConnected(false);
       this.setNotice(this.reconnecting ? '重连中' : '载入中', 'connecting');
     }
-    this.reconnectTimer = setTimeout(() => {
+    this.reconnectDelay ||= 1000;
+    SdkUI.scheduleRetry(this, 'reconnectTimer', 'reconnectDelay', () => {
       if (!this.current(generation)) return;
       if (observe) this.connectEvents(generation);
       else void this.start(generation, true);
-    }, 1000);
+    });
   },
 
   clearInputReceipt() {
@@ -1143,8 +1153,10 @@ const NativeSdkView = {
     paintSelectedAgentStatus(this.uid, this.agent);
     const send=this.pane.querySelector('#sdk-send');SdkUI.setSendButtonMode(send,this.running?'queue':'send');
     sdkSyncSettings(this);
-    send.title=this.running?'当前任务结束后发送；尚未投递的排队消息可撤销':'开始新回合';
-    if(SdkUI.canSteer(this))send.title+='；Ctrl+Enter 引导当前任务';
+    if(!send.disabled){
+      send.title=this.running?'当前任务结束后发送；尚未投递的排队消息可撤销':'开始新回合';
+      if(SdkUI.canSteer(this))send.title+='；Ctrl+Enter 引导当前任务';
+    }
     SdkUI.paintSend(this);
     const retryReason=raw.retry?.error?.message || raw.retry?.message || raw.retry?.reason;
     const scheduledRetry=raw.retry?.delay_seconds;
@@ -1722,8 +1734,8 @@ const SdkView = new Proxy({
   available(uid, agent) { return CodexSdkView.available(uid,agent) || NativeSdkView.available(uid,agent); },
   historyOnlyReason(uid, agent) {
     const source = sessionSourceOf(uid);
-    return agent && ['agy', 'claude', 'kiro', 'codebuddy'].includes(source)
-      ? `${SOURCES[source].name} 子代理由主会话管理。请切回主会话。` : '';
+    return agent && READ_ONLY_SUBAGENT_SOURCES.has(source)
+      ? `${SOURCES[source]?.name || source} 子代理由主会话管理。请切回主会话。` : '';
   },
   views: new Map(),
   selection: null,
@@ -1879,7 +1891,7 @@ const SdkView = new Proxy({
     this.active.retryOpen();
   },
   runningFor(uid, agent) {
-    return (agent && /^(codex|droid):/.test(uid) && S.liveSdk.has(`${uid}:${agent}`)) || !agent && ((String(uid).startsWith('kiro:') && S.liveSdk.has(uid))
+    return (agent && !READ_ONLY_SUBAGENT_SOURCES.has(sessionSourceOf(uid)) && S.liveSdk.has(`${uid}:${agent}`)) || !agent && ((String(uid).startsWith('kiro:') && S.liveSdk.has(uid))
       || (this.selection?.key === viewKey(uid,agent)
         ? this.selection.runningSdk ?? S.liveSdk.has(uid) : S.liveSdk.has(uid)));
   },

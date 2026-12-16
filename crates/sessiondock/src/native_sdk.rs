@@ -10,14 +10,18 @@ pub(crate) use input_queue::{Input as QueuedInput, REQUEST_CONFLICT};
 
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
+
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
 
 enum Provider {
     Grok(Arc<crate::grok_sdk::Bridge>),
@@ -57,7 +61,8 @@ pub struct NativeSdks {
     binding_path: Option<PathBuf>,
     model_cache_dir: Option<PathBuf>,
     profiles: BTreeMap<String, crate::lifecycle::launcher::CliProfile>,
-    model_catalogs: Mutex<BTreeMap<String, (String, Value)>>,
+    model_catalogs: Mutex<BTreeMap<String, (String, u64, Value)>>,
+    model_refresh_at: Mutex<BTreeMap<String, Instant>>,
     model_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     input_queue: input_queue::Journal,
     queue_workers: Mutex<BTreeSet<String>>,
@@ -198,6 +203,7 @@ impl NativeSdks {
             model_cache_dir,
             profiles,
             model_catalogs: Mutex::new(BTreeMap::new()),
+            model_refresh_at: Mutex::new(BTreeMap::new()),
             model_locks: Mutex::new(BTreeMap::new()),
             input_queue,
             queue_workers: Mutex::new(BTreeSet::new()),
@@ -288,6 +294,15 @@ impl NativeSdks {
         Ok(())
     }
 
+    pub(crate) fn is_stopped(&self, target: &Value) -> bool {
+        let canonical = self.canonical_target(target);
+        let scope = input_queue::scope(&canonical);
+        self.stopped
+            .lock()
+            .expect("SDK stopped scopes")
+            .contains(&scope)
+    }
+
     async fn guard_managed_cli(&self, source: &str, target: &Value) -> Result<(), String> {
         use crate::lifecycle::model::{BindingState, Source, State};
         let cli_source = match source {
@@ -295,6 +310,9 @@ impl NativeSdks {
             "droid" => Source::Droid,
             "claude" => Source::Claude,
             "omp" => Source::Omp,
+            "codebuddy" => Source::Codebuddy,
+            "grok" => Source::Grok,
+            "agy" => Source::Agy,
             _ => return Ok(()),
         };
         let uid = if cli_source == Source::Droid {
@@ -324,10 +342,10 @@ impl NativeSdks {
             )
         };
         let records = service.list(0, usize::MAX).await.map_err(|_| unavailable)?;
-        for record in records.iter().filter(|record| {
-            record.spec().source() == cli_source
-                && (cli_source != Source::Claude || record.spec().launch().initializes_claude())
-        }) {
+        for record in records
+            .iter()
+            .filter(|record| record.spec().source() == cli_source)
+        {
             let owns = record.declared_uid() == Some(uid)
                 || record.binding().is_some_and(|binding| {
                     binding.state() == BindingState::Confirmed && binding.spec().uid() == uid
@@ -356,7 +374,10 @@ impl NativeSdks {
         let target = &target;
         let source = target["source"].as_str().unwrap_or_default();
         let uid = target["uid"].as_str().ok_or("SDK 缺少 UID")?;
-        let _mode = if matches!(source, "kiro" | "droid" | "claude" | "omp") {
+        let _mode = if matches!(
+            source,
+            "kiro" | "droid" | "claude" | "omp" | "codebuddy" | "grok" | "agy"
+        ) {
             Some(
                 self.mode_lock(source, target["native_uid"].as_str().unwrap_or(uid))
                     .lock_owned()
@@ -677,12 +698,30 @@ impl NativeSdks {
         }
         let uid = target["uid"].as_str().unwrap_or_default();
         let mode_action = match source {
-            "claude" | "droid" => !matches!(method, "interrupt" | "respond"),
+            "claude" | "droid" | "codebuddy" | "omp" | "grok" | "agy" => !matches!(
+                method,
+                "interrupt"
+                    | "respond"
+                    | "models"
+                    | "steer"
+                    | "usage"
+                    | "billing"
+                    | "rewind_points"
+                    | "agents"
+                    | "commands"
+            ),
             "kiro" => matches!(
                 method,
-                "open" | "turn" | "settings" | "compact" | "fork" | "stop" | "close" | "reattach"
+                "open"
+                    | "turn"
+                    | "settings"
+                    | "compact"
+                    | "fork"
+                    | "rename"
+                    | "stop"
+                    | "close"
+                    | "reattach"
             ),
-            "omp" => matches!(method, "open" | "discard"),
             _ => false,
         };
         let mut _mode = if mode_action && !uid.is_empty() {
@@ -706,8 +745,8 @@ impl NativeSdks {
         // Stop releases the binding and bridge session but retains the
         // creation receipt. Discard can retire that receipt without opening it,
         // including after a restart clears the in-memory stopped set.
-        let released_creation = matches!(source, "claude" | "omp")
-            && method == "discard"
+        let released_creation = method == "discard"
+            && source != "opencode"
             && target["agent"].as_str().is_none_or(str::is_empty)
             && target["uid"].as_str().is_some_and(|uid| {
                 self.receipt(uid).is_some_and(|row| {
@@ -716,27 +755,33 @@ impl NativeSdks {
                         && row["cwd"] == target["cwd"]
                 }) && match source {
                     "claude" => !self.claude_sdk_bound(uid),
-                    _ => !self
-                        .bindings
-                        .lock()
-                        .expect("SDK bindings")
-                        .contains_key(&scope),
+                    _ => {
+                        !self
+                            .bindings
+                            .lock()
+                            .expect("SDK bindings")
+                            .contains_key(&scope)
+                            && !self.loaded_uids().iter().any(|loaded| loaded == uid)
+                    }
                 }
             });
-        if method == "open" {
+        let is_stopped = if method == "open" {
             self.stopped
                 .lock()
                 .expect("SDK stopped scopes")
                 .remove(&scope);
-        } else if !released_creation
-            && self
+            false
+        } else {
+            let stopped = self
                 .stopped
                 .lock()
                 .expect("SDK stopped scopes")
-                .contains(&scope)
-        {
-            return Err("SDK 会话已停止，请先启动会话".into());
-        }
+                .contains(&scope);
+            if stopped && !released_creation && method != "models" {
+                return Err("SDK 会话已停止，请先启动会话".into());
+            }
+            stopped
+        };
         if self.cli_missing(source) {
             return Err(format!("此机器未安装或无法执行 {source} 客户端"));
         }
@@ -745,9 +790,19 @@ impl NativeSdks {
             .get(source)
             .ok_or_else(|| format!("此机器未配置 {source} SDK 模式"))?;
         if method == "models"
-            && (target["uid"].as_str().is_none_or(str::is_empty) || source == "agy")
+            && (target["uid"].as_str().is_none_or(str::is_empty)
+                || matches!(source, "agy" | "omp")
+                || is_stopped)
         {
-            return self.cached_models(source, bridge, &target, &input).await;
+            let mut query_target = target.clone();
+            if is_stopped
+                && let Some(obj) = query_target.as_object_mut()
+            {
+                obj.remove("uid");
+            }
+            return self
+                .cached_models(source, bridge, &query_target, &input)
+                .await;
         }
         if matches!(method, "create" | "fork") || (source == "droid" && method == "compact") {
             let rows = self.receipts.lock().expect("SDK receipts");
@@ -789,8 +844,11 @@ impl NativeSdks {
                 );
             }
         }
-        if source == "kiro" && matches!(method, "compact" | "settings") {
-            let startup = if method == "settings" {
+        if (source == "kiro" && matches!(method, "compact" | "settings"))
+            || (source == "omp" && matches!(method, "compact" | "shell"))
+            || (matches!(source, "agy" | "grok") && method == "compact")
+        {
+            let startup = if source == "kiro" && method == "settings" {
                 input.clone()
             } else {
                 json!({})
@@ -812,8 +870,12 @@ impl NativeSdks {
         let dispatched = if released_creation {
             match bridge {
                 Provider::Claude(bridge) => bridge.discard_released_creation(uid),
+                Provider::Codebuddy(bridge) => bridge.discard_released_creation(uid),
+                Provider::Droid(bridge) => bridge.discard_released_creation(uid),
                 Provider::Omp(bridge) => bridge.discard_released_creation(uid),
-                _ => unreachable!(),
+                Provider::Grok(bridge) => bridge.discard_released_creation(uid).await,
+                Provider::Agy(bridge) => bridge.discard_released_creation(uid).await,
+                Provider::Kiro(_) | Provider::OpenCode(_) => unreachable!(),
             }
         } else {
             dispatch!(
@@ -848,13 +910,18 @@ impl NativeSdks {
                 result["session_id"].as_str().ok_or("回退缺少目标 SID")?,
             )?;
         }
-        // Native compaction/rewind and boundary forks retire their source
-        // transport. Recovery must not reopen that source as an active writer.
-        if source == "droid"
+        // Native compaction/rewind and session-switching forks retire their
+        // source transport. Recovery must not reopen that source as an active writer.
+        if (source == "droid"
             && (matches!(method, "compact" | "rewind")
                 || method == "fork" && input.get("before").is_some_and(|value| !value.is_null()))
             && result["session_id"].is_string()
-            && result["session_id"] != target["session_id"]
+            && result["session_id"] != target["session_id"])
+            || (source == "omp"
+                && method == "fork"
+                && result["session_id"].is_string()
+                && (result["session_id"] != target["session_id"]
+                    || result["uid"] != target["uid"]))
         {
             self.remember_binding(&target, false)?;
         }
@@ -1022,17 +1089,74 @@ impl NativeSdks {
         }
     }
 
+    fn model_cache_file(&self, key: &str, source: &str) -> Option<PathBuf> {
+        let dir = self.model_cache_dir.as_ref()?;
+        if source == "opencode" {
+            let digest = Sha256::digest(key.as_bytes());
+            let mut suffix = String::with_capacity(16);
+            for byte in &digest[..8] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut suffix, "{byte:02x}");
+            }
+            Some(dir.join(format!("sdk-opencode-{suffix}.json")))
+        } else {
+            Some(dir.join(format!("sdk-{source}.json")))
+        }
+    }
+
     fn save_model_catalog(&self, key: &str, source: &str, fp: &str, value: &Value) {
         if !crate::model_cache::has_models(value) {
             return;
         }
+        let now = crate::model_cache::now_ms();
         self.model_catalogs
             .lock()
             .expect("SDK model catalogs")
-            .insert(key.to_owned(), (fp.to_owned(), value.clone()));
-        if let Some(dir) = &self.model_cache_dir {
-            let _ = crate::model_cache::save(&dir.join(format!("sdk-{source}.json")), fp, value);
+            .insert(key.to_owned(), (fp.to_owned(), now, value.clone()));
+        if let Some(path) = self.model_cache_file(key, source) {
+            let _ = crate::model_cache::save(&path, fp, value);
         }
+    }
+
+    fn spawn_model_refresh(
+        self: &Arc<Self>,
+        source: &str,
+        key: String,
+        fp: String,
+        target: Value,
+    ) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        {
+            let mut last = self.model_refresh_at.lock().expect("SDK model refresh");
+            if last
+                .get(&key)
+                .is_some_and(|at| at.elapsed() < MODEL_CACHE_TTL)
+            {
+                return;
+            }
+            last.insert(key.clone(), Instant::now());
+        }
+        let sdks = self.clone();
+        let source = source.to_owned();
+        tokio::spawn(async move {
+            if sdks.shutdown.is_cancelled() {
+                return;
+            }
+            let lock = sdks.model_lock(&key);
+            let _guard = lock.lock().await;
+            let Some(bridge) = sdks.providers.get(source.as_str()) else {
+                return;
+            };
+            if let Ok(result) = dispatch!(
+                bridge,
+                bridge,
+                bridge.call("models", target, json!({"refresh": true})).await
+            ) {
+                sdks.save_model_catalog(&key, &source, &fp, &result);
+            }
+        });
     }
 
     fn agy_sdk_catalog(cat: &crate::lifecycle::models::Catalog) -> Value {
@@ -1052,24 +1176,7 @@ impl NativeSdks {
         json!({
             "models": models,
             "data": models,
-            "capabilities": {
-                "send": true,
-                "create": true,
-                "resume": true,
-                "stream": true,
-                "rename": true,
-                "interrupt": true,
-                "steer": true,
-                "respond": false,
-                "approvals": false,
-                "questions": false,
-                "models": true,
-                "model_per_turn": true,
-                "shared_tui": false,
-                "usage": true,
-                "settings": true,
-                "mode": true,
-            },
+            "capabilities": crate::agy_sdk::capabilities(),
         })
     }
 
@@ -1117,7 +1224,7 @@ impl NativeSdks {
                     self.save_model_catalog(&key, source, &fp, &live_val);
                 }
             }
-            ("claude" | "codebuddy" | "droid" | "grok" | "omp", _) => {
+            ("claude" | "codebuddy" | "droid" | "grok" | "omp" | "opencode", _) => {
                 self.save_model_catalog(&key, source, &fp, result);
             }
             _ => {}
@@ -1125,7 +1232,7 @@ impl NativeSdks {
     }
 
     async fn cached_models(
-        &self,
+        self: &Arc<Self>,
         source: &str,
         bridge: &Provider,
         target: &Value,
@@ -1144,7 +1251,8 @@ impl NativeSdks {
         let lock = self.model_lock(&key);
         let _guard = lock.lock().await;
         if !refresh {
-            if let Some((saved_fp, value)) = self
+            let ttl_ms = MODEL_CACHE_TTL.as_millis() as u64;
+            if let Some((saved_fp, updated_at, value)) = self
                 .model_catalogs
                 .lock()
                 .expect("SDK model catalogs")
@@ -1153,17 +1261,24 @@ impl NativeSdks {
                 && saved_fp == fp
                 && crate::model_cache::has_models(&value)
             {
+                if crate::model_cache::now_ms().saturating_sub(updated_at) >= ttl_ms {
+                    drop(_guard);
+                    self.spawn_model_refresh(source, key, fp, target.clone());
+                }
                 return Ok(value);
             }
-            if let Some(dir) = &self.model_cache_dir
-                && let Some((_, value)) =
-                    crate::model_cache::load(&dir.join(format!("sdk-{source}.json")), &fp)
+            if let Some(path) = self.model_cache_file(&key, source)
+                && let Some((updated_at, value)) = crate::model_cache::load(&path, &fp)
                 && crate::model_cache::has_models(&value)
             {
                 self.model_catalogs
                     .lock()
                     .expect("SDK model catalogs")
-                    .insert(key.clone(), (fp, value.clone()));
+                    .insert(key.clone(), (fp.clone(), updated_at, value.clone()));
+                if crate::model_cache::now_ms().saturating_sub(updated_at) >= ttl_ms {
+                    drop(_guard);
+                    self.spawn_model_refresh(source, key, fp, target.clone());
+                }
                 return Ok(value);
             }
             if source == "agy"
@@ -1189,12 +1304,29 @@ impl NativeSdks {
                 return Ok(value);
             }
         }
+        self.model_refresh_at
+            .lock()
+            .expect("SDK model refresh")
+            .insert(key.clone(), Instant::now());
         let result = dispatch!(
             bridge,
             bridge,
             bridge.call("models", target.clone(), input.clone()).await
         )?;
         self.save_model_catalog(&key, source, &fp, &result);
+        if refresh
+            && matches!(source, "agy" | "kiro")
+            && let Some(service) = self.lifecycle.clone()
+        {
+            let lifecycle_source = if source == "agy" {
+                crate::lifecycle::model::Source::Agy
+            } else {
+                crate::lifecycle::model::Source::Kiro
+            };
+            tokio::spawn(async move {
+                let _ = service.models(lifecycle_source, true).await;
+            });
+        }
         Ok(result)
     }
 
@@ -1411,9 +1543,14 @@ impl NativeSdks {
                 {
                     return Err("Kiro 原生引导只支持文字；附件请保留普通排队发送。".into());
                 }
+                let uid = target["uid"].as_str().unwrap_or_default();
+                let native_key = target["agent"]
+                    .as_str()
+                    .filter(|agent| !agent.is_empty())
+                    .map_or_else(|| uid.to_owned(), |agent| format!("{uid}:{agent}"));
                 let (snapshot, _) = self.subscribe(
                     target["source"].as_str().unwrap_or_default(),
-                    target["uid"].as_str().unwrap_or_default(),
+                    &native_key,
                 )?;
                 if snapshot["raw"]["running"] != true {
                     return Err("当前没有可引导的运行中任务；输入仍保留在普通队列。".into());
@@ -1513,7 +1650,7 @@ impl NativeSdks {
         input: Value,
     ) -> Result<Value, String> {
         let target = self.canonical_target(&target);
-        let _mode = if matches!(source, "kiro" | "droid" | "claude" | "omp") {
+        let mut _mode = if matches!(source, "kiro" | "droid" | "claude" | "omp") {
             Some(
                 self.mode_lock(
                     source,
@@ -1541,6 +1678,17 @@ impl NativeSdks {
             .providers
             .get(source)
             .ok_or_else(|| format!("此机器未配置 {source} SDK 模式"))?;
+        if source == "droid" && method == "turn" {
+            // Confirm the Droid session is open under `_mode`, then release
+            // the mode gate before awaiting Droid's JSON-RPC admission ACK so
+            // explicit `stop` can kill a stdin-blocked child immediately.
+            dispatch!(
+                provider,
+                bridge,
+                bridge.call("open", target.clone(), json!({})).await
+            )?;
+            _mode = None;
+        }
         dispatch!(provider, bridge, bridge.call(method, target, input).await)
     }
 
@@ -1687,8 +1835,10 @@ impl NativeSdks {
         }
         // Observe a restored receipt on its original host generation. Opening
         // a new host here would erase the terminal state of the previous one.
-        let observing_host = matches!(source, "kiro" | "claude" | "codebuddy" | "droid" | "omp")
-            && !first.runtime_state.is_empty();
+        let observing_host = matches!(
+            source,
+            "kiro" | "claude" | "codebuddy" | "droid" | "omp" | "grok"
+        ) && !first.runtime_state.is_empty();
         if !observing_host {
             let method = if source == "agy" {
                 "observe_queue"

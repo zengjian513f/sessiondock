@@ -1,5 +1,8 @@
 //! Explicit native extensions; no transcript rewriting or model-emulated commands.
-use super::{Bridge, Session, background, capabilities, live, required, target_key};
+use super::{
+    AttemptRecord, Bridge, Session, background, capabilities, fresh_id, is_native_error_code, live,
+    required, target_key,
+};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
 
@@ -45,7 +48,7 @@ impl Bridge {
         };
         let output = match result {
             Ok(Ok(result)) => background::queried_output(&result, sid, task),
-            Ok(Err(error)) if error == "grok_sdk_native_error: code -32601" => {
+            Ok(Err(error)) if is_native_error_code(&error, -32601) => {
                 state.extensions.insert("background_output".into(), false);
                 None
             }
@@ -124,7 +127,7 @@ impl Bridge {
             Ok(_) => Some(true),
             // Method-not-found is the only reliable negative capability signal.
             // Invalid params/auth/account/model errors remain visible failures.
-            Err(error) if error == "grok_sdk_native_error: code -32601" => Some(false),
+            Err(error) if is_native_error_code(error, -32601) => Some(false),
             _ => None,
         };
         if let Some(supported) = supported {
@@ -140,29 +143,47 @@ impl Bridge {
         method: &str,
         input: &Value,
     ) -> Result<Value, String> {
-        let request_id = required(input, "request_id")?;
+        let request_id = if method == "rename" {
+            input["request_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(fresh_id)
+        } else {
+            required(input, "request_id")?.to_owned()
+        };
         let key = format!("{}:{method}:{request_id}", session.uid);
         // Cache every dispatched outcome, including an uncertain transport error.
         // A lost ACK cannot repeat a fork, compaction or conversation rewind.
         let mut mutations = self.mutations.lock().await;
-        if let Some(result) = mutations.get(&key) {
-            return result.clone();
+        if let Some(record) = mutations.get(&key) {
+            return record.check(input)?;
         }
-        // Settings use ACP's own live controls, independently of prompt
+        // Settings and rename use ACP's own live controls, independently of prompt
         // execution. Let the native peer decide which updates it can apply.
-        if method == "settings" {
+        if matches!(method, "settings" | "rename") {
             self.check_conflict(&session.sid, &session.path, Some(session.connection.pid))
                 .await?;
             mutations.insert(
                 key.clone(),
-                Err(
-                    "grok_sdk_mutation_unknown: operation dispatched before service restart".into(),
-                ),
+                AttemptRecord::WithInput {
+                    input: input.clone(),
+                    result: Err(
+                        "grok_sdk_mutation_unknown: operation dispatched before service restart"
+                            .into(),
+                    ),
+                },
             );
             self.save_attempts("mutations.json", &mutations)?;
             let result = self.mutate_once(&session, method, input).await;
             self.observe_extension(&session, method, &result);
-            mutations.insert(key, result.clone());
+            mutations.insert(
+                key,
+                AttemptRecord::WithInput {
+                    input: input.clone(),
+                    result: result.clone(),
+                },
+            );
             self.save_attempts("mutations.json", &mutations)?;
             return result;
         }
@@ -181,12 +202,23 @@ impl Bridge {
         }
         mutations.insert(
             key.clone(),
-            Err("grok_sdk_mutation_unknown: operation dispatched before service restart".into()),
+            AttemptRecord::WithInput {
+                input: input.clone(),
+                result: Err(
+                    "grok_sdk_mutation_unknown: operation dispatched before service restart".into(),
+                ),
+            },
         );
         self.save_attempts("mutations.json", &mutations)?;
         let result = self.mutate_once(&session, method, input).await;
         self.observe_extension(&session, method, &result);
-        mutations.insert(key, result.clone());
+        mutations.insert(
+            key,
+            AttemptRecord::WithInput {
+                input: input.clone(),
+                result: result.clone(),
+            },
+        );
         self.save_attempts("mutations.json", &mutations)?;
         result
     }
@@ -201,6 +233,19 @@ impl Bridge {
             self.configure(&session.connection, &session.sid, input, &session.live)
                 .await?;
             return Ok(self.receipt(session));
+        }
+        if method == "rename" {
+            return session
+                .connection
+                .request(
+                    "x.ai/session/rename",
+                    json!({
+                        "sessionId": session.sid,
+                        "cwd": session.cwd,
+                        "title": required(input, "title")?
+                    }),
+                )
+                .await;
         }
         let (native, params) = match method {
             "compact" => (

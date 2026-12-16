@@ -45,7 +45,7 @@
     const row = data.session;
     document.title = `${row.title || row.sid} · 会话信息`;
     $('#info-open').href = conversationUrl(row); $('#info-open').hidden = false;
-    const facts = [['机器', row.node_name || row.node_id || '本机'], ['Agent', row.source], ['SID', row.sid], ['目录', row.cwd || '—'], ['创建时间', row.created || '—'], ['更新时间', row.updated || '—']];
+    const facts = [['机器', row.node_name || row.node_id || '本机'], ['Agent', sourceLabels[row.source] || row.source], ['SID', row.sid], ['目录', row.cwd || '—'], ['创建时间', row.created || '—'], ['更新时间', row.updated || '—']];
     $('#info-summary').innerHTML = `<h2>${esc(row.title || row.sid)}</h2><dl class="si-facts">${facts.map(([k,v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>`;
     $('#info-summary').hidden = false; $('#info-relations').hidden = false; $('#info-hints').hidden = !row.relations_top_level;
     for (const [side, all, direct] of [['predecessor', data.ancestors, data.predecessors], ['successor', data.descendants, data.successors]]) {

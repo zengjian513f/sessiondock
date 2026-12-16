@@ -19,7 +19,7 @@ import time
 from agent_usage_prices import synced_prices
 from agent_usage_kiro import CACHE_FACTOR, metered_turns
 
-SOURCES = ('codex', 'claude', 'grok', 'agy', 'kiro', 'droid', 'opencode', 'codebuddy')
+SOURCES = ('codex', 'claude', 'grok', 'agy', 'kiro', 'droid', 'opencode', 'codebuddy', 'omp')
 UTC = timezone.utc
 TOKEN_KEYS = ('input', 'output', 'cache_read', 'cache_write', 'cache_write_long')
 CODEX_COUNTER_KEYS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens')
@@ -273,6 +273,39 @@ def parse_usage_record(source, row, state, path, offset):
         return [{**event(f"{sid}:{row.get('step_index',offset)}", row.get('created_at'), row.get('model') or state.get('model'),
                       {'input': row.get('input_tokens'), 'output': row.get('output_tokens'),
                        'cache_read': row.get('cache_read_tokens', 0)}), 'sid':sid}]
+    if source == 'omp':
+        if kind == 'session':
+            if row.get('id'):
+                state['sid'] = row['id']
+            return []
+        if kind == 'message':
+            msg = row.get('message') or {}
+            if msg.get('role') != 'assistant':
+                return []
+            u = msg.get('usage') or {}
+            when = row.get('timestamp') or msg.get('timestamp')
+            model = msg.get('model') or ''
+            provider = msg.get('provider') or ''
+        elif kind == 'model_usage':
+            u = row.get('usage') or {}
+            when = row.get('timestamp')
+            model = row.get('model') or ''
+            provider = row.get('provider') or ''
+        else:
+            return []
+        if not isinstance(u, dict) or not any(number(u.get(k)) and u.get(k) > 0 for k in ('input', 'output', 'cacheRead', 'cacheWrite')):
+            return []
+        if provider and model and not model.startswith(provider + '/'):
+            model = f"{provider}/{model}"
+        # Forked OMP sessions verbatim-copy parent entries with identical id + timestamp.
+        entry_id = row.get('id')
+        ident = f"{kind}:{entry_id}:{when or ''}" if entry_id else f"{kind}:{state.get('sid', path.stem)}:{when or ''}:{offset}"
+        cost_obj = u.get('cost')
+        native_cost = cost_obj.get('total') if isinstance(cost_obj, dict) else None
+        return [event(ident, when, model,
+                      {'input': u.get('input', 0), 'output': u.get('output', 0),
+                       'cache_read': u.get('cacheRead', 0), 'cache_write': u.get('cacheWrite', 0)},
+                      native_cost=native_cost)]
     return []
 
 
@@ -342,7 +375,7 @@ class Ownership:
                     self.moves.setdefault(key, []).append((at, not outgoing))
             if not outgoing:
                 continue
-            for source in {m.get('source') for m in members} & {'codex','claude','grok','codebuddy'}:
+            for source in {m.get('source') for m in members} & {'codex','claude','grok','codebuddy','omp'}:
                 manifest = Path(trash) / f"move-{op['id']}-{source}" / 'manifest.json' if trash else None
                 saved = read_json(manifest, {}) if manifest else {}
                 records = saved.get('files', [])
@@ -567,6 +600,8 @@ def discover(root, source):
                 'grok': '*/*/usage.json'}
     if source == 'droid':
         return root.parent.joinpath('logs').glob('droid-log-single.log*')
+    if source == 'omp':
+        return (p for p in root.glob('**/*.jsonl') if not p.name.startswith('.') and p.name != 'changes.jsonl')
     return root.glob(patterns[source])
 
 
@@ -864,6 +899,11 @@ def summarize(ledger, config, settings, prices, statuses, now, ownership=None):
                     part['requests'] += 1
                     cost = None if item['partial'] or price_at is None or item['at'] is None else model_price(
                         model, item['tokens'], prices, price_at, aggregate=source=='grok', tier=tier)
+                    if cost is None and source == 'omp' and not item['partial'] and price_at is not None and item['at'] is not None:
+                        if '/' in model:
+                            cost = model_price(model.rsplit('/', 1)[-1], item['tokens'], prices, price_at, tier=tier)
+                        if cost is None and number(item.get('native_cost')):
+                            cost = item['native_cost']
                     upper = cost
                     if cost is not None and item.get('cache_ttl_unknown'):
                         tokens = dict(item['tokens'])
@@ -877,8 +917,14 @@ def summarize(ledger, config, settings, prices, statuses, now, ownership=None):
                         part['api_usd'] += cost
                         part['api_usd_max'] += upper
                         range_extra += upper - cost
-                        base_amount += model_price(model, item['tokens'], prices, price_at,
-                                                  aggregate=source=='grok', long_context=False, tier=tier) or 0
+                        base = model_price(model, item['tokens'], prices, price_at,
+                                           aggregate=source=='grok', long_context=False, tier=tier)
+                        if base is None and source == 'omp':
+                            if '/' in model:
+                                base = model_price(model.rsplit('/', 1)[-1], item['tokens'], prices, price_at, long_context=False, tier=tier)
+                            if base is None:
+                                base = cost
+                        base_amount += base or 0
                         if item['at'] <= estimate_until:
                             estimate_cost = cost
                             if source == 'codex' and tier == 'ultrafast':

@@ -9,7 +9,7 @@ SOURCES = "codex claude grok opencode agy kiro droid codebuddy".split()
 # the form-specific calls below exercise valid options in the wrong context.
 CREATE = "mode source cwd prompt prompt-file parent no-parent model effort request-id wait timeout create-cwd"
 COMMANDS = {
-    "nodes": "", "models": "mode source cwd", "list": "source project active since force",
+    "nodes": "", "models": "mode source cwd refresh", "list": "source project active since force",
     "search": "source limit regex case word", "resolve": "source sid record exact", "create": CREATE + " ephemeral detach",
     "continue": CREATE, "resume": "mode prompt prompt-file request-id wait timeout",
     "send": "mode prompt prompt-file model effort request-id wait timeout agent",
@@ -24,7 +24,7 @@ COMMANDS = {
     "rewind": "before last-seen confirm request-id", "move": "to members confirm operation-id status cancel plan",
     "delete": "tree confirm members request-id status record", "trash": "confirm members",
 }
-FLAGS = set("ephemeral detach create-cwd no-parent wait once plan active link force confirm tree clear status cancel regex case word exact".split())
+FLAGS = set("ephemeral detach create-cwd no-parent wait once plan active link force confirm tree clear status cancel regex case word exact refresh".split())
 SOURCE_ALIAS = set("models list search resolve create continue".split())
 
 
@@ -74,6 +74,7 @@ def invalid_options(binary, report=None):
         return (source, argv[0], " ".join(argv[1:]), "rejected", expected)
     with ThreadPoolExecutor(max_workers=6) as pool:
         rows = list(pool.map(rejected, cases()))
+    check_omp_and_refresh_options(binary)
     if report is not None:
         import csv
         with Path(report).open("w", newline="") as f:
@@ -81,6 +82,28 @@ def invalid_options(binary, report=None):
             writer.writerow(("source", "command", "arguments", "result", "diagnostic"))
             writer.writerows(rows)
     print(f"PASS {len(rows)} invalid command/option contexts, {len(SOURCES)} sources, {len(COMMANDS)} commands", flush=True)
+
+
+def check_omp_and_refresh_options(binary):
+    """M17: Offline OMP --cwd rejection and models --refresh grammar checks."""
+    env = {"PATH": os.defpath, "SESSIONDOCK_URL": "invalid-service", "TOKIO_WORKER_THREADS": "1"}
+    # Offline syntax rejection must happen before Client::new parses SESSIONDOCK_URL.
+    p = subprocess.run(
+        [str(binary), "models", "--source", "omp", "--cwd", "/example"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    assert p.returncode and "--cwd" in p.stderr and "RelativeUrlWithoutBase" not in p.stderr, p.stderr
+    # Valid --refresh forms must pass args.check() and reach Client::new (RelativeUrlWithoutBase).
+    for argv in (
+        ["models", "--source", "claude", "--refresh"],
+        ["models", "--source", "omp", "--mode", "cli", "--refresh"],
+    ):
+        p = subprocess.run([str(binary), *argv], capture_output=True, text=True, env=env, timeout=15)
+        assert p.returncode and "--refresh" not in p.stderr and "RelativeUrlWithoutBase" in p.stderr, (argv, p.stderr)
+    print("PASS offline OMP models --cwd rejection and models --refresh grammar", flush=True)
 
 
 def check_node_routing(cmd, source, uid):

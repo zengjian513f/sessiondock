@@ -797,14 +797,16 @@ impl SearchCache {
     }
 
     fn write(&self, path: &Path, header: &Value, cached: &Cached) -> io::Result<()> {
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = path.parent().expect("cache file has a parent");
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let temp = dir.join(format!(
-            "{TEMP_PREFIX}{}-{}",
+            "{TEMP_PREFIX}{}-{seq}-{}",
             std::process::id(),
             path.file_name().and_then(|n| n.to_str()).unwrap_or("entry")
         ));
         let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

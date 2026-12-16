@@ -27,17 +27,24 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
         .to_owned();
     let cwd = head
         .and_then(|head| head["cwd"].as_str())
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
         .unwrap_or("(未知)")
         .to_owned();
     let title = head
         .and_then(|head| head["title"].as_str())
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
         .unwrap_or("新建 Droid 会话")
         .to_owned();
     let model = records
         .all()
         .rev()
-        .find_map(|record| record.value["message"]["modelId"].as_str())
-        .map_or(Value::Null, |model| Value::String(model.to_owned()));
+        .find_map(|record| {
+            let candidate = &record.value["message"]["modelId"];
+            crate::sessions::providers::valid_native_model(candidate).then(|| candidate.clone())
+        })
+        .unwrap_or(Value::Null);
     let (created, updated) = record_time_bounds(&records, data.stamp.mtime_ns);
     let (native_id, declared_ids) = native_identity(
         records

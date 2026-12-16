@@ -779,11 +779,11 @@ const SdkUI = {
 
   paintSend(view) {
     const button = view.pane?.querySelector('#sdk-send');
-    if (!button || !view.steerSend) return;
+    if (!button) return;
     const active = view.uid.startsWith('codex:') ? !!view.turn : view.running;
     const supported = this.canSteer(view);
     const canSteer = supported && active && !this.agySteerBlocked(view);
-    const steer = canSteer && (view.steerSend.ctrl || view.steerSend.held);
+    const steer = canSteer && !!(view.steerSend?.ctrl || view.steerSend?.held);
     const queued = active && !this.agyCanSend(view);
     const mode = steer ? 'steer' : queued ? 'queue' : 'send';
     let title = queued ? '排队：等当前任务腾出发送位置；尚未投递的消息可撤销' : '发送消息';
@@ -792,6 +792,7 @@ const SdkUI = {
     // Keyboard events also arrive for ordinary typing. Replacing unchanged DOM
     // invalidates ancestor :has() rules and needlessly restyles long histories.
     this.setSendButtonMode(button, mode);
+    if (button.disabled) title = this.sendUnavailable(view);
     if (button.title !== title) button.title = title;
   },
 
@@ -1506,7 +1507,8 @@ const SdkUI = {
     current(generation) { return generation === this.generation && !!this.pane; },
     fitInput() {
       if (!this.input) return;
-      const shell = /^\s*(?:!|\/shell(?:\s|$))/.test(this.input.value);
+      const supportsShell = String(this.uid || '').startsWith('codex:') || this.capabilities?.shell === true;
+      const shell = supportsShell && /^(?:!|\/shell(?:\s|$))/.test(this.input.value);
       if (this.input.classList.contains('shell-mode') !== shell) {
         this.input.classList.toggle('shell-mode', shell);
       }
@@ -2054,6 +2056,7 @@ const SdkUI = {
     row.dataset.footerWidth = rowWidth;
     const actionsBox = view.pane.querySelector('#sdk-actions');
     const overflow = control => control.classList.contains('sdk-action') ? actionsBox : menu;
+    const zoom = row.currentCSSZoom || 1;
     const fits = () => row.scrollWidth <= row.clientWidth + 1 && gauges.scrollWidth <= gauges.clientWidth + 1;
     const rowSlack = () => {
       const style = getComputedStyle(row);
@@ -2062,7 +2065,7 @@ const SdkUI = {
       let used = pad, count = 0;
       for (const child of row.children) {
         if (getComputedStyle(child).display === 'none') continue;
-        used += child.getBoundingClientRect().width;
+        used += child.getBoundingClientRect().width / zoom;
         count++;
       }
       if (count > 1) used += gap * (count - 1);
@@ -2110,11 +2113,11 @@ const SdkUI = {
     const widths = new Array(list.length).fill(0);
     let pickersGap = 0;
     const rCw = row.clientWidth, rSw = row.scrollWidth, gCw = gauges.clientWidth, gSw = gauges.scrollWidth;
-    const triggerReserve = Math.ceil((trigger.getBoundingClientRect().width || 24) + 14);
+    const triggerReserve = Math.ceil(((trigger.getBoundingClientRect().width / zoom) || 24) + 14);
     if (rSw > rCw + 1 || gSw > gCw + 1) {
       pickersGap = parseFloat(getComputedStyle(pickers).columnGap) || 0;
       for (let i = 0; i < list.length; i++) {
-        widths[i] = list[i].hidden ? 0 : list[i].getBoundingClientRect().width;
+        widths[i] = list[i].hidden ? 0 : list[i].getBoundingClientRect().width / zoom;
       }
       const excess = Math.max(0, rSw - rCw) + Math.max(0, gSw - gCw);
       let saved = 0;
@@ -2226,6 +2229,7 @@ function sdkSyncSettings(view) {
     || button.hasAttribute('aria-busy');
   const reason = button.disabled ? SdkUI.sendUnavailable(view) : '';
   if (button.disabled) button.title = reason;
+  else SdkUI.paintSend(view);
   const feedback = view.pane.querySelector('.sdk-input-feedback[data-send-unavailable]');
   if (feedback && feedback.textContent !== reason) view.setFeedback(reason, false, !!reason);
   CodexSdkCompose.states.get(view)?.initialSendReady?.();

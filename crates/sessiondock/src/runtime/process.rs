@@ -186,12 +186,14 @@ pub const PLATFORM: &str = "unsupported";
 
 #[cfg(target_os = "linux")]
 pub async fn load_clock() -> Option<ProcClock> {
+    static TICKS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let stat = tokio::fs::read_to_string("/proc/stat").await.ok()?;
     let boot_time = ProcClock::parse_boot_time(&stat)?;
-    let ticks_per_second = match tokio::fs::read("/proc/self/auxv").await {
-        Ok(bytes) => ProcClock::parse_auxv(&bytes),
-        Err(_) => ProcClock::DEFAULT_TICKS,
-    };
+    let ticks_per_second = *TICKS.get_or_init(|| {
+        std::fs::read("/proc/self/auxv")
+            .map(|bytes| ProcClock::parse_auxv(&bytes))
+            .unwrap_or(ProcClock::DEFAULT_TICKS)
+    });
     Some(ProcClock {
         boot_time,
         ticks_per_second,

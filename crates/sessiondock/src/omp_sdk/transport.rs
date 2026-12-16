@@ -54,9 +54,12 @@ impl Bridge {
     }
 
     pub(super) async fn check_conflict(&self, session: &Arc<Session>) -> Result<(), String> {
+        let path = session.current_path();
+        let own_pids: std::collections::BTreeSet<_> =
+            lock(&session.live).pid.into_iter().collect();
+        let busy_error = "omp_sdk_session_busy: an independent OMP process owns this session (shared_tui:false). Stop it explicitly before SDK resume.";
         #[cfg(target_os = "linux")]
         {
-            let path = session.current_path();
             let mut paths = vec![path.to_string_lossy().into_owned()];
             if let Some((dir, name)) = path.parent().zip(path.file_name()) {
                 paths.push(
@@ -65,22 +68,37 @@ impl Bridge {
                         .into_owned(),
                 );
             }
-            let own_pids: std::collections::BTreeSet<_> =
-                lock(&session.live).pid.into_iter().collect();
             crate::sdk_common::host::check_external_cli_conflict(
                 "omp",
-                "omp_sdk_session_busy: an independent OMP process owns this session (shared_tui:false). Stop it explicitly before SDK resume.",
+                busy_error,
                 self.proc_root.clone(),
                 self.root.clone(),
                 vec![session.sid.clone()],
                 paths,
-                own_pids,
+                own_pids.clone(),
                 |_, _| false,
             )
             .await?;
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = session;
+        let sid = session.sid.clone();
+        let check_path = path.clone();
+        let lock_path = path
+            .parent()
+            .zip(path.file_name())
+            .map(|(dir, name)| dir.join(format!(".{}.lock.os", name.to_string_lossy())));
+        crate::sdk_common::host::check_portable_writer_conflict(
+            "omp",
+            busy_error,
+            self.proc_root.clone(),
+            path,
+            own_pids,
+            move |process| {
+                process.is_cli("omp")
+                    && (process.session_matches(&sid, &check_path)
+                        || lock_path.as_deref().is_some_and(|p| process.holds(p)))
+            },
+        )
+        .await?;
         Ok(())
     }
 }

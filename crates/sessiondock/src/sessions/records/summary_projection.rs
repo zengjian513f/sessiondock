@@ -31,6 +31,7 @@ const PAYLOAD: Projection = Fields(&[
     ("agent_path", All),
     ("agent_nickname", All),
     ("agent_role", All),
+    ("item", Fields(&[("type", All), ("kind", All), ("status", All)])),
 ]);
 
 const MESSAGE: Projection = Fields(&[
@@ -46,6 +47,7 @@ const MESSAGE: Projection = Fields(&[
     ("stop_reason", All),
     ("stopReason", All),
     ("errorMessage", All),
+    ("timestamp", All),
 ]);
 
 const ROOT: &[(&str, Projection)] = &[

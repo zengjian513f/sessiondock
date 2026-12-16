@@ -124,6 +124,9 @@ def check_help(binary, hub_binary):
         page = read(*args, "--help")
         assert all(term in page for term in ("Unified 2.0.13", "session.sqlite", "create sdk --source grok", "恢复后继续收发均可用"))
     assert "仅 SDK" in read("steer", "-h") and "交互式 CLI" in read("send", "-h")
+    models_help = read("models", "-h")
+    assert "--refresh" in models_help and "omp" in models_help, models_help
+    assert "omp" in read("queue", "-h") and "fork --before" in read("rewind", "-h")
     assert "--members" in options(read("trash", "purge", "-h"))
     assert "--confirm" not in options(read("trash", "restore", "-h"))
     assert read("help", "queue", "retry") == read("queue", "UID", "retry", "ITEM", "-h")
@@ -199,6 +202,22 @@ def exercise_sessions(page, cmd, root, sdk, terminal, sdk_node, cli_node):
         for mode in ("cli", "sdk"):
             reason = cmd("models", "--node", cli_node.nid, "--source", source, "--mode", mode, succeeds=False)
             assert source in reason, reason
+    sdk_models = cmd("models", "--node", sdk_node.nid, "--source", "claude", "--mode", "sdk", "--refresh")
+    assert "models" in sdk_models or "models" in (sdk_models.get("raw") or {}), sdk_models
+    cli_models = cmd("models", "--node", cli_node.nid, "--source", "claude", "--mode", "cli", "--refresh")
+    assert "models" in cli_models or "models" in (cli_models.get("raw") or {}), cli_models
+    # H17/M17: OMP management & model_syntax validation through live Hub resolution.
+    omp_uid = scoped(cli_node.nid, "omp:synthetic-omp-check")
+    omp_rewind_err = cmd("rewind", omp_uid, "--before", "entry-1", succeeds=False)
+    assert "fork --before" in omp_rewind_err, omp_rewind_err
+    omp_create_err = cmd("create", "sdk", "--node", cli_node.nid, "--source", "omp",
+                         "--cwd", terminal / "workspace", "--model", "bare-model", succeeds=False)
+    assert "provider/model" in omp_create_err, omp_create_err
+    omp_send_err = cmd("send", omp_uid, "--mode", "sdk", "--model", "bare-model", "-p", "hi", succeeds=False)
+    assert "provider/model" in omp_send_err, omp_send_err
+    omp_steer_err = cmd("queue", omp_uid, "steer", "bridge:1", succeeds=False)
+    assert "不支持把 bridge:" not in omp_steer_err, omp_steer_err
+    print("PASS live Hub models --refresh + OMP queue steer bridge:/rewind/provider-model validation", flush=True)
     for flag in ("--model", "--effort"):
         missing = terminal / ("fixed-profile-" + flag[2:])
         error = cmd("create", "cli", "--node", cli_node.name, "--source", "grok",

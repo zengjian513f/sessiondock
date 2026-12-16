@@ -460,7 +460,15 @@ impl TransferService {
         selected: &str,
         snapshot: &SessionSnapshot,
     ) -> Result<group::Group, TransferError> {
-        self.groups_in(selected, &[], snapshot)
+        self.groups_in_mode(selected, &[], snapshot, group::DeriveMode::Move)
+    }
+
+    pub(crate) fn tree_delete_group_in(
+        &self,
+        selected: &str,
+        snapshot: &SessionSnapshot,
+    ) -> Result<group::Group, TransferError> {
+        self.groups_in_mode(selected, &[], snapshot, group::DeriveMode::TreeDelete)
     }
 
     pub(crate) fn groups_in(
@@ -468,6 +476,16 @@ impl TransferService {
         selected: &str,
         related: &[String],
         snapshot: &SessionSnapshot,
+    ) -> Result<group::Group, TransferError> {
+        self.groups_in_mode(selected, related, snapshot, group::DeriveMode::Move)
+    }
+
+    fn groups_in_mode(
+        &self,
+        selected: &str,
+        related: &[String],
+        snapshot: &SessionSnapshot,
+        mode: group::DeriveMode,
     ) -> Result<group::Group, TransferError> {
         // Query the reverse index after refreshing changed native inputs.
         // The first request builds it on demand; unchanged histories are reused.
@@ -478,7 +496,7 @@ impl TransferService {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let started = std::time::Instant::now();
-        let result = inventory.group(snapshot, selected, related, &self.references);
+        let result = inventory.group_for(snapshot, selected, related, &self.references, mode);
         crate::log::info(
             "transfer.relationships",
             serde_json::json!({"ms": started.elapsed().as_millis()}),

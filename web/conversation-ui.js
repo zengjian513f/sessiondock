@@ -454,10 +454,14 @@ const ConversationUI = {
         refreshButton.setAttribute('aria-busy', 'true');
         refreshButton.setAttribute('aria-disabled', 'true');
         refreshStatus.textContent = '正在刷新…';
-        const refreshed = await refreshCatalog();
-        refreshButton.removeAttribute('aria-busy');
-        refreshButton.removeAttribute('aria-disabled');
-        refreshStatus.textContent = refreshed ? '已刷新' : '刷新失败，可重试';
+        let refreshed = false;
+        try {
+          refreshed = Boolean(await refreshCatalog());
+        } finally {
+          refreshButton.removeAttribute('aria-busy');
+          refreshButton.removeAttribute('aria-disabled');
+          refreshStatus.textContent = refreshed ? '已刷新' : '刷新失败，可重试';
+        }
       };
     }
     search.oninput = () => render();
@@ -510,7 +514,9 @@ const ConversationUI = {
         const favSig = `${scope}\u0000${favoritesApi._scopeEntry(scope).signature}`;
         const prevActiveId = rows[active]?.id;
         if (setModels(next) || favSig !== renderedFavorites) {
-          if (refreshButton && this.modelSearchNeeded(all.length)) search.hidden = false;
+          const needsSearch = this.modelSearchNeeded(all.length);
+          if (needsSearch) search.hidden = false;
+          else if (!search.value && document.activeElement !== search) search.hidden = true;
           render(prevActiveId);
         } else {
           const choice = selected();

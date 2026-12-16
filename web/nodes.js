@@ -581,7 +581,7 @@ function prepareNewNode() {
   select.replaceChildren();
   for (const n of Nodes.list) {
     const available = Nodes.capabilities[n.id]?.enabled
-      || (!newContinueOrigin && (Nodes.capabilities[n.id]?.codex_sdk === true || Object.values(Nodes.capabilities[n.id]?.native_sdks || {}).some(Boolean)));
+      || (Nodes.capabilities[n.id]?.codex_sdk === true || Object.values(Nodes.capabilities[n.id]?.native_sdks || {}).some(Boolean));
     const option = document.createElement('option');
     option.value = n.id;
     const reason = nodePickerReason(n, available, '无法启动会话');
@@ -627,9 +627,15 @@ function refreshNewNodeFields() {
   cwdCompletion.common = commonSessionDirs();
   cwdCompletion.commonLoading = true;
   for (const input of document.querySelectorAll('input[name="new-source"]')) {
-    input.disabled = !!agentStartUnavailable(input.value, node) || (input.value === 'shell' && !!newContinueOrigin);
+    const isShellContinue = input.value === 'shell' && !!newContinueOrigin;
+    const unavailable = isShellContinue ? 'SSH 会话不支持接续' : agentStartUnavailable(input.value, node);
+    input.disabled = !!unavailable;
     const name = SOURCES[input.value]?.name || (input.value === 'shell' ? 'SSH' : input.value);
-    input.closest('label').title = input.disabled ? `${name}：此机器未安装或未配置该客户端` : name;
+    const reason = isShellContinue ? unavailable
+      : !unavailable ? ''
+      : !cap.sources?.[input.value] ? '此机器未安装或未配置该客户端'
+      : unavailable;
+    input.closest('label').title = !reason ? name : (reason.startsWith(name) ? reason : `${name}：${reason}`);
   }
   const checked = document.querySelector('input[name="new-source"]:checked');
   if (!checked || checked.disabled) document.querySelector('input[name="new-source"]:not(:disabled)')?.click();

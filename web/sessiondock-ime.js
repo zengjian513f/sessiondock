@@ -110,9 +110,10 @@
     }
 
     // Include project directory basename if visible in header/detail
-    const cwdEl = document.querySelector('.dtitle .cwd, .dsub, #a-cwd');
-    if (cwdEl?.textContent) {
-      const segs = cwdEl.textContent.trim().split(/[\\/]/).filter(Boolean);
+    const cwdEl = document.querySelector('.meta-cwd .cwd-path, .meta-cwd, .dtitle .cwd, .dsub, #a-cwd');
+    const cwdText = cwdEl?.getAttribute?.('title') || cwdEl?.textContent || '';
+    if (cwdText) {
+      const segs = cwdText.trim().split(/[\\/]/).filter(Boolean);
       const base = segs[segs.length - 1];
       if (base) addTerm(base, 6.0);
     }

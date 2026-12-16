@@ -279,7 +279,9 @@ pub fn prepare_target(service: &TransferService, op: &mut Operation) -> Result<(
     }
     let index_path = root.join("snapshots/.index.json");
     let metadata_path = root.join("snapshots/content/.metadata.json");
-    if !metadata_path.try_exists()? {
+    let index_exists = index_path.try_exists()?;
+    let metadata_exists = metadata_path.try_exists()?;
+    if !metadata_exists || !index_exists {
         let has_content = fs::read_dir(root.join("snapshots/content"))
             .into_iter()
             .flatten()
@@ -294,7 +296,7 @@ pub fn prepare_target(service: &TransferService, op: &mut Operation) -> Result<(
                         .flatten()
                         .any(|file| file.path().is_file())
             });
-        if index_path.try_exists()? || has_content {
+        if index_exists || metadata_exists || has_content {
             return Err(unsupported(
                 "原生共享元数据不完整，请先由 Droid 完成原生恢复后重试",
             ));

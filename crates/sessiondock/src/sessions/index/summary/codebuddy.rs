@@ -37,7 +37,7 @@ pub(in crate::sessions) fn real_user_text(value: &Value) -> Result<Option<String
 }
 
 /// The newest model the assistant side reported.
-fn model_of(value: &Value) -> Option<&Value> {
+pub(in crate::sessions::index) fn model_of(value: &Value) -> Option<&Value> {
     let model = &value["providerData"]["model"];
     (value["type"] != "message" || value["role"] == "assistant")
         .then_some(model)
@@ -79,7 +79,11 @@ pub(super) fn summarize(input: &Input<'_>) -> RowSummary {
         .any(|record| record.value["type"] == "session-meta");
     let sid = if native_fork {
         records
-            .all()
+            .tail
+            .records
+            .iter()
+            .rev()
+            .chain(records.head.records.iter().rev())
             .filter(|record| record.value["type"] == "session-meta")
             .find_map(|record| text_if_truthy(&record.value["sessionId"]))
             .unwrap_or_else(|| stem.clone())

@@ -80,18 +80,20 @@ const ENV_FAMILY: [(&str, &str); 3] = [
 /// Spawner identity left in a child session's environment.
 /// `CODEX_THREAD_ID` is a subagent thread's own id, `CODEX_SESSION_ID` the root
 /// thread; both are collected so a subagent's children land under the root.
-pub const SPAWN_ENV: [(&str, &str); 4] = [
+pub const SPAWN_ENV: [(&str, &str); 5] = [
     ("CLAUDE_CODE_SESSION_ID", "claude"),
     ("CODEX_THREAD_ID", "codex"),
     ("CODEX_SESSION_ID", "codex"),
     ("GROK_SESSION_ID", "grok"),
+    ("OPENCODE_SESSION_ID", "opencode"),
 ];
 /// `SPAWN_ENV` plus `CLAUDE_PID`.
-pub const SPAWN_ENV_KEYS: [&str; 5] = [
+pub const SPAWN_ENV_KEYS: [&str; 6] = [
     "CLAUDE_CODE_SESSION_ID",
     "CODEX_THREAD_ID",
     "CODEX_SESSION_ID",
     "GROK_SESSION_ID",
+    "OPENCODE_SESSION_ID",
     "CLAUDE_PID",
 ];
 const SESSION_FILE_MARKERS: [&str; 6] = [
@@ -182,6 +184,7 @@ impl SessionRoots {
     fn holds(&self, target: &str) -> bool {
         let valid_ext = target.ends_with(".jsonl")
             || target.ends_with(".lock")
+            || target.ends_with(".lock.os")
             || (target.ends_with(".json")
                 && (target.ends_with("/session.json") || target.contains("/cli/")));
         valid_ext
@@ -229,10 +232,40 @@ pub fn cli_name(argv0: &str) -> String {
     cli_head(argv0).to_ascii_lowercase()
 }
 
+fn is_grok_agent_host_head(head: &str) -> bool {
+    starts_with_ignore_ascii_case(head, "agent-host-")
+}
+
+pub(super) fn is_grok_agent_host_stdio_cmd(cmd: &str) -> bool {
+    is_grok_agent_host_head(cli_head(argv0_of(cmd)))
+        && cmd.split_ascii_whitespace().any(|arg| arg == "stdio")
+}
+
+fn is_grok_agent_host_tui_cmd(cmd: &str) -> bool {
+    is_grok_agent_host_head(cli_head(argv0_of(cmd)))
+        && !cmd.split_ascii_whitespace().any(|arg| arg == "stdio")
+}
+
+fn is_opencode_service_cmd(cmd: &str) -> bool {
+    let mut tokens = cmd.split_ascii_whitespace();
+    let Some(argv0) = tokens.next() else {
+        return false;
+    };
+    if !cli_head(argv0).eq_ignore_ascii_case("opencode") {
+        return false;
+    }
+    tokens
+        .next()
+        .is_some_and(|sub| matches!(sub, "serve" | "service"))
+}
+
 /// Which CLI family a command belongs to.
 pub fn cli_family(argv0: &str) -> Option<&'static str> {
     let head = cli_head(argv0);
-    if head.eq_ignore_ascii_case("grok") || starts_with_ignore_ascii_case(head, "grok-") {
+    if head.eq_ignore_ascii_case("grok")
+        || starts_with_ignore_ascii_case(head, "grok-")
+        || is_grok_agent_host_head(head)
+    {
         Some("grok")
     } else if head.eq_ignore_ascii_case("claude") || starts_with_ignore_ascii_case(head, "claude-")
     {
@@ -247,6 +280,8 @@ pub fn cli_family(argv0: &str) -> Option<&'static str> {
         Some("droid")
     } else if head.eq_ignore_ascii_case("omp") {
         Some("omp")
+    } else if head.eq_ignore_ascii_case("opencode") {
+        Some("opencode")
     } else if head.eq_ignore_ascii_case("codebuddy")
         || head.eq_ignore_ascii_case("codebuddy-code")
         || head.eq_ignore_ascii_case("cbc")
@@ -287,6 +322,12 @@ pub fn is_cli(cmd: &str) -> bool {
     let head = cli_head(argv0_of(cmd));
     if head.eq_ignore_ascii_case("kiro") || starts_with_ignore_ascii_case(head, "kiro-") {
         return !is_kiro_acp_cmd(cmd);
+    }
+    if head.eq_ignore_ascii_case("opencode") {
+        return !is_opencode_service_cmd(cmd);
+    }
+    if is_grok_agent_host_head(head) {
+        return !cmd.split_ascii_whitespace().any(|arg| arg == "stdio");
     }
     CLI_NAMES
         .iter()
@@ -340,6 +381,78 @@ pub fn command_sids(cmd: &str) -> BTreeSet<String> {
         })
         .map(|found| found.as_str().to_ascii_lowercase())
         .collect()
+}
+
+fn omp_resume_path_regex() -> &'static Regex {
+    static REGEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"(?:--resume|-r)[= ].*?([^/\\\s]+)\.jsonl(?:\s|$)").expect("static regex")
+    })
+}
+
+fn omp_sid_token(value: &str) -> Option<String> {
+    let stem = value
+        .strip_suffix(".jsonl")
+        .map(|trimmed| {
+            trimmed
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(trimmed)
+        })
+        .unwrap_or(value);
+    let candidate = if value.ends_with(".jsonl") {
+        stem.rsplit_once('_')
+            .map(|(_, suffix)| suffix)
+            .filter(|suffix| !suffix.is_empty())
+            .unwrap_or(stem)
+    } else {
+        if stem.contains('/') || stem.contains('\\') {
+            return None;
+        }
+        stem
+    };
+    if !candidate.is_empty()
+        && !candidate.starts_with('-')
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        Some(candidate.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// OMP accepts `--session-id <sid>`, `--resume <sid>`, and `--resume <path>.jsonl`.
+fn omp_command_sids(cmd: &str) -> BTreeSet<String> {
+    let mut result = command_sids(cmd);
+    let mut args = cmd.split_ascii_whitespace();
+    let _ = args.next();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let value = if matches!(arg, "--session-id" | "--resume" | "-r") {
+            args.next()
+        } else {
+            arg.strip_prefix("--session-id=")
+                .or_else(|| arg.strip_prefix("--resume="))
+                .or_else(|| arg.strip_prefix("-r="))
+        };
+        if let Some(value) = value
+            && let Some(sid) = omp_sid_token(value)
+        {
+            result.insert(sid);
+        }
+    }
+    for capture in omp_resume_path_regex().captures_iter(cmd) {
+        if let Some(stem) = capture.get(1)
+            && let Some(sid) = omp_sid_token(&format!("{}.jsonl", stem.as_str()))
+        {
+            result.insert(sid);
+        }
+    }
+    result
 }
 
 /// Only explicit Agy CLI resume flags before any positional prompt establish
@@ -428,7 +541,7 @@ struct CachedSpawnEnv {
 struct SharedScanMemo {
     spawn_env: HashMap<u32, CachedSpawnEnv>,
     #[cfg(unix)]
-    pid_uids: HashMap<u32, (u64, u32)>,
+    pid_uids: HashMap<u32, (u64, u64, u32)>,
 }
 
 fn hash_str(text: &str) -> u64 {
@@ -533,12 +646,9 @@ fn load_proc_clock(root: &Path) -> Option<ProcClock> {
 }
 
 fn proc_clock_for(root: &Path) -> Option<ProcClock> {
-    if root == Path::new("/proc") {
-        static REAL_PROC_CLOCK: std::sync::OnceLock<Option<ProcClock>> = std::sync::OnceLock::new();
-        *REAL_PROC_CLOCK.get_or_init(|| load_proc_clock(root))
-    } else {
-        load_proc_clock(root)
-    }
+    // Re-read `/proc/stat` btime per scan (throttled by Scan TTL) so NTP clock
+    // steps and suspend/resume cannot drift `started_at`; `clk_tck` stays cached.
+    load_proc_clock(root)
 }
 
 impl ProcTree {
@@ -757,7 +867,7 @@ impl ProcTree {
         {
             let mature = self
                 .started_at(pid)
-                .is_none_or(|started| self.opened_epoch - started >= 2.0);
+                .is_some_and(|started| self.opened_epoch - started >= 2.0);
             if permission_denied || mature {
                 lock(shared).spawn_env.insert(
                     pid,
@@ -776,6 +886,16 @@ impl ProcTree {
     /// The CLI main process a helper belongs to, by
     /// `comm` up the tree; `None` when the chain ends without one.
     pub fn cli_ancestor(&self, pid: u32) -> Option<u32> {
+        self.find_cli_ancestor(pid, false)
+    }
+
+    /// Valid parent CLI or SDK-hosted adapter boundary below `sdkhost`
+    /// (including `kiro-cli acp` and `agent-host-*`) for nested CLI detection.
+    fn sdk_host_cli_ancestor(&self, pid: u32) -> Option<u32> {
+        self.find_cli_ancestor(pid, true)
+    }
+
+    fn find_cli_ancestor(&self, pid: u32, include_sdk_hosts: bool) -> Option<u32> {
         let mut current = pid;
         for _ in 0..CLI_ANCESTOR_DEPTH {
             let parent = self.parent(current)?;
@@ -791,14 +911,25 @@ impl ProcTree {
             let is_main = if parent.name.eq_ignore_ascii_case("kiro")
                 || starts_with_ignore_ascii_case(&parent.name, "kiro-")
             {
+                include_sdk_hosts
+                    || self
+                        .cmdline(current)
+                        .is_none_or(|cmd| !is_kiro_acp_cmd(&cmd))
+            } else if parent.name.eq_ignore_ascii_case("opencode") {
                 self.cmdline(current)
-                    .is_none_or(|cmd| !is_kiro_acp_cmd(&cmd))
+                    .is_none_or(|cmd| !is_opencode_service_cmd(&cmd))
+            } else if is_grok_agent_host_head(&parent.name) {
+                include_sdk_hosts
+                    || self
+                        .cmdline(current)
+                        .is_none_or(|cmd| is_grok_agent_host_tui_cmd(&cmd))
             } else {
                 cli_comm(&parent.name)
                     || self.cmdline(current).is_some_and(|cmd| {
-                        let family = cli_family(argv0_of(&cmd));
-                        (family == Some("kiro") && !is_kiro_acp_cmd(&cmd))
-                            || family == Some("codebuddy")
+                        is_cli(&cmd)
+                            || (include_sdk_hosts
+                                && (is_kiro_acp_cmd(&cmd)
+                                    || is_grok_agent_host_head(cli_head(argv0_of(&cmd)))))
                     })
             };
             if is_main {
@@ -1208,7 +1339,7 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
             continue;
         }
         let argv0 = argv0_of(&cmd);
-        if cli_head(argv0).eq_ignore_ascii_case("opencode") {
+        if cli_head(argv0).eq_ignore_ascii_case("opencode") && !is_opencode_service_cmd(&cmd) {
             let args: Vec<_> = cmd.split_ascii_whitespace().skip(1).collect();
             if let Some(sid) = process_links::linux::opencode_session(&args) {
                 sids.entry(format!("opencode:{}", sid.to_ascii_lowercase()))
@@ -1237,9 +1368,12 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
         // process holds the per-session lease; the shared Node daemon holds
         // session.sqlite and writer locks even when it represents an SDK.
         if roots.grok_agent_host.is_some()
-            && cli_head(argv0).starts_with("agent-host-")
-            && !cmd.split_ascii_whitespace().any(|arg| arg == "stdio")
-            && !tree.is_sdkhost_descendant(pid)
+            && is_grok_agent_host_tui_cmd(&cmd)
+            && (!tree.is_sdkhost_descendant(pid)
+                || tree
+                    .parent(pid)
+                    .and_then(|parent| tree.sdk_host_cli_ancestor(parent.ppid))
+                    .is_some())
             && let Ok(fds) = std::fs::read_dir(tree.pid_dir(pid).join("fd"))
         {
             for fd in fds.flatten() {
@@ -1266,7 +1400,7 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
             let nested_cli = (main || is_kiro_acp_cmd(&cmd))
                 && tree
                     .parent(pid)
-                    .and_then(|parent| tree.cli_ancestor(parent.ppid))
+                    .and_then(|parent| tree.sdk_host_cli_ancestor(parent.ppid))
                     .is_some();
             if !nested_cli {
                 continue;
@@ -1334,6 +1468,8 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
             agy_command_sids(&cmd)
         } else if main && cli_family(argv0) == Some("droid") {
             droid::command_sids(&cmd)
+        } else if main && cli_family(argv0) == Some("omp") {
+            omp_command_sids(&cmd)
         } else {
             command_sids(&cmd)
         };
@@ -1594,6 +1730,45 @@ impl Scan {
                 break;
             }
             found.extend(pids);
+        }
+        if session.source == "omp" {
+            let path = Path::new(trimmed);
+            if let (Some(parent), Some(name)) = (
+                path.parent().and_then(|p| p.to_str()),
+                path.file_name().and_then(|n| n.to_str()),
+            ) {
+                scratch.clear();
+                scratch.push_str(parent);
+                if !parent.ends_with('/') {
+                    scratch.push('/');
+                }
+                scratch.push('.');
+                scratch.push_str(name);
+                scratch.push_str(".lock.os");
+                if let Some(pids) = self.paths.get(scratch.as_str()) {
+                    found.extend(pids);
+                }
+                scratch.clear();
+                scratch.push_str(trimmed);
+                scratch.push_str(".lock.os");
+                if let Some(pids) = self.paths.get(scratch.as_str()) {
+                    found.extend(pids);
+                }
+            }
+            if let Some(stem) = trimmed.strip_suffix(".jsonl") {
+                scratch.clear();
+                scratch.push_str(stem);
+                scratch.push('/');
+                for (held, pids) in self.paths.range::<str, _>((
+                    std::ops::Bound::Included(scratch.as_str()),
+                    std::ops::Bound::Unbounded,
+                )) {
+                    if !held.starts_with(scratch.as_str()) {
+                        break;
+                    }
+                    found.extend(pids);
+                }
+            }
         }
     }
 
