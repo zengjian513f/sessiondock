@@ -141,37 +141,56 @@ pub(crate) fn path_identities(
     }
 }
 
-pub(crate) fn identities(value: &Value, uids: &mut BTreeSet<String>) {
-    if let Some(object) = value.as_object() {
-        for (key, value) in object {
-            if matches!(
-                key.as_str(),
-                "uid"
-                    | "resume_uid"
-                    | "parent_uid"
-                    | "source_uid"
-                    | "target_uid"
-                    | "predecessor_uid"
-                    | "continuation_uid"
-            ) {
-                if let Some(uid) = value.as_str() {
-                    uids.insert(uid.into());
-                }
-            } else if matches!(key.as_str(), "uids" | "selected_uids") {
-                uids.extend(
-                    value
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned),
-                );
-            } else if matches!(key.as_str(), "sessions" | "targets") {
-                for item in value.as_array().into_iter().flatten() {
-                    identities(item, uids);
-                }
+pub(crate) fn identity_pair(key: &str, value: &str, uids: &mut BTreeSet<String>) {
+    if matches!(
+        key,
+        "uid"
+            | "resume_uid"
+            | "parent_uid"
+            | "source_uid"
+            | "target_uid"
+            | "predecessor_uid"
+            | "continuation_uid"
+    ) {
+        uids.insert(value.into());
+    }
+}
+
+pub(crate) fn identities_map(object: &serde_json::Map<String, Value>, uids: &mut BTreeSet<String>) {
+    for (key, value) in object {
+        if matches!(
+            key.as_str(),
+            "uid"
+                | "resume_uid"
+                | "parent_uid"
+                | "source_uid"
+                | "target_uid"
+                | "predecessor_uid"
+                | "continuation_uid"
+        ) {
+            if let Some(uid) = value.as_str() {
+                uids.insert(uid.into());
+            }
+        } else if matches!(key.as_str(), "uids" | "selected_uids") {
+            uids.extend(
+                value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        } else if matches!(key.as_str(), "sessions" | "targets") {
+            for item in value.as_array().into_iter().flatten() {
+                identities(item, uids);
             }
         }
+    }
+}
+
+pub(crate) fn identities(value: &Value, uids: &mut BTreeSet<String>) {
+    if let Some(object) = value.as_object() {
+        identities_map(object, uids);
     }
 }
 
@@ -188,7 +207,9 @@ pub async fn middleware(State(state): State<AppState>, request: Request, next: N
     if let Ok(axum::extract::Query(query)) =
         axum::extract::Query::<std::collections::BTreeMap<String, String>>::try_from_uri(&parts.uri)
     {
-        identities(&json!(query), &mut uids);
+        for (key, value) in &query {
+            identity_pair(key, value, &mut uids);
+        }
     }
     let body = if parts
         .headers

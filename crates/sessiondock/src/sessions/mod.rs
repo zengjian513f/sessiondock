@@ -1326,15 +1326,17 @@ impl SessionStore {
         &self,
     ) -> Result<Arc<crate::ui_events::SessionsSnapshot>, SessionError> {
         let published = self.publish(false)?;
-        let mut cache = self
-            .ui_sessions
-            .lock()
-            .map_err(|_| SessionError::new(500, "会话事件缓存锁不可用"))?;
-        if let Some(entry) = cache.as_ref()
-            && Arc::ptr_eq(&entry.doc_token, &published.doc_token)
-            && entry.revision == self.views_revision.load(Ordering::Acquire)
         {
-            return Ok(entry.snapshot.clone());
+            let cache = self
+                .ui_sessions
+                .lock()
+                .map_err(|_| SessionError::new(500, "会话事件缓存锁不可用"))?;
+            if let Some(entry) = cache.as_ref()
+                && Arc::ptr_eq(&entry.doc_token, &published.doc_token)
+                && entry.revision == self.views_revision.load(Ordering::Acquire)
+            {
+                return Ok(entry.snapshot.clone());
+            }
         }
         let (mut patched, revision) = self.try_decorated_wire_rows(&published);
         let mut items = Vec::with_capacity(published.rows.len());
@@ -1350,11 +1352,20 @@ impl SessionStore {
         }
         let snapshot = Arc::new(crate::ui_events::SessionsSnapshot::from_node_rows(items));
         if let Some(revision) = revision {
-            *cache = Some(UiSessionsCache {
-                doc_token: Arc::clone(&published.doc_token),
-                revision,
-                snapshot: snapshot.clone(),
+            let mut cache = self
+                .ui_sessions
+                .lock()
+                .map_err(|_| SessionError::new(500, "会话事件缓存锁不可用"))?;
+            let superseded = cache.as_ref().is_some_and(|entry| {
+                Arc::ptr_eq(&entry.doc_token, &published.doc_token) && entry.revision > revision
             });
+            if !superseded {
+                *cache = Some(UiSessionsCache {
+                    doc_token: Arc::clone(&published.doc_token),
+                    revision,
+                    snapshot: snapshot.clone(),
+                });
+            }
         }
         Ok(snapshot)
     }
@@ -1404,11 +1415,11 @@ impl SessionStore {
                 None,
             ));
         }
-        let mut caches = self
-            .serialized
-            .lock()
-            .map_err(|_| SessionError::new(500, "会话列表缓存锁不可用"))?;
         if !force {
+            let mut caches = self
+                .serialized
+                .lock()
+                .map_err(|_| SessionError::new(500, "会话列表缓存锁不可用"))?;
             let current_revision = self.views_revision.load(Ordering::Acquire);
             if let Some(idx) = caches.iter().position(|entry| {
                 entry.projection == projection_key
@@ -1537,17 +1548,28 @@ impl SessionStore {
             collections: vec![("sessions", "uid", Arc::new(session_arcs))],
         };
         if let Some(revision) = revision {
-            caches.retain(|entry| entry.projection != projection_key);
-            if caches.len() >= SERIALIZED_LIST_CACHE_CAP {
-                caches.pop_front();
-            }
-            caches.push_back(SerializedList {
-                doc_token: Arc::clone(&published.doc_token),
-                revision,
-                bytes: bytes.clone(),
-                prepared: prepared.clone(),
-                projection: projection_key,
+            let mut caches = self
+                .serialized
+                .lock()
+                .map_err(|_| SessionError::new(500, "会话列表缓存锁不可用"))?;
+            let superseded = caches.iter().any(|entry| {
+                entry.projection == projection_key
+                    && Arc::ptr_eq(&entry.doc_token, &published.doc_token)
+                    && entry.revision > revision
             });
+            if !superseded {
+                caches.retain(|entry| entry.projection != projection_key);
+                if caches.len() >= SERIALIZED_LIST_CACHE_CAP {
+                    caches.pop_front();
+                }
+                caches.push_back(SerializedList {
+                    doc_token: Arc::clone(&published.doc_token),
+                    revision,
+                    bytes: bytes.clone(),
+                    prepared: prepared.clone(),
+                    projection: projection_key,
+                });
+            }
         }
         Ok((bytes, Some(prepared)))
     }

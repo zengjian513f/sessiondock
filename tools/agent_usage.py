@@ -5,17 +5,21 @@ Each run reads changed native files into a private SQLite ledger, then publishes
 cycle summaries. Run --help for the standalone interface. No agent is launched.
 """
 import argparse
+from bisect import bisect_right
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 import json
 import math
 import os
 import re
 from pathlib import Path
 import sqlite3
+import stat as stat_mod
 import sys
 import tempfile
 import time
+import traceback
 from agent_usage_prices import synced_prices
 from agent_usage_kiro import CACHE_FACTOR, metered_turns
 
@@ -24,13 +28,27 @@ UTC = timezone.utc
 TOKEN_KEYS = ('input', 'output', 'cache_read', 'cache_write', 'cache_write_long')
 CODEX_COUNTER_KEYS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens')
 CODEX_ULTRAFAST_QUOTA_MULTIPLIERS = {'gpt-6.2-astra': 6, 'gpt-6.2-sol': 6}
+_AGY_MODEL_NOTICE_RE = re.compile(
+    r'The user changed setting `Model Selection` from .*? to (.*?)\. No need to comment on this change.*',
+    re.S,
+)
+_AGY_BILLING_MODEL_RE = re.compile(
+    r'Gemini (\d+) (Carbon|Argon|Hydrogen|Neon)(?: \((Low|Medium|High|XHigh|Extra)\))?'
+)
+_DROID_INFO_BRACKET = b'] INFO: ['
+_DROID_STREAMING_MARKER = b'] INFO: [Agent] Streaming result | Context: '
+_DROID_ROUTER_MARKER = b'] INFO: [Model-Router] Model transition | Context: '
+_UNSET = object()
 
 
 def stamp(value):
+    if value is None:
+        return None
     try:
         if isinstance(value, (int, float)):
             return float(value) / (1000 if value > 1e11 else 1)
-        parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        text = value if isinstance(value, str) else str(value)
+        parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
         return parsed.timestamp() if parsed.tzinfo else None
     except (ValueError, TypeError, OverflowError):
         return None
@@ -121,7 +139,7 @@ def agy_model_notice(text):
             return None
         body, tail = tail[len(tag)+2:].split('</'+tag+'>',1)
         if tag == 'USER_SETTINGS_CHANGE':
-            match = re.fullmatch(r'The user changed setting `Model Selection` from .*? to (.*?)\. No need to comment on this change.*',body.strip(),re.S)
+            match = _AGY_MODEL_NOTICE_RE.fullmatch(body.strip())
             if match and match[1] != 'None':
                 found = match[1]
     return found
@@ -129,7 +147,7 @@ def agy_model_notice(text):
 
 def agy_billing_model(model):
     # Older ledgers may contain the display name from a native settings notice.
-    gemini = re.fullmatch(r'Gemini (\d+) (Carbon|Argon|Hydrogen|Neon)(?: \((Low|Medium|High|XHigh|Extra)\))?', model)
+    gemini = _AGY_BILLING_MODEL_RE.fullmatch(model)
     if gemini:
         return 'gemini-' + '-'.join(x.lower() for x in gemini.groups() if x)
     return model
@@ -415,6 +433,7 @@ class Ledger:
         # Preserve the old index, whose rows lack machine attribution and quotas.
         self.db = sqlite3.connect(directory / 'ledger-v2.sqlite')
         self.db.execute('pragma journal_mode=WAL')
+        self.db.execute('pragma synchronous=NORMAL')
         self.db.executescript('''
             create table if not exists events(source text, id text, at real, data text,
               primary key(source,id));
@@ -432,6 +451,8 @@ class Ledger:
             create table if not exists parser_versions(source text primary key,version int);
             create table if not exists droid_routes(process text,sid text,at real,core_model text,
               primary key(process,sid,at));
+            create table if not exists opencode_seen(path text,id text,time_updated int,data_len int,
+              primary key(path,id));
         ''')
         self.bytes = 0
         self.changed = 0
@@ -451,12 +472,34 @@ class Ledger:
             return
         table = 'quota_events' if item.get('kind') == 'quota' else 'events'
         self.db.execute(f'insert or replace into {table} values (?,?,?,?)',
-                        (source, item['id'], item['at'], json.dumps(item)))
+                        (source, item['id'], item['at'], json.dumps(item, separators=(',', ':'))))
 
-    def droid_pool(self, item):
+    def droid_routes_map(self):
+        routes = {}
+        for process, sid, at, core_model in self.db.execute(
+                'select process,sid,at,core_model from droid_routes where at is not null order by process,sid,at'):
+            entry = routes.get((process, sid))
+            if entry is None:
+                routes[(process, sid)] = ([at], [core_model])
+            else:
+                entry[0].append(at)
+                entry[1].append(core_model)
+        return routes
+
+    def droid_pool(self, item, routes=None):
         pool = item.get('pool')
         if pool or item['model'] != 'kimi-k3' or not item.get('process') or not item.get('sid'):
             return pool
+        if routes is not None:
+            at = item.get('at')
+            if at is None:
+                return None
+            entry = routes.get((item['process'], item['sid']))
+            if not entry:
+                return None
+            times, models = entry
+            idx = bisect_right(times, at) - 1
+            return 'core' if idx >= 0 and models[idx] == item['model'] else None
         # Requests and routing transitions can straddle a log rotation.
         route = self.db.execute(
             'select core_model from droid_routes where process=? and sid=? and at<=? order by at desc limit 1',
@@ -474,56 +517,149 @@ class Ledger:
             and sid=? and input=? and cache_read=? and cache_write=? and output=? and at<? limit 1''',
             (state.get('sid'),*counter_key(counts),state['partial_at'])).fetchone() is not None
 
-    def file(self, source, path, kind='jsonl', rebuild=False, sid=None):
-        stat = path.stat()
-        previous = self.db.execute('select device,inode,size,mtime,offset,state from files where source=? and path=?',
-                                   (source, str(path))).fetchone()
+    def file(self, source, path, kind='jsonl', rebuild=False, sid=None, stat=None, previous=_UNSET):
+        path_key = os.fspath(path)
+        if stat is None:
+            stat = os.stat(path_key)
+        if previous is _UNSET:
+            previous = self.db.execute('select device,inode,size,mtime,offset,state from files where source=? and path=?',
+                                       (source, path_key)).fetchone()
+        if (not rebuild and previous and previous[0] == stat.st_dev and previous[1] == stat.st_ino
+                and previous[2] == stat.st_size and previous[3] == stat.st_mtime_ns):
+            return None
         meta = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-        if not rebuild and previous and tuple(previous[:4]) == meta:
-            return
+        path_obj = path if isinstance(path, Path) else Path(path_key)
         state, offset = ({'sid':sid} if sid else {}), 0
-        if kind in ('jsonl','droid_log') and not rebuild and previous and tuple(previous[:2]) == meta[:2] and stat.st_size > previous[2]:
+        if kind in ('jsonl','droid_log') and not rebuild and previous and previous[0] == meta[0] and previous[1] == meta[1] and stat.st_size > previous[2]:
             offset, state = previous[4], json.loads(previous[5])
         self.changed += 1
-        if kind in ('jsonl','droid_log'):
-            with path.open('rb') as stream:
-                stream.seek(offset)
-                while True:
-                    raw = stream.readline()
-                    self.bytes += len(raw)
-                    if not raw or not raw.endswith(b'\n'):
+        if kind == 'droid_log':
+            first_at = state.get('first_at')
+            first_prefix = (datetime.fromtimestamp(first_at, UTC).strftime('%Y-%m-%dT%H:%M:%S').encode('ascii')
+                            if first_at is not None else None)
+            first_exact_sec = first_at is not None and first_at == int(first_at)
+            last_raw = None
+            prev_raw = None
+
+            def flush_last_at():
+                nonlocal last_raw, prev_raw
+                for candidate in (last_raw, prev_raw):
+                    if candidate is None:
+                        continue
+                    end = candidate.find(b']', 1, 45)
+                    if end <= 1:
+                        continue
+                    try:
+                        resolved = stamp(candidate[1:end].decode('utf-8'))
+                    except UnicodeDecodeError:
+                        resolved = None
+                    if resolved is not None:
+                        state['last_at'] = iso(resolved)
+                        break
+                last_raw = None
+                prev_raw = None
+
+            bytes_read = 0
+            info_bracket = _DROID_INFO_BRACKET
+            streaming_marker = _DROID_STREAMING_MARKER
+            router_marker = _DROID_ROUTER_MARKER
+            with open(path_key, 'rb') as stream:
+                if offset:
+                    stream.seek(offset)
+                for raw in stream:
+                    raw_len = len(raw)
+                    bytes_read += raw_len
+                    if not raw.endswith(b'\n'):
+                        break
+                    if raw[0] == 91:  # '['
+                        end = raw.find(b']', 20, 45)
+                        if (end != -1 and raw[5] == 45 and raw[8] == 45
+                                and raw[11] in (84, 32) and raw[14] == 58 and raw[17] == 58):
+                            prev_raw = last_raw
+                            last_raw = raw
+                            if first_at is None:
+                                try:
+                                    logged_at = stamp(raw[1:end].decode('utf-8'))
+                                except UnicodeDecodeError:
+                                    logged_at = None
+                                if logged_at is not None:
+                                    first_at = logged_at
+                                    state['first_at'] = first_at
+                                    first_prefix = datetime.fromtimestamp(first_at, UTC).strftime('%Y-%m-%dT%H:%M:%S').encode('ascii')
+                                    first_exact_sec = first_at == int(first_at)
+                            elif not (raw[11] == 84 and (raw[end - 1] == 90 or raw[end - 6:end] == b'+00:00')
+                                      and (raw[1:20] >= first_prefix if first_exact_sec else raw[1:20] > first_prefix)):
+                                try:
+                                    logged_at = stamp(raw[1:end].decode('utf-8'))
+                                except UnicodeDecodeError:
+                                    logged_at = None
+                                if logged_at is not None and logged_at < first_at:
+                                    first_at = logged_at
+                                    state['first_at'] = first_at
+                                    first_prefix = datetime.fromtimestamp(first_at, UTC).strftime('%Y-%m-%dT%H:%M:%S').encode('ascii')
+                                    first_exact_sec = first_at == int(first_at)
+                        else:
+                            end = raw.find(b']', 1, 45)
+                            if end > 1:
+                                try:
+                                    logged_at = stamp(raw[1:end].decode('utf-8'))
+                                except UnicodeDecodeError:
+                                    logged_at = None
+                                if logged_at is not None:
+                                    prev_raw = last_raw
+                                    last_raw = raw
+                                    if first_at is None or logged_at < first_at:
+                                        first_at = logged_at
+                                        state['first_at'] = first_at
+                                        first_prefix = datetime.fromtimestamp(first_at, UTC).strftime('%Y-%m-%dT%H:%M:%S').encode('ascii')
+                                        first_exact_sec = first_at == int(first_at)
+                    if info_bracket in raw and (streaming_marker in raw or router_marker in raw):
+                        try:
+                            for item in droid_record(raw.decode('utf-8')):
+                                self.put(source, item)
+                        except (ValueError, TypeError, AttributeError):
+                            flush_last_at()
+                            incomplete(state, state.get('last_at'))
+                    offset += raw_len
+            self.bytes += bytes_read
+            flush_last_at()
+        elif kind == 'jsonl':
+            bytes_read = 0
+            with open(path_key, 'rb') as stream:
+                if offset:
+                    stream.seek(offset)
+                for raw in stream:
+                    raw_len = len(raw)
+                    bytes_read += raw_len
+                    if not raw.endswith(b'\n'):
                         break
                     try:
-                        if kind == 'droid_log':
-                            logged_at = stamp(raw.split(b']',1)[0][1:].decode('utf-8'))
-                            if logged_at is not None:
-                                state['first_at'] = min(state.get('first_at',logged_at),logged_at)
-                                state['last_at'] = iso(logged_at)
-                            for item in droid_record(raw.decode('utf-8')):
-                                self.put(source,item)
-                            offset = stream.tell()
-                            continue
                         row = json.loads(raw)
-                        if isinstance(row,dict) and stamp(row.get('timestamp')) is not None:
-                            state['last_at'] = row['timestamp']
-                        for item in parse_record(source, row, state, path, offset):
+                        if isinstance(row, dict):
+                            ts = row.get('timestamp')
+                            if ts is not None and stamp(ts) is not None:
+                                state['last_at'] = ts
+                        for item in parse_record(source, row, state, path_obj, offset):
                             self.put(source, item)
                     except (ValueError, TypeError, AttributeError):
                         incomplete(state, state.get('last_at'))
-                    offset = stream.tell()
+                    offset += raw_len
+            self.bytes += bytes_read
         elif source == 'grok':
-            value = read_json(path); self.bytes += stat.st_size
+            value = read_json(path_obj); self.bytes += stat.st_size
             for turn in value.get('turns', []):
                 for model, u in (turn.get('modelUsage') or {}).items():
-                    ident = f"{value.get('sessionId',path.parent.name)}:{turn.get('turnNumber')}:{model}"
+                    ident = f"{value.get('sessionId',path_obj.parent.name)}:{turn.get('turnNumber')}:{model}"
                     self.put(source, {**event(ident, turn.get('endedAt'), model,
                         {'input': u.get('inputTokens'), 'output': u.get('outputTokens'),
                          'cache_read': u.get('cachedReadTokens', 0), 'cache_write': u.get('cacheCreationTokens', 0)},
                         included=True, native_cost=u['costUsdTicks'] / 1e10 if number(u.get('costUsdTicks')) else None,
                         partial=bool(turn.get('usageIsIncomplete') or turn.get('costIsPartial'))),
-                        'sid':value.get('sessionId',path.parent.name)})
+                        'sid':value.get('sessionId',path_obj.parent.name)})
+        state_json = json.dumps(state, separators=(',', ':'))
         self.db.execute('insert or replace into files values(?,?,?,?,?,?,?,?)',
-                        (source, str(path), *meta, offset, json.dumps(state)))
+                        (source, path_key, *meta, offset, state_json))
+        return (*meta, offset, state_json)
 
     def opencode(self, path, rebuild=False):
         def metadata(p):
@@ -531,19 +667,25 @@ class Ledger:
                 s=p.stat(); return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns]
             except FileNotFoundError:
                 return None
-        signature = [metadata(path), metadata(Path(str(path)+'-wal'))]
-        previous = self.db.execute('select state from files where source=? and path=?', ('opencode',str(path))).fetchone()
+        path_key = str(path)
+        signature = [metadata(path), metadata(Path(path_key + '-wal'))]
+        previous = self.db.execute('select state from files where source=? and path=?', ('opencode', path_key)).fetchone()
         if not rebuild and previous and json.loads(previous[0]).get('database') == signature:
             return
         con = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
         try:
-            # time_updated is indexed by the native database only in some releases.
-            # Reading scalar metadata also detects revisions with unchanged timestamps.
-            for ident, sid, when, updated, raw in con.execute(
-                    "select id,session_id,time_created,time_updated,data from session_message where type='assistant'"):
+            seen = {} if rebuild else {
+                ident: (updated, dlen)
+                for ident, updated, dlen in self.db.execute(
+                    'select id,time_updated,data_len from opencode_seen where path=?', (path_key,))
+            }
+            if rebuild:
+                self.db.execute('delete from opencode_seen where path=?', (path_key,))
+
+            def ingest(ident, when, raw):
                 row = json.loads(raw); u = row.get('tokens') or {}
                 if not u or not (row.get('time') or {}).get('completed'):
-                    continue
+                    return
                 model = row.get('model') or {}
                 self.put('opencode', event(ident, when, model.get('id'),
                     {'input': u.get('input'), 'output': u.get('output'),
@@ -551,23 +693,86 @@ class Ledger:
                      'cache_write': (u.get('cache') or {}).get('write', 0)},
                     native_cost=row.get('cost'), partial=bool((u.get('cache') or {}).get('write'))))
                 self.bytes += len(raw)
+
+            seen_updates = []
+            if not seen:
+                # Initial load or rebuild: read all assistant messages in one pass.
+                for ident, sid, when, updated, raw in con.execute(
+                        "select id,session_id,time_created,time_updated,data from session_message where type='assistant'"):
+                    ingest(ident, when, raw)
+                    seen_updates.append((path_key, ident, updated, len(raw) if raw is not None else -1))
+            else:
+                # time_updated is indexed by the native database only in some releases.
+                # Reading scalar metadata (id, time_updated, length(data)) skips transferring
+                # and parsing unchanged JSON blobs while still detecting revisions.
+                changed_ids = []
+                total_rows = 0
+                for ident, updated, dlen in con.execute(
+                        "select id,time_updated,coalesce(length(data),-1) from session_message where type='assistant'"):
+                    total_rows += 1
+                    if seen.get(ident) != (updated, dlen):
+                        changed_ids.append(ident)
+                if changed_ids:
+                    if len(changed_ids) * 2 >= total_rows and total_rows > 500:
+                        changed_set = set(changed_ids)
+                        for ident, sid, when, updated, raw in con.execute(
+                                "select id,session_id,time_created,time_updated,data from session_message where type='assistant'"):
+                            if ident in changed_set:
+                                ingest(ident, when, raw)
+                                seen_updates.append((path_key, ident, updated, len(raw) if raw is not None else -1))
+                    else:
+                        for i in range(0, len(changed_ids), 500):
+                            batch = changed_ids[i:i + 500]
+                            placeholders = ','.join('?' * len(batch))
+                            for ident, sid, when, updated, raw in con.execute(
+                                    f"select id,session_id,time_created,time_updated,data from session_message where type='assistant' and id in ({placeholders})",
+                                    batch):
+                                ingest(ident, when, raw)
+                                seen_updates.append((path_key, ident, updated, len(raw) if raw is not None else -1))
+            if seen_updates:
+                self.db.executemany('insert or replace into opencode_seen values(?,?,?,?)', seen_updates)
             self.db.execute('insert or replace into files values(?,?,?,?,?,?,?,?)',
-                            ('opencode',str(path),0,0,0,0,0,json.dumps({'database':signature})))
+                            ('opencode', path_key, 0, 0, 0, 0, 0, json.dumps({'database': signature}, separators=(',', ':'))))
         finally:
             con.close()
 
-    def kiro(self, metadata_path, rebuild=False):
+    def kiro(self, metadata_path, rebuild=False, metadata_stat=None, previous=_UNSET):
         root = metadata_path.parent
         main = root/'messages.jsonl'
-        if not main.is_file():
+        try:
+            main_stat = os.stat(main)
+        except OSError:
             return
-        children = {path.stem:path for path in sorted((root/'sub-executions').glob('*.jsonl'))}
-        signature = []
-        for path in (metadata_path, main, *children.values()):
-            stat = path.stat()
-            signature.append([str(path.relative_to(root)), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns])
-        previous = self.db.execute("select state from files where source='kiro' and path=?", (str(main),)).fetchone()
-        if not rebuild and previous and json.loads(previous[0]).get('files') == signature:
+        if not stat_mod.S_ISREG(main_stat.st_mode):
+            return
+        if metadata_stat is None:
+            metadata_stat = metadata_path.stat()
+        child_entries = []
+        sub_dir = root / 'sub-executions'
+        try:
+            with os.scandir(sub_dir) as entries:
+                for entry in entries:
+                    if entry.name.endswith('.jsonl'):
+                        try:
+                            if entry.is_file():
+                                child_entries.append((entry.path, Path(entry.path), entry.stat()))
+                        except OSError:
+                            continue
+        except OSError:
+            pass
+        child_entries.sort(key=lambda item: item[0])
+        children = {p.stem: p for _, p, _ in child_entries}
+        signature = [
+            ['session.json', metadata_stat.st_dev, metadata_stat.st_ino, metadata_stat.st_size, metadata_stat.st_mtime_ns],
+            ['messages.jsonl', main_stat.st_dev, main_stat.st_ino, main_stat.st_size, main_stat.st_mtime_ns],
+        ]
+        for _, child_path, st in child_entries:
+            signature.append([f'sub-executions/{child_path.name}', st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns])
+        main_key = str(main)
+        if previous is _UNSET:
+            row = self.db.execute("select state from files where source='kiro' and path=?", (main_key,)).fetchone()
+            previous = row[0] if row else None
+        if not rebuild and previous and json.loads(previous).get('files') == signature:
             return
         raw = metadata_path.read_bytes()
         self.bytes += len(raw)
@@ -590,22 +795,107 @@ class Ledger:
         for item in metered_turns(metadata, read_rows(main), lambda child: read_rows(children.get(child)), stamp, number):
             self.put('kiro', item)
         self.changed += 1
+        state_json = json.dumps({'files': signature}, separators=(',', ':'))
         self.db.execute('insert or replace into files values(?,?,?,?,?,?,?,?)',
-                        ('kiro',str(main),0,0,0,0,0,json.dumps({'files':signature})))
+                        ('kiro', main_key, 0, 0, 0, 0, 0, state_json))
+        return state_json
+
+
+def _scan_jsonl_recursive(root, exclude_omp=False):
+    stack = [os.fspath(root)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.name.endswith('.jsonl'):
+                            if exclude_omp and (entry.name.startswith('.') or entry.name == 'changes.jsonl'):
+                                continue
+                            if entry.is_file():
+                                yield entry.path, entry.stat()
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
+def _scan_droid_logs(root):
+    logs_dir = Path(root).parent / 'logs'
+    try:
+        with os.scandir(logs_dir) as entries:
+            for entry in entries:
+                if entry.name.startswith('droid-log-single.log'):
+                    try:
+                        if entry.is_file():
+                            yield entry.path, entry.stat()
+                    except OSError:
+                        continue
+    except OSError:
+        return
+
+
+def _scan_agy(root):
+    brain_dir = Path(root) / 'brain'
+    try:
+        with os.scandir(brain_dir) as entries:
+            for entry in entries:
+                try:
+                    if not entry.is_dir():
+                        continue
+                    target = os.path.join(entry.path, '.system_generated', 'logs', 'transcript_full.jsonl')
+                    st = os.stat(target)
+                    if stat_mod.S_ISREG(st.st_mode):
+                        yield target, st
+                except OSError:
+                    continue
+    except OSError:
+        return
+
+
+def _scan_two_level_file(root, filename):
+    try:
+        with os.scandir(root) as l1:
+            for d1 in l1:
+                try:
+                    if not d1.is_dir():
+                        continue
+                    with os.scandir(d1.path) as l2:
+                        for d2 in l2:
+                            try:
+                                if not d2.is_dir():
+                                    continue
+                                target = os.path.join(d2.path, filename)
+                                st = os.stat(target)
+                                if stat_mod.S_ISREG(st.st_mode):
+                                    yield target, st
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+    except OSError:
+        return
+
+
+def _discover_with_stat(root, source):
+    if source == 'droid':
+        return _scan_droid_logs(root)
+    if source == 'omp':
+        return _scan_jsonl_recursive(root, exclude_omp=True)
+    if source == 'agy':
+        return _scan_agy(root)
+    if source == 'grok':
+        return _scan_two_level_file(root, 'usage.json')
+    return _scan_jsonl_recursive(root, exclude_omp=False)
 
 
 def discover(root, source):
-    patterns = {'codex': '**/*.jsonl', 'claude': '**/*.jsonl', 'codebuddy': '**/*.jsonl',
-                'agy': 'brain/*/.system_generated/logs/transcript_full.jsonl',
-                'grok': '*/*/usage.json'}
-    if source == 'droid':
-        return root.parent.joinpath('logs').glob('droid-log-single.log*')
-    if source == 'omp':
-        return (p for p in root.glob('**/*.jsonl') if not p.name.startswith('.') and p.name != 'changes.jsonl')
-    return root.glob(patterns[source])
+    return (Path(path) for path, _ in _discover_with_stat(root, source))
 
 
-def collect(ledger, config, agent='all', rebuild=False, ownership=None):
+def collect(ledger, config, agent='all', rebuild=False, ownership=None, verbose=False):
     result = {}
     for source, root in config.get('roots', {}).items():
         if source not in SOURCES or not root or agent not in ('all', source):
@@ -613,57 +903,205 @@ def collect(ledger, config, agent='all', rebuild=False, ownership=None):
         try:
             version = {'codex': 3, 'agy': 2, 'droid': 3}.get(source, 1)
             stored = ledger.db.execute('select version from parser_versions where source=?',(source,)).fetchone()
-            refresh_parser = rebuild or (stored[0] if stored else 1) != version
+            stored_version = stored[0] if stored else None
+            refresh_parser = rebuild or (stored_version if stored_version is not None else 1) != version
             if source == 'droid' and refresh_parser:
                 ledger.db.execute("delete from files where source='droid' and path like '%.settings.json'")
             path = Path(root)
             if not path.exists():
                 raise FileNotFoundError()
             if source == 'kiro':
-                for metadata in sorted(path.glob('*/*/session.json')):
-                    ledger.kiro(metadata, refresh_parser)
+                cached_kiro = dict(ledger.db.execute("select path,state from files where source='kiro'"))
+                for meta_str, meta_stat in sorted(_scan_two_level_file(path, 'session.json'), key=lambda pair: pair[0]):
+                    metadata = Path(meta_str)
+                    main_key = str(metadata.parent / 'messages.jsonl')
+                    updated = ledger.kiro(metadata, refresh_parser, metadata_stat=meta_stat, previous=cached_kiro.get(main_key))
+                    if updated is not None:
+                        cached_kiro[main_key] = updated
             elif source == 'opencode':
                 ledger.opencode(path, rebuild)
             else:
-                for item in discover(path, source):
-                    ledger.file(source, item, 'droid_log' if source=='droid' else 'json' if source=='grok' else 'jsonl', refresh_parser)
+                cached_files = {
+                    row[0]: row[1:]
+                    for row in ledger.db.execute(
+                        'select path,device,inode,size,mtime,offset,state from files where source=?', (source,))
+                }
+                file_kind = 'droid_log' if source == 'droid' else 'json' if source == 'grok' else 'jsonl'
+                for item_key, st in _discover_with_stat(path, source):
+                    updated = ledger.file(source, item_key, file_kind, refresh_parser, stat=st, previous=cached_files.get(item_key))
+                    if updated is not None:
+                        cached_files[item_key] = updated
                 if source == 'codex' and config.get('codex_archive'):
-                    for item in Path(config['codex_archive']).glob('**/*.jsonl'):
-                        ledger.file(source, item, rebuild=refresh_parser)
+                    for item_key, st in _scan_jsonl_recursive(config['codex_archive']):
+                        updated = ledger.file(source, item_key, rebuild=refresh_parser, stat=st, previous=cached_files.get(item_key))
+                        if updated is not None:
+                            cached_files[item_key] = updated
                 for item in (ownership.files.get(source, []) if ownership else []):
-                    ledger.file(source, item, 'json' if source == 'grok' else 'jsonl', refresh_parser,
-                                sid=ownership.identities.get((source,str(item))))
-            ledger.db.execute('insert or replace into parser_versions values (?,?)',(source,version))
-            ledger.db.commit()
+                    key = str(item)
+                    updated = ledger.file(source, item, 'json' if source == 'grok' else 'jsonl', refresh_parser,
+                                          sid=ownership.identities.get((source, key)), previous=cached_files.get(key))
+                    if updated is not None:
+                        cached_files[key] = updated
+            if stored_version != version:
+                ledger.db.execute('insert or replace into parser_versions values (?,?)', (source, version))
+            if ledger.db.in_transaction:
+                ledger.db.commit()
             result[source] = {'captured_at': iso(time.time())}
         except (OSError, ValueError, sqlite3.Error, TypeError, AttributeError):
             ledger.db.rollback()
+            if verbose:
+                traceback.print_exc(file=sys.stderr)
             result[source] = {'error': '采集失败，保留上次结果'}
     return result
 
 
+@lru_cache(maxsize=256)
+def _price_bound_stamp(value):
+    return stamp(value)
+
+
+def _compile_rates(rates):
+    if not rates:
+        return None
+    return {key: val for key, val in rates.items() if number(val)}
+
+
+def _compile_entries(entries):
+    if isinstance(entries, dict):
+        entries = [entries]
+    compiled = []
+    for price in reversed(entries):
+        until_raw = price.get('until')
+        from_raw = price.get('from')
+        threshold = price.get('threshold')
+        compiled.append((
+            _price_bound_stamp(until_raw) if until_raw else None,
+            _price_bound_stamp(from_raw) if from_raw else None,
+            threshold,
+            _compile_rates(price),
+            _compile_rates(price.get('long')) if threshold is not None else None,
+        ))
+    return tuple(compiled)
+
+
+class _PreparedPrices:
+    __slots__ = ('aliases', 'models', 'tiers')
+
+    def __init__(self, prices):
+        self.aliases = prices.get('aliases') or {}
+        self.models = {name: _compile_entries(entries) for name, entries in (prices.get('models') or {}).items()}
+        self.tiers = {
+            tier: {name: _compile_entries(entries) for name, entries in (tier_models or {}).items()}
+            for tier, tier_models in (prices.get('tiers') or {}).items()
+        }
+
+
+def prepare_prices(prices):
+    return prices if isinstance(prices, _PreparedPrices) else _PreparedPrices(prices)
+
+
+def _eval_compiled_rates(rates, tokens):
+    if rates is None:
+        return None
+    total = 0.0
+    for key, value in tokens.items():
+        if value:
+            rate = rates.get(key)
+            if rate is None:
+                return None
+            total += value * rate
+    return total / 1e6
+
+
+def _price_pair_prepared(prepared, model, tokens, now, aggregate=False, tier='standard'):
+    canonical = prepared.aliases.get(model, model)
+    models = prepared.models if tier == 'standard' else prepared.tiers.get(tier)
+    if not models:
+        return None, None
+    entries = models.get(canonical)
+    if not entries:
+        return None, None
+    for until_ts, from_ts, threshold, base_rates, long_rates in entries:
+        if until_ts is not None and now >= until_ts:
+            continue
+        if from_ts is not None and now < from_ts:
+            continue
+        if threshold is not None:
+            context = (tokens.get('input', 0) + tokens.get('cache_read', 0)
+                       + tokens.get('cache_write', 0) + tokens.get('cache_write_long', 0))
+            if context > threshold:
+                if aggregate:
+                    return None, None
+                cost = _eval_compiled_rates(long_rates, tokens)
+                if cost is None:
+                    return None, None
+                return cost, _eval_compiled_rates(base_rates, tokens)
+        cost = _eval_compiled_rates(base_rates, tokens)
+        return cost, cost
+    return None, None
+
+
 def model_price(model, tokens, prices, now, aggregate=False, long_context=True, tier='standard'):
+    if isinstance(prices, _PreparedPrices):
+        canonical = prices.aliases.get(model, model)
+        models = prices.models if tier == 'standard' else prices.tiers.get(tier)
+        if not models:
+            return None
+        entries = models.get(canonical)
+        if not entries:
+            return None
+        for until_ts, from_ts, threshold, base_rates, long_rates in entries:
+            if until_ts is not None and now >= until_ts:
+                continue
+            if from_ts is not None and now < from_ts:
+                continue
+            if threshold is not None:
+                context = (tokens.get('input', 0) + tokens.get('cache_read', 0)
+                           + tokens.get('cache_write', 0) + tokens.get('cache_write_long', 0))
+                if context > threshold:
+                    if aggregate:
+                        return None
+                    rates = long_rates if long_context else base_rates
+                else:
+                    rates = base_rates
+            else:
+                rates = base_rates
+            return _eval_compiled_rates(rates, tokens)
+        return None
     canonical = prices.get('aliases', {}).get(model, model)
     models = prices.get('models', {}) if tier == 'standard' else prices.get('tiers', {}).get(tier, {})
     entries = models.get(canonical, [])
     if isinstance(entries, dict):
         entries = [entries]
     for price in reversed(entries):
-        if price.get('until') and now >= stamp(price['until']):
+        until_raw = price.get('until')
+        if until_raw and now >= _price_bound_stamp(until_raw):
             continue
-        if price.get('from') and now < stamp(price['from']):
+        from_raw = price.get('from')
+        if from_raw and now < _price_bound_stamp(from_raw):
             continue
-        context = sum(tokens.get(k, 0) for k in TOKEN_KEYS if k != 'output')
-        # A turn may contain several short requests. Its sum cannot establish
-        # that any individual request crossed the long-context price threshold.
-        if aggregate and price.get('threshold') is not None and context > price['threshold']:
-            return None
-        rates = price.get('long') if long_context and price.get('threshold') is not None and context > price['threshold'] else price
+        threshold = price.get('threshold')
+        if threshold is not None:
+            context = (tokens.get('input', 0) + tokens.get('cache_read', 0)
+                       + tokens.get('cache_write', 0) + tokens.get('cache_write_long', 0))
+            # A turn may contain several short requests. Its sum cannot establish
+            # that any individual request crossed the long-context price threshold.
+            if aggregate and context > threshold:
+                return None
+            rates = price.get('long') if long_context and context > threshold else price
+        else:
+            rates = price
         if not rates:
             return None
-        if any(value and not number(rates.get(key)) for key, value in tokens.items()):
-            return None
-        return sum(value * rates.get(key, 0) for key, value in tokens.items()) / 1e6
+        total = 0.0
+        for key, value in tokens.items():
+            if value:
+                rate = rates.get(key)
+                rt = type(rate)
+                if not ((rt is int or (rt is float and math.isfinite(rate))) and rate >= 0):
+                    return None
+                total += value * rate
+        return total / 1e6
     return None
 
 
@@ -742,7 +1180,7 @@ def codex_sampling(ledger, ownership, bucket, start, end, until, used):
 
 
 def load_prices(config, refresh=False):
-    custom = read_json(config['prices'])
+    custom = (read_json(config['prices'], {}) if config.get('prices') else {}) or {}
     default = read_json(config['default_prices'], {}) if config.get('default_prices') else {}
     if not default:
         return custom
@@ -755,12 +1193,13 @@ def load_prices(config, refresh=False):
         result['models'][model] = {**base, **rates} if isinstance(base,dict) and isinstance(rates,dict) else rates
     result['aliases'] = {**default.get('aliases',{}), **custom.get('aliases',{})}
     result['tiers'] = {**default.get('tiers',{}), **custom.get('tiers',{})}
-    if custom.get('version') != default.get('version'):
+    if custom.get('version') and custom.get('version') != default.get('version'):
         result['version'] = f"{default.get('version')} / 配置 {custom.get('version')}"
     return result
 
 
 def kiro_summary(ledger, bucket, quota, windows, prices, status, now, single_bucket):
+    prepared = prepare_prices(prices)
     captured = stamp(quota.get('captured_at'))
     start, end = bounds(bucket, captured, windows)
     if start is None and end is not None and bucket.get('window') == 'monthly':
@@ -777,7 +1216,7 @@ def kiro_summary(ledger, bucket, quota, windows, prices, status, now, single_buc
                                   (start, end, until))
         for raw, in items:
             item = json.loads(raw)
-            components = [model_price(p['model'], p['tokens'], prices, now, aggregate=True)
+            components = [model_price(p['model'], p['tokens'], prepared, now, aggregate=True)
                           if p is not None else None for p in item['parts']]
             if any(cost is None for cost in components):
                 unknown += 1
@@ -825,6 +1264,8 @@ def kiro_summary(ledger, bucket, quota, windows, prices, status, now, single_buc
 
 def summarize(ledger, config, settings, prices, statuses, now, ownership=None):
     ownership = ownership or Ownership(config)
+    prepared = prepare_prices(prices)
+    aliases = prepared.aliases
     rows = []
     counter_sessions = {sid for sid, in ledger.db.execute('select id from counter_sessions where source=?', ('codex',))}
     for source in config.get('roots', {}):
@@ -841,12 +1282,24 @@ def summarize(ledger, config, settings, prices, statuses, now, ownership=None):
         state = statuses.get(source, {})
         if source == 'kiro':
             rows.extend(kiro_summary(ledger, bucket, quota, source_settings.get('windows', {}),
-                                     prices, state, now, len(buckets) == 1) for bucket in buckets)
+                                     prepared, state, now, len(buckets) == 1) for bucket in buckets)
             continue
         file_states = [json.loads(x[0]) for x in ledger.db.execute(
             'select state from files where source=?', (source,))]
+        partial_states = [
+            s for s in file_states
+            if s.get('partial')
+            and not (source == 'codex' and ledger.known_codex_baseline(s))
+            and ownership.contains(source, {'sid': s.get('sid'), 'at': s.get('partial_at')})
+        ]
+        log_start = min((s['first_at'] for s in file_states if s.get('first_at') is not None), default=None)
+        droid_routes = ledger.droid_routes_map() if source == 'droid' and not fallback else None
+        multiple = source == 'codex' and len({b.get('group') for b in buckets}) > 1
+        windows_overrides = source_settings.get('windows', {})
+        specs = []
+        valid_specs = []
         for bucket in buckets:
-            start, end = bounds(bucket, captured, source_settings.get('windows', {}))
+            start, end = bounds(bucket, captured, windows_overrides)
             if fallback:
                 start, end = stamp(bucket['starts_at']), now
             until = min(now, captured) if captured and not fallback else now
@@ -859,97 +1312,171 @@ def summarize(ledger, config, settings, prices, statuses, now, ownership=None):
                 if cutoff < until:
                     exhausted_at = iso(cutoff)
                 until = cutoff
-            partial_files = any(s.get('partial') and not (source == 'codex' and ledger.known_codex_baseline(s)) and (s.get('partial_unknown') or
-                s.get('partial_at') is None or start is None or start <= s['partial_at'] <= until)
-                and ownership.contains(source, {'sid':s.get('sid'), 'at':s.get('partial_at')}) for s in file_states)
-            estimate_until = stamp(point['at']) if point else until
-            estimate_amount = base_amount = range_extra = estimate_extra = 0
-            normalized_ultrafast = missing_estimate_price = False
-            by_model = {}
-            unknown = 0
-            inferred_tiers = 0
-            multiple = source == 'codex' and len({b.get('group') for b in buckets}) > 1
-            ambiguous = multiple
-            if start is not None and end is not None:
-                items = ledger.db.execute('select data from events e where source=? and (at is null or (at>=? and at<?)) and not exists (select 1 from excluded_events x where x.source=e.source and x.id=e.id)',
-                                          (source, start, min(until + .000001, end)))
-                for raw, in items:
-                    item = json.loads(raw)
-                    model = agy_billing_model(item['model']) if source == 'agy' else item['model']
-                    if source == 'codex' and item.get('meter') == 'request' and not item.get('reported') and item.get('sid') in counter_sessions:
-                        continue
-                    if not ownership.contains(source, item):
-                        continue
-                    if source == 'droid' and item.get('byok'):
-                        continue
-                    if source == 'droid' and not fallback:
-                        item['pool'] = ledger.droid_pool(item)
-                    match = None if multiple else True if fallback else group_matches(source, bucket, model,item)
+            partial_files = any(
+                s.get('partial_unknown') or s.get('partial_at') is None or start is None or start <= s['partial_at'] <= until
+                for s in partial_states
+            )
+            upper_bound = min(until + .000001, end) if start is not None and end is not None else None
+            spec = {
+                'bucket': bucket, 'start': start, 'end': end, 'until': until, 'upper_bound': upper_bound,
+                'used': used, 'point': point, 'sampling_reason': sampling_reason, 'exhausted_at': exhausted_at,
+                'partial_files': partial_files, 'estimate_until': stamp(point['at']) if point else until,
+                'estimate_amount': 0, 'base_amount': 0, 'range_extra': 0, 'estimate_extra': 0,
+                'normalized_ultrafast': False, 'missing_estimate_price': False,
+                'by_model': {}, 'unknown': 0, 'inferred_tiers': 0, 'ambiguous': multiple,
+            }
+            specs.append(spec)
+            if upper_bound is not None:
+                valid_specs.append(spec)
+
+        if valid_specs:
+            min_start = min(spec['start'] for spec in valid_specs)
+            max_upper = max(spec['upper_bound'] for spec in valid_specs)
+            items = ledger.db.execute(
+                'select data from events e where source=? and (at is null or (at>=? and at<?)) '
+                'and not exists (select 1 from excluded_events x where x.source=e.source and x.id=e.id)',
+                (source, min_start, max_upper),
+            )
+            single_valid = len(valid_specs) == 1
+            is_grok = source == 'grok'
+            for raw, in items:
+                item = json.loads(raw)
+                model = agy_billing_model(item['model']) if source == 'agy' else item['model']
+                if source == 'codex' and item.get('meter') == 'request' and not item.get('reported') and item.get('sid') in counter_sessions:
+                    continue
+                if not ownership.contains(source, item):
+                    continue
+                if source == 'droid' and item.get('byok'):
+                    continue
+                if droid_routes is not None:
+                    item['pool'] = ledger.droid_pool(item, droid_routes)
+                item_at = item['at']
+                if single_valid:
+                    spec = valid_specs[0]
+                    match = None if multiple else True if fallback else group_matches(source, spec['bucket'], model, item)
                     if match is False:
                         continue
                     if match is None:
-                        ambiguous = True
+                        spec['ambiguous'] = True
                         continue
-                    tier = item.get('tier', 'standard')
-                    if item.get('tier_inferred'):
-                        inferred_tiers += 1
-                    price_at = now if tier == 'standard' else item.get('price_at', item['at'])
-                    part = by_model.setdefault((model, tier), {'model': model, 'tier':tier, 'requests': 0, 'unpriced': 0, 'api_usd': 0, 'api_usd_max':0,
-                                                       'tokens': dict.fromkeys(TOKEN_KEYS, 0)})
-                    part['requests'] += 1
-                    cost = None if item['partial'] or price_at is None or item['at'] is None else model_price(
-                        model, item['tokens'], prices, price_at, aggregate=source=='grok', tier=tier)
-                    if cost is None and source == 'omp' and not item['partial'] and price_at is not None and item['at'] is not None:
+                    matched = valid_specs
+                else:
+                    matched = []
+                    for spec in valid_specs:
+                        if item_at is not None and not (spec['start'] <= item_at < spec['upper_bound']):
+                            continue
+                        match = None if multiple else True if fallback else group_matches(source, spec['bucket'], model, item)
+                        if match is False:
+                            continue
+                        if match is None:
+                            spec['ambiguous'] = True
+                            continue
+                        matched.append(spec)
+                    if not matched:
+                        continue
+
+                tier = item.get('tier', 'standard')
+                tier_inferred = bool(item.get('tier_inferred'))
+                price_at = now if tier == 'standard' else item.get('price_at', item_at)
+                tokens = item['tokens']
+                if item['partial'] or price_at is None or item_at is None:
+                    cost = None
+                    base = None
+                else:
+                    cost, base = _price_pair_prepared(prepared, model, tokens, price_at, aggregate=is_grok, tier=tier)
+                    if cost is None and source == 'omp':
                         if '/' in model:
-                            cost = model_price(model.rsplit('/', 1)[-1], item['tokens'], prices, price_at, tier=tier)
+                            cost, base = _price_pair_prepared(prepared, model.rsplit('/', 1)[-1], tokens, price_at, tier=tier)
                         if cost is None and number(item.get('native_cost')):
                             cost = item['native_cost']
-                    upper = cost
-                    if cost is not None and item.get('cache_ttl_unknown'):
-                        tokens = dict(item['tokens'])
-                        tokens['cache_write_long'] += tokens['cache_write']; tokens['cache_write'] = 0
-                        upper = model_price(model,tokens,prices,now)
-                        if upper is None:
-                            cost = None
+                            base = cost
+                upper = cost
+                if cost is not None and item.get('cache_ttl_unknown'):
+                    long_tokens = dict(tokens)
+                    long_tokens['cache_write_long'] += long_tokens['cache_write']
+                    long_tokens['cache_write'] = 0
+                    upper = model_price(model, long_tokens, prepared, now)
+                    if upper is None:
+                        cost = None
+                if cost is not None:
+                    if base is None and source == 'omp':
+                        if '/' in model:
+                            base = model_price(model.rsplit('/', 1)[-1], tokens, prepared, price_at, long_context=False, tier=tier)
+                        if base is None:
+                            base = cost
+                    base_val = base or 0
+                    extra_val = upper - cost
+                else:
+                    base_val = 0
+                    extra_val = 0
+
+                ultrafast_computed = False
+                ultrafast_norm = False
+                estimate_cost = cost
+                model_key = (model, tier)
+                for spec in matched:
+                    if tier_inferred:
+                        spec['inferred_tiers'] += 1
+                    part = spec['by_model'].get(model_key)
+                    if part is None:
+                        part = {'model': model, 'tier': tier, 'requests': 0, 'unpriced': 0, 'api_usd': 0, 'api_usd_max': 0,
+                                'tokens': dict.fromkeys(TOKEN_KEYS, 0)}
+                        spec['by_model'][model_key] = part
+                    part['requests'] += 1
                     if cost is None:
-                        unknown += 1; part['unpriced'] += 1
+                        spec['unknown'] += 1
+                        part['unpriced'] += 1
                     else:
                         part['api_usd'] += cost
                         part['api_usd_max'] += upper
-                        range_extra += upper - cost
-                        base = model_price(model, item['tokens'], prices, price_at,
-                                           aggregate=source=='grok', long_context=False, tier=tier)
-                        if base is None and source == 'omp':
-                            if '/' in model:
-                                base = model_price(model.rsplit('/', 1)[-1], item['tokens'], prices, price_at, long_context=False, tier=tier)
-                            if base is None:
-                                base = cost
-                        base_amount += base or 0
-                        if item['at'] <= estimate_until:
-                            estimate_cost = cost
-                            if source == 'codex' and tier == 'ultrafast':
-                                canonical = prices.get('aliases', {}).get(model, model)
-                                multiplier = CODEX_ULTRAFAST_QUOTA_MULTIPLIERS.get(canonical)
-                                if multiplier is not None:
-                                    normalized_ultrafast = True
-                                    standard_cost = model_price(model, item['tokens'], prices, now)
-                                    estimate_cost = standard_cost * multiplier if standard_cost is not None else None
+                        spec['range_extra'] += extra_val
+                        spec['base_amount'] += base_val
+                        if item_at <= spec['estimate_until']:
+                            if not ultrafast_computed:
+                                ultrafast_computed = True
+                                if source == 'codex' and tier == 'ultrafast':
+                                    canonical = aliases.get(model, model)
+                                    multiplier = CODEX_ULTRAFAST_QUOTA_MULTIPLIERS.get(canonical)
+                                    if multiplier is not None:
+                                        ultrafast_norm = True
+                                        standard_cost = model_price(model, tokens, prepared, now)
+                                        estimate_cost = standard_cost * multiplier if standard_cost is not None else None
+                            if ultrafast_norm:
+                                spec['normalized_ultrafast'] = True
                             if estimate_cost is None:
-                                missing_estimate_price = True
+                                spec['missing_estimate_price'] = True
                             else:
-                                estimate_amount += estimate_cost
-                            estimate_extra += upper - cost
-                    for key, value in item['tokens'].items():
-                        if number(value):
-                            part['tokens'][key] += value
-            parts = list(by_model.values())
+                                spec['estimate_amount'] += estimate_cost
+                            spec['estimate_extra'] += extra_val
+                    part_tokens = part['tokens']
+                    for key, value in tokens.items():
+                        if value:
+                            vt = type(value)
+                            if (vt is int and value >= 0) or (vt is float and math.isfinite(value) and value >= 0):
+                                part_tokens[key] += value
+
+        for spec in specs:
+            bucket = spec['bucket']
+            start, end, until = spec['start'], spec['end'], spec['until']
+            used, point = spec['used'], spec['point']
+            sampling_reason, exhausted_at = spec['sampling_reason'], spec['exhausted_at']
+            partial_files = spec['partial_files']
+            estimate_amount = spec['estimate_amount']
+            base_amount = spec['base_amount']
+            range_extra = spec['range_extra']
+            estimate_extra = spec['estimate_extra']
+            normalized_ultrafast = spec['normalized_ultrafast']
+            missing_estimate_price = spec['missing_estimate_price']
+            unknown = spec['unknown']
+            inferred_tiers = spec['inferred_tiers']
+            ambiguous = spec['ambiguous']
+            parts = list(spec['by_model'].values())
             count = sum(p['requests'] for p in parts)
             priced = count - unknown
             amount = sum(p['api_usd'] for p in parts) if priced else None
             reason = state.get('error') or state.get('note')
             if not reason and (start is None or end is None): reason = '缺少周期边界，请设置本周期起点'
             missing_history = ownership.incomplete_since(source, start)
-            log_start = min((s['first_at'] for s in file_states if s.get('first_at') is not None),default=None)
             missing_logs = source == 'droid' and start is not None and log_start is not None and start < log_start
             if not reason and missing_history: reason = '迁出历史缺失，不能完整核算本机期间用量'
             if not reason and missing_logs: reason = '日志未覆盖周期起点，仅统计保留的请求记录'
@@ -1002,6 +1529,7 @@ def main():
     ap.add_argument('--config', required=True, type=Path)
     ap.add_argument('--agent', choices=('all', *SOURCES), default='all')
     ap.add_argument('--format', choices=('json', 'table'), default='json')
+    ap.add_argument('-v', '--verbose', action='store_true', help='print exception details to stderr on error')
     args = ap.parse_args()
     config = read_json(args.config)
     directory = Path(config['directory']); directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1014,7 +1542,7 @@ def main():
             ownership = Ownership(config)
             statuses = read_json(directory / 'status.json', {}) or {}
             if args.command in ('collect', 'rebuild'):
-                for source, status in collect(ledger, config, args.agent, args.command == 'rebuild', ownership).items():
+                for source, status in collect(ledger, config, args.agent, args.command == 'rebuild', ownership, verbose=args.verbose).items():
                     if status.get('error'):
                         statuses[source] = {**statuses.get(source, {}), **status}
                     else:
@@ -1035,5 +1563,7 @@ if __name__ == '__main__':
     try:
         main()
     except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+        if '-v' in sys.argv[1:] or '--verbose' in sys.argv[1:]:
+            traceback.print_exc(file=sys.stderr)
         print('用量采集未完成；请检查配置、原生目录和 Python 环境。', file=sys.stderr)
         sys.exit(1)

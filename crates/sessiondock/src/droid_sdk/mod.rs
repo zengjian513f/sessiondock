@@ -190,22 +190,54 @@ fn project_key(cwd: &Path) -> String {
     {
         // Rust canonicalization returns extended-length paths; Node realpath
         // (the official SDK's source) returns ordinary drive/UNC paths.
-        let value = if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
+        let owned = if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
             format!(r"\\{unc}")
         } else {
             value.strip_prefix(r"\\?\").unwrap_or(&value).to_owned()
         };
-        let value = value.trim_end_matches(['/', '\\']);
-        let drive = regex::Regex::new(r"^([A-Za-z]):").expect("static drive regex");
-        let value = drive.replace(value, "$1");
-        let separators = regex::Regex::new(r"[\\/]+").expect("static path regex");
-        format!("-{}", separators.replace_all(&value, "-"))
+        let value = owned.trim_end_matches(['/', '\\']);
+        let bytes = value.as_bytes();
+        let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        let mut out = String::with_capacity(value.len() + 1);
+        out.push('-');
+        let rest = if has_drive {
+            out.push(bytes[0] as char);
+            &value[2..]
+        } else {
+            value
+        };
+        let mut prev_sep = false;
+        for ch in rest.chars() {
+            if matches!(ch, '/' | '\\') {
+                if !prev_sep {
+                    out.push('-');
+                    prev_sep = true;
+                }
+            } else {
+                out.push(ch);
+                prev_sep = false;
+            }
+        }
+        out
     }
     #[cfg(not(windows))]
     {
         let value = value.trim_end_matches(['/', '\\']).trim_start_matches('/');
-        let separators = regex::Regex::new(r"/+").expect("static path regex");
-        format!("-{}", separators.replace_all(value, "-"))
+        let mut out = String::with_capacity(value.len() + 1);
+        out.push('-');
+        let mut prev_sep = false;
+        for ch in value.chars() {
+            if ch == '/' {
+                if !prev_sep {
+                    out.push('-');
+                    prev_sep = true;
+                }
+            } else {
+                out.push(ch);
+                prev_sep = false;
+            }
+        }
+        out
     }
 }
 

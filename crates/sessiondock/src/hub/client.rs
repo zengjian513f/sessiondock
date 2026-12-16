@@ -565,7 +565,6 @@ impl Client {
     /// connection from `ConnectionPool`, retries once on a stale pre-response
     /// close for idempotent methods (GET/HEAD), and automatically returns the
     /// stream to the pool once `Body` reaches a clean EOF.
-    #[allow(dead_code)]
     pub(crate) async fn open_pooled(
         &self,
         target: &Target,
@@ -1240,6 +1239,12 @@ pub struct Body {
 impl Body {
     pub fn set_idle(&mut self, idle: Duration) {
         self.idle = idle;
+    }
+
+    /// Prevent this stream (e.g. an SSE response) from returning its socket to
+    /// `ConnectionPool` even if it ends cleanly.
+    pub(crate) fn detach_pool(&mut self) {
+        self.pool_lease = None;
     }
 
     fn is_clean_eof(&self) -> bool {

@@ -275,12 +275,12 @@ header {
 #node-chips button.node-offline,
 #node-chips button.node-issue {
   --node-color: light-dark(#737373, #a3a3a3);
-  color: light-dark(#b0b0b0, var(--muted));
   filter: grayscale(1);
-  box-shadow: var(--node-mark) color-mix(in srgb, var(--node-color) 25%, transparent);
 }
 #node-chips button.node-offline {
+  color: light-dark(#b0b0b0, var(--muted));
   background: transparent; cursor: not-allowed;
+  box-shadow: var(--node-mark) color-mix(in srgb, var(--node-color) 25%, transparent);
 }
 #node-chips button.node-offline.on,
 #node-chips button.node-issue {
@@ -364,9 +364,8 @@ header .header-actions .header-menu .btn {
   font-size: 13px; text-align: left; white-space: nowrap;
 }
 header .header-actions .header-menu .btn > .ui-icon { flex: none; }
-header .header-actions .header-menu .btn:hover,
-header .header-actions .header-menu .btn:focus-visible { background: var(--hover); }
-header .header-actions .header-menu .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+header .header-actions .header-menu .btn:hover { background: var(--hover); }
+header .header-actions .header-menu .btn:focus-visible { background: var(--hover); outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* 逐级收紧：class 由 layoutHeader 按空间加上，宽屏不够用时也会走这里。 */
 header.header-fold-labels { gap: 8px; }
@@ -563,9 +562,7 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
   background: color-mix(in srgb, var(--accent) 20%, var(--panel-2));
 }
 :is(#new-session-form, #bug-report-form) .new-source input:focus-visible + span { outline-offset: -2px; }
-#new-session-form .new-source:has(input[value="agy"]) { flex-basis: 254px; min-width: 206px; }
-#new-session-form .new-source:has(input[value="kiro"]) { flex-basis: 280px; min-width: 224px; }
-#new-session-form .new-source:has(input[value="omp"]) { flex-basis: 312px; min-width: 248px; }
+#new-session-form .new-source { flex-basis: 312px; min-width: 248px; }
 #bug-report-form .new-source { flex: 0 1 280px; min-width: min(242px, 100%); }
 :is(#new-session-form, #bug-report-form) .new-source .src-label {
   position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
@@ -688,14 +685,8 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
   #bug-report-form .new-source { flex: 1 1 242px; }
 }
 @container (max-width: 380px) {
-  #new-session-form .node-select:not([hidden]) { flex-basis: min(132px, calc(100% - 179px)); }
-  #new-session-form .new-source { flex: 1 1 172px; }
-  #new-session-form:has(input[value="agy"]) .node-select:not([hidden]) { flex-basis: min(132px, calc(100% - 213px)); }
-  #new-session-form .new-source:has(input[value="agy"]) { flex: 1 1 206px; }
-  #new-session-form:has(input[value="kiro"]) .node-select:not([hidden]) { flex-basis: min(132px, calc(100% - 224px)); }
-  #new-session-form .new-source:has(input[value="kiro"]) { flex: 1 1 217px; }
-  #new-session-form:has(input[value="omp"]) .node-select:not([hidden]) { flex: 1 1 100%; }
-  #new-session-form .new-source:has(input[value="omp"]) { flex: 1 1 280px; min-width: min(280px, 100%); }
+  #new-session-form .node-select:not([hidden]) { flex: 1 1 100%; }
+  #new-session-form .new-source { flex: 1 1 280px; min-width: min(280px, 100%); }
   #new-session-form .new-source label { min-width: 28px; }
   #new-session-form .new-source span { padding: 6px 2px; }
 }
@@ -705,21 +696,15 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
   .new-choice:has(.launch-tier:not([hidden])) > .new-model { flex-basis: 100%; }
 }
 @container (max-width: 280px) {
-  #new-session-form .new-source:has(input[value="omp"]) {
+  #new-session-form .new-source {
     min-width: 0; max-width: 100%; flex-wrap: wrap;
   }
-  #new-session-form .new-source:has(input[value="omp"]) label { flex: 1 1 20%; }
-  #new-session-form .new-source:has(input[value="omp"]) label + label span { border-left: 0; }
-  #new-session-form .new-source:has(input[value="omp"]) span { box-shadow: inset 1px 0 0 var(--border), inset 0 -1px 0 var(--border); }
+  #new-session-form .new-source label { flex: 1 1 20%; }
+  #new-session-form .new-source label + label span { border-left: 0; }
+  #new-session-form .new-source span { box-shadow: inset 1px 0 0 var(--border), inset 0 -1px 0 var(--border); }
 }
 @container (max-width: 241px) {
   #bug-report-form .new-source { flex-wrap: wrap; }
-}
-@container (max-width: 220px) {
-  #new-session-form .new-source:has(input[value="agy"]),
-  #new-session-form .new-source:has(input[value="kiro"]) {
-    min-width: 0; max-width: 100%; flex-wrap: wrap;
-  }
 }
 /* 新建会话与报告问题共用的机器下拉。 */
 .node-select:not([hidden]) {
@@ -851,8 +836,8 @@ button.machine-swatch:hover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--nod
   height: 3px; width: 0; background: var(--accent); opacity: .55;
   transition: width .1s linear;
 }
-#prog .bar.idle { animation: sweep 1.1s ease-in-out infinite; }
-@keyframes sweep { 0% { margin-left: 0; } 50% { margin-left: 88%; } 100% { margin-left: 0; } }
+#prog .bar.idle { will-change: transform; animation: sweep 1.1s ease-in-out infinite; }
+@keyframes sweep { 0% { transform: translateX(0); } 50% { transform: translateX(733.333%); } 100% { transform: translateX(0); } }
 #prog .txt {
   position: absolute; top: 7px; right: 18px; display: none;
   padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px;
@@ -1000,6 +985,7 @@ main { display: flex; flex: 1; min-height: 0; }
   background: var(--panel);
   overflow-anchor: none;
 }
+#side .item { contain: layout style; }
 
 #side.search-mode {
   background: color-mix(in srgb, #d99a32 8%, var(--panel));
@@ -1353,7 +1339,6 @@ mark.cur { background: #ff9f43; box-shadow: 0 0 0 2px rgba(255, 159, 67, .45); }
 .history-gap::before { grid-column: 1; }
 .history-gap::after { grid-column: 3; }
 .history-gap-button { grid-column: 2; justify-self: center; }
-.history-gap-forward { grid-row: 1; }
 .history-gap-backward { grid-row: 3; }
 .history-gap-button, .history-gap-reload {
   min-height: 31px; max-width: 100%; padding: 5px 12px; border: 0; border-radius: 0;
@@ -1882,15 +1867,15 @@ sd-mermaid {
 .mermaid-dialog .mermaid-board { place-items: center; }
 sd-mermaid:not([data-ready]) :is(.mermaid-preview, .mermaid-toggle),
 sd-mermaid[data-ready] .mermaid-status,
-sd-mermaid[data-ready]:not([data-view="source"], :not([data-view]):has(mark)) :is(.mermaid-stage > pre, .mermaid-toggle > [data-diagram]),
-sd-mermaid:is([data-view="source"], :not([data-view]):has(mark)) :is(.mermaid-preview, .mermaid-toggle > [data-source]) { display: none; }
-sd-mermaid:is(:not([data-ready]), [data-view="source"], :not([data-view]):has(mark)) .mermaid-zoom { display: none; }
+sd-mermaid[data-ready]:not([data-view="source"], :not([data-view])[data-has-mark]) :is(.mermaid-stage > pre, .mermaid-toggle > [data-diagram]),
+sd-mermaid:is([data-view="source"], :not([data-view])[data-has-mark]) :is(.mermaid-preview, .mermaid-toggle > [data-source]) { display: none; }
+sd-mermaid:is(:not([data-ready]), [data-view="source"], :not([data-view])[data-has-mark]) .mermaid-zoom { display: none; }
 .code-block > .syntax-lines, .tool-out.wrap > .tool-lines {
   display: block;
   content-visibility: auto;
   contain-intrinsic-block-size: auto calc(var(--syntax-lines) * 1lh);
 }
-.code-block > .syntax-lines:has(mark), .tool-out.wrap > .tool-lines:has(mark) { content-visibility: visible; }
+.code-block > .syntax-lines[data-has-mark], .tool-out.wrap > .tool-lines[data-has-mark] { content-visibility: visible; }
 :where(.mb pre, .tool-text-frame > pre)[data-code-language]::before {
   content: attr(data-code-language); position: sticky; float: right; right: 0; top: 0;
   margin: -5px -7px 3px 10px; padding: 1px 5px; border-radius: 4px;
@@ -3093,7 +3078,7 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
   border-color: inherit; border-radius: var(--bubble-radius); background: var(--bubble); box-shadow: var(--shadow); }
 /* Size text bubbles independently of the timestamp and actions above them. */
 .msg:not(.question, [data-role="thinking"]) > .message-bubble:has(> .mb) { width: fit-content; max-width: 100%; }
-.msg.message-with-header:has(> .message-bubble > .mb sd-mermaid), .msg.message-with-header > .message-bubble:has(> .mb sd-mermaid) { width: 100%; }
+.msg.message-with-header.has-mermaid, .msg.message-with-header.has-mermaid > .message-bubble { width: 100%; }
 .msg:is([data-role="user"], [data-role="command"], [data-role="answer"]) > .message-bubble { margin-inline-start: auto; }
 .message-header { display: flex; flex-wrap: wrap; align-items: center;
   gap: 2px 8px; padding: 0 2px 3px; color: var(--muted); font-size: 11px; line-height: 1.5; }
@@ -3133,9 +3118,9 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 .sdk-queue-actions { display: inline-flex; flex: none; gap: 6px; margin-left: auto; }
 
 /* Conversation mode uses the SDK status/usage strip without SDK controls. */
-#detail:has(> #conversation-status:not(.hidden)) + #composer .composer-status-slot { position: static; }
-#detail:has(> #conversation-status:not(.hidden)) + #composer .composer-status-slot:has(> .hidden) { display: none; }
-#detail:has(> #conversation-status:not(.hidden)) + #composer {
+#detail.has-conversation-status + #composer .composer-status-slot { position: static; }
+#detail.has-conversation-status + #composer .composer-status-slot:has(> .hidden) { display: none; }
+#detail.has-conversation-status + #composer {
   border-top: 0; padding-top: var(--composer-status-gap); gap: var(--composer-status-gap);
 }
 /* The separate conversation strip keeps the same 24px content row as SDK. */

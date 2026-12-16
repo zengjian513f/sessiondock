@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import ExitStack
+import gzip
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -40,6 +41,8 @@ class Tap(BaseHTTPRequestHandler):
             headers = {k: v for k, v in headers.items() if k.lower() != 'x-sessiondock-list'}
         conn.request(self.command, self.path, body, headers)
         response = conn.getresponse(); raw = response.read()
+        if 'gzip' in (response.getheader('Content-Encoding') or '').lower() and raw:
+            raw = gzip.decompress(raw)
         if terminal and response.status == 200:
             data = json.loads(raw); data['sessions'] = self.server.terminal_rows
             raw = json.dumps(data).encode()

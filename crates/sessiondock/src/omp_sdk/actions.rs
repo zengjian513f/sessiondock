@@ -301,10 +301,10 @@ impl Bridge {
                 Some("已取消".to_owned())
             } else if let Some(val) = frame["value"].as_str().filter(|s| !s.trim().is_empty()) {
                 Some(val.to_owned())
-            } else if let Some(ok) = frame["confirmed"].as_bool() {
-                Some(if ok { "确认" } else { "拒绝" }.to_owned())
             } else {
-                None
+                frame["confirmed"]
+                    .as_bool()
+                    .map(|ok| if ok { "确认" } else { "拒绝" }.to_owned())
             };
             if let Some(answer) = answer {
                 let prompt = card["description"]

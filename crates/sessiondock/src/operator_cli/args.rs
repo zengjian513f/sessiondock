@@ -134,7 +134,7 @@ impl Args {
                     "--apply" => "confirm",
                     _ => key
                         .strip_prefix("--")
-                        .ok_or_else(|| format!("未知选项 {word}"))?,
+                        .ok_or_else(|| format!("未知选项 {word}（运行 --help 查看可用选项）"))?,
                 };
                 let val = if FLAGS.contains(&key) && value.is_none() {
                     None
@@ -158,7 +158,7 @@ impl Args {
                         .to_owned(),
                     )
                 } else {
-                    return Err(format!("无效选项 {word}").into());
+                    return Err(format!("无效选项 {word}（运行 --help 查看可用选项）").into());
                 };
                 if args.opts.insert(key.to_owned(), val).is_some() {
                     return Err(format!("选项 --{key} 重复").into());
@@ -209,7 +209,17 @@ impl Args {
             if !["json", "hub", "node", "help"].contains(&key.as_str())
                 && !allowed.split_whitespace().any(|x| key == x)
             {
-                return Err(format!("{} 不接受 --{key}", self.cmd).into());
+                let hint = if allowed.is_empty() {
+                    format!("（运行 {} --help 查看用法）", self.cmd)
+                } else {
+                    let opts = allowed
+                        .split_whitespace()
+                        .map(|x| format!("--{x}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("（可用选项：{opts}；运行 {} --help 查看用法）", self.cmd)
+                };
+                return Err(format!("{} 不接受 --{key}{hint}", self.cmd).into());
             }
         }
         if self.flag("no-parent") && self.flag("parent") {

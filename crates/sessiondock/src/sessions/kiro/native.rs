@@ -1,13 +1,153 @@
 //! Read-only V3 history observation. Identity still comes from the ACP catalog.
-use super::{Catalog, FORMAT, publish, save};
+use super::{Catalog, FORMAT, publish_mirror};
+use crate::fingerprint::{Digest, Fingerprint};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, time::SystemTime};
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    path::Path,
+    time::{Instant, SystemTime},
+};
 
 pub(super) type Version = (Stamp, Stamp);
-type Stamp = (u64, Option<SystemTime>);
+pub(super) type Stamp = (u64, Option<SystemTime>);
+
+const MAX_CACHED_PROJECTIONS: usize = 8;
+const VERIFY_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
+struct CachedProjection {
+    native_end: u64,
+    prefix_digest: Digest,
+    items: Vec<Value>,
+    tools: BTreeMap<String, usize>,
+    mirror_stamp: Option<Stamp>,
+    last_used: Instant,
+}
+
+pub(super) struct Observed {
+    version: Version,
+    projection: Option<CachedProjection>,
+}
+
 fn stamp(path: &Path) -> Option<Stamp> {
     let m = std::fs::metadata(path).ok()?;
     Some((m.len(), m.modified().ok()))
+}
+
+fn file_stamp(file: &File) -> Option<Stamp> {
+    let m = file.metadata().ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+fn serialize_items(items: &[Value]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for item in items {
+        serde_json::to_writer(&mut out, &json!({"format": FORMAT, "item": item}))
+            .map_err(|e| e.to_string())?;
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+enum MirrorUpdate {
+    Unchanged,
+    Append {
+        expected_mirror: Stamp,
+        suffix: Vec<u8>,
+    },
+    Rewrite(Vec<u8>),
+}
+
+fn read_incremental(
+    messages_path: &Path,
+    expected_len: u64,
+    previous: Option<CachedProjection>,
+) -> Option<(CachedProjection, MirrorUpdate)> {
+    let mut file = File::open(messages_path).ok()?;
+    if let Some(mut state) = previous
+        && expected_len >= state.native_end
+    {
+        // Verify the old prefix in 64 KiB chunks without re-parsing historical JSON.
+        let mut fp = Fingerprint::new();
+        let mut scratch = vec![0u8; VERIFY_CHUNK_BYTES];
+        let mut remaining = state.native_end;
+        let mut prefix_ok = true;
+        while remaining > 0 {
+            let want = (remaining as usize).min(scratch.len());
+            let read = file.read(&mut scratch[..want]).ok()?;
+            if read == 0 {
+                prefix_ok = false;
+                break;
+            }
+            fp.update(&scratch[..read]);
+            remaining -= read as u64;
+        }
+        if prefix_ok && fp.finalize() == state.prefix_digest {
+            let mut tail = Vec::new();
+            file.read_to_end(&mut tail).ok()?;
+            let tail_end = tail.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+            let records = tail[..tail_end]
+                .split(|b| *b == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(serde_json::from_slice::<Value>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            fp.update(&tail[..tail_end]);
+            state.native_end += tail_end as u64;
+            state.prefix_digest = fp.finalize();
+            state.last_used = Instant::now();
+            let old_len = state.items.len();
+            let mutated_existing = apply_records(&mut state.items, &mut state.tools, &records);
+            let update = if !mutated_existing && let Some(expected_mirror) = state.mirror_stamp {
+                if state.items.len() == old_len {
+                    MirrorUpdate::Unchanged
+                } else {
+                    let suffix = serialize_items(&state.items[old_len..]).ok()?;
+                    MirrorUpdate::Append {
+                        expected_mirror,
+                        suffix,
+                    }
+                }
+            } else {
+                MirrorUpdate::Rewrite(serialize_items(&state.items).ok()?)
+            };
+            return Some((state, update));
+        }
+    }
+    // Truncation, rewrite, or first observation: full parse and rewrite.
+    let bytes = std::fs::read(messages_path).ok()?;
+    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let records = bytes[..end]
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_slice::<Value>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let mut items = Vec::new();
+    let mut tools = BTreeMap::new();
+    apply_records(&mut items, &mut tools, &records);
+    let out = serialize_items(&items).ok()?;
+    let state = CachedProjection {
+        native_end: end as u64,
+        prefix_digest: Fingerprint::digest(&bytes[..end]),
+        items,
+        tools,
+        mirror_stamp: None,
+        last_used: Instant::now(),
+    };
+    Some((state, MirrorUpdate::Rewrite(out)))
+}
+
+fn try_append_mirror(path: &Path, expected: Stamp, suffix: &[u8]) -> Option<Stamp> {
+    let mut file = OpenOptions::new().append(true).open(path).ok()?;
+    if file_stamp(&file) != Some(expected) {
+        return None;
+    }
+    file.write_all(suffix).ok()?;
+    file.sync_data().ok()?;
+    file_stamp(&file).or_else(|| stamp(path))
 }
 
 impl Catalog {
@@ -45,9 +185,17 @@ impl Catalog {
                 let Some(version) = stamp(&summary_path).zip(stamp(&messages_path)) else {
                     continue;
                 };
-                if self.native_observed.lock().unwrap().get(&messages_path) == Some(&version) {
-                    continue;
-                }
+                let prev_projection = {
+                    let observed = self.native_observed.lock().unwrap();
+                    if let Some(prev) = observed.get(&messages_path) {
+                        if prev.version == version {
+                            continue;
+                        }
+                        prev.projection.clone()
+                    } else {
+                        None
+                    }
+                };
                 let Ok(bytes) = std::fs::read(&summary_path) else {
                     continue;
                 };
@@ -57,26 +205,13 @@ impl Catalog {
                 if meta["id"] != sid || meta["dataModelVersion"] != 1 {
                     continue;
                 }
-                let Ok(bytes) = std::fs::read(&messages_path) else {
+                let Some((mut next_state, update)) =
+                    read_incremental(&messages_path, version.1.0, prev_projection)
+                else {
                     continue;
                 };
-                // An unfinished final record is retried on the next observation.
-                let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-                let records = bytes[..end]
-                    .split(|b| *b == b'\n')
-                    .filter(|line| !line.is_empty())
-                    .map(serde_json::from_slice::<Value>)
-                    .collect::<Result<Vec<_>, _>>();
-                let Ok(records) = records else { continue };
                 if stamp(&summary_path).zip(stamp(&messages_path)) != Some(version) {
                     continue;
-                }
-                let items = project(&records);
-                let mut out = Vec::new();
-                for item in items {
-                    serde_json::to_writer(&mut out, &json!({"format":FORMAT,"item":item}))
-                        .map_err(|e| e.to_string())?;
-                    out.push(b'\n');
                 }
                 // The writer lock also excludes SDK binding and projection publication.
                 let mut writes = self.writes.lock().unwrap();
@@ -90,15 +225,46 @@ impl Catalog {
                     continue;
                 };
                 let mut observed = self.native_observed.lock().unwrap();
-                if observed.get(&messages_path) == Some(&version) {
+                if observed
+                    .get(&messages_path)
+                    .is_some_and(|prev| prev.version == version)
+                {
                     continue;
                 }
                 self.flush_summary(&mut writes, entry)?;
-                publish(&entry.path.join("messages.jsonl"), &out)?;
+                let mirror_messages = entry.path.join("messages.jsonl");
+                match update {
+                    MirrorUpdate::Unchanged
+                        if next_state.mirror_stamp.is_some()
+                            && stamp(&mirror_messages) == next_state.mirror_stamp => {}
+                    MirrorUpdate::Append {
+                        expected_mirror,
+                        ref suffix,
+                    } => {
+                        if let Some(updated_stamp) =
+                            try_append_mirror(&mirror_messages, expected_mirror, suffix)
+                        {
+                            next_state.mirror_stamp = Some(updated_stamp);
+                        } else {
+                            let full = serialize_items(&next_state.items)?;
+                            publish_mirror(&mirror_messages, &full)?;
+                            next_state.mirror_stamp = stamp(&mirror_messages);
+                        }
+                    }
+                    MirrorUpdate::Unchanged => {
+                        let full = serialize_items(&next_state.items)?;
+                        publish_mirror(&mirror_messages, &full)?;
+                        next_state.mirror_stamp = stamp(&mirror_messages);
+                    }
+                    MirrorUpdate::Rewrite(ref full) => {
+                        publish_mirror(&mirror_messages, full)?;
+                        next_state.mirror_stamp = stamp(&mirror_messages);
+                    }
+                }
                 let path = entry.path.join("summary.json");
+                let existing_summary_bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
                 let mut summary: Value =
-                    serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
-                        .map_err(|e| e.to_string())?;
+                    serde_json::from_slice(&existing_summary_bytes).map_err(|e| e.to_string())?;
                 summary["history_synced"] = json!(true);
                 summary["native_observed"] = json!(true);
                 summary["native_status"] = meta["status"].clone();
@@ -125,8 +291,35 @@ impl Catalog {
                         summary["session"][key] = meta[native].clone();
                     }
                 }
-                save(&path, &summary)?;
-                observed.insert(messages_path, version);
+                let summary_bytes = serde_json::to_vec(&summary).map_err(|e| e.to_string())?;
+                if summary_bytes != existing_summary_bytes {
+                    publish_mirror(&path, &summary_bytes)?;
+                }
+                observed.insert(
+                    messages_path,
+                    Observed {
+                        version,
+                        projection: Some(next_state),
+                    },
+                );
+                // Keep cached item projections bounded in memory while keeping
+                // lightweight file versions for all observed sessions.
+                let cached_count = observed
+                    .values()
+                    .filter(|entry| entry.projection.is_some())
+                    .count();
+                if cached_count > MAX_CACHED_PROJECTIONS
+                    && let Some(oldest_key) = observed
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            v.projection.as_ref().map(|p| (k.clone(), p.last_used))
+                        })
+                        .min_by_key(|(_, used)| *used)
+                        .map(|(k, _)| k)
+                    && let Some(entry) = observed.get_mut(&oldest_key)
+                {
+                    entry.projection = None;
+                }
             }
         }
         Ok(())
@@ -176,9 +369,15 @@ fn extract_content(value: &Value) -> (String, Vec<Value>) {
     }
 }
 
-fn project(records: &[Value]) -> Vec<Value> {
-    let mut items: Vec<Value> = Vec::new();
-    let mut tools = BTreeMap::<String, usize>::new();
+/// Project `records` into `items`/`tools`, returning `true` if any item that
+/// already existed before this call (`index < prior_len`) was mutated in place.
+fn apply_records(
+    items: &mut Vec<Value>,
+    tools: &mut BTreeMap<String, usize>,
+    records: &[Value],
+) -> bool {
+    let prior_len = items.len();
+    let mut mutated_existing = false;
     for record in records {
         let p = &record["payload"];
         let id = record["id"].clone();
@@ -208,8 +407,11 @@ fn project(records: &[Value]) -> Vec<Value> {
                 let item = json!({"id":id,"role":"tool","toolCallId":call,"tool_name":p["toolName"],"name":p["toolName"],
                     "tool_input":p["args"],"input":p["args"],"status":p["status"],"kind":p["kind"],"timestamp":timestamp});
                 if !call.is_empty() {
-                    if let Some(index) = tools.get(call) {
-                        items[*index] = item;
+                    if let Some(&index) = tools.get(call) {
+                        items[index] = item;
+                        if index < prior_len {
+                            mutated_existing = true;
+                        }
                     } else {
                         tools.insert(call.to_owned(), items.len());
                         items.push(item);
@@ -227,9 +429,9 @@ fn project(records: &[Value]) -> Vec<Value> {
                     text
                 };
                 if !call.is_empty()
-                    && let Some(index) = tools.get(call)
+                    && let Some(&index) = tools.get(call)
                 {
-                    let item = &mut items[*index];
+                    let item = &mut items[index];
                     item["tool_result"] = json!(result_text);
                     item["result"] = item["tool_result"].clone();
                     item["error"] = json!(p["success"] == false);
@@ -240,6 +442,9 @@ fn project(records: &[Value]) -> Vec<Value> {
                     });
                     if !images.is_empty() {
                         item["content"] = Value::Array(images);
+                    }
+                    if index < prior_len {
+                        mutated_existing = true;
                     }
                 } else {
                     let mut item = json!({
@@ -304,5 +509,5 @@ fn project(records: &[Value]) -> Vec<Value> {
             _ => {}
         }
     }
-    items
+    mutated_existing
 }

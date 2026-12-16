@@ -737,13 +737,27 @@ impl<'de> serde::Deserialize<'de> for KeyCow<'de> {
     }
 }
 
-struct SsePassthroughCheck(bool);
+struct SinglePassSse<'a> {
+    passthrough: bool,
+    entries: Vec<(KeyCow<'a>, &'a RawValue)>,
+}
 
-impl<'de> serde::Deserialize<'de> for SsePassthroughCheck {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct MapVisitor;
+struct SinglePassSseSeed {
+    check_passthrough: bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for SinglePassSseSeed {
+    type Value = SinglePassSse<'de>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct MapVisitor {
+            check_passthrough: bool,
+        }
         impl<'de> serde::de::Visitor<'de> for MapVisitor {
-            type Value = SsePassthroughCheck;
+            type Value = SinglePassSse<'de>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a JSON object")
             }
@@ -751,34 +765,38 @@ impl<'de> serde::Deserialize<'de> for SsePassthroughCheck {
                 self,
                 mut access: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut passthrough = true;
+                let mut passthrough = self.check_passthrough;
+                let mut entries = match access.size_hint() {
+                    Some(capacity) => Vec::with_capacity(capacity),
+                    None => Vec::new(),
+                };
                 while let Some(key) = access.next_key::<KeyCow<'de>>()? {
                     let raw_val = access.next_value::<&'de RawValue>()?;
                     if passthrough {
                         let k = key.0.as_ref();
-                        if opaque_key_slot(k).is_some() {
-                            continue;
-                        }
-                        if is_sse_rewrite_key(k) {
-                            passthrough = false;
-                            continue;
-                        }
-                        let bytes = raw_val.get().trim_ascii_start().as_bytes();
-                        if matches!(bytes.first(), Some(b'{' | b'[')) {
-                            passthrough = false;
+                        if opaque_key_slot(k).is_none() {
+                            if is_sse_rewrite_key(k) {
+                                passthrough = false;
+                            } else {
+                                let bytes = raw_val.get().trim_ascii_start().as_bytes();
+                                if matches!(bytes.first(), Some(b'{' | b'[')) {
+                                    passthrough = false;
+                                }
+                            }
                         }
                     }
+                    entries.push((key, raw_val));
                 }
-                Ok(SsePassthroughCheck(passthrough))
+                Ok(SinglePassSse {
+                    passthrough,
+                    entries,
+                })
             }
         }
-        deserializer.deserialize_map(MapVisitor)
+        deserializer.deserialize_map(MapVisitor {
+            check_passthrough: self.check_passthrough,
+        })
     }
-}
-
-enum SseDataLine {
-    Passthrough(Vec<u8>),
-    Rewrite(Vec<u8>),
 }
 
 fn sse_data_offset(line: &[u8]) -> Option<usize> {
@@ -788,42 +806,100 @@ fn sse_data_offset(line: &[u8]) -> Option<usize> {
     Some(if line.get(5) == Some(&b' ') { 6 } else { 5 })
 }
 
-fn try_passthrough_sse_data(
-    mut line: Vec<u8>,
+fn format_passthrough_sse(mut line: Vec<u8>, offset: usize, trimmed_len: usize) -> Vec<u8> {
+    if offset == 6 && line.ends_with(b"\n") && trimmed_len + 7 == line.len() {
+        return line;
+    }
+    if offset == 6 && line.ends_with(b"\r\n") && trimmed_len + 8 == line.len() {
+        line.pop();
+        if let Some(last) = line.last_mut() {
+            *last = b'\n';
+        }
+        return line;
+    }
+    let trimmed = line[offset..].trim_ascii();
+    let mut out = Vec::with_capacity(trimmed_len + 7);
+    out.extend_from_slice(b"data: ");
+    out.extend_from_slice(trimmed);
+    out.push(b'\n');
+    out
+}
+
+/// Process one SSE `data:` line in a single JSON pass: passthrough lines avoid
+/// allocating a `Value` tree or re-serializing, and rewritten lines reuse the
+/// already-split top-level entries while keeping opaque keys as `&RawValue`.
+fn process_sse_data_line(
+    line: Vec<u8>,
     offset: usize,
+    node: &Node,
     path: &str,
-) -> Result<SseDataLine, ProxyError> {
+    registry: &super::Registry,
+) -> Result<Vec<u8>, ProxyError> {
     let payload = &line[offset..];
     let trimmed = payload.trim_ascii();
     if trimmed == b"{}" {
         if line == b"data: {}\n" {
-            return Ok(SseDataLine::Passthrough(line));
+            return Ok(line);
         }
-        return Ok(SseDataLine::Passthrough(b"data: {}\n".to_vec()));
+        return Ok(b"data: {}\n".to_vec());
     }
-    if !has_path_decoration(path) && trimmed.starts_with(b"{") {
-        let SsePassthroughCheck(passthrough) = serde_json::from_slice(payload)
+    if trimmed.starts_with(b"{") {
+        let mut deserializer = serde_json::Deserializer::from_slice(payload);
+        let parsed = serde::de::DeserializeSeed::deserialize(
+            SinglePassSseSeed {
+                check_passthrough: !has_path_decoration(path),
+            },
+            &mut deserializer,
+        )
+        .map_err(|error| ProxyError::invalid(error.to_string()))?;
+        deserializer
+            .end()
             .map_err(|error| ProxyError::invalid(error.to_string()))?;
-        if passthrough && memchr::memchr2(b'\r', b'\n', trimmed).is_none() {
+        if parsed.passthrough && memchr::memchr2(b'\r', b'\n', trimmed).is_none() {
             let trimmed_len = trimmed.len();
-            if offset == 6 && line.ends_with(b"\n") && trimmed_len + 7 == line.len() {
-                return Ok(SseDataLine::Passthrough(line));
-            }
-            if offset == 6 && line.ends_with(b"\r\n") && trimmed_len + 8 == line.len() {
-                line.pop();
-                if let Some(last) = line.last_mut() {
-                    *last = b'\n';
-                }
-                return Ok(SseDataLine::Passthrough(line));
-            }
-            let mut out = Vec::with_capacity(trimmed_len + 7);
-            out.extend_from_slice(b"data: ");
-            out.extend_from_slice(trimmed);
-            out.push(b'\n');
-            return Ok(SseDataLine::Passthrough(out));
+            drop(parsed);
+            return Ok(format_passthrough_sse(line, offset, trimmed_len));
         }
+        let mut map = Map::with_capacity(parsed.entries.len());
+        let mut opaque = [None; OPAQUE_KEY_COUNT];
+        for (key, raw_val) in parsed.entries {
+            let k = key.0.as_ref();
+            if let Some(slot) = opaque_key_slot(k) {
+                if memchr::memchr2(b'\r', b'\n', raw_val.get().as_bytes()).is_some() {
+                    let parsed_val: Value = serde_json::from_str(raw_val.get())
+                        .map_err(|error| ProxyError::invalid(error.to_string()))?;
+                    opaque[slot] = None;
+                    map.insert(key.0.into_owned(), parsed_val);
+                } else {
+                    opaque[slot] = Some(raw_val);
+                    map.insert(key.0.into_owned(), Value::Null);
+                }
+            } else {
+                let parsed_val: Value = serde_json::from_str(raw_val.get())
+                    .map_err(|error| ProxyError::invalid(error.to_string()))?;
+                map.insert(key.0.into_owned(), parsed_val);
+            }
+        }
+        let mut out = Vec::with_capacity(payload.len() + 64);
+        out.extend_from_slice(b"data: ");
+        let mut value = public_payload(Value::Object(map), node, path);
+        registry.relocate_nesting(&mut value, &node.id);
+        if let Value::Object(map) = &value {
+            serde_json::to_writer(
+                &mut out,
+                &RewrittenTopObject {
+                    map,
+                    opaque: &opaque,
+                },
+            )
+            .expect("JSON serializes");
+        } else {
+            serde_json::to_writer(&mut out, &value).expect("JSON serializes");
+        }
+        out.push(b'\n');
+        return Ok(out);
     }
-    Ok(SseDataLine::Rewrite(line))
+    rewrite_sse_payload(payload, node, path, registry)
 }
 
 struct PartialTopObject<'a> {
@@ -1036,9 +1112,7 @@ pub async fn proxy(
         WATCH_TIMEOUT
     } else if matches!(
         forward.path,
-        "/api/native-sdk/compact"
-            | "/api/native-sdk/shell"
-            | "/api/codex-sdk/controls/shell"
+        "/api/native-sdk/compact" | "/api/native-sdk/shell" | "/api/codex-sdk/controls/shell"
     ) {
         // OMP/Droid compact and native/Codex direct `!command` shell actions can
         // take up to 240s on the node.
@@ -1143,19 +1217,27 @@ pub async fn proxy(
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect();
-            client
-                .open(
-                    target,
-                    Request {
-                        method: forward.method,
-                        target: &request_target,
-                        headers: &borrowed,
-                        body: payload.as_deref(),
-                        connect: if transfer_tree { PROXY_TIMEOUT } else { idle },
-                        idle,
-                    },
-                )
-                .await?
+            let is_sse_path = matches!(
+                forward.path,
+                "/api/watch" | "/api/events" | "/api/native-sdk/events" | "/api/codex-sdk/events"
+            );
+            let use_pooled = !websocket
+                && !is_sse_path
+                && (forward.method.eq_ignore_ascii_case("GET")
+                    || forward.method.eq_ignore_ascii_case("HEAD"));
+            let req = Request {
+                method: forward.method,
+                target: &request_target,
+                headers: &borrowed,
+                body: payload.as_deref(),
+                connect: if transfer_tree { PROXY_TIMEOUT } else { idle },
+                idle,
+            };
+            if use_pooled {
+                client.open_pooled(target, req).await?
+            } else {
+                client.open(target, req).await?
+            }
         }
     };
     let status = StatusCode::from_u16(response.status).map_err(|_| ProxyError::Upstream)?;
@@ -1223,6 +1305,7 @@ pub async fn proxy(
         reply_headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
         reply_headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
         let mut body = response.into_body();
+        body.detach_pool();
         body.set_idle(SSE_IDLE);
         let node = node.clone();
         let path = forward.path.to_string();
@@ -1241,37 +1324,34 @@ pub async fn proxy(
                     yield Ok::<Bytes, std::io::Error>(Bytes::from(line));
                     continue;
                 };
-                match try_passthrough_sse_data(line, offset, &path) {
-                    Ok(SseDataLine::Passthrough(out)) => {
-                        yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
+                // Fast-path empty heartbeat frames without waking worker pool.
+                if line[offset..].trim_ascii() == b"{}" {
+                    let out = if line == b"data: {}\n" {
+                        line
+                    } else {
+                        b"data: {}\n".to_vec()
+                    };
+                    yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
+                    continue;
+                }
+                let processed = if line.len() >= WORK_OFFLOAD_BYTES {
+                    let node = node.clone();
+                    let path = path.clone();
+                    let nest_registry = nest_registry.clone();
+                    match sse_client
+                        .work(move || {
+                            process_sse_data_line(line, offset, &node, &path, &nest_registry)
+                        })
+                        .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => break,
                     }
-                    Ok(SseDataLine::Rewrite(line)) => {
-                        let rewritten = if line.len() >= WORK_OFFLOAD_BYTES {
-                            let node = node.clone();
-                            let path = path.clone();
-                            let nest_registry = nest_registry.clone();
-                            match sse_client
-                                .work(move || {
-                                    rewrite_sse_payload(
-                                        &line[offset..],
-                                        &node,
-                                        &path,
-                                        &nest_registry,
-                                    )
-                                })
-                                .await
-                            {
-                                Ok(result) => result,
-                                Err(_) => break,
-                            }
-                        } else {
-                            rewrite_sse_payload(&line[offset..], &node, &path, &nest_registry)
-                        };
-                        match rewritten {
-                            Ok(out) => yield Ok::<Bytes, std::io::Error>(Bytes::from(out)),
-                            Err(_) => break,
-                        }
-                    }
+                } else {
+                    process_sse_data_line(line, offset, &node, &path, &nest_registry)
+                };
+                match processed {
+                    Ok(out) => yield Ok::<Bytes, std::io::Error>(Bytes::from(out)),
                     Err(_) => break,
                 }
             }

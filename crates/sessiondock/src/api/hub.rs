@@ -11,35 +11,32 @@
 //! read up to `hub::BODY_LIMIT`; uploads stream up to
 //! `proxy::ATTACHMENT_MAX_BYTES`.
 
+mod local;
+mod mutations;
+mod proxy_dispatch;
+mod voice_ime;
+
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Extension, Router,
-    body::Body,
     extract::{ConnectInfo, Request, State},
     http::{HeaderValue, Method, StatusCode, header, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::any,
 };
-use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    assets::{self, Assets, HUB_HOSTNAME, HUB_STORAGE_NAMESPACE, Mode},
+    assets::{Assets, HUB_HOSTNAME, HUB_STORAGE_NAMESPACE, Mode},
     hub::{
-        BODY_LIMIT, Client, Monitor, PROTOCOL, Registry, RegistryError,
-        aggregate::{self, Params},
-        namespace,
-        proxy::{
-            self, ATTACHMENT_PATHS, BUILD_CHECKED_PATHS, Forward, PageNodes, ProxyError, Upload,
-            json_response,
-        },
+        Client, Monitor, Registry, aggregate,
+        proxy::{self, ATTACHMENT_PATHS, PageNodes, ProxyError, Upload, json_response},
     },
     hub_config::HubConfig,
-    json_compat::truthy,
-    ui_events::{EventBus, SessionsSnapshot, Snapshot},
+    ui_events::{EventBus, SessionsSnapshot},
 };
 
 /// Routes the hub answers itself (method, path); everything else is
@@ -157,83 +154,6 @@ impl HubAudit {
     pub async fn shutdown(&self) -> bool {
         self.service.shutdown().await
     }
-}
-
-/// Store locally even if the node link fails, and copy metadata into the
-/// node's existing audit intake so its next bug bundle includes the Hub hop.
-fn terminal_observer(
-    state: &HubState,
-    target: crate::hub::client::Target,
-    node_id: &str,
-    query: &proxy::Query,
-) -> Option<crate::hub::terminal_transport::Observer> {
-    let audit = state.audit.clone()?;
-    let field = |key: &str| {
-        query
-            .get(key)
-            .and_then(|v| v.first())
-            .cloned()
-            .unwrap_or_default()
-    };
-    let (page, uid, connection, name) = (
-        field("page"),
-        field("uid"),
-        field("connection"),
-        field("name"),
-    );
-    let node_id = node_id.to_owned();
-    let build = state.assets.build.clone();
-    let client = state.client.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(16);
-    let forwarding_audit = audit.clone();
-    tokio::spawn(async move {
-        while let Some(body) = rx.recv().await {
-            let result = client
-                .json(
-                    &target,
-                    "POST",
-                    "/api/audit/browser",
-                    Some(&body),
-                    AUDIT_TIMEOUT,
-                )
-                .await;
-            let failure = match result {
-                Ok((status, value)) if (200..300).contains(&status) && value["dropped"] != true => {
-                    None
-                }
-                Ok((status, _)) => Some(json!({"status": status})),
-                Err(error) => Some(json!({"code": error.code()})),
-            };
-            if let Some(failure) = failure {
-                forwarding_audit.record(
-                    "hub.terminal.audit_forward_failed",
-                    "terminal",
-                    json!({"connection": body["events"][0]["connection_id"], "failure": failure}),
-                );
-            }
-        }
-    });
-    Some(Arc::new(move |mut data| {
-        let timestamp = crate::audit::query::rfc3339(std::time::SystemTime::now());
-        data["connection"] = json!(connection);
-        data["page_id"] = json!(page);
-        data["uid"] = json!(uid);
-        data["name"] = json!(name);
-        data["node_id"] = json!(node_id);
-        data["observer"] = json!("hub");
-        data["observed_at"] = json!(timestamp);
-        audit.record("hub.terminal.transport", "terminal", data.clone());
-        let body = json!({"page_id": page, "uid": uid, "_build": build,
-            "events": [{"event": "hub.terminal.transport", "ts": timestamp,
-                "connection_id": connection, "data": data}]});
-        if tx.try_send(body).is_err() {
-            audit.record(
-                "hub.terminal.audit_forward_dropped",
-                "terminal",
-                json!({"connection": connection}),
-            );
-        }
-    }))
 }
 
 #[derive(Default)]
@@ -637,207 +557,6 @@ fn query_str<'a>(query: &'a proxy::Query, key: &str) -> Option<&'a str> {
     query.get(key).and_then(|v| v.first()).map(String::as_str)
 }
 
-fn voice_forward_node(
-    state: &HubState,
-    explicit: Option<&str>,
-    query: &proxy::Query,
-    scoped_uid: Option<&str>,
-) -> Option<String> {
-    if state
-        .voice
-        .as_ref()
-        .is_some_and(|v| v.has_explicit_url_override())
-    {
-        return None;
-    }
-    select_voice_node(
-        &state.registry,
-        explicit,
-        scoped_uid,
-        query_str(query, "node"),
-    )
-}
-
-fn strip_voice_query(query: &proxy::Query) -> proxy::Query {
-    let mut forward_query = query.clone();
-    forward_query.shift_remove("uid");
-    forward_query.shift_remove("node");
-    forward_query
-}
-
-fn voice_unconfigured() -> Result<Response, Reply> {
-    status(
-        StatusCode::NOT_IMPLEMENTED,
-        json!({"error": "未配置语音输入 API Key，且当前无可用语音识别节点", "code": "voice_input_unconfigured"}),
-    )
-}
-
-fn ime_unconfigured() -> Result<Response, Reply> {
-    status(
-        StatusCode::NOT_IMPLEMENTED,
-        json!({"error": "未配置拼音加加输入法服务", "code": "web_ime_unconfigured"}),
-    )
-}
-
-fn select_voice_node(
-    registry: &Registry,
-    explicit: Option<&str>,
-    scoped_uid: Option<&str>,
-    node_param: Option<&str>,
-) -> Option<String> {
-    let public = registry.public();
-    let is_online = |id: &str| -> bool {
-        public
-            .iter()
-            .any(|row| row["id"].as_str() == Some(id) && row["online"] == true)
-    };
-    if let Some(id) = explicit {
-        return is_online(id).then(|| id.to_string());
-    }
-    // Prefer a co-located loopback node (e.g. Lyra on 127.0.0.1:8741) for zero-hop
-    // streaming and native proxy environment, even when viewing a remote WAN session.
-    if let Some(loopback_id) = public.iter().find_map(|row| {
-        if row["online"] != true {
-            return None;
-        }
-        let id = row["id"].as_str()?;
-        let node = registry.find(id)?;
-        let target = registry.target(&node).ok()?;
-        target.addr.ip().is_loopback().then(|| id.to_string())
-    }) {
-        return Some(loopback_id);
-    }
-    let preferred = scoped_uid
-        .filter(|uid| !uid.is_empty())
-        .and_then(|uid| namespace::split(uid, true).ok().map(|(nid, _)| nid))
-        .or_else(|| {
-            node_param
-                .map(str::trim)
-                .filter(|nid| crate::hub::identity::is_node_id(nid))
-                .map(str::to_string)
-        });
-    if let Some(id) = preferred.filter(|id| is_online(id)) {
-        return Some(id);
-    }
-    public
-        .iter()
-        .find(|row| row["online"] == true)
-        .and_then(|row| row["id"].as_str())
-        .map(str::to_string)
-}
-
-fn select_ime_node(
-    registry: &Registry,
-    explicit: Option<&str>,
-    node_param: Option<&str>,
-) -> Option<String> {
-    let public = registry.public();
-    let is_online = |id: &str| -> bool {
-        public
-            .iter()
-            .any(|row| row["id"].as_str() == Some(id) && row["online"] == true)
-    };
-    if let Some(id) = explicit {
-        return is_online(id).then(|| id.to_string());
-    }
-    let preferred = node_param
-        .map(str::trim)
-        .filter(|nid| crate::hub::identity::is_node_id(nid));
-    let pick = |allow: &dyn Fn(&Value) -> bool| -> Option<String> {
-        if let Some(loopback_id) = public.iter().find_map(|row| {
-            if row["online"] != true || !allow(row) {
-                return None;
-            }
-            let id = row["id"].as_str()?;
-            let node = registry.find(id)?;
-            let target = registry.target(&node).ok()?;
-            target.addr.ip().is_loopback().then(|| id.to_string())
-        }) {
-            return Some(loopback_id);
-        }
-        if let Some(id) = preferred
-            && public
-                .iter()
-                .any(|row| row["id"].as_str() == Some(id) && row["online"] == true && allow(row))
-        {
-            return Some(id.to_string());
-        }
-        public
-            .iter()
-            .find(|row| row["online"] == true && allow(row))
-            .and_then(|row| row["id"].as_str())
-            .map(str::to_string)
-    };
-    // Prefer nodes advertising `capabilities.web_ime == true`; fall back only to
-    // online nodes whose `web_ime` capability is not yet reported.
-    pick(&|row| row["capabilities"]["web_ime"] == true)
-        .or_else(|| pick(&|row| row["capabilities"].get("web_ime").is_none()))
-}
-
-async fn upgrade_local_ws<F, Fut>(
-    mut request: Request,
-    upgrade: Option<hyper::upgrade::OnUpgrade>,
-    code: &'static str,
-    error: &'static str,
-    on_socket: F,
-) -> Result<Response, Reply>
-where
-    F: FnOnce(axum::extract::ws::WebSocket) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    if let Some(up) = upgrade {
-        request.extensions_mut().insert(up);
-    }
-    let (mut parts, _) = request.into_parts();
-    match <axum::extract::ws::WebSocketUpgrade as axum::extract::FromRequestParts<()>>::from_request_parts(
-        &mut parts,
-        &(),
-    )
-    .await
-    {
-        Ok(ws) => Ok(ws.on_upgrade(on_socket)),
-        Err(_) => status(StatusCode::BAD_REQUEST, json!({"error": error, "code": code})),
-    }
-}
-
-async fn forward_selected_node(
-    state: &HubState,
-    nid: &str,
-    (method, path, query, body): (&Method, &str, &proxy::Query, Option<&Map<String, Value>>),
-    headers: &axum::http::HeaderMap,
-    peer: Option<SocketAddr>,
-    upgrade: Option<hyper::upgrade::OnUpgrade>,
-) -> Result<Response, Reply> {
-    let node = state
-        .registry
-        .find(nid)
-        .ok_or_else(|| Reply::Invalid(NOT_REGISTERED.into()))?;
-    let target = state
-        .registry
-        .target(&node)
-        .map_err(|_| Reply::Invalid(NOT_REGISTERED.into()))?;
-    let display_ip = proxy::display_ip(headers, peer.map(|address| address.ip()));
-    Ok(proxy::proxy(
-        &state.client,
-        &target,
-        &node,
-        state.shutdown.clone(),
-        Forward {
-            nest_registry: state.registry.clone(),
-            method: method.as_str(),
-            path,
-            query,
-            body,
-            upload: None,
-            browser: headers,
-            display_ip: &display_ip,
-            upgrade,
-            terminal_observer: None,
-        },
-    )
-    .await?)
-}
-
 async fn handle(
     state: HubState,
     peer: Option<SocketAddr>,
@@ -850,186 +569,14 @@ async fn handle(
     let pairs: Vec<(String, String)> = proxy::query_pairs(&query);
     let headers = request.headers().clone();
     // The browser connection's pending upgrade, taken before the body is
-    // consumed; only `/api/term/attach` ever awaits it.
+    // consumed; only `/api/term/attach` (and local voice/IME WS) ever awaits it.
     let upgrade = request
         .extensions_mut()
         .remove::<hyper::upgrade::OnUpgrade>();
-    let registry = &state.registry;
-    let client = &state.client;
-    if (method == Method::GET || method == Method::HEAD) && !path.starts_with("/api/") {
-        return Ok(assets::serve_asset(&state.assets, &uri, &method, &headers));
-    }
-    if method == Method::GET && path == "/api/sessions/cleanup-counts" {
-        return ok(&state.cleanup_counts.summary());
-    }
-    if method == Method::GET && path == "/api/meta" {
-        return ok(
-            &json!({"mode": "hub", "protocol": PROTOCOL, "build": state.assets.build,
-            "hostname": HUB_HOSTNAME, "capabilities": &*state.capabilities}),
-        );
-    }
-    if method == Method::GET && path == "/api/session/resources" {
-        let uid = pairs
-            .iter()
-            .find(|(key, _)| key == "uid")
-            .map(|(_, value)| value.as_str())
-            .unwrap_or("");
-        let scope = pairs
-            .iter()
-            .find(|(key, _)| key == "scope")
-            .map(|(_, value)| value.as_str());
-        let inclusive = crate::hub::resources::inclusive(scope).map_err(Reply::Invalid)?;
-        let value =
-            crate::hub::resources::get(&state.resource_nodes, registry, client, uid, inclusive)
-                .await
-                .map_err(Reply::Invalid)?;
-        return ok(&value);
-    }
-    if method == Method::POST && path == "/api/session/resources/probe" {
-        let body: super::process_links::SessionProbeBody =
-            serde_json::from_value(Value::Object(read_body(request, BODY_LIMIT).await?))
-                .map_err(|_| Reply::Invalid("需要会话、统计范围和探测开关".into()))?;
-        let inclusive =
-            crate::hub::resources::inclusive(body.scope.as_deref()).map_err(Reply::Invalid)?;
-        return ok(&crate::hub::resources::probe(
-            &state.resource_nodes,
-            registry,
-            client,
-            &body.uid,
-            inclusive,
-            body.enabled,
-            body.lease_id.as_deref(),
-            body.lease_seconds,
-        )
-        .await
-        .map_err(Reply::Invalid)?);
-    }
-    if method == Method::POST && path == "/api/sessions/resolve" {
-        let body = serde_json::from_value::<crate::session_links::Request>(Value::Object(
-            read_body(request, BODY_LIMIT).await?,
-        ))
-        .map_err(|e| Reply::Invalid(e.to_string()))?;
-        return ok(
-            &crate::hub::session_links::resolve(registry, client, &state.transfers, body).await,
-        );
-    }
-    if method == Method::GET && path == "/api/session/transfers" {
-        if let Some(id) = query.get("operation_id").and_then(|values| values.first()) {
-            return match state.transfers.task(id).await {
-                Ok(task) => ok(&json!({"operation":task})),
-                Err(e) => Ok(error_json(StatusCode::CONFLICT, &e.message, &e.code)),
-            };
-        }
-        return ok(&state.transfers.tasks());
-    }
-    if method == Method::GET && path == "/api/session/frozen" {
-        return ok(&state.transfers.frozen());
-    }
-    if method == Method::GET && path == "/api/groups" {
-        return ok(&state.groups.sync(registry, client, None).await);
-    }
-    if method == Method::POST && path == "/api/groups" {
-        let body = read_body(request, BODY_LIMIT).await?;
-        let catalog: crate::metadata::GroupCatalogUpdate =
-            serde_json::from_value(Value::Object(body))
-                .map_err(|_| Reply::Invalid("需要有效的分组集合".into()))?;
-        let value = state.groups.sync(registry, client, Some(catalog)).await;
-        // A partial fleet write still changed metadata on confirmed nodes.
-        if value["synced_nodes"]
-            .as_u64()
-            .is_some_and(|count| count > 0)
-        {
-            state.ui_events.publish_sessions();
-        }
-        return if value["ok"] == true {
-            ok(&value)
-        } else {
-            status(StatusCode::SERVICE_UNAVAILABLE, value)
-        };
-    }
-    if method == Method::GET && path == "/api/nodes" {
-        return ok(
-            &json!({"mode": "hub", "nodes": registry.public(), "machines": registry.machines()}),
-        );
-    }
-    if method == Method::GET && path == "/api/events" {
-        let project = uri
-            .query()
-            .and_then(crate::project_scope::ProjectScope::from_query);
-        let registry = state.registry.clone();
-        let client = state.client.clone();
-        let cached_sessions = state.cached_ui_sessions.clone();
-        let observations = state.observations.clone();
-        let receiver = state.ui_events.subscribe(move || {
-            let observations = observations.clone();
-            let registry = registry.clone();
-            let client = client.clone();
-            let cached_sessions = cached_sessions.clone();
-            async move {
-                let generation = observations
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .generation;
-                let observed = Arc::new(aggregate::Observation::collect(&registry, &client).await);
-                let prev = cached_sessions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let empty_params = Vec::new();
-                // Registry::fetch returns cached state for known-offline nodes;
-                // only the existing health monitor probes them for recovery.
-                let (sessions, live, term) = tokio::join!(
-                    aggregate::observed_ui_sessions(
-                        &registry,
-                        &client,
-                        prev.as_ref(),
-                        Some(&observed),
-                    ),
-                    aggregate::observed_live(&registry, &client, &empty_params, Some(&observed)),
-                    aggregate::observed_term_list(
-                        &registry,
-                        &client,
-                        &empty_params,
-                        Some(&observed)
-                    ),
-                );
-                let ((sig, sessions_snap), live, term) = (sessions.ok()?, live.ok()?, term.ok()?);
-                let reused_prev = prev
-                    .as_ref()
-                    .is_some_and(|(_, prev_snap)| Arc::ptr_eq(prev_snap, &sessions_snap));
-                let snap_for_full = sessions_snap.clone();
-                let mut snapshot = client
-                    .work(move || Snapshot::from_sessions(snap_for_full, live, term))
-                    .await
-                    .ok()?;
-                if !reused_prev {
-                    *cached_sessions.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((sig, sessions_snap));
-                }
-                snapshot.observation = observations
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .publish(generation, observed);
-                Some(snapshot)
-            }
-        });
-        return Ok(crate::ui_events::stream(
-            state.ui_events.clone(),
-            receiver,
-            state.shutdown.clone(),
-            project,
-        ));
-    }
-    if method == Method::POST && path == "/api/nodes/order" {
-        let body = read_body(request, BODY_LIMIT).await?;
-        return set_order(&state, &body, &headers);
-    }
-    if method == Method::POST
-        && let Some(nid) = proxy::display_route(&path).map(str::to_string)
-    {
-        let body = read_body(request, BODY_LIMIT).await?;
-        return set_display(&state, &nid, &body, &headers);
-    }
+    let request = match local::handle_local_route(&state, &path, &query, &pairs, request).await? {
+        Ok(response) => return Ok(response),
+        Err(request) => request,
+    };
     let mut explicit: Option<String> = None;
     if let Some((nid, rest)) = proxy::explicit_node(&path) {
         explicit = Some(nid.to_string());
@@ -1064,170 +611,23 @@ async fn handle(
         )
             .into_response());
     }
-    if method == Method::GET && path == "/api/voice/models" {
-        let refresh = query_str(&query, "refresh")
-            .map(str::trim)
-            .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
-        if let Some(nid) = voice_forward_node(
-            &state,
-            explicit.as_deref(),
-            &query,
-            query_str(&query, "uid"),
-        ) {
-            let forward_query = strip_voice_query(&query);
-            return forward_selected_node(
-                &state,
-                &nid,
-                (&method, "/api/voice/models", &forward_query, None),
-                &headers,
-                peer,
-                None,
-            )
-            .await;
-        }
-        if let Some(voice) = &state.voice {
-            return match voice.list_models(refresh, state.shutdown.clone()).await {
-                Ok(payload) => ok(&payload),
-                Err(error) => Ok(error.into_response()),
-            };
-        }
-        return voice_unconfigured();
-    }
-    if method == Method::POST && path == "/api/voice/transcribe" {
-        let mut body = read_body(request, super::request_body_limit(&path)).await?;
-        let scoped_uid = body.get("uid").and_then(Value::as_str);
-        if let Some(nid) = voice_forward_node(&state, explicit.as_deref(), &query, scoped_uid) {
-            body.remove("uid");
-            return forward_selected_node(
-                &state,
-                &nid,
-                (
-                    &method,
-                    "/api/voice/transcribe",
-                    &proxy::Query::new(),
-                    Some(&body),
-                ),
-                &headers,
-                peer,
-                None,
-            )
-            .await;
-        }
-        if let Some(voice) = &state.voice {
-            let req: crate::voice::TranscribeRequest = serde_json::from_value(Value::Object(body))
-                .map_err(|_| Reply::Invalid("无效的语音识别请求".into()))?;
-            return match voice.transcribe(req, state.shutdown.clone()).await {
-                Ok(response) => Ok(response),
-                Err(error) => Ok(error.into_response()),
-            };
-        }
-        return voice_unconfigured();
-    }
-    if method == Method::GET && path == "/api/voice/realtime" {
-        if let Some(nid) = voice_forward_node(
-            &state,
-            explicit.as_deref(),
-            &query,
-            query_str(&query, "uid"),
-        ) {
-            let forward_query = strip_voice_query(&query);
-            return forward_selected_node(
-                &state,
-                &nid,
-                (&method, "/api/voice/realtime", &forward_query, None),
-                &headers,
-                peer,
-                upgrade,
-            )
-            .await;
-        }
-        if let Some(voice) = state.voice.clone() {
-            let shutdown = state.shutdown.clone();
-            return upgrade_local_ws(
-                request,
-                upgrade,
-                "invalid_voice_ws",
-                "实时语音连接需使用 WebSocket 升级",
-                move |socket| voice.handle_realtime_ws(socket, shutdown),
-            )
-            .await;
-        }
-        return voice_unconfigured();
-    }
-    if method == Method::GET && path == "/api/ime/ws" {
-        if explicit.is_none()
-            && let Some(ime) = state.ime.clone()
-        {
-            let shutdown = state.shutdown.clone();
-            return upgrade_local_ws(
-                request,
-                upgrade,
-                "invalid_ime_ws",
-                "输入法实时连接需使用 WebSocket 升级",
-                move |socket| ime.handle_ws(socket, shutdown),
-            )
-            .await;
-        }
-        if let Some(nid) = select_ime_node(registry, explicit.as_deref(), query_str(&query, "node"))
-        {
-            return forward_selected_node(
-                &state,
-                &nid,
-                (&method, "/api/ime/ws", &query, None),
-                &headers,
-                peer,
-                upgrade,
-            )
-            .await;
-        }
-        return ime_unconfigured();
-    }
-    if let Some(upstream_path) = crate::ime::map_upstream_path(&path) {
-        if explicit.is_none()
-            && let Some(ime) = &state.ime
-        {
-            let bytes = axum::body::to_bytes(request.into_body(), crate::ime::IME_BODY_LIMIT)
-                .await
-                .map_err(|_| Reply::Invalid("输入法请求体过大".into()))?;
-            let payload = if bytes.is_empty() { None } else { Some(bytes) };
-            let content_type = headers
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok());
-            return match ime
-                .forward_http(
-                    method,
-                    &upstream_path,
-                    uri.query(),
-                    payload,
-                    content_type,
-                    state.shutdown.clone(),
-                )
-                .await
-            {
-                Ok(resp) => Ok(resp),
-                Err(err) => Ok(err.into_response()),
-            };
-        }
-        if let Some(nid) = select_ime_node(registry, explicit.as_deref(), query_str(&query, "node"))
-        {
-            let body_obj = if matches!(method, Method::POST | Method::PUT | Method::DELETE) {
-                let map = read_body(request, crate::ime::IME_BODY_LIMIT).await?;
-                if map.is_empty() { None } else { Some(map) }
-            } else {
-                None
-            };
-            return forward_selected_node(
-                &state,
-                &nid,
-                (&method, &path, &query, body_obj.as_ref()),
-                &headers,
-                peer,
-                None,
-            )
-            .await;
-        }
-        return ime_unconfigured();
-    }
+    let (request, upgrade) = match voice_ime::handle_voice_or_ime(
+        &state,
+        &method,
+        &uri,
+        &path,
+        &query,
+        explicit.as_deref(),
+        &headers,
+        peer,
+        request,
+        upgrade,
+    )
+    .await?
+    {
+        voice_ime::VoiceImeOutcome::Handled(response) => return Ok(response),
+        voice_ime::VoiceImeOutcome::Pass { request, upgrade } => (request, upgrade),
+    };
     if method == Method::GET && path == "/api/session/file" {
         let accept = headers
             .get(header::ACCEPT)
@@ -1248,7 +648,7 @@ async fn handle(
                     .unwrap_or_else(|e| e.into_inner())
                     .get(token)
             });
-        return aggregated(&state, &path, &pairs, observation.as_deref()).await;
+        return local::aggregated(&state, &path, &pairs, observation.as_deref()).await;
     }
     if method == Method::GET
         && explicit.is_none()
@@ -1257,35 +657,7 @@ async fn handle(
             "/api/session/info" | "/api/sessions/relations"
         )
     {
-        let inventory = crate::hub::relations::inventory(registry, client).await?;
-        if path == "/api/sessions/relations" {
-            return ok(&super::relations::top_level_catalog(inventory));
-        }
-        let uid = pairs
-            .iter()
-            .find(|(key, _)| key == "uid")
-            .map(|(_, value)| value.as_str())
-            .unwrap_or("");
-        let mut value = crate::metadata::relations::info(&inventory, uid)
-            .ok_or_else(|| ProxyError::Invalid("会话不存在".into()))?;
-        if state.capabilities["research"] == true
-            && let (_, Some(moves)) = registry.nesting_snapshot()
-            && let Some(rows) = inventory["sessions"].as_array()
-        {
-            let moves = crate::hub::session_links::research_moves(rows, &moves);
-            if let Some(refs) = moves.get(uid) {
-                value["research_previous_refs"] = json!(refs);
-                let session = &value["session"];
-                let key = format!(
-                    "{}:{}",
-                    session["source"].as_str().unwrap_or(""),
-                    session["sid"].as_str().unwrap_or("")
-                );
-                value["research_previous_nodes"] =
-                    json!(refs.get(&key).cloned().unwrap_or_default());
-            }
-        }
-        return ok(&value);
+        return local::handle_relations_info(&state, &path, &pairs).await;
     }
     let attachment = ATTACHMENT_PATHS.contains(&path.as_str());
     let (mut body, upload) = if method == Method::POST && !attachment {
@@ -1303,541 +675,44 @@ async fn handle(
     } else {
         (None, None)
     };
-    // Check fleet identities before relation preparation replaces remote UIDs
-    // with descriptors that the receiving node cannot fence locally.
-    if method != Method::GET && !super::transfer_fence::readonly(&path) {
-        let mut uids = std::collections::BTreeSet::new();
-        super::transfer_fence::path_identities(&method, &path, &mut uids);
-        if let Some(body) = &body {
-            super::transfer_fence::identities(&Value::Object(body.clone()), &mut uids);
-        }
-        for (key, value) in &pairs {
-            super::transfer_fence::identities(&json!({key:value}), &mut uids);
-        }
-        if let Some(nid) = explicit.as_deref() {
-            let scoped: Vec<String> = uids
-                .iter()
-                .filter_map(|uid| {
-                    (!uid.contains('~'))
-                        .then(|| namespace::qualify(nid, uid, true).ok())
-                        .flatten()
-                })
-                .collect();
-            uids.extend(scoped);
-        }
-        if state.transfers.frozen()["uids"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|uid| uids.contains(uid))
-        {
-            return status(
-                StatusCode::CONFLICT,
-                json!({
-                    "code":"move_session_locked", "error":"会话正在迁移，已冻结修改操作"
-                }),
-            );
-        }
+    if let Some(rejected) = mutations::check_transfer_fence(
+        &state,
+        &method,
+        &path,
+        explicit.as_deref(),
+        body.as_ref(),
+        &pairs,
+    )? {
+        return Ok(rejected);
     }
-    if matches!(
-        path.as_str(),
-        "/api/term/create"
-            | "/api/codex-sdk/create"
-            | "/api/native-sdk/create"
-            | "/api/exec/create"
-    ) && let Some(body) = body.as_mut()
-    {
-        let query_node = query_str(&query, "node");
-        crate::hub::relations::prepare_launch_parent(
-            registry,
-            client,
-            body,
-            explicit.as_deref(),
-            query_node,
-        )
-        .await?;
-        crate::hub::relations::prepare_continuation(
-            registry,
-            client,
-            body,
-            explicit.as_deref(),
-            query_node,
-        )
-        .await?;
-    }
-    if path == "/api/session/predecessor"
-        && let Some(body) = body.as_mut()
-    {
-        body.remove("remote_predecessor");
-        if explicit.is_none() {
-            crate::hub::relations::prepare(registry, client, body).await?;
-        }
-    }
-    let _nest_writer = if method == Method::POST && path == "/api/session/nest" {
-        Some(crate::hub::nest::WRITER.lock().await)
-    } else {
-        None
-    };
-    if path == "/api/session/nest"
-        && let Some(body) = body.as_mut()
-    {
-        body.remove("remote_parent");
-        body.remove("move_fence");
-        if explicit.is_none() {
-            crate::hub::nest::prepare(registry, client, body).await?;
-        }
-    }
-    if path == "/api/session/transfer/tree"
-        && let Some(body) = body.as_mut()
-    {
-        body.remove("related_uids");
-    }
-    if explicit.is_none() {
-        if method == Method::POST
-            && matches!(
-                path.as_str(),
-                "/api/session/clone"
-                    | "/api/session/transfer/clone"
-                    | "/api/session/transfer/start"
-                    | "/api/session/transfer/cancel"
-                    | "/api/session/transfer/progress"
-            )
-        {
-            let mut transfer_body = body.unwrap_or_default();
-            if path == "/api/session/clone" {
-                let uid = transfer_body
-                    .get("uid")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let (source, _) =
-                    namespace::split(uid, true).map_err(|e| Reply::Invalid(e.to_string()))?;
-                transfer_body.insert("target_node".into(), source.into());
-            }
-            let request = serde_json::from_value::<crate::hub::transfer::Request>(Value::Object(
-                transfer_body,
-            ))
-            .map_err(|e| Reply::Invalid(e.to_string()))?;
-            let transfers = state.transfers.clone();
-            let registry = state.registry.clone();
-            let client = state.client.clone();
-            // Detached workers own execution and compensation even if the browser sleeps.
-            let cancel = path == "/api/session/transfer/cancel";
-            let progress = path == "/api/session/transfer/progress";
-            let start = path == "/api/session/transfer/start";
-            let result = tokio::spawn(async move {
-                if start {
-                    transfers.start(registry, client, request).await
-                } else if progress {
-                    transfers.progress(&registry, &client, &request).await
-                } else if cancel {
-                    transfers.cancel(registry, client, request).await
-                } else {
-                    transfers.execute(registry, client, request).await
-                }
-            })
-            .await;
-            return match result {
-                Ok(Ok(value)) if start => {
-                    Ok((StatusCode::ACCEPTED, axum::Json(value)).into_response())
-                }
-                Ok(Ok(value)) => ok(&value),
-                Ok(Err(e)) => Ok(error_json(StatusCode::CONFLICT, &e.message, &e.code)),
-                Err(e) => Ok(error_json(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &e.to_string(),
-                    "move_io",
-                )),
-            };
-        }
-        if path == "/api/sessions/delete" {
-            let value = Value::Object(body.unwrap_or_default());
-            return ok(&aggregate::delete(registry, client, &value).await?);
-        }
-        if path == "/api/sessions/fork-visibility" {
-            let value = Value::Object(body.unwrap_or_default());
-            let value = aggregate::fork_visibility(registry, client, &value).await?;
-            // `ok:true` also covers all-failed batches; only confirmed rows
-            // justify an invalidation, including batches with some errors.
-            if value["updated"]
-                .as_array()
-                .is_some_and(|rows| !rows.is_empty())
-            {
-                state.ui_events.publish_sessions();
-            }
-            return ok(&value);
-        }
-        if path == "/api/trash/purge"
-            && body
-                .as_ref()
-                .and_then(|map| map.get("all"))
-                .is_some_and(truthy)
-        {
-            return ok(&aggregate::purge_all(
-                registry,
-                client,
-                &pairs,
-                &Value::Object(body.as_ref().unwrap().clone()),
-            )
-            .await?);
-        }
-        if path == "/api/audit/browser" {
-            return browser_audit(&state, &body.unwrap_or_default()).await;
-        }
-    }
-    let resolved = proxy::resolve(explicit.as_deref(), method.as_str(), &path, query, body)?;
-    let Some(node) = registry.get(&resolved.nid) else {
-        return status(StatusCode::NOT_FOUND, json!({"error": NOT_REGISTERED}));
-    };
-    if registry.offline(&node.id) && !registry.recheck(client, &node).await {
-        let health = registry.state(&node.id).unwrap_or_default();
-        let response = json_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &json!({
-                "error": format!("{} 离线：{}", node.name,
-                    health.error.as_deref().unwrap_or("中央站未能连接该机器")),
-                "node_offline": true, "node_id": node.id, "offline_since": health.offline_since,
-            }),
-        );
-        return Err(Reply::Response(Box::new(closing(response))));
-    }
-    if method == Method::POST
-        && BUILD_CHECKED_PATHS.contains(&resolved.path.as_str())
-        && resolved
-            .body
-            .as_ref()
-            .and_then(|map| map.get("_build"))
-            .and_then(Value::as_str)
-            != Some(state.assets.build.as_str())
-    {
-        return status(
-            StatusCode::CONFLICT,
-            json!({"error": "页面版本已过期，请重新加载", "reload": true,
-                "build": state.assets.build}),
-        );
-    }
-    let target = registry
-        .target(&node)
-        .map_err(|_| Reply::Invalid(NOT_REGISTERED.into()))?;
-    let display_ip = proxy::display_ip(&headers, peer.map(|address| address.ip()));
-    let terminal_observer = (resolved.path == "/api/term/attach")
-        .then(|| terminal_observer(&state, target.clone(), &node.id, &resolved.query))
-        .flatten();
-    let response = proxy::proxy(
-        client,
-        &target,
-        &node,
-        state.shutdown.clone(),
-        Forward {
-            nest_registry: state.registry.clone(),
-            method: method.as_str(),
-            path: &resolved.path,
-            query: &resolved.query,
-            body: resolved.body.as_ref(),
-            upload,
-            browser: &headers,
-            display_ip: &display_ip,
-            upgrade,
-            terminal_observer,
-        },
+    let _nest_writer = mutations::prepare_mutation_body(
+        &state,
+        &method,
+        &path,
+        explicit.as_deref(),
+        &query,
+        body.as_mut(),
     )
     .await?;
-    if method == Method::POST
-        && resolved.path == "/api/session/transfer/tree"
-        && response.status().is_success()
-    {
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .map_err(|_| Reply::Upstream)?;
-        let mut tree: Value = serde_json::from_slice(&bytes).map_err(|_| Reply::Upstream)?;
-        let inventory =
-            aggregate::sessions(registry, client, &[("force".into(), "1".into())]).await?;
-        crate::hub::nest::complete_transfer_tree(client, &target, &node, &inventory, &mut tree)
-            .await?;
-        return ok(&tree);
-    }
-    if method == Method::POST
-        && response.status().is_success()
-        && matches!(
-            resolved.path.as_str(),
-            "/api/session/star"
-                | "/api/session/group"
-                | "/api/session/nest"
-                | "/api/session/predecessor"
-                | "/api/sessions/fork-visibility"
-                | "/api/groups"
-        )
-    {
-        // The proxy already buffered these JSON replies. Preserve their bytes
-        // and headers while checking the node's confirmed write result; the
-        // Hub's independent snapshot observer can miss the same intermediate
-        // metadata state as the node's observer.
-        let (parts, body) = response.into_parts();
-        let bytes = axum::body::to_bytes(body, usize::MAX)
-            .await
-            .map_err(|_| Reply::Upstream)?;
-        if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
-            let written = match resolved.path.as_str() {
-                "/api/sessions/fork-visibility" => value["updated"]
-                    .as_array()
-                    .is_some_and(|rows| !rows.is_empty()),
-                "/api/groups" => value["groups"].is_array(),
-                _ => value["ok"] == true,
-            };
-            if written {
-                state.ui_events.publish_sessions();
-            }
+    let body = if explicit.is_none() {
+        match mutations::handle_hub_mutation(&state, &method, &path, &pairs, body).await? {
+            Ok(response) => return Ok(response),
+            Err(body) => body,
         }
-        return Ok(Response::from_parts(parts, Body::from(bytes)));
-    }
-    // Composers on other Hub pages read their draft at once; drafts written
-    // directly on a node reach them through the input CHECK instead.
-    if method == Method::POST
-        && response.status().is_success()
-        && matches!(
-            resolved.path.as_str(),
-            "/api/session/conversation"
-                | "/api/session/conversation/send"
-                | "/api/session/conversation/import"
-        )
-    {
-        state.ui_events.publish_drafts();
-    }
-    Ok(response)
-}
-
-fn json_bytes_response(status: StatusCode, bytes: axum::body::Bytes) -> Response {
-    let length = bytes.len();
-    let mut response = (status, Body::from(bytes)).into_response();
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
-    );
-    headers.insert("x-sessiondock-decoded-length", HeaderValue::from(length));
-    response
-}
-
-/// `HubHandler.aggregate`: the merged read, or the NDJSON search stream.
-async fn aggregated(
-    state: &HubState,
-    path: &str,
-    query: &Params,
-    observation: Option<&aggregate::Observation>,
-) -> Result<Response, Reply> {
-    let registry = &state.registry;
-    let client = &state.client;
-    let sid_output = query.iter().any(|(k, v)| k == "identity" && v == "sid");
-    if path == "/api/search" && sid_output && !aggregate::progress_requested(query) {
-        let legacy: Vec<_> = query
-            .iter()
-            .filter(|(k, _)| k != "identity")
-            .cloned()
-            .collect();
-        let mut data = aggregate::search(registry, client, &legacy).await?;
-        crate::session_links::public::search(&mut data, "", "");
-        return ok(&data);
-    }
-    if matches!(path, "/api/sessions" | "/api/live") && sid_output {
-        // Keep the Hub/node transport compatible during rolling upgrades. The
-        // Hub projects node-scoped references only after merging their rows.
-        let legacy: Vec<_> = query
-            .iter()
-            .filter(|(k, _)| k != "identity")
-            .cloned()
-            .collect();
-        if path == "/api/sessions" {
-            let mut list =
-                aggregate::observed_sessions(registry, client, &legacy, observation).await?;
-            if let (_, Some(moves)) = registry.nesting_snapshot()
-                && let Some(rows) = list.get_mut("sessions").and_then(Value::as_array_mut)
-            {
-                let previous = crate::hub::session_links::research_moves(rows, &moves);
-                for row in rows {
-                    if let Some(nodes) = row["uid"].as_str().and_then(|uid| previous.get(uid)) {
-                        row["previous_move_refs"] = json!(nodes);
-                    }
-                }
-            }
-            return ok(&crate::session_links::public::list(list, "", ""));
-        }
-        return ok(&aggregate::sid_live(registry, client, query).await?);
-    }
-    if path == "/api/sessions" {
-        let (bytes, prepared) =
-            aggregate::observed_sessions_prepared(registry, client, query, observation).await?;
-        let mut response = json_bytes_response(StatusCode::OK, bytes);
-        if let Some(prepared) = prepared {
-            response.extensions_mut().insert(prepared);
-        }
-        return Ok(response);
-    }
-    if path == "/api/term/list" {
-        let (bytes, prepared) =
-            aggregate::observed_term_list_prepared(registry, client, query, observation).await?;
-        let mut response = json_bytes_response(StatusCode::OK, bytes);
-        if let Some(prepared) = prepared {
-            response.extensions_mut().insert(prepared);
-        }
-        return Ok(response);
-    }
-    let bytes = match path {
-        "/api/search" if aggregate::progress_requested(query) => {
-            let legacy: Vec<_> = query
-                .iter()
-                .filter(|(k, _)| k != "identity")
-                .cloned()
-                .collect();
-            let stream = aggregate::search_stream(registry.clone(), client.clone(), &legacy)?;
-            let stream = stream.map(move |line| {
-                if !sid_output {
-                    return line;
-                }
-                let mut event: Value =
-                    serde_json::from_str(&line).expect("serialized search event");
-                crate::session_links::public::search(&mut event, "", "");
-                format!("{event}\n")
-            });
-            let body = Body::from_stream(
-                stream
-                    .take_until(state.shutdown.clone().cancelled_owned())
-                    .map(|line| Ok::<_, std::io::Error>(axum::body::Bytes::from(line))),
-            );
-            let mut response = (StatusCode::OK, body).into_response();
-            let headers = response.headers_mut();
-            headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
-            );
-            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
-            headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
-            return Ok(response);
-        }
-        "/api/search" => aggregate::search_bytes(registry, client, query).await?,
-        "/api/live" => aggregate::observed_live_bytes(registry, client, query, observation).await?,
-        _ => aggregate::trash_bytes(registry, client, query).await?,
+    } else {
+        body
     };
-    Ok(json_bytes_response(StatusCode::OK, bytes))
-}
-
-/// 网页只改机器的名称、配色和是否启用；接机器、下机器、地址和凭据仍是服务器端操作。
-fn set_display(
-    state: &HubState,
-    nid: &str,
-    body: &Map<String, Value>,
-    headers: &axum::http::HeaderMap,
-) -> Result<Response, Reply> {
-    let started = std::time::Instant::now();
-    let registry = &state.registry;
-    let Some(node) = registry.find(nid) else {
-        return status(StatusCode::NOT_FOUND, json!({"error": NOT_REGISTERED}));
-    };
-    let before = json!({"name": node.name, "color": node.color(), "enabled": node.enabled()});
-    let flag = match body.get("enabled") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(flag)) => Some(*flag),
-        Some(_) => {
-            return status(
-                StatusCode::BAD_REQUEST,
-                json!({"error": "enabled 只能是 true 或 false"}),
-            );
-        }
-    };
-    let text = |key: &str| -> Result<Option<String>, Reply> {
-        match body.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(value)) => Ok(Some(value.clone())),
-            Some(_) => Err(Reply::Invalid(format!("{key} 必须是字符串"))),
-        }
-    };
-    let name = text("name")?;
-    let color = text("color")?;
-    let row = match registry.update_display(nid, name.as_deref(), color.as_deref(), flag) {
-        Ok(row) => row,
-        Err(RegistryError::NotFound(_)) => {
-            return status(StatusCode::NOT_FOUND, json!({"error": NOT_REGISTERED}));
-        }
-        Err(RegistryError::Invalid(message)) => {
-            return status(StatusCode::BAD_REQUEST, json!({"error": message}));
-        }
-        Err(error) => return Err(Reply::Invalid(error.to_string())),
-    };
-    let after = json!({"name": row.name, "color": row.color, "enabled": row.enabled});
-    if after != before
-        && let Some(audit) = &state.audit
-    {
-        audit.record(
-            "hub.node.display.changed",
-            "terminal",
-            json!({"node_id": nid, "from": before, "to": after,
-                "page_id": crate::log::id_header(headers, "x-sessiondock-page"),
-                "trace_id": crate::log::id_header(headers, "x-sessiondock-trace"),
-                "duration_ms": started.elapsed().as_millis()}),
-        );
-    }
-    ok(
-        &json!({"ok": true, "node": {"id": row.id, "name": row.name, "color": row.color,
-        "enabled": row.enabled}}),
+    proxy_dispatch::forward_to_node(
+        &state,
+        explicit.as_deref(),
+        &method,
+        &path,
+        query,
+        body,
+        upload,
+        &headers,
+        peer,
+        upgrade,
     )
-}
-
-/// 设置页拖动后的机器顺序：机器筛选、新建会话下拉和设置页都按它排。
-fn set_order(
-    state: &HubState,
-    body: &Map<String, Value>,
-    headers: &axum::http::HeaderMap,
-) -> Result<Response, Reply> {
-    let started = std::time::Instant::now();
-    let registry = &state.registry;
-    let before: Vec<String> = registry
-        .machines()
-        .iter()
-        .filter_map(|row| row["id"].as_str().map(str::to_string))
-        .collect();
-    let after = match registry.reorder_json(body.get("ids").unwrap_or(&Value::Null)) {
-        Ok(after) => after,
-        Err(RegistryError::Invalid(message)) => {
-            return status(StatusCode::BAD_REQUEST, json!({"error": message}));
-        }
-        Err(error) => return Err(Reply::Invalid(error.to_string())),
-    };
-    if after != before
-        && let Some(audit) = &state.audit
-    {
-        audit.record(
-            "hub.node.order.changed",
-            "terminal",
-            json!({"from": before, "to": after,
-                "page_id": crate::log::id_header(headers, "x-sessiondock-page"),
-                "trace_id": crate::log::id_header(headers, "x-sessiondock-trace"),
-                "duration_ms": started.elapsed().as_millis()}),
-        );
-    }
-    ok(&json!({"ok": true, "machines": registry.machines()}))
-}
-
-/// `HubHandler.browser_audit`: split the batch by machine and forward each
-/// share with a short timeout; failures are ignored, the page never waits
-/// on diagnostics.
-async fn browser_audit(state: &HubState, body: &Map<String, Value>) -> Result<Response, Reply> {
-    let groups = proxy::group_browser_audit(body, &state.page_nodes);
-    let registry = &state.registry;
-    let client = &state.client;
-    let forwards = groups.iter().filter_map(|group| {
-        registry.get(&group.nid).map(|node| async move {
-            let _ = registry
-                .request(
-                    client,
-                    &node,
-                    "/api/audit/browser",
-                    "POST",
-                    Some(&group.body),
-                    AUDIT_TIMEOUT,
-                )
-                .await;
-        })
-    });
-    futures_util::future::join_all(forwards).await;
-    ok(&json!({"ok": true}))
+    .await
 }

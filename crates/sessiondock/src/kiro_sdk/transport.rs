@@ -185,18 +185,16 @@ impl Session {
         if let (Some(dir), Some(key)) = (host_dir, host_key) {
             let key = sanitize_host_key(key);
             let path = checkpoint::path(dir, &key);
-            if checkpoint::exists(&path)
+            if (checkpoint::exists(&path)
                 || crate::sdk_common::host::attach_after_boot(dir, &key)
                     .await
                     .ok()
                     .flatten()
-                    .is_some()
-            {
-                if let Some(existing) =
+                    .is_some())
+                && let Some(existing) =
                     Self::attach_existing(dir, &key, uid, sid, cwd, shutdown.clone()).await?
-                {
-                    return Ok(SpawnedSession::Reused(existing));
-                }
+            {
+                return Ok(SpawnedSession::Reused(existing));
             }
             let mut state = LiveState::new();
             state.uid = uid.into();
@@ -360,34 +358,43 @@ impl Session {
                 let _ = self.flush_dirty().await;
                 return Ok(());
             } // detach; never stop the hosted process
-            let out = if let Some(wait) = self.dirty_wait() {
-                if wait.is_zero() {
+            // Shutdown cancels immediately via `tokio::select!`, while a 2 s
+            // long-poll cuts idle host round-trips 8x and still catches live
+            // silent-stdout stderr promptly (child exit/stdout wakes in <1 ms).
+            const HOST_READ_WAIT_MS: u64 = 2_000;
+            let dirty_wait = match self.dirty_wait() {
+                Some(wait) if wait.is_zero() => {
                     self.flush_dirty().await?;
-                    client
-                        .read(Stream::Stdout, out_pos)
-                        .await
-                        .map_err(|e| format!("kiro_sdk_stdout: {e}"))?
-                } else {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => {
-                            let _ = self.flush_dirty().await;
-                            return Ok(());
-                        }
-                        res = client.read(Stream::Stdout, out_pos) => {
-                            res.map_err(|e| format!("kiro_sdk_stdout: {e}"))?
-                        }
-                        _ = tokio::time::sleep(wait) => {
-                            self.flush_dirty().await?;
-                            continue;
-                        }
+                    None
+                }
+                other => other,
+            };
+            let out = if let Some(wait) = dirty_wait {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        let _ = self.flush_dirty().await;
+                        return Ok(());
+                    }
+                    res = client.read_with_wait(Stream::Stdout, out_pos, HOST_READ_WAIT_MS) => {
+                        res.map_err(|e| format!("kiro_sdk_stdout: {e}"))?
+                    }
+                    _ = tokio::time::sleep(wait) => {
+                        self.flush_dirty().await?;
+                        continue;
                     }
                 }
             } else {
-                client
-                    .read(Stream::Stdout, out_pos)
-                    .await
-                    .map_err(|e| format!("kiro_sdk_stdout: {e}"))?
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        let _ = self.flush_dirty().await;
+                        return Ok(());
+                    }
+                    res = client.read_with_wait(Stream::Stdout, out_pos, HOST_READ_WAIT_MS) => {
+                        res.map_err(|e| format!("kiro_sdk_stdout: {e}"))?
+                    }
+                }
             };
             out_pos = out.next_offset;
             out_buffer.extend_from_slice(&out.bytes);

@@ -21,6 +21,28 @@ function nativeSdkIsolateRaw(raw) {
   };
 }
 
+// Structural equality for JSON-shaped tool items without allocating JSON strings.
+function nativeSdkValuesEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!nativeSdkValuesEqual(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  if (a.status !== b.status || a.text !== b.text || a.ts !== b.ts || a.role !== b.role) return false;
+  for (const key in a) {
+    if (!Object.hasOwn(a, key) || a[key] === undefined) continue;
+    if (!Object.hasOwn(b, key) || !nativeSdkValuesEqual(a[key], b[key])) return false;
+  }
+  for (const key in b) {
+    if (!Object.hasOwn(b, key) || b[key] === undefined) continue;
+    if (!Object.hasOwn(a, key) || a[key] === undefined) return false;
+  }
+  return true;
+}
+
 // Full transcripts contain tool results and metadata absent from headless
 // replay. Retain the persisted prefix, including its pagination gap, and join
 // only newer native steps. A user turn ID alone cannot locate that boundary.
@@ -355,7 +377,7 @@ const NativeSdkView = {
     this.liveIndexByRawIndex = null; this.rawItemsLength = 0;
     this.lastSnapshotAt = 0; this.clearPendingSnapshot();
     this.nativeAgents = null; this.loadingUsage = false; this.raw = {}; this.usageData = {}; this.usageError = null;
-    this.models = []; this.capabilities = {}; this.running = false; this.seq = -1;
+    this.models = []; this.modelById = new Map(); this.capabilities = {}; this.running = false; this.seq = -1;
     this.reconnectDelay = 1000;
     this.stopRequest = null;
     this.historyActionReason = this.historyRevertReason = '';
@@ -628,6 +650,7 @@ const NativeSdkView = {
       const {models} = SdkUI.nativeSdkModelCatalog(response.raw || response, '');
       if (refresh && !models.length) return false;
       this.models = models;
+      this.modelById = new Map(models.map(row => [row.id, row]));
       this.paintPickers();
       this.layoutToolbar();
       if (this.raw?.pending_launch) this.paintStatus();
@@ -984,9 +1007,8 @@ const NativeSdkView = {
         // tool would drop its async syntax colours until the worker repaints,
         // so the live tail flickered between colour and plain text.
         if (reusable && !old._sdkMaterialize) {
-          const shape = JSON.stringify(item);
-          const oldShape = old._sdkItemShape ??= JSON.stringify(old._sdkToolMessage);
-          if (oldShape === shape) {
+          const prev = old._sdkToolMessage;
+          if (prev === item || (prev && nativeSdkValuesEqual(prev, item))) {
             old._sdkMessage = item;
             old._sdkToolMessage = item;
             old._sdkRawItem = rawItem;
@@ -1106,7 +1128,7 @@ const NativeSdkView = {
       this.paintAgyQuestion();
       const notice = this.pane.querySelector('[data-agy-next-launch]');
       const label = id => {
-        const model = this.models.find(row => row.id === id);
+        const model = this.modelById?.get(id);
         return model?.displayName || model?.name || id;
       };
       const active = label(raw.pending_launch?.active_model);
@@ -1126,21 +1148,24 @@ const NativeSdkView = {
       restore.hidden = !waiting || this.capabilities.restore_active_settings !== true;
       restore.disabled = !this.connected || !!restore._pending || !!this.settingChoices.size;
       restore.title = '取消待生效的设置切换，排队消息继续使用当前模型、强度和模式；保留后台任务和草稿';
-      restore.onclick = async () => {
-        if (restore.disabled) return;
-        const generation = this.generation;
-        this.setFeedback('');
-        restore._pending = restore.disabled = true;
-        try {
-          await this.request('api/native-sdk/settings', {uid: this.uid,
-            restore_active_settings: true, request_id: crypto.randomUUID()});
-        } catch (error) {
-          if (this.current(generation)) this.setFeedback(`设置失败：${error.message}`, true);
-        } finally {
-          restore._pending = false;
-          if (this.current(generation)) this.paintStatus();
-        }
-      };
+      if (!restore._restoreBound) {
+        restore._restoreBound = true;
+        restore.onclick = async () => {
+          if (restore.disabled) return;
+          const generation = this.generation;
+          this.setFeedback('');
+          restore._pending = restore.disabled = true;
+          try {
+            await this.request('api/native-sdk/settings', {uid: this.uid,
+              restore_active_settings: true, request_id: crypto.randomUUID()});
+          } catch (error) {
+            if (this.current(generation)) this.setFeedback(`设置失败：${error.message}`, true);
+          } finally {
+            restore._pending = false;
+            if (this.current(generation)) this.paintStatus();
+          }
+        };
+      }
     }
     const readyLabel = this.uid.startsWith('droid:') && raw.background_commands?.length ? '前台就绪' : '就绪';
     const stop = this.pane.querySelector('#sdk-stop');

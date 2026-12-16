@@ -1,9 +1,10 @@
 //! Session-owned drafts and one-shot submission identities. No CLI acknowledgment queue.
 use crate::delivery::target::Failure;
+use im::{OrdMap, ordmap::DiffItem};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -15,18 +16,33 @@ type Result<T> = std::result::Result<T, Failure>;
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Document {
-    drafts: BTreeMap<String, Draft>,
-    requests: BTreeMap<String, Submission>,
-    uploads: BTreeMap<String, Upload>,
-    legacy: BTreeMap<String, Value>,
-    aliases: BTreeMap<String, String>,
-    reports: BTreeMap<String, Value>,
+    drafts: OrdMap<String, Draft>,
+    requests: OrdMap<String, Submission>,
+    uploads: OrdMap<String, Upload>,
+    legacy: OrdMap<String, Value>,
+    aliases: OrdMap<String, String>,
+    reports: OrdMap<String, Value>,
     /// Sent text the CLI has not echoed as a native record yet, per identity
     /// key, in send order (docs/cli-state.md).
-    queued: BTreeMap<String, Vec<QueuedSend>>,
+    queued: OrdMap<String, Vec<QueuedSend>>,
     /// Consumed native evidence (Claude/merged echoes and editable queue pops),
     /// surviving restarts. Keep the original on-disk field name.
-    merged_echoes: BTreeMap<String, HashSet<String>>,
+    merged_echoes: OrdMap<String, HashSet<String>>,
+}
+impl Document {
+    fn unchanged(&self, other: &Self) -> bool {
+        fn same<T: Clone + PartialEq>(a: &OrdMap<String, T>, b: &OrdMap<String, T>) -> bool {
+            a.ptr_eq(b) || a == b
+        }
+        same(&self.drafts, &other.drafts)
+            && same(&self.requests, &other.requests)
+            && same(&self.uploads, &other.uploads)
+            && same(&self.legacy, &other.legacy)
+            && same(&self.aliases, &other.aliases)
+            && same(&self.reports, &other.reports)
+            && same(&self.queued, &other.queued)
+            && same(&self.merged_echoes, &other.merged_echoes)
+    }
 }
 /// One SEND the terminal accepted whose native user/command record has not
 /// been seen yet. `state` is `queued`, `returned`, `interrupted`, `rejected` or `lost`.
@@ -92,7 +108,7 @@ pub fn fingerprint(value: &Value) -> Value {
 // Pending editor markers identify the original submission; the persisted
 // receipt hash must verify them before removing any content, including at boot.
 fn completed_editor_value(
-    requests: &BTreeMap<String, Submission>,
+    requests: &OrdMap<String, Submission>,
     key: &str,
     value: &Value,
 ) -> Option<Value> {
@@ -194,8 +210,14 @@ impl Store {
         let directory = directory.canonicalize().map_err(io)?;
         let (database, state) = disk::open(&directory)?;
         let mut repaired = state.clone();
-        for request in repaired.requests.values_mut() {
-            if request.payload.is_object() {
+        let request_keys: Vec<String> = state
+            .requests
+            .iter()
+            .filter(|(_, request)| request.payload.is_object())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in request_keys {
+            if let Some(request) = repaired.requests.get_mut(&key) {
                 request.attachments = request.payload["attachments"]
                     .as_array()
                     .into_iter()
@@ -205,8 +227,16 @@ impl Store {
                 request.payload = fingerprint(&request.payload);
             }
         }
-        for (key, draft) in &mut repaired.drafts {
-            if let Some(value) = completed_editor_value(&repaired.requests, key, &draft.value) {
+        let draft_repairs: Vec<(String, Value)> = repaired
+            .drafts
+            .iter()
+            .filter_map(|(key, draft)| {
+                completed_editor_value(&repaired.requests, key, &draft.value)
+                    .map(|value| (key.clone(), value))
+            })
+            .collect();
+        for (key, value) in draft_repairs {
+            if let Some(draft) = repaired.drafts.get_mut(&key) {
                 draft.value = value;
                 draft.revision += 1;
             }
@@ -237,12 +267,18 @@ impl Store {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut next = state.clone();
         let result = work(&mut next)?;
-        let drafts_changed = next.drafts.iter().any(|(key, draft)| {
-            state.drafts.get(key).map_or(0, |old| old.revision) != draft.revision
-        });
-        if next == *state {
+        if state.unchanged(&next) {
             return Ok(result);
         }
+        let drafts_changed = !state.drafts.ptr_eq(&next.drafts)
+            && state.drafts.diff(&next.drafts).any(|item| match item {
+                DiffItem::Add(_, draft) => draft.revision != 0,
+                DiffItem::Update {
+                    old: (_, old),
+                    new: (_, new),
+                } => old.revision != new.revision,
+                DiffItem::Remove(_, _) => false,
+            });
         disk::persist(
             &mut self.database.lock().unwrap_or_else(|p| p.into_inner()),
             &state,
@@ -854,8 +890,16 @@ impl Store {
     pub fn refresh_report_worker(&self, key: &str, report_id: &str, worker: &Value) -> Result<()> {
         self.update(|doc| {
             let prefix = format!("{key}\0");
-            for (id, row) in &mut doc.reports {
-                if id.starts_with(&prefix) && row["result"]["report_id"] == report_id {
+            let matches: Vec<String> = doc
+                .reports
+                .iter()
+                .filter(|(id, row)| {
+                    id.starts_with(&prefix) && row["result"]["report_id"] == report_id
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in matches {
+                if let Some(row) = doc.reports.get_mut(&id) {
                     row["result"]["worker"] = worker.clone();
                 }
             }
@@ -917,7 +961,9 @@ impl Store {
                     doc.drafts.remove(&key);
                 }
             }
-            doc.aliases.retain(|alias, _| !owned.contains(alias));
+            for alias in &owned {
+                doc.aliases.remove(alias);
+            }
             Ok(())
         })
     }

@@ -68,7 +68,7 @@ pub(crate) struct Catalog {
     manifest: Mutex<Arc<Manifest>>,
     // Serialize all projection writers while keeping identity reads independent of file I/O.
     writes: Mutex<PendingWrites>,
-    native_observed: Mutex<BTreeMap<PathBuf, native::Version>>,
+    native_observed: Mutex<BTreeMap<PathBuf, native::Observed>>,
 }
 
 // A catalog probe is disposable on service exit. Use the existing host lease
@@ -173,6 +173,34 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Ok(());
     }
     replace(path, bytes, || {})
+}
+
+/// Atomic rewrite for disposable native projection mirrors (`messages.jsonl`,
+/// `summary.json`): uses `sync_data` + atomic rename without per-file parent
+/// directory `sync_all`.
+pub(super) fn publish_mirror(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    let parent = path.parent().ok_or("Kiro projection parent missing")?;
+    private_dir(parent).map_err(|e| e.to_string())?;
+    let temporary = parent.join(format!(".publish-{}", random_key()?));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| -> io::Result<()> {
+        let mut file = options.open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result.map_err(|e| e.to_string())
 }
 
 fn replace(path: &Path, bytes: &[u8], installed: impl FnOnce()) -> Result<(), String> {

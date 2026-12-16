@@ -17,12 +17,30 @@ const PRICE_SYNC: &str = include_str!("../../../tools/agent_usage_prices.py");
 const KIRO_USAGE: &str = include_str!("../../../tools/agent_usage_kiro.py");
 const PRICES: &str = include_str!("../../../tools/agent_usage_prices.json");
 
+fn write_if_changed(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if std::fs::read(path).ok().as_deref() == Some(bytes) {
+        return Ok(());
+    }
+    std::fs::write(path, bytes)
+}
+
+fn save_json_if_changed(path: &std::path::Path, value: &Value) -> std::io::Result<()> {
+    if let Ok(existing) = std::fs::read(path)
+        && serde_json::from_slice::<Value>(&existing).ok().as_ref() == Some(value)
+    {
+        return Ok(());
+    }
+    crate::quotas::save(path, value)
+}
+
 pub struct AgentUsage {
     directory: Option<PathBuf>,
     config: Value,
     quotas: Arc<Quotas>,
     running: AtomicBool,
+    materialized: AtomicBool,
     edit: Mutex<()>,
+    settings_cache: Mutex<Option<Value>>,
     shutdown: CancellationToken,
     error: Mutex<Option<String>>,
 }
@@ -57,7 +75,9 @@ impl AgentUsage {
             config: value,
             quotas,
             running: AtomicBool::new(false),
+            materialized: AtomicBool::new(false),
             edit: Mutex::new(()),
+            settings_cache: Mutex::new(None),
             shutdown,
             error: Mutex::new(None),
         });
@@ -85,11 +105,17 @@ impl AgentUsage {
         let Some(directory) = &self.directory else {
             return json!({});
         };
-        tokio::fs::read(directory.join("settings.json"))
+        let mut cache = self.settings_cache.lock().await;
+        if let Some(cached) = cache.as_ref() {
+            return cached.clone();
+        }
+        let loaded = tokio::fs::read(directory.join("settings.json"))
             .await
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or(json!({"enabled":true,"interval_seconds":300,"sources":{}}))
+            .unwrap_or_else(|| json!({"enabled": true, "interval_seconds": 300, "sources": {}}));
+        *cache = Some(loaded.clone());
+        loaded
     }
 
     pub async fn read(&self) -> Value {
@@ -135,41 +161,40 @@ impl AgentUsage {
         let Some(dir) = &self.directory else {
             return Ok(());
         };
-        let dir = dir.clone();
-        let config = self.config.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            std::fs::create_dir_all(&dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-            }
-            crate::quotas::save(&dir.join("config.json"), &config)?;
-            // Code and default prices belong to the running committed artifact.
-            std::fs::write(dir.join("collector.py"), SCRIPT)?;
-            std::fs::write(dir.join("agent_usage_prices.py"), PRICE_SYNC)?;
-            std::fs::write(dir.join("agent_usage_kiro.py"), KIRO_USAGE)?;
-            if !dir.join("price-base.json").exists() {
-                let previous = std::fs::read(dir.join("default-prices.json"))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .unwrap_or(serde_json::from_str::<Value>(PRICES)?);
-                crate::quotas::save(&dir.join("price-base.json"), &previous)?;
-            }
-            crate::quotas::save(
-                &dir.join("default-prices.json"),
-                &serde_json::from_str::<Value>(PRICES)?,
-            )?;
-            if !dir.join("prices.json").exists() {
-                crate::quotas::save(
-                    &dir.join("prices.json"),
-                    &serde_json::from_str::<Value>(PRICES)?,
-                )?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(std::io::Error::other)??;
+        if !self.materialized.load(Ordering::Acquire) {
+            let dir = dir.clone();
+            let config = self.config.clone();
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                std::fs::create_dir_all(&dir)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+                save_json_if_changed(&dir.join("config.json"), &config)?;
+                // Code and default prices belong to the running committed artifact.
+                // Skip rewriting identical files so Python's `.pyc` bytecode cache stays warm.
+                write_if_changed(&dir.join("collector.py"), SCRIPT.as_bytes())?;
+                write_if_changed(&dir.join("agent_usage_prices.py"), PRICE_SYNC.as_bytes())?;
+                write_if_changed(&dir.join("agent_usage_kiro.py"), KIRO_USAGE.as_bytes())?;
+                let default_prices: Value = serde_json::from_str(PRICES)?;
+                if !dir.join("price-base.json").exists() {
+                    let previous = std::fs::read(dir.join("default-prices.json"))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .unwrap_or_else(|| default_prices.clone());
+                    crate::quotas::save(&dir.join("price-base.json"), &previous)?;
+                }
+                save_json_if_changed(&dir.join("default-prices.json"), &default_prices)?;
+                if !dir.join("prices.json").exists() {
+                    crate::quotas::save(&dir.join("prices.json"), &default_prices)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            self.materialized.store(true, Ordering::Release);
+        }
         if collect {
             tokio::select! {
                 _ = self.shutdown.cancelled() => return Ok(()),
@@ -196,11 +221,18 @@ impl AgentUsage {
             .kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x08000000);
-        let mut child = command.spawn()?;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                self.materialized.store(false, Ordering::Release);
+                return Err(err);
+            }
+        };
         let status = tokio::select! { _=self.shutdown.cancelled()=>{child.kill().await?;return Ok(())}, result=child.wait()=>result? };
         if status.success() {
             Ok(())
         } else {
+            self.materialized.store(false, Ordering::Release);
             Err(std::io::Error::other("usage collector failed"))
         }
     }
@@ -242,16 +274,14 @@ impl AgentUsage {
                 );
             }
         }
+        let saved = json!({"enabled": enabled, "interval_seconds": interval, "sources": sources});
         let path = dir.join("settings.json");
-        tokio::task::spawn_blocking(move || {
-            crate::quotas::save(
-                &path,
-                &json!({"enabled":enabled,"interval_seconds":interval,"sources":sources}),
-            )
-        })
-        .await
-        .map_err(|_| "设置未保存")?
-        .map_err(|_| "设置未保存")?;
+        let to_write = saved.clone();
+        tokio::task::spawn_blocking(move || crate::quotas::save(&path, &to_write))
+            .await
+            .map_err(|_| "设置未保存")?
+            .map_err(|_| "设置未保存")?;
+        *self.settings_cache.lock().await = Some(saved);
         Ok(())
     }
 }

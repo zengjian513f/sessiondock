@@ -199,12 +199,14 @@ async fn catalog(args: &Args, client: &Client) -> Result<Value> {
                 &[("identity", "sid")][..]
             };
             query.extend_from_slice(identity);
-            let live = if args.flag("active") {
-                client.get("/api/live", identity).await?
+            let (live, mut value) = if args.flag("active") {
+                tokio::try_join!(
+                    client.get("/api/live", identity),
+                    client.get("/api/sessions", &query),
+                )?
             } else {
-                Value::Null
+                (Value::Null, client.get("/api/sessions", &query).await?)
             };
-            let mut value = client.get("/api/sessions", &query).await?;
             let key = |r: &Value| {
                 ["node_id", "source", "sid", "record"]
                     .map(|k| r[k].as_str().unwrap_or("").to_owned())

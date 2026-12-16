@@ -10,7 +10,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -252,10 +252,18 @@ impl NativeVersion {
     }
 }
 
+const GROK_ALWAYS_FULL_LIMIT: usize = 32;
+const GROK_COLD_POLL_STRIDE: usize = 30;
+const GROK_RECOVERY_STRIDE: u64 = 60;
+const GROK_HOT_WINDOW: Duration = Duration::from_secs(60);
+
 pub(crate) struct Mirror {
     home: PathBuf,
     root: PathBuf,
     versions: HashMap<String, NativeVersion>,
+    last_seen: Option<HashSet<String>>,
+    hot_until: HashMap<String, Instant>,
+    polls: u64,
 }
 impl Mirror {
     pub(crate) fn new(home: PathBuf, root: PathBuf) -> Self {
@@ -263,6 +271,9 @@ impl Mirror {
             home,
             root,
             versions: HashMap::new(),
+            last_seen: None,
+            hot_until: HashMap::new(),
+            polls: 0,
         }
     }
     pub(crate) fn spawn(mut self, stop: CancellationToken) -> io::Result<()> {
@@ -285,12 +296,19 @@ impl Mirror {
         Ok(())
     }
     fn sync(&mut self) -> io::Result<()> {
+        self.polls = self.polls.wrapping_add(1);
+        let now = Instant::now();
+        self.hot_until.retain(|_, until| *until > now);
+        let recovery_tick = self.polls.is_multiple_of(GROK_RECOVERY_STRIDE);
+        let cold_bucket = (self.polls as usize) % GROK_COLD_POLL_STRIDE;
+
         let host = self.home.join("agent-host");
         let sessions = host.join("sessions");
         let group = self.root.join("sessions");
         let mut seen = HashSet::new();
         let mut first_error = None;
         if real_dir(&host)? && real_dir(&sessions)? {
+            let mut dirs = Vec::new();
             for entry in fs::read_dir(&sessions)? {
                 let entry = entry?;
                 if !entry.file_type()?.is_dir() {
@@ -299,18 +317,32 @@ impl Mirror {
                 let Ok(id) = entry.file_name().into_string() else {
                     continue;
                 };
-
-                let session = entry.path();
+                dirs.push((id, entry.path()));
+            }
+            let check_all = dirs.len() <= GROK_ALWAYS_FULL_LIMIT || recovery_tick;
+            for (slot, (id, session)) in dirs.into_iter().enumerate() {
+                let known = self.versions.contains_key(&id);
+                let should_check = check_all
+                    || !known
+                    || self.hot_until.contains_key(&id)
+                    || (slot % GROK_COLD_POLL_STRIDE == cold_bucket);
+                if !should_check {
+                    seen.insert(id);
+                    continue;
+                }
                 let result = (|| -> io::Result<()> {
                     let Some(versions) = NativeVersion::read(&session)? else {
                         return Ok(());
                     };
                     seen.insert(id.clone());
-                    if (self.versions.get(&id) != Some(&versions)
-                        || !group.join(&id).join("summary.json").is_file())
+                    let version_changed = self.versions.get(&id) != Some(&versions);
+                    let missing_mirror = (!known || recovery_tick)
+                        && !group.join(&id).join("summary.json").is_file();
+                    if (version_changed || missing_mirror)
                         && project_session(&self.home, &self.root, &id)?.is_some()
                     {
                         self.versions.insert(id.clone(), versions);
+                        self.hot_until.insert(id.clone(), now + GROK_HOT_WINDOW);
                     }
                     Ok(())
                 })();
@@ -322,10 +354,11 @@ impl Mirror {
             }
         }
         self.versions.retain(|sid, _| seen.contains(sid));
-        // A native removal (including one while SessionDock was stopped) retires
-        // only the two files we own. Recheck under the publication lock in case
-        // the SDK has just created or restored the same session.
-        if real_dir(&group)? {
+        self.hot_until.retain(|sid, _| seen.contains(sid));
+        // Only scan the mirror directory for orphan retirement on startup, when
+        // the discovered session set changed, or on periodic 60 s recovery.
+        let need_group_scan = recovery_tick || self.last_seen.as_ref() != Some(&seen);
+        if need_group_scan && real_dir(&group)? {
             for entry in fs::read_dir(&group)? {
                 let entry = entry?;
                 let Ok(id) = entry.file_name().into_string() else {
@@ -336,6 +369,9 @@ impl Mirror {
                 }
                 retire_session(&self.home, &self.root, &id)?;
             }
+        }
+        if first_error.is_none() {
+            self.last_seen = Some(seen);
         }
         first_error.map_or(Ok(()), Err)
     }

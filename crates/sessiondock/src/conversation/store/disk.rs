@@ -1,8 +1,9 @@
 //! Durable per-record updates. The legacy JSON is imported once, never rewritten.
 use super::{Document, Draft, Failure, Result, io};
+use im::{OrdMap, ordmap::DiffItem};
 use rusqlite::{Connection, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, fs, path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 fn failure(error: impl std::fmt::Display) -> Failure {
     Failure::new(
@@ -11,11 +12,11 @@ fn failure(error: impl std::fmt::Display) -> Failure {
         format!("会话保存失败：{error}"),
     )
 }
-fn load<T: DeserializeOwned>(db: &Connection, section: &str) -> Result<BTreeMap<String, T>> {
+fn load<T: Clone + DeserializeOwned>(db: &Connection, section: &str) -> Result<OrdMap<String, T>> {
     let mut statement = db
         .prepare("SELECT key,data FROM records WHERE section=?1")
         .map_err(failure)?;
-    let mut values = BTreeMap::new();
+    let mut values = OrdMap::new();
     for row in statement
         .query_map([section], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -108,29 +109,45 @@ pub(super) fn save_draft(db: &Connection, key: &str, draft: &Draft) -> Result<()
     })
 }
 
-fn changes<T: PartialEq + Serialize>(
+fn changes<T: Clone + PartialEq + Serialize>(
     tx: &Transaction<'_>,
     section: &str,
-    before: &BTreeMap<String, T>,
-    after: &BTreeMap<String, T>,
+    before: &OrdMap<String, T>,
+    after: &OrdMap<String, T>,
 ) -> Result<()> {
-    let mut put = tx.prepare_cached(UPSERT).map_err(failure)?;
-    for (key, value) in after {
-        if before.get(key) == Some(value) {
-            continue;
-        }
-        put.execute(params![
-            section,
-            key,
-            serde_json::to_string(value).map_err(failure)?
-        ])
-        .map_err(failure)?;
+    if before.ptr_eq(after) {
+        return Ok(());
     }
-    let mut delete = tx
-        .prepare_cached("DELETE FROM records WHERE section=?1 AND key=?2")
-        .map_err(failure)?;
-    for key in before.keys().filter(|key| !after.contains_key(*key)) {
-        delete.execute(params![section, key]).map_err(failure)?;
+    let mut put = None;
+    let mut delete = None;
+    for item in before.diff(after) {
+        match item {
+            DiffItem::Add(key, value)
+            | DiffItem::Update {
+                new: (key, value), ..
+            } => {
+                let stmt = match put.as_mut() {
+                    Some(stmt) => stmt,
+                    None => put.insert(tx.prepare_cached(UPSERT).map_err(failure)?),
+                };
+                stmt.execute(params![
+                    section,
+                    key,
+                    serde_json::to_string(value).map_err(failure)?
+                ])
+                .map_err(failure)?;
+            }
+            DiffItem::Remove(key, _) => {
+                let stmt = match delete.as_mut() {
+                    Some(stmt) => stmt,
+                    None => delete.insert(
+                        tx.prepare_cached("DELETE FROM records WHERE section=?1 AND key=?2")
+                            .map_err(failure)?,
+                    ),
+                };
+                stmt.execute(params![section, key]).map_err(failure)?;
+            }
+        }
     }
     Ok(())
 }

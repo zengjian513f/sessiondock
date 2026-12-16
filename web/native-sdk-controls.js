@@ -372,15 +372,32 @@ const NativeSdkControls = {
     const nativeRows=view.raw?.queue || [],bridgeRows=view.raw?.input_queue || [],steers=view.raw?.steers || [];
     if(!nativeRows.length && !bridgeRows.length && !steers.length) {
       if(holder.dataset.state==='empty')return;
-      holder.dataset.state='empty';holder.replaceChildren();
+      holder.dataset.state='empty';holder._queuePrev=null;holder.replaceChildren();
       return;
     }
     // Transcript admission can precede the write receipt (notably Kiro's
     // begin_turn). Join the two projections by this delivery's identity, never
     // by text, and repaint even when only the transcript has changed.
-    const userDeliveries=new Set((view.items || []).filter(item=>item.role==='user' && item.request_id).map(item=>item.request_id));
+    const wantedDeliveries=new Set();
+    for(const item of bridgeRows){const id=item.delivery_id || (!item.attempts ? item.request_id : null);if(id)wantedDeliveries.add(id);}
+    for(const item of steers){const id=item.request_id || item.id;if(id)wantedDeliveries.add(id);}
+    const userDeliveries=new Set();
+    if(wantedDeliveries.size){
+      for(const item of view.items || []){
+        if(item.role==='user' && item.request_id && wantedDeliveries.has(item.request_id)){
+          userDeliveries.add(item.request_id);
+          if(userDeliveries.size===wantedDeliveries.size)break;
+        }
+      }
+    }
+    const deliveryKey=userDeliveries.size ? [...userDeliveries].sort().join('\0') : '';
     const queueSteer = view.running && view.capabilities.queue_steer && !SdkUI.agySteerBlocked(view);
-    const signature=JSON.stringify([nativeRows,bridgeRows,steers,[...userDeliveries],queueSteer]);if(holder.dataset.state===signature)return;holder.dataset.state=signature;holder.replaceChildren();
+    const prev=holder._queuePrev;
+    if(prev && prev.nativeRows===nativeRows && prev.bridgeRows===bridgeRows && prev.steers===steers
+        && prev.deliveryKey===deliveryKey && prev.queueSteer===queueSteer)return;
+    const signature=JSON.stringify([nativeRows,bridgeRows,steers,deliveryKey,queueSteer]);
+    holder._queuePrev={nativeRows,bridgeRows,steers,deliveryKey,queueSteer};
+    if(holder.dataset.state===signature)return;holder.dataset.state=signature;holder.replaceChildren();
     const generation=view.generation,uid=view.uid;
     const agySteerWaiting='引导已接收 · 等待当前步骤结束';
     const agySteerNote='引导仍在等待处理，不会立即中断当前工具；Agy 会在当前步骤结束后处理这条消息。';
@@ -414,7 +431,7 @@ const NativeSdkControls = {
           else await cancel();
         }
         catch(error){if(view.current(generation))view.setFeedback(error.message,true);}
-        finally{holder._nativeQueueBusy=false;if(view.current(generation)){delete holder.dataset.state;this.paintQueue(view);}}
+        finally{holder._nativeQueueBusy=false;if(view.current(generation)){delete holder.dataset.state;holder._queuePrev=null;this.paintQueue(view);}}
       };
     };
     for(const item of bridgeRows){
