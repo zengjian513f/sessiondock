@@ -123,12 +123,24 @@ pub(super) async fn send(args: &Args, client: &Client) -> Result<Value> {
 
 pub(super) async fn relation_uid(client: &Client, reference: &str) -> Result<String> {
     // A parent or predecessor can own a different node than the new session.
-    if namespace::split(reference, true).is_ok()
+    let (node, reference) = if let Some((name, sid)) =
+        reference.split_once('/').filter(|(name, sid)| {
+            !name.is_empty() && !name.starts_with('?') && !name.contains(':') && sid.contains(':')
+        }) {
+        if !client.is_hub() {
+            return Err("使用 NODE/SOURCE:SID 指定父会话或前序会话需要连接 Hub，请设置 --hub 或 SESSIONDOCK_URL".into());
+        }
+        (client.resolve_node(name).await?, sid)
+    } else {
+        (String::new(), reference)
+    };
+    if !node.is_empty()
+        || namespace::split(reference, true).is_ok()
         || reference.starts_with('?')
         || reference.starts_with("https://")
         || reference.starts_with("http://")
     {
-        let row = client.lookup_scoped(reference, "", false).await?;
+        let row = client.lookup_scoped(reference, &node, false).await?;
         if row["status"] == "found"
             && row["session"]["copied"] != true
             && let Some(uid) = row["session"]["uid"].as_str()

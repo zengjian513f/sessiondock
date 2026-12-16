@@ -46,6 +46,8 @@ sessiondock wait --node build-node --job-id "$job_id"
 
 在已有会话内调用 `create` 新建会话时，SessionDock 默认记录调用会话为父会话，父子可以位于不同节点。自动化脚本可通过 `SESSIONDOCK_SESSION_SID` 传入调用会话的完整 Hub SID。`--parent SID` 显式指定父会话，`--no-parent` 创建独立会话，这两个选项互斥。有原生历史的普通 exec 完成后也可以关联到父会话。无痕 exec 仅在作业信息中记录 `nest_parent`。普通终端没有可识别的上游会话时，可直接创建独立会话。
 
+创建会话时如需指定跨节点父会话，通过 `--hub` 或 `SESSIONDOCK_URL` 连接 Hub。`--node` 选子会话所在节点，`--parent` 可用完整 Hub SID，或用 `节点名/来源:原生SID` 单独选父节点。
+
 ```sh
 sessiondock create sdk --node build-node --source codex --cwd /work/demo -p '整理测试清单'
 sessiondock tree "$parent_sid"

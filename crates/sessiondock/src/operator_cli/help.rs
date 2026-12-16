@@ -321,7 +321,9 @@ fn option(cmd: &str, key: &str) -> Result<&'static str> {
         "prompt-file" => {
             "--prompt-file FILE|-   读取调用端 UTF-8 文件；用 - 从标准输入读取并保留换行。"
         }
-        "parent" => "--parent SID           显式指定父会话，允许完整跨节点 SID。",
+        "parent" => {
+            "--parent SID           显式指定父会话。跨节点须连 Hub，可用完整 SID 或 NODE/SOURCE:SID。"
+        }
         "no-parent" => "--no-parent            关闭自动父子关联，与 --parent 互斥。",
         "create-cwd" => "--create-cwd           SDK / CLI 工作目录不存在时创建。",
         "model" => "--model MODEL          选择来源支持的模型。交互式 CLI 在创建时指定。",

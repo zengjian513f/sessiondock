@@ -309,6 +309,34 @@ def wait_for_child(cmd, parent, child):
         time.sleep(.2)
 
 
+def open_nested_child(page, parent_uid, child_uid):
+    page.reload(wait_until="domcontentloaded")
+    page.wait_for_function("T.listLoaded")
+    if not page.evaluate("S.nest"):
+        page.locator("#nest-toggle").click()
+    row = page.locator(f'#side .item[data-uid="{child_uid}"]')
+    caret = page.locator(f'#side .item[data-uid="{parent_uid}"] .nest-caret')
+    expect(caret).to_be_visible()
+    if caret.get_attribute("aria-expanded") == "false":
+        caret.click()
+    expect(row).to_have_attribute("data-depth", "1")
+    row.click()
+
+
+def exercise_explicit_sdk_parent(page, cmd, binary, sdk, sdk_node, cli_node, parent_uid):
+    parent = cmd("resolve", parent_uid)["session"]["sid"]
+    prompt = "SDK child with explicit parent"
+    args = ("create", "sdk", "--node", sdk_node.nid, "--source", "claude", "--cwd", sdk.cwd,
+            "--parent", f"{cli_node.name}/{parent}", "--request-id", "explicit-remote-parent", "-p", prompt)
+    error = cli(binary, sdk_node.local, sdk.home, sdk_node.local, *args, succeeds=False)
+    assert "连接 Hub" in error and "SESSIONDOCK_URL" in error, error
+    child = cmd(*args)["uid"]
+    wait_for_child(cmd, parent_uid, child)
+    open_nested_child(page, parent_uid, child)
+    expect(page.locator("#session-content-view")).to_contain_text("Claude synthetic final " + prompt)
+    print("PASS explicit SDK parent: local endpoint reports Hub requirement, Hub resolves named parent and nests child", flush=True)
+
+
 def exercise_parent(page, cmd, parent, terminal, target):
     args = ["create", "cli", "--node", target.name, "--source", "claude", "--cwd", terminal / "workspace"]
     child = cmd(*args, "-p", "child session", "--request-id", "auto-child", parent=parent)
@@ -321,17 +349,7 @@ def exercise_parent(page, cmd, parent, terminal, target):
     assert all(row["uid"] != independent_uid for row in tree)
     assert not cmd("parent", independent_uid)["nest_parent"]
 
-    page.reload(wait_until="domcontentloaded")
-    page.wait_for_function("T.listLoaded")
-    if not page.evaluate("S.nest"):
-        page.locator("#nest-toggle").click()
-    row = page.locator(f'#side .item[data-uid="{child_uid}"]')
-    caret = page.locator(f'#side .item[data-uid="{parent}"] .nest-caret')
-    expect(caret).to_be_visible()
-    if caret.get_attribute("aria-expanded") == "false":
-        caret.click()
-    expect(row).to_have_attribute("data-depth", "1")
-    row.click()
+    open_nested_child(page, parent, child_uid)
     wait_history(page, "OK: child session")
 
     parent_sid = cmd("parent", child_uid)["nest_parent"]["sid"]
@@ -544,6 +562,7 @@ def main():
                     assert any(r["sid"] == row["sid"].partition(":")[2] for r in rows), rows
                 exercise_terminal(page, binary, base, root, pty_uid, sdk_node.local)
                 exercise_exec(cmd, root, terminal, cli_node)
+                exercise_explicit_sdk_parent(page, cmd, binary, sdk, sdk_node, cli_node, pty_uid)
                 exercise_parent(page, cmd, sdk_uid, terminal, cli_node)
                 exercise_exec_parent(cmd, sdk_uid, terminal, cli_node)
                 exercise_exec_matrix(cmd, root, terminal, cli_node, sdk_uid)
