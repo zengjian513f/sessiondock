@@ -292,7 +292,9 @@ DELTA：模型可匹配时，SDK 与普通对话底栏只直显当前模型所�
 账号额度组，其余组放入 ⋯ 的“其他额度”，即使宽屏控件全部放得下也保留该入口。
 Agy 按 Gemini 与 Claude/GPT 家族匹配；Codex 优先匹配模型专属额度 ID／名称，
 否则使用通用 Codex 组；Droid 依原生顺序先用 Standard，耗尽后仅 Core 模型显示 Core。
-普通对话使用当前历史模型，SDK 使用模型选择器的值（设置失败随原生确认值回退）。
+普通对话使用当前历史模型，SDK 通常使用模型选择器的值（设置失败随原生确认值回退）。
+Agy SDK 在设置待生效时按当前执行模型选择额度组，回合结束或新设置在线生效后切换。
+当前执行模型优先取 SDK 快照，其次取原生历史。空闲时使用已确认的模型设置。
 未知模型、缺少模型或无法匹配额度组时，全部额度组直接显示在底栏，不猜测归属；单一公共额度池保持直显。
 底栏与其他额度菜单采用 `ctx / 5h / 7d / 1m` 简写，分别表示上下文、5 小时、7 天、月度；悬停及无障碍说明保留完整含义。
 只读 SDK 使用历史模型判断额度组，历史到达或模型更新后同步重算显示。
@@ -387,7 +389,7 @@ DELTA（BUG-20261110-164720-cc1f8f）：排队气泡使用已准备的完整投�
   排队 Markdown、状态详情及窗口变化。
 - [发送回执](../tests/native_sdk_receipt_browser.py)：四来源实际发送、轻量接收状态、失败恢复与撤销。
 - [读取恢复](../tests/native_sdk_recovery_browser.py)：四来源阻塞打开时缓存可见、退避和隔离。
-- [Agy 用量](../tests/agy_usage_browser.py)：双额度组、模型切换、未知模型、刷新与失败。
+- [Agy 用量](../tests/agy_usage_browser.py)：双额度组、待生效模型与跨会话切换、未知模型、刷新与失败。
 - [Codex 布局](../tests/codex_sdk_layout_browser.py)、[恢复](../tests/codex_sdk_recovery_browser.py)。
 - [状态详情](../tests/sdk_status_disclosure_browser.py)、[溢出](../tests/sdk_overflow_browser.py)、
   [普通对话底栏](../tests/conversation_status_browser.py)。

@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 from agy_sdk_browser import resize_sdk, select_sdk, send
-from agy_sdk_fixtures import AgyFixture
+from agy_sdk_fixtures import AgyFixture, SID
 from hub_fixtures import Hub, free_port
 from node_auth_fixtures import TOKEN, node_env
 from sdkhost_fixtures import stop_private_sdkhosts
@@ -276,6 +276,72 @@ def exercise(browser, base, fixture, screenshots):
     print('PASS Agy usage: selected model pools, unknown model, cached refresh/loading/failure, immediate slash, 3 widths, light/dark', flush=True)
 
 
+def exercise_pending_model(browser, base, fixture, sibling_sid, screenshots, surface):
+    context = browser.new_context(viewport={'width':1280,'height':900}, color_scheme='light', service_workers='block')
+    context.route('**/*', lambda route: route.continue_() if route.request.url.startswith(base + '/') else route.abort())
+    try:
+        page = context.new_page()
+        page.goto(base, wait_until='domcontentloaded')
+        def uid_for(sid):
+            return page.wait_for_function('sid => S.sessions.find(row => row.sid === sid)?.uid', arg=sid).json_value()
+        original, sibling = uid_for(SID), uid_for(sibling_sid)
+        footer = page.locator('.native-sdk-pane .sdk-gauges')
+        notice = page.locator('[data-agy-next-launch] [role="status"]')
+        def expect_pool(name, remaining):
+            expect(footer.locator('.sdk-quota-name')).to_have_text([name])
+            expect(footer.locator('.sdk-quota-group .sdk-gauge')).to_have_attribute('title', re.compile(f'剩余 {remaining}%'))
+
+        select_sdk(page, sibling)
+        select_sdk_model(page, 'gemini-synthetic')
+        refresh_usage(page)
+        expect_pool('Gemini', 72)
+        select_sdk(page, original)
+        select_sdk_model(page, 'gemini-synthetic')
+        expect_pool('Gemini', 72)
+        token = f'quota-model-{surface}'
+        (fixture.root/'foreground-status').write_text('RUNNING')
+        send(page, 'hold:' + token)
+        expect(page.locator('.sdk-msgs')).to_contain_text('Agy running ' + token)
+        select_sdk_model(page, 'claude-synthetic')
+        expect(page.locator('#sdk-model')).to_have_value('claude-synthetic')
+        expect(notice).to_contain_text('当前回合使用 Gemini Synthetic。下一回合将使用 Claude Synthetic。')
+        expect_pool('Gemini', 72)
+        page.screenshot(path=str(screenshots/f'agy-pending-busy-{surface}-1280-light.png'))
+        select_sdk(page, sibling)
+        expect_pool('Gemini', 72)
+        select_sdk(page, original)
+        expect(notice).to_contain_text('当前回合使用 Gemini Synthetic')
+        expect_pool('Gemini', 72)
+        (fixture.root/'foreground-status').write_text('IDLE')
+        expect(notice).to_contain_text('当前会话使用 Gemini Synthetic。下一条消息使用 Claude Synthetic。')
+        expect_pool('Gemini', 72)
+        for width in (1280,390):
+            resize_sdk(page, original, width)
+            expect(notice).to_contain_text('当前会话使用 Gemini Synthetic')
+            for theme in ('light','dark'):
+                page.emulate_media(color_scheme=theme)
+                expect_pool('Gemini', 72)
+                page.screenshot(path=str(screenshots/f'agy-pending-{surface}-{width}-{theme}.png'))
+                page.locator('#sdk-more').click()
+                expect(page.locator('#sdk-more-menu .sdk-quota-name')).to_have_text('Claude/GPT')
+                page.screenshot(path=str(screenshots/f'agy-pending-menu-{surface}-{width}-{theme}.png'))
+                page.keyboard.press('Escape')
+        fixture.release(token)
+        expect(notice).to_be_hidden()
+        expect_pool('Claude/GPT', 43)
+        send(page, f'apply Claude settings on {surface}')
+        expect(page.locator('.sdk-msgs')).to_contain_text(f'Synthetic Agy reply: apply Claude settings on {surface}')
+        expect_pool('Claude/GPT', 43)
+        assert fixture.inputs(f'apply Claude settings on {surface}')[0]['model'] == 'claude-synthetic'
+        page.screenshot(path=str(screenshots/f'agy-applied-{surface}-390-dark.png'))
+        page.wait_for_function('!NativeSdkView.running')
+        select_sdk_model(page, 'gemini-synthetic')
+        expect_pool('Gemini', 72)
+        print(f'PASS Agy quota model on {surface}: same active pool across sessions until pending settings apply', flush=True)
+    finally:
+        context.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
@@ -309,7 +375,8 @@ def main():
                     (fixture.root/'quota-groups.json').write_text(json.dumps([
                         {'name':'Gemini Models','buckets':[{'id':'gemini','window':'5h','remaining_fraction':.72}]},
                         {'name':'Claude and GPT models','buckets':[{'id':'third-party','window':'5h','remaining_fraction':.43}]}]))
-                    page.goto(f'http://127.0.0.1:{hub.port}',wait_until='domcontentloaded')
+                    hub_base=f'http://127.0.0.1:{hub.port}'
+                    page.goto(hub_base,wait_until='domcontentloaded')
                     page.wait_for_function('T.listLoaded')
                     select_sdk(page,connected=False)
                     page.wait_for_function('NativeSdkView.pane && !NativeSdkView.historyReady')
@@ -354,6 +421,10 @@ def main():
                     page.screenshot(path=str(args.screenshots/'agy-compacted-hub-390-dark.png'),full_page=True)
                     page.close()
                     print('PASS Agy context through Hub: busy refresh, slash, cancellation and reload',flush=True)
+                    sibling_sid = 'a7600000-0000-4000-8000-000000000002'
+                    fixture.seed(sibling_sid)
+                    for surface, url in (('node',base),('hub',hub_base)):
+                        exercise_pending_model(browser, url, fixture, sibling_sid, args.screenshots, surface)
                 finally:
                     browser.close()
 
