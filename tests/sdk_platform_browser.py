@@ -69,12 +69,15 @@ def main():
                     if not page.locator('#sdk-input').is_visible(): page.locator('#a-sdk').click()
                     start_sdk(page)
                     return uid
+                submissions = {}
                 def send(text):
                     page.locator('#sdk-input').fill(text)
                     with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/turn')) as reply:
                         page.locator('#sdk-send').click()
                     assert reply.value.ok, reply.value.text()
-                    return reply.value.request.post_data_json['request_id']
+                    body = reply.value.request.post_data_json
+                    submissions[body['request_id']] = body
+                    return body['request_id']
                 def settled(request):
                     deadline = time.monotonic() + 30
                     while time.monotonic() < deadline:
@@ -87,6 +90,14 @@ def main():
                     raise AssertionError(('input did not complete', request, rows))
                 def native_pids():
                     return {row['pid'] for row in control('evidence')['hosts'] if row['exit'] is None and not row['key'].startswith('kiro-catalog-')}
+                def grok_pending(count):
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        journals = control('evidence')['journals']
+                        if journals and sum(row.count('session/prompt') for row in journals.values()) == count:
+                            return
+                        page.wait_for_timeout(50)
+                    raise AssertionError(('unexpected pending Grok prompts', count, journals))
                 try:
                     uid = open_sdk()
                     first = send('platform first input'); settled(first)
@@ -102,16 +113,25 @@ def main():
                         assert sum(text in row for row in serialized) == 1, (text, evidence)
                     # Pending native permission must remain actionable after a
                     # second service restart, without replaying the user input.
-                    if args.source in ('claude', 'codebuddy', 'droid'):
+                    if args.source in ('claude', 'codebuddy', 'droid', 'grok'):
                         request = send('approval')
                         page.wait_for_function('NativeSdkView.raw?.requests?.length > 0')
                         key = page.evaluate('NativeSdkView.raw.requests[0].key')
+                        if args.source == 'grok':
+                            grok_pending(1)  # The first two replies are durable; the approval is not.
                         control('restart'); open_sdk()
-                        deny = page.locator(f'[data-sdk-request="{key}"]').get_by_role('button', name='拒绝', exact=True)
+                        if args.source == 'grok':
+                            deny = page.get_by_role('button', name='Reject', exact=True)
+                        else:
+                            deny = page.locator(f'[data-sdk-request="{key}"]').get_by_role('button', name='拒绝', exact=True)
                         with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/respond')) as reply:
                             deny.click()
                         assert reply.value.ok, reply.value.text()
                         settled(request)
+                        if args.source == 'grok':
+                            grok_pending(0)
+                            retry = page.request.post(base + '/api/native-sdk/turn', data=submissions[first])
+                            assert retry.ok, retry.text()
                         assert native_pids() == initial
                     hold = {'agy': 'hold:platform', 'grok': 'wait-for-cancel', 'kiro': 'wait-for-cancel'}.get(args.source, 'hold')
                     request = send(hold)
@@ -123,6 +143,11 @@ def main():
                     assert reply.value.ok, reply.value.text()
                     page.wait_for_function('NativeSdkView.raw?.running === false')
                     assert native_pids() == initial, 'interrupt must retain the native runtime'
+                    if args.source == 'grok':
+                        grok_pending(0)
+                        prompts = [row['params']['prompt'][0]['text'] for row in control('evidence')['events']
+                                   if row.get('method') == 'session/prompt']
+                        assert prompts == ['platform first input', 'platform second input', 'approval', hold], prompts
                     if os.environ.get('SDK_PLATFORM_SCREENSHOTS'):
                         directory = Path(os.environ['SDK_PLATFORM_SCREENSHOTS']); directory.mkdir(parents=True, exist_ok=True)
                         page.screenshot(path=str(directory / (args.source + '.png')), full_page=True)
@@ -137,7 +162,7 @@ def main():
                     while native_pids() and time.monotonic() < deadline: page.wait_for_timeout(50)
                     assert not native_pids(), 'explicit stop left the private native peer running'
                     print('PASS', args.source, 'native platform: resume, sends once, persistent PID, active restart, interrupt, stop'
-                          + ('; permission recovery' if args.source in ('claude', 'codebuddy', 'droid') else ''), flush=True)
+                          + ('; permission recovery' if args.source in ('claude', 'codebuddy', 'droid', 'grok') else ''), flush=True)
                 except BaseException:
                     print('DIAGNOSTIC', control('diagnostic'), flush=True)
                     print('EVIDENCE', control('evidence'), flush=True)

@@ -135,7 +135,13 @@ class Worker:
         elif self.args.source in ('grok', 'kiro'): events = self.peer.received()
         else: events = self.peer.frames()
         from storage_tiering_fixtures import read_inputs
-        return {'hosts': hosts, 'events': events, 'inputs': read_inputs(self.state / 'native-sdk-inputs.json')}
+        evidence = {'hosts': hosts, 'events': events, 'inputs': read_inputs(self.state / 'native-sdk-inputs.json')}
+        if self.args.source == 'grok':
+            evidence['journals'] = {
+                path.name: [entry['frame'].get('method') for entry in json.loads(path.read_text())['entries']]
+                for path in (self.state / 'sdk-adapters/grok').glob('grok-*-transport.json')
+            }
+        return evidence
 
     def cleanup(self):
         self.stop_service()

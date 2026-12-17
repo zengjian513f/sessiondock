@@ -25,9 +25,9 @@ struct Entry {
     accepted: Option<Value>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Journal {
+struct Journal<T = Entry> {
     next: u64,
-    entries: Vec<Entry>,
+    entries: Vec<T>,
 }
 pub(super) use crate::sdk_common::{private_dir, save_atomic as save};
 pub(super) struct Connection {
@@ -220,6 +220,56 @@ impl Connection {
         }
         self.wake.notify_one();
         Ok(rx)
+    }
+    // Only the reader advances sent and observes responses. Enqueuers can
+    // append during host I/O, so the unsent suffix must survive unchanged.
+    fn trim_written(&self, sent: &mut usize) {
+        let state = self.live.lock().unwrap();
+        if state.checkpoint.is_none() || state.last_checkpoint_error.is_some() {
+            return;
+        }
+        let mut journal = self.journal.lock().unwrap();
+        let keep = |entry: &Entry| {
+            if entry.frame.get("method").is_some()
+                && let Some(id) = entry.frame.get("id")
+                && !id
+                    .as_u64()
+                    .is_some_and(|id| state.completed_rpcs.contains(&id))
+            {
+                return true;
+            }
+            entry.accepted.as_ref().is_some_and(|accepted| {
+                !accepted["receipt"]["request_id"]
+                    .as_str()
+                    .is_some_and(|id| state.receipts.contains_key(id))
+            })
+        };
+        let (written, unsent) = journal.entries.split_at(*sent);
+        let retained: Vec<_> = written.iter().map(keep).collect();
+        drop(state);
+        let entries: Vec<_> = written
+            .iter()
+            .zip(&retained)
+            .filter_map(|(entry, keep)| keep.then_some(entry))
+            .chain(unsent)
+            .collect();
+        let removed = journal.entries.len() - entries.len();
+        if removed == 0 {
+            return;
+        }
+        // Publish the smaller journal before changing the in-memory cursor.
+        // A failed compaction leaves the old, recoverable journal in place.
+        let compact = Journal {
+            next: journal.next,
+            entries,
+        };
+        if let Err(err) = save(&self.journal_path, &compact) {
+            eprintln!("grok_sdk: could not trim transport journal: {err}");
+            return;
+        }
+        let mut flags = retained.into_iter();
+        journal.entries.retain(|_| flags.next().unwrap_or(true));
+        *sent -= removed;
     }
     fn observe(
         &self,
@@ -426,9 +476,14 @@ async fn run(
                 }
             }
         }
-        let entries=connection.journal.lock().unwrap().entries.clone();
-        for entry in &entries[sent..]{
+        let batch = connection.journal.lock().unwrap().entries[sent..].to_vec();
+        let mut trim = !batch.is_empty();
+        if trim {
+            // The reader cannot advance stdout while writing this batch.
+            // Snapshot after admission, before the first frame reaches the host.
             connection.live.lock().unwrap().save_checkpoint().map_err(error)?;
+        }
+        for entry in &batch {
             let mut bytes=serde_json::to_vec(&entry.frame).map_err(error)?;bytes.push(b'\n');
             let receipt=match client.receipt(&entry.id).await.map_err(error)?{Some(receipt)=>receipt,None=>client.write(&entry.id,&bytes).await.map_err(error)?};
             if receipt.state!="written"{return Err("grok_sdk_write_uncertain".into());}
@@ -457,6 +512,8 @@ async fn run(
             }
             let message: Value = serde_json::from_slice(line)
                 .map_err(|_| "grok_sdk_invalid_protocol".to_owned())?;
+            // observe persists RPC results and the corresponding stdout offset.
+            trim |= message.get("method").is_none() && message["id"].is_u64();
             match connection.observe(
                 &message,
                 next,
@@ -476,6 +533,9 @@ async fn run(
             }
         }
         buffer.drain(..complete_end);
+        if trim && sent != 0 {
+            connection.trim_written(&mut sent);
+        }
         let status = client.status().await.map_err(error)?;
         if pending_chunk
             && (output.eof
