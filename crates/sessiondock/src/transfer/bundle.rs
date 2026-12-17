@@ -138,6 +138,7 @@ impl TransferService {
                     }
                 }),
                 "grok" => self.roots.grok.clone(),
+                "agy" => self.agy.as_ref().map(|store| store.home.clone()),
                 "droid" => self
                     .roots
                     .droid
@@ -551,6 +552,10 @@ impl TransferService {
                     .iter()
                     .filter(|m| m.source == file.provider)
                 {
+                    if member.source == "agy" {
+                        allowed |= super::agy::allowed(member, file);
+                        continue;
+                    }
                     let mapped = files.member_target(member)?;
                     if !mapped.starts_with(root) {
                         return Err(invalid("会话目标越界"));
@@ -587,6 +592,7 @@ impl TransferService {
         } else if !op.file_publications.is_empty() {
             return Err(invalid("缺少附属文件计划"));
         }
+        self.validate_agy_bundle(op)?;
         let targets = op
             .group()
             .members
@@ -698,6 +704,7 @@ impl TransferService {
             }
             let mut op = manifest.operation;
             op.incoming_digest = Some(digest);
+            self.localize_agy(&mut op)?;
             op.metadata_before.clear();
             for publication in &mut op.file_publications {
                 // File-plan target paths were checked against configured roots.

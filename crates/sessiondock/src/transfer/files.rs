@@ -555,7 +555,7 @@ fn native_format(source: &str, path: &Path) -> &'static str {
     }
     "raw"
 }
-fn walk(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), TransferError> {
+pub(super) fn walk(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), TransferError> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_symlink() {
         // Preserve the link itself. Targets are validated as external dependencies
@@ -598,6 +598,14 @@ fn mapped_path(path: &Path, source: &str, ids: &BTreeMap<String, String>) -> Pat
 }
 impl Plan {
     pub fn build(group: Group, new_ids: bool) -> Result<Self, TransferError> {
+        Self::build_with_store(group, new_ids, None)
+    }
+
+    pub(super) fn build_with_store(
+        group: Group,
+        new_ids: bool,
+        agy: Option<&super::agy::Store>,
+    ) -> Result<Self, TransferError> {
         if group.members.iter().any(|member| member.grok_unified) {
             return Err(super::grok_projection_error());
         }
@@ -622,18 +630,18 @@ impl Plan {
             roots: BTreeMap::new(),
             files: Vec::new(),
         };
-        let mut paths = BTreeMap::<PathBuf, (String, String)>::new();
+        let mut paths = BTreeMap::new();
         for member in &plan.group.members {
-            if !matches!(member.source.as_str(), "claude" | "grok" | "droid") {
+            if !matches!(member.source.as_str(), "claude" | "grok" | "droid" | "agy") {
                 return Err(TransferError::new(
                     "move_group_unsupported",
-                    "文件适配器仅处理 Claude、Grok 和 Droid",
+                    "此来源没有原生文件迁移适配器",
                 ));
             }
-            if member.source == "droid" && new_ids {
+            if matches!(member.source.as_str(), "droid" | "agy") && new_ids {
                 return Err(TransferError::new(
                     "move_group_unsupported",
-                    "Droid 仅支持保留身份移动",
+                    "此来源仅支持保留身份移动",
                 ));
             }
             mint(&member.source, &member.sid, &mut plan.sessions, new_ids)?;
@@ -642,6 +650,14 @@ impl Plan {
                 let id = codex::uuid()?.replace('-', "");
                 plan.sessions
                     .insert(key("claude", &member.sid), format!("a{}", &id[..16]));
+            }
+            if member.source == "agy" {
+                let store = agy.ok_or_else(super::agy::unconfigured)?;
+                plan.roots.insert("agy".into(), store.home.clone());
+                for path in store.owned(member)? {
+                    paths.insert(path, member);
+                }
+                continue;
             }
             let home = if member.source == "droid" {
                 super::droid::root(&member.root)?
@@ -684,16 +700,20 @@ impl Plan {
                 }
             }
             for path in owned {
-                paths
-                    .entry(path)
-                    .or_insert((member.source.clone(), member.uid.clone()));
+                paths.entry(path).or_insert(member);
             }
         }
-        for (path, (source, owner)) in paths {
-            let relative = path
-                .strip_prefix(&plan.roots[&source])
-                .map_err(|_| TransferError::new("move_path", "会话文件不在原生根目录内"))?
-                .to_owned();
+        for (path, member) in paths {
+            let source = member.source.clone();
+            let owner = member.uid.clone();
+            let relative = if source == "agy" {
+                agy.ok_or_else(super::agy::unconfigured)?
+                    .relative(&path, &member.sid)?
+            } else {
+                path.strip_prefix(&plan.roots[&source])
+                    .map_err(|_| TransferError::new("move_path", "会话文件不在原生根目录内"))?
+                    .to_owned()
+            };
             if !relative
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)))
@@ -708,9 +728,19 @@ impl Plan {
                     "原生清单路径不是文件或符号链接",
                 ));
             }
-            let raw = read_contents(&path, link)?;
+            // Agy moves opaque SQLite databases and arbitrary user files.
+            // Stream those unchanged instead of parsing JSON by filename or
+            // holding multiple copies of a database in memory.
+            let opaque = source == "agy" && !link;
+            let raw = if opaque {
+                Vec::new()
+            } else {
+                read_contents(&path, link)?
+            };
             let format = if link {
                 "symlink"
+            } else if opaque {
+                "raw"
             } else if plan.group.members.iter().any(|m| m.path == path) {
                 "jsonl"
             } else {
@@ -745,14 +775,22 @@ impl Plan {
                 }
             }
             let target = mapped_path(&relative, &source, &plan.sessions);
+            let (bytes, sha256) = if opaque {
+                (
+                    meta.len(),
+                    super::service::hash_contents(&path, false, false)?,
+                )
+            } else {
+                (raw.len() as u64, digest(&raw))
+            };
             plan.files.push(File {
                 source: path,
                 relative,
                 target,
                 provider: source,
                 owner,
-                bytes: raw.len() as u64,
-                sha256: digest(&raw),
+                bytes,
+                sha256,
                 format: format.into(),
                 raw_link_digest: link,
             });
@@ -948,6 +986,9 @@ impl Plan {
         }
     }
     pub fn member_target(&self, member: &super::group::Member) -> Result<PathBuf, TransferError> {
+        if member.source == "agy" {
+            return Ok(member.root.join("cli").join(&member.sid));
+        }
         let root = &self.roots[&member.source];
         let relative = member
             .path
@@ -1016,8 +1057,7 @@ impl Plan {
         for (index, file) in self.files.iter().enumerate() {
             progress.set(index as u64);
             let link = file.is_symlink();
-            let raw = file.read_source()?;
-            if !matches!(file.provider.as_str(), "claude" | "grok" | "droid")
+            if !matches!(file.provider.as_str(), "claude" | "grok" | "droid" | "agy")
                 || !file
                     .target
                     .components()
@@ -1028,8 +1068,8 @@ impl Plan {
             let target = destination.join(&file.provider).join(&file.target);
             fs::create_dir_all(target.parent().unwrap())?;
             super::coordination::check()?;
-            let output = prepared.rewrite(file, &raw)?;
             if link {
+                let output = prepared.rewrite(file, &file.read_source()?)?;
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&output), target)?;
                 #[cfg(not(unix))]
@@ -1038,12 +1078,29 @@ impl Plan {
                     "此平台不支持迁移符号链接",
                 ));
             } else {
-                let counter =
-                    super::progress::Task::new("保存当前历史", "bytes", Some(output.len() as u64));
-                super::coordination::copy(
-                    &mut output.as_slice(),
-                    &mut super::progress::Io(fs::File::create(&target)?, counter),
-                )?;
+                let mut out = fs::File::create(&target)?;
+                if file.provider == "agy" {
+                    if self.new_ids || !fs::symlink_metadata(&file.source)?.is_file() {
+                        return Err(super::agy::changed());
+                    }
+                    let counter =
+                        super::progress::Task::new("保存当前历史", "bytes", Some(file.bytes));
+                    super::coordination::copy(
+                        &mut fs::File::open(&file.source)?,
+                        &mut super::progress::Io(&mut out, counter),
+                    )?;
+                } else {
+                    let output = prepared.rewrite(file, &file.read_source()?)?;
+                    let counter = super::progress::Task::new(
+                        "保存当前历史",
+                        "bytes",
+                        Some(output.len() as u64),
+                    );
+                    super::coordination::copy(
+                        &mut output.as_slice(),
+                        &mut super::progress::Io(&mut out, counter),
+                    )?;
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -1056,8 +1113,13 @@ impl Plan {
             super::progress::Task::new("复制相关历史", "份", Some(self.files.len() as u64));
         for (index, file) in self.files.iter().enumerate() {
             progress.set(index as u64);
-            let raw = file.read_source()?;
-            if !file.matches_digest(&raw) {
+            if !has_type(&fs::symlink_metadata(&file.source)?, file.is_symlink())
+                || super::service::hash_contents(
+                    &file.source,
+                    file.is_symlink(),
+                    file.legacy_link_digest(),
+                )? != file.sha256
+            {
                 return Err(TransferError::new(
                     "move_plan_stale",
                     "暂存期间源文件发生变化",

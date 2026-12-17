@@ -9,6 +9,8 @@ pub struct Freeze {
     #[serde(default)]
     uids: Option<BTreeSet<String>>,
     #[serde(default)]
+    agy_sids: Vec<String>,
+    #[serde(default)]
     release: bool,
     #[serde(default)]
     uid: Option<String>,
@@ -64,7 +66,7 @@ pub async fn freeze(State(state): State<AppState>, Json(body): Json<Freeze>) -> 
             "操作与已确认的迁移选择不符",
         ));
     }
-    let uids = body.uids.unwrap_or_else(|| {
+    let mut uids = body.uids.unwrap_or_else(|| {
         preview
             .as_ref()
             .and_then(|p| p["sessions"].as_array())
@@ -73,6 +75,18 @@ pub async fn freeze(State(state): State<AppState>, Json(body): Json<Freeze>) -> 
             .filter_map(|s| s["uid"].as_str().map(str::to_owned))
             .collect()
     });
+    if !source && !body.release && !body.agy_sids.is_empty() {
+        // Agy UIDs address this node's private projection directory.
+        uids.retain(|uid| !uid.starts_with("agy:"));
+        for sid in &body.agy_sids {
+            match service.agy_uid(sid) {
+                Ok(uid) => {
+                    uids.insert(uid);
+                }
+                Err(error) => return failure(error),
+            }
+        }
+    }
     let guard = service.mutation_guard(&uids).await;
     let result = tokio::task::spawn_blocking(move || {
         let _guards = (operation, guard);

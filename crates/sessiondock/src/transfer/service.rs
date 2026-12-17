@@ -65,6 +65,8 @@ pub struct Operation<N = Native> {
     pub full_group: Option<group::Group>,
     #[serde(default)]
     pub file_plan: Option<files::Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) agy_catalog: Option<super::agy::Catalog>,
     #[serde(default)]
     pub file_publications: Vec<Publication>,
     #[serde(default)]
@@ -131,6 +133,7 @@ pub struct TransferService {
     link_records: std::sync::Mutex<BTreeMap<String, crate::session_links::Record>>,
     pub directory: PathBuf,
     pub roots: SessionRoots,
+    pub(super) agy: Option<super::agy::Store>,
     pub home: PathBuf,
     names_path: PathBuf,
     pub locks: super::coordination::Locks,
@@ -230,7 +233,15 @@ impl TransferService {
         }
         for member in &op.group().members {
             keys.push(format!("session:{}", member.uid));
-            if let Some(staged) = &op.staged
+            if member.source == "agy"
+                && let Ok(uid) = self.agy_uid(&member.sid)
+            {
+                // During /check and /receive the operation still carries the
+                // sender's UID. Also lock the receiver's private mirror identity.
+                if uid != member.uid {
+                    keys.push(format!("session:{uid}"));
+                }
+            } else if let Some(staged) = &op.staged
                 && let Ok(uid) = self.member_target_uid(op, member, staged)
             {
                 keys.push(format!("session:{uid}"));
@@ -252,11 +263,12 @@ impl TransferService {
         }
         self.locks.acquire(keys).await
     }
-    pub fn open_with_names(
+    pub(crate) fn open_with_names(
         directory: PathBuf,
         mut roots: SessionRoots,
         metadata: Option<Arc<MetadataStore>>,
         names_path: Option<PathBuf>,
+        agy: Option<super::agy::Store>,
     ) -> Result<Self, TransferError> {
         let started = std::time::Instant::now();
         let mut journal_count = 0;
@@ -306,6 +318,7 @@ impl TransferService {
             link_records: Default::default(),
             directory,
             roots,
+            agy,
             home,
             locks: Default::default(),
             interrupts: Default::default(),
@@ -581,7 +594,11 @@ impl TransferService {
         let file_plan = if file_group.members.is_empty() {
             None
         } else {
-            Some(files::Plan::build(file_group, new_ids)?)
+            Some(files::Plan::build_with_store(
+                file_group,
+                new_ids,
+                self.agy.as_ref(),
+            )?)
         };
         let mut plan = codex::plan(
             codex_group,
@@ -623,6 +640,7 @@ impl TransferService {
             Some(names::Names::capture(&self.names_path, &plan)?)
         };
         let dynamic_tools = tool_requirements::collect(&plan, &native)?;
+        let agy_catalog = self.capture_agy(&group)?;
         let id = codex::uuid()?;
         let directory = self.directory.join(&id);
         fs::create_dir(&directory)?;
@@ -649,6 +667,7 @@ impl TransferService {
             dynamic_tools: Some(dynamic_tools),
             full_group: Some(group),
             file_plan,
+            agy_catalog,
             file_publications: Vec::new(),
             droid_publications: Vec::new(),
             incoming_digest: None,
@@ -799,10 +818,14 @@ impl TransferService {
             files.stage(&staging)?;
             for file in &files.files {
                 let stage = staging.join(&file.provider).join(&file.target);
+                let sha256 = hash(&stage)?;
+                if file.provider == "agy" && sha256 != file.sha256 {
+                    return Err(super::agy::changed());
+                }
                 op.file_publications.push(Publication {
                     source: file.source.clone(),
                     target: files.roots[&file.provider].join(&file.target),
-                    sha256: hash(&stage)?,
+                    sha256,
                     symlink: file.is_symlink(),
                     staging: stage,
                 });
@@ -882,7 +905,7 @@ impl TransferService {
             }
         }
         if let Some(files) = &op.file_plan {
-            let now = files::Plan::build(files.group.clone(), false)?;
+            let now = files::Plan::build_with_store(files.group.clone(), false, self.agy.as_ref())?;
             let after = now
                 .files
                 .iter()
@@ -909,6 +932,9 @@ impl TransferService {
                 "原生会话元数据已变化，请重新查看迁移清单",
             ));
         }
+        if self.capture_agy(op.group())? != op.agy_catalog {
+            return Err(super::agy::changed());
+        }
         if let Some(names) = &op.codex_names {
             names.recheck(&self.names_path, &op.plan)?;
         }
@@ -920,7 +946,9 @@ impl TransferService {
         member: &group::Member,
         staged: &StagedClone,
     ) -> Result<String, TransferError> {
-        if member.source == "codex" {
+        if member.source == "agy" && op.incoming_digest.is_some() {
+            self.agy_uid(&member.sid)
+        } else if member.source == "codex" {
             let file = staged
                 .files
                 .iter()
@@ -1061,6 +1089,7 @@ impl TransferService {
         if let Some(native) = &op.rewritten {
             native::rollback(native, &op.id)?;
         }
+        self.retire_agy(op, true)?;
         for file in files {
             if let Some(old) = op.replaced_files.get(&file.target) {
                 prefix::restore(op, &file, old)?;
@@ -1121,6 +1150,7 @@ impl TransferService {
                 snapshot.recheck()?;
             }
         }
+        self.prepare_agy_target(&mut op)?;
         op.droid_publications.clear();
         let mut extended_metadata = BTreeSet::new();
         if !op.new_ids() {
@@ -1319,6 +1349,7 @@ impl TransferService {
                 !op.new_ids(),
                 op.native_before.as_ref(),
             )?;
+            self.publish_agy(&op)?;
             if let Some(metadata) = &self.metadata {
                 metadata
                     .transfer_prefix_rows(&op.metadata_after, &op.metadata_replaced, false)

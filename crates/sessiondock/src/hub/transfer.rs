@@ -999,6 +999,7 @@ impl Transfers {
         let (source_id, _) = namespace::split(&journal.request.uid, true)
             .map_err(|e| TransferError::new("move_plan_stale", e.to_string()))?;
         let mut uids = Value::Null;
+        let mut agy_sids = Vec::new();
         for (index, id) in [&source_id, &journal.request.target_node]
             .into_iter()
             .enumerate()
@@ -1019,6 +1020,9 @@ impl Transfers {
             }
             if !uids.is_null() {
                 body["uids"] = uids.clone();
+                if !agy_sids.is_empty() {
+                    body["agy_sids"] = json!(agy_sids);
+                }
             }
             let (_, preview) =
                 call(client, &target, "/api/session/transfer/freeze", &body, true).await?;
@@ -1026,6 +1030,13 @@ impl Transfers {
                 if preview["uid"] != namespace::split(&journal.request.uid, true).unwrap().1 {
                     return Err(TransferError::new("move_plan_stale", "操作与源会话不符"));
                 }
+                agy_sids = preview["sessions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| m["source"] == "agy")
+                    .filter_map(|m| m["sid"].as_str().map(str::to_owned))
+                    .collect();
                 uids = json!(
                     preview["sessions"]
                         .as_array()

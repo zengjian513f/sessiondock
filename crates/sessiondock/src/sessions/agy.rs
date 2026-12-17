@@ -546,6 +546,22 @@ fn is_active_status(session: &Value) -> bool {
         && !status.eq_ignore_ascii_case("CONVERSATION_STATUS_COMPLETED")
 }
 
+/// The background poller and confirmed transfers share a single projection
+/// writer. A transfer must see the committed catalog before verifying its UIDs.
+pub struct MirrorHandle(std::sync::Arc<std::sync::Mutex<Mirror>>);
+
+impl MirrorHandle {
+    pub fn sync(&self) -> io::Result<()> {
+        let mut mirror = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let result = mirror.sync();
+        if result.is_err() {
+            mirror.connection = None;
+            mirror.version = None;
+        }
+        result
+    }
+}
+
 pub struct Mirror {
     home: PathBuf,
     transcript_home: Option<PathBuf>,
@@ -584,13 +600,15 @@ impl Mirror {
         self
     }
 
-    pub fn spawn(mut self, stop: tokio_util::sync::CancellationToken) -> io::Result<()> {
+    pub fn spawn(self, stop: tokio_util::sync::CancellationToken) -> io::Result<MirrorHandle> {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(self));
+        let worker = MirrorHandle(shared.clone());
         std::thread::Builder::new()
             .name("sessiondock-agy-mirror".into())
             .spawn(move || {
                 let mut last_error = None;
                 while !stop.is_cancelled() {
-                    match self.sync() {
+                    match worker.sync() {
                         Ok(()) => last_error = None,
                         Err(error) => {
                             let message = error.to_string();
@@ -601,14 +619,12 @@ impl Mirror {
                                 );
                             }
                             last_error = Some(message);
-                            self.connection = None;
-                            self.version = None;
                         }
                     }
                     std::thread::sleep(Duration::from_secs(1));
                 }
             })
-            .map(drop)
+            .map(|_| MirrorHandle(shared))
     }
 
     pub fn sync(&mut self) -> io::Result<()> {
@@ -654,15 +670,7 @@ impl Mirror {
                 .query_map([], |row| {
                     let id: String = row.get(0)?;
                     let workspaces: String = row.get(3)?;
-                    let workspaces: Value =
-                        serde_json::from_str(&workspaces).unwrap_or(Value::Null);
-                    let cwd = workspaces
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .find_map(file_uri)
-                        .unwrap_or_default();
+                    let cwd = workspace_dir(&workspaces);
                     let updated: String = row.get(2)?;
                     Ok((
                         id.clone(),
@@ -1185,6 +1193,17 @@ fn write_atomic_version(path: &Path, bytes: &[u8]) -> io::Result<Option<Stamp>> 
     file.write_all(bytes)?;
     fs::rename(&temporary, path)?;
     Ok(checked_stamp(path, &file, bytes.len() as u64))
+}
+
+pub(crate) fn workspace_dir(workspaces: &str) -> String {
+    serde_json::from_str::<Value>(workspaces)
+        .unwrap_or(Value::Null)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find_map(file_uri)
+        .unwrap_or_default()
 }
 
 pub(crate) fn file_uri(uri: &str) -> Option<String> {

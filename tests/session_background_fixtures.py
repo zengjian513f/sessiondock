@@ -35,6 +35,9 @@ class BlockedNode:
         self.freeze_release = threading.Event()
         self.freeze_release.set()
         self.freeze_operation = None
+        self.switch_requested = threading.Event()
+        self.switch_release = threading.Event()
+        self.switch_release.set()
         self.tree_requests = []
         self.tree_delay = 0
         self.legacy_tree = False
@@ -57,6 +60,9 @@ class BlockedNode:
                     owner.freeze_operation = json.loads(body)['operation_id']
                     owner.freeze_requested.set()
                     assert owner.freeze_release.wait(45)
+                if self.path.endswith('/transfer/switch') and not owner.switch_release.is_set():
+                    owner.switch_requested.set()
+                    assert owner.switch_release.wait(45)
                 if (owner.blocked and self.path.endswith(('/transfer/manifest', '/transfer/check'))
                         or owner.block_cancel and (self.path.endswith('/transfer/abort')
                             or self.path.endswith('/transfer/freeze') and json.loads(body).get('release'))):

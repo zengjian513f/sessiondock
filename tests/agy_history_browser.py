@@ -1013,7 +1013,7 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128, screenshots=None):
                         assert mirror_stamps(directory) == stamps, 'restart rewrote identical mirror'
                         assert_native(native, expected_native, 'restart')
 
-                        # Refuse unsupported native operations before touching either provider.
+                        # These history-only seeds have no resumable conversation DB.
                         if not page.locator('#a-session-action').is_visible():
                             page.locator('#a-more').click()
                         page.locator('#a-session-action').click()
@@ -1029,6 +1029,7 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128, screenshots=None):
                             page.locator('#a-clone-group').click()
                             dialog = page.locator('#clone-group-dialog')
                             expect(dialog.locator('.transfer-tree input[data-uid="'+uid+'"]')).to_be_disabled()
+                            expect(dialog.locator('.transfer-tree')).to_contain_text('缺少 Agy 原生会话数据库')
                             expect(dialog.locator('.clone-confirm')).to_be_disabled()
                             dialog.locator('.clone-cancel').click()
 
@@ -1044,12 +1045,13 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128, screenshots=None):
                         check_transfer_tree()
                         moved = page.request.post(base + '/api/session/clone/plan', data={
                             'uid': parent_uid, 'mode': 'move', 'new_ids': False, 'target_node': 'b'*32, 'selected_uids': [uid]})
-                        assert moved.status == 409 and moved.json()['code'] == 'move_group_unsupported', moved.text()
+                        assert moved.status == 409 and moved.json()['code'] == 'move_group_incomplete', moved.text()
+                        assert '缺少 Agy 原生会话数据库' in moved.text(), moved.text()
                         detached = page.request.post(base + '/api/session/nest', data={'uid': uid, 'parent_uid': None})
                         assert detached.status == 200, detached.text()
                         assert mixed_path.read_bytes() == mixed_before
                         assert_native(native, expected_native, 'unsupported delete/clone/move')
-                        progress('native delete guidance and gray Agy selection preserve all sources during independent migration')
+                        progress('native delete guidance and mirror-only Agy migration refusal preserve both sources')
 
                         # Reopen the original deep link to an attached Agy session.
                         # The first compact response omits it. Only the needed
@@ -1059,7 +1061,7 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128, screenshots=None):
                         attached = page.request.post(base + '/api/session/nest',
                             data={'uid': linked_uid, 'parent_uid': parent_uid})
                         assert attached.status == 200, attached.text()
-                        streams, catalog_reads, cancelled = [], [], []
+                        streams, catalog_reads = [], []
                         pending = {}
 
                         def track_request(request):
@@ -1070,10 +1072,6 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128, screenshots=None):
                             url = urlsplit(response.url)
                             if url.path == '/api/sessions' and response.ok:
                                 catalog_reads.append((parse_qs(url.query), response.request.headers.get('x-sessiondock-list')))
-
-                        def track_cancel(request):
-                            if urlsplit(request.url).path == '/api/sessions':
-                                cancelled.append(parse_qs(urlsplit(request.url).query))
 
                         def overlap_compact_poll(route):
                             query = parse_qs(urlsplit(route.request.url).query)
@@ -1086,11 +1084,15 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128, screenshots=None):
                                 route.continue_()
                                 return
                             if len(pending) == 2:
+                                # Chromium can keep an intercepted route pending even
+                                # after fetch aborts. Observe the original poll signal
+                                # before allowing the deep-link lookup to supersede it.
+                                page.evaluate('window.heldPoll = sessionPollController.signal')
+                                assert not page.evaluate('heldPoll.aborted')
                                 pending['lookup'].continue_()
 
                         page.on('request', track_request)
                         page.on('response', track_catalog)
-                        page.on('requestfailed', track_cancel)
                         page.route('**/api/sessions?*', overlap_compact_poll)
                         page.reload(wait_until='domcontentloaded')
                         expect(page.locator('#msgs')).to_contain_text('AGY FALLBACK BODY')
@@ -1100,13 +1102,7 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128, screenshots=None):
                         page.wait_for_function('parent => !!S.sig && uiEventsReady && !uiEventApplying && '
                             'uiEvents?.readyState === EventSource.OPEN && S.lazyOpen.has(parent)', arg=parent_uid)
                         assert set(pending) == {'lookup', 'poll'}, pending
-                        for _ in range(60):
-                            if any(query.get('children') == ['hidden'] and 'expanded' not in query
-                                   for query in cancelled):
-                                break
-                            page.wait_for_timeout(50)
-                        assert any(query.get('children') == ['hidden'] and 'expanded' not in query
-                                   for query in cancelled), cancelled
+                        page.wait_for_function('heldPoll.aborted', timeout=3000)
                         pending['poll'].abort()
                         page.unroute('**/api/sessions?*', overlap_compact_poll)
                         expect(linked).to_be_in_viewport()
@@ -1147,7 +1143,6 @@ def run(binary, ast_cache_mb=64, view_cache_mb=128, screenshots=None):
                             page.screenshot(path=str(screenshots / 'agy-attached-removed.png'))
                         page.remove_listener('request', track_request)
                         page.remove_listener('response', track_catalog)
-                        page.remove_listener('requestfailed', track_cancel)
                         progress(f'attached Agy deep link and native deletion: {len(streams)} stream, '
                                  f'{len(catalog_reads)} catalog replies, {len(expanded)} expanded compact replies, cancelled obsolete compact poll')
 

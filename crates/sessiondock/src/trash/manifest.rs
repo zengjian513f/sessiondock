@@ -304,10 +304,20 @@ impl Manifest {
         if !entry_id_is_valid(&self.entry_id) {
             return Err(invalid("回收站清单条目 ID 无效"));
         }
-        if !matches!(
-            self.source.as_str(),
-            "claude" | "codex" | "grok" | "kiro" | "codebuddy" | "droid" | "omp"
-        ) {
+        // Agy has no general file-based delete/restore. Only a committed
+        // move can retain its native files here for resumable retirement.
+        let agy_move = self.source == "agy"
+            && self
+                .run_state
+                .detail
+                .strip_prefix("move:")
+                .is_some_and(|id| !id.is_empty() && self.entry_id == format!("move-{id}-agy"));
+        if !agy_move
+            && !matches!(
+                self.source.as_str(),
+                "claude" | "codex" | "grok" | "kiro" | "codebuddy" | "droid" | "omp"
+            )
+        {
             return Err(invalid("回收站清单来源无效"));
         }
         if self.uid.is_empty() || !self.uid.starts_with(&format!("{}:", self.source)) {

@@ -30,8 +30,8 @@ from session_selected_move_browser import corpus_at
 from terminal_browser import SHELL_SCRIPT
 
 SOURCES = ("codex", "claude", "grok", "opencode", "kiro", "agy", "droid", "codebuddy")
-MOVE_SOURCES = ("codex", "claude", "grok", "droid")
-TREE_DELETE_SOURCES = MOVE_SOURCES + ("codebuddy", "omp")
+MOVE_SOURCES = ("codex", "claude", "grok", "droid", "agy")
+TREE_DELETE_SOURCES = ("codex", "claude", "grok", "droid", "codebuddy", "omp")
 PERMANENT = ("agy", "kiro", "opencode")
 NEEDLES = {
     "codex": "catalog matrix question",

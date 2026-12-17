@@ -50,7 +50,8 @@ rustix = { version = "1", features = ["fs"] }
 axum.workspace = true
 serde = { workspace = true, features = ["rc"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "io-util", "process", "fs"] }
-serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+# Transfer journals compare SQLite REAL cells and starred_at with their live values.
+serde_json = { workspace = true, features = ["float_roundtrip", "preserve_order", "raw_value"] }
 indexmap.workspace = true
 sha1.workspace = true
 sha2.workspace = true

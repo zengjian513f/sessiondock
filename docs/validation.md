@@ -744,6 +744,12 @@ The isolation suite exercises its browser helper with synthetic histories. Histo
 [Droid 跨平台写者](../tests/droid_writers_browser.py) covers explicit resume identities, native log timestamps, unresolved cwd and conflicting writers through browser recovery.
 [Droid 跨机移动](../tests/droid_move_browser.py) runs explicitly with `--peer`, covering native session/settings/snapshot preservation and shared snapshot index merging through Chromium and an isolated SSH peer.
 
+[Agy 跨机移动](../tests/session_selected_move_browser.py) 通过 `--agy-only --peer <测试节点>`
+验证私有目录中的迁移、补偿、重试和回迁。两端安装 Agy 后，可显式运行
+`python3 tests/agy_real_browser.py --binary target/debug/sessiondock --move-peer <测试节点>`
+验证真实 CLI 续聊。两组测试均要求 SSH 对端共享测试工作区，使用彼此独立的临时目录。
+真实 CLI 只访问本地模拟模型网关。
+
 [SDK 发送队列故障](../tests/sdk_outbox_browser.py)使用私有假 CLI，通过审批按钮验证
 Claude、CodeBuddy、Droid 的 outbox 落盘失败不会发送原生回答，审批保持待处理；
 恢复写入后重试只发送一次，重载保持回执。

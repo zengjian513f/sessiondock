@@ -93,6 +93,16 @@ DELTA（导入索引的正文来源）：可选 `SESSIONDOCK_AGY_TRANSCRIPT_HOME
 不代表 CLI 数据库存在或可恢复。普通读取不复制、移动或修改任一原生目录。
 验证见 [备用正文浏览器](../tests/agy_transcript_home_browser.py)。
 
+### 跨机迁移
+
+停止会话和它的原生子代理后，在 Hub 的会话菜单中选择“迁移会话树”，选定目标并核对成员。
+也可以通过 `sessiondock move` 操作。两端需要独立的原生存储、相同的原生目录及工作目录路径，
+目标 Agy 已初始化且索引结构兼容。迁移保留会话 ID、原生数据库、brain 文件、索引行、
+星标和分组，目标可按原 SID 继续。只留有镜像或缺少完整历史时会说明原因。
+备用正文可以作为迁移输入，清理时保留原文件。详见[原生会话迁移](session-move.md#agy-原生会话)。
+
+### 历史镜像与子代理
+
 镜像位于 `<AGY_ROOT>/cli/<sid>/summary.json` 和 `messages.jsonl`，标记
 `sessiondock-agy-mirror`。新建私有目录/文件采用 0700/0600。列表、历史分页、
 增量视图、搜索和媒体复用文件读模型，不复制镜像冒充原生恢复载体。
@@ -304,8 +314,8 @@ Agy 使用完整原生 SID 执行 `--dry-run`，只有预览唯一命中该 SID 
 原生 CLI。普通读取不清理任何原生文件。
 
 删除验证使用私有 HOME、合成 loopback 网关和假 CLI，覆盖节点、Hub、批量、取消、
-身份不符、子会话范围和原生失败。移动、克隆及整树删除
-不支持；迁移树中的 Agy 选框置灰，其他独立成员可以迁移，跨机附属关系保留。不能仅迁移文本镜像。
+身份不符、子会话范围和原生失败。Agy 不提供克隆和整树删除。迁出记录仅用于交接后的清理，
+普通永久删除不产生该记录。
 
 `--version` 输出纯版本号。客户端 latest 已实现读取官方 updater 的平台 manifest
 `version`（OS/arch，Linux musl 使用对应后缀），沿用后台缓存；手动更新执行
@@ -320,7 +330,9 @@ composer 路径；真实 CLI 浏览器核对了处理会话、完整报告提示
 | 套件 | 数据与范围 | 证据边界 |
 | --- | --- | --- |
 | [agy_browser.py](../tests/agy_browser.py) | `python3 tests/agy_browser.py --binary target/debug/sessiondock`；fake CLI pending，新建、effort argv、终端键入、刷新重连、清理、未安装与 390 px 深浅主题 | 不证明 native history 或真实 CLI 恢复 |
-| [agy_history_browser.py](../tests/agy_history_browser.py) | `python3 tests/agy_history_browser.py --binary target/debug/sessiondock`；native schema seeds，Chromium 列表/搜索/分页/增量/旧记录改写/回退/DB 替换/重启/transcript 缺失与恢复/目录行删除/图片/原始工具字段/错误、删除确认取消/缺少启动项及混合组移动克隆拒绝，检查原生字节及 mtime 不被修改 | 合成 schema，图片路径已有通过记录；不证明真实工具或媒体产出，不是原生删除 API 测试 |
+| [agy_history_browser.py](../tests/agy_history_browser.py) | `python3 tests/agy_history_browser.py --binary target/debug/sessiondock`；native schema seeds，Chromium 列表/搜索/分页/增量/旧记录改写/回退/DB 替换/重启/transcript 缺失与恢复/目录行删除/图片/原始工具字段/错误、删除确认取消/缺少启动项及混合组内仅有镜像的会话不可迁移，检查原生字节及 mtime 不被修改 | 合成 schema，图片路径已有通过记录；不证明真实工具或媒体产出，不是原生删除 API 测试 |
+| [session_selected_move_browser.py](../tests/session_selected_move_browser.py) | `--agy-only --peer <测试节点>`，多级子代理、占用保护、WAL、备用正文、冲突回滚、保留目标已有文件和索引行、清理重试、旧链接与往返迁移 | 两台机器的临时目录和合成原生数据 |
+| [agy_real_browser.py](../tests/agy_real_browser.py) | `--move-peer <测试节点>`，真实 Agy 创建、通过 Chromium 迁出、目标续聊、重启、CLI 迁回并通过 CLI 和 Hub SDK 继续对话 | 两端临时 HOME，合成网关核对请求中的原对话，不使用订阅 |
 | [agy_message_presentation_browser.py](../tests/agy_message_presentation_browser.py) | 报告与遍扫字段形状的合成数据；Chromium 点击过程/参数/全文/压缩摘要展开、替换与写入 diff 并排与换行，覆盖读取范围、命令失败及输出正文反例、未知结构、错误字段回退、实时追加及 1280/675/390 px 明暗主题截图 | 私有 HOME 与 loopback，不启动 CLI，不执行工具，不使用生产会话 |
 | [agy_delete_browser.py](../tests/agy_delete_browser.py) | 私有假 CLI；节点与 Hub 实际点击单条/批量删除、取消、失败、SID 选择不符、重复请求及刷新 | 合成原生索引/文件；不证明真实 CLI 存储语义 |
 | [agy_delete_real_browser.py](../tests/agy_delete_real_browser.py) | `--real-only` 或直接执行；真实 CLI、私有 HOME、合成 loopback 模型；永久删除、取消、运行中保护、其他 SID 恢复及四种视口/主题 | 不访问生产会话，不使用账号或付费模型；删除阶段无模型请求 |

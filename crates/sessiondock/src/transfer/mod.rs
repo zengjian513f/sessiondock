@@ -2,6 +2,7 @@
 //! Plans enumerate physical history independently from sidebar visibility.
 //! The offline stager never publishes; the service owns native import and recovery.
 
+pub(crate) mod agy;
 pub mod bundle;
 mod cleanup;
 mod code_mode;

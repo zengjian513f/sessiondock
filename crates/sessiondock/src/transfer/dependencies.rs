@@ -116,7 +116,9 @@ pub(super) fn collect(
     let mut owned_directories = Vec::new();
     if let Some(plan) = &op.file_plan {
         for member in &plan.group.members {
-            if member.source == "grok" {
+            if member.source == "agy" {
+                owned_directories.push(plan.roots["agy"].join("brain").join(&member.sid));
+            } else if member.source == "grok" {
                 owned_directories.push(plan.member_target(member)?);
             } else if member.source == "claude" && !member.agent {
                 owned_directories.push(plan.member_target(member)?.with_extension(""));
@@ -163,6 +165,10 @@ pub(super) fn collect(
                 file.target.parent().unwrap().join(link)
             };
             paths.insert(resolved);
+        } else if member.source == "agy" {
+            if native.is_some_and(|f| f.relative == crate::transfer::agy::transcript(&member.sid)) {
+                agy_media(&file.staging, &mut paths)?;
+            }
         } else {
             let format = native.map(|f| f.format.as_str()).unwrap_or("jsonl");
             if !matches!(format, "json" | "jsonl") {
@@ -200,4 +206,33 @@ pub(super) fn collect(
         }
     }
     Ok(dependencies)
+}
+
+// Native transcripts may contain incomplete or invalid records. Match the
+// history reader and inspect only explicit media URIs on complete records.
+fn agy_media(path: &Path, paths: &mut BTreeSet<PathBuf>) -> Result<(), TransferError> {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(fs::File::open(path)?);
+    let mut line = Vec::new();
+    loop {
+        crate::transfer::coordination::check()?;
+        line.clear();
+        reader.read_until(b'\n', &mut line)?;
+        if !line.ends_with(b"\n") {
+            return Ok(());
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        for item in row["media"].as_array().into_iter().flatten() {
+            let Some(uri) = item["uri"].as_str() else {
+                continue;
+            };
+            if let Some(path) = crate::sessions::agy::file_uri(uri) {
+                paths.insert(path.into());
+            } else if Path::new(uri).is_absolute() {
+                paths.insert(uri.into());
+            }
+        }
+    }
 }

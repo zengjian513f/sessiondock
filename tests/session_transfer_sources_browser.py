@@ -13,7 +13,7 @@ from sdk_start_stop_fixtures import provider
 
 
 def exercise(browser, base, source, shots, label):
-    supported = source in ('claude', 'codex', 'grok')
+    supported = source in ('claude', 'codex', 'grok', 'droid', 'agy')
     for width, theme in ((1280, 'light'), (390, 'dark')):
         print(label, source, width, theme, flush=True)
         context = browser.new_context(viewport={'width': width, 'height': 900},

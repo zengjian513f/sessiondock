@@ -88,9 +88,9 @@ pub enum DeriveMode {
 }
 
 impl DeriveMode {
-    fn supports_source(self, source: &str) -> bool {
+    pub(super) fn supports_source(self, source: &str) -> bool {
         match self {
-            Self::Move => matches!(source, "claude" | "codex" | "grok" | "droid"),
+            Self::Move => matches!(source, "claude" | "codex" | "grok" | "droid" | "agy"),
             Self::TreeDelete => {
                 matches!(
                     source,
@@ -264,7 +264,17 @@ fn build_links(
         if let Some(sid) = &e.summary.continued_in_sid {
             relate(e.source, sid, "continuation");
         }
-        if let Some(owner) = &e.owner {
+        if e.source == "agy"
+            && let Some(parent) = e
+                .summary
+                .agent
+                .as_ref()
+                .and_then(|a| a.parent_sid.as_deref())
+        {
+            // The sidebar collapses nested agents under the root. Keep the
+            // original immediate edge for transfer selection and verification.
+            relate("agy", parent, "subagent");
+        } else if let Some(owner) = &e.owner {
             connect(&e.uid, owner, "subagent");
         }
         if let Some(error) = &e.owner_error {

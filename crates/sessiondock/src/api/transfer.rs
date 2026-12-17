@@ -576,6 +576,7 @@ pub async fn retire_source(
                                 | (Source::Claude, "claude")
                                 | (Source::Grok, "grok")
                                 | (Source::Droid, "droid")
+                                | (Source::Agy, "agy")
                         ) && (record.declared_sid() == Some(m.sid.as_str())
                             || record.session_id() == Some(m.sid.as_str())))
                         || record.binding().is_some_and(|binding| {
@@ -1081,7 +1082,14 @@ pub async fn check_bundle(
         .locks
         .acquire(service.operation_keys(&manifest.operation))
         .await;
-    if crate::transfer::droid::has_snapshots(&manifest.operation) {
+    if crate::transfer::droid::has_snapshots(&manifest.operation)
+        || manifest
+            .operation
+            .group()
+            .members
+            .iter()
+            .any(|m| m.source == "agy")
+    {
         let mut incoming = manifest.operation.clone();
         incoming.incoming_digest = Some(String::new());
         if let Err(error) = stopped(&state, &incoming, None).await {

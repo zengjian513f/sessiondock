@@ -92,6 +92,7 @@ impl TransferService {
         op.native = N::default();
         op.rewritten = None;
         op.native_before = None;
+        op.agy_catalog = None;
         op.codex_names = None;
         op.metadata_before.clear();
         op.metadata_after.clear();

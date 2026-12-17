@@ -59,6 +59,11 @@ def serve(config,root):
     node_port,web_port=port(),port()
     env={k:v for k,v in os.environ.items() if not k.startswith('SESSIONDOCK_')}
     env.update({f'SESSIONDOCK_{k.upper()}_ROOT':v for k,v in config['roots'].items()})
+    if config.get('agy_home'):
+        native=Path(config['agy_home'])
+        assert native.resolve().is_relative_to(root.resolve())
+        native.mkdir(parents=True,exist_ok=True)
+        env['SESSIONDOCK_AGY_HOME']=str(native)
     env.update(SESSIONDOCK_BIND=f'127.0.0.1:{web_port}',SESSIONDOCK_NODE_BIND=f'127.0.0.1:{node_port}',
         SESSIONDOCK_WEB_DIR=config['web'],SESSIONDOCK_STATE_DIR=str(destination/'state'),
         SESSIONDOCK_CODEX_INDEX=str(Path(config['roots']['codex'])/'session_index.jsonl'),
@@ -96,6 +101,10 @@ def serve(config,root):
                         except OSError:time.sleep(.05)
                     else:raise TimeoutError('private node startup')
                 elif op=='stop':stop()
+                elif op=='agy_turn' and config.get('real_agy'):
+                    from agy_move_fixtures import native_turn
+                    result=native_turn(Path(shutil.which('agy')), native, Path(config['cwds'][0]['path']),
+                                       request['text'], request.get('sid'), request.get('previous', []))
                 elif op=='read':result['bytes']=base64.b64encode(owned(request['path']).read_bytes()).decode()
                 elif op=='readlink':result['target']=os.readlink(owned(request['path']))
                 elif op=='append':

@@ -250,8 +250,8 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
         ),
         ("move", _) => (
             "move SID --to NODE [--plan [--members SID,SID] | (--apply | --status | --cancel) --operation-id ID]",
-            "跨机 Hub 操作，支持已停止的 Claude、Codex、旧版目录格式的 Grok 和 Droid 会话。Grok Unified 的 SQLite 会话暂不支持迁移。",
-            "默认准备迁移计划并登记操作。--members 选择源节点成员。Kiro、Agy、OpenCode、CodeBuddy 和 OMP 无可选迁移成员时，预览会拒绝。未提交的预览连续 60 秒无活动会被回收，--status 可刷新有效期。过期后重新 --plan 并核对清单。查询或重试时沿用预览的源会话 SID 或记录链接、--to 和 --operation-id，迁移完成后也可查询。目标节点保留原生 SID。准备或执行迁移须用户授权。",
+            "跨机 Hub 操作，支持已停止的 Claude、Codex、旧版目录格式的 Grok、Droid 和 Agy 会话。Grok Unified 的 SQLite 会话暂不支持迁移。",
+            "默认准备迁移计划并登记操作。--members 选择源节点成员。Kiro、OpenCode、CodeBuddy 和 OMP 无可选迁移成员时，预览会拒绝。未提交的预览连续 60 秒无活动会被回收，--status 可刷新有效期。过期后重新 --plan 并核对清单。查询或重试时沿用预览的源会话 SID 或记录链接、--to 和 --operation-id，迁移完成后也可查询。目标节点保留原生 SID。准备或执行迁移须用户授权。",
             "move SID --to NODE --status --operation-id OP_ID",
         ),
         ("delete", _) => (

@@ -1,7 +1,8 @@
 # 选择会话并跨机迁移
 
 迁移只移动用户选择的会话，原生 SID、rollout ID 和历史中的身份引用保持不变。
-当前原生适配支持 Claude、Codex、Grok、Droid；Kiro、Agy、OpenCode、CodeBuddy 尚不支持。
+当前原生适配支持 Claude、Codex、目录格式的 Grok、Droid 和 Agy。
+Grok Unified、Kiro、OpenCode、CodeBuddy 和 OMP 尚不支持。
 页面和新计划不提供复制、同机克隆或生成新身份。已有事务仍按原记录恢复，见
 [事务与恢复](session-clone.md)。本功能是用户明确要求的新功能，不受 Python 功能对齐范围限制。
 
@@ -69,6 +70,7 @@ DELTA：连通组只用于发现候选树，不再要求搬走所有逻辑亲属
 | Codex | 所选线程的全部代次、归档及固定前缀依赖；当前 rollout 选择和原生数据库投影 | 进程、队列、内存工具句柄 |
 | Grok | 完整会话目录、summary、chat/update、checkpoints 及子代理元数据 | 进程和运行中执行状态 |
 | Droid | JSONL、同名 settings、会话快照 manifest 和有效边界引用的内容文件 | 进程、认证、共享快照库中其他会话的数据 |
+| Agy | 所选 SID 的会话数据库、非空 WAL、brain 文件及原生索引行 | 共享索引整库、其他会话、登录配置、SHM、私有镜像和运行状态 |
 
 迁移原生文件遵守最小改动原则；固定身份时保留原历史，不重排 JSON、改写用户正文或
 重新序列化整条记录。目录中必要的附件、外部结果引用和原生 schema 仍按适配器核对。
@@ -96,6 +98,25 @@ CLI 版本和动态工具执行器核验结果作为可见提示，缺少版本�
 目标不存在原身份时正常发布。相同历史可复用；可验证的固定前缀允许延长。
 不同分支、当前 rollout 冲突、其他目标内容或被并发修改的显示设置不覆盖，保留现场并报错。
 源历史、原生元数据和已确认选择在执行前、交接前及清理前复核。
+
+### Agy 原生会话
+
+在 Hub 打开“迁移会话树”，选择另一台 Linux 机器。也可以用 `sessiondock move SID --to NODE --plan`
+检查成员，确认后用相同的 SID、目标和操作 ID 执行 `--apply`。目标机应已初始化 Agy，
+两端 `SESSIONDOCK_AGY_HOME` 的绝对路径一致、存储独立，且原生索引的字段顺序与类型兼容。
+两端的私有镜像 `SESSIONDOCK_AGY_ROOT` 可以不同，目标节点按自己的路径计算 UID，用于冻结、显示设置和历史读取。
+
+每个成员保留 `conversations/<sid>.db`、非空的 `.db-wal` 和 `brain/<sid>/` 内的文件与链接。
+原生子代理按 `parent_conversation_id` 逐级联动。任何一级仍运行、缺少可恢复的数据库或
+缺少已有历史的完整正文时，整组不能迁移。主目录缺少正文时，可以读取
+[`SESSIONDOCK_AGY_TRANSCRIPT_HOME`](agy.md) 的同 SID 完整正文，写入目标主目录。
+源端备用目录始终只读。正文中的本地媒体引用按外部附件规则核对。
+
+接收端在暂存目录打开数据库及 WAL，检查历史步骤和原生身份。只将选中的
+`conversation_summaries` 行写入目标现有索引，保留二进制摘要及其他原生字段。
+文件或索引行冲突会停止迁移。回滚会保留目标机已有且内容相同的文件和索引行。
+目标刷新镜像并核对关系后才能交接。交接成功后，源端文件进入不可直接恢复的迁出记录，
+原生索引只删除本次所选且未变化的记录。需要迁回时，在目标节点发起反向迁移。
 
 ### Droid 文件回退快照
 
@@ -176,7 +197,12 @@ Hub 不再声明跨机复制可用。传输和交接控制端点只开放给认�
 第三节点同 SID 隔离和 Hub/节点重启。它还验证目标缺目录置灰、切换目标和排除后的实际迁移。
 套件使用合成会话。
 [来源套件](../tests/session_transfer_sources_browser.py)覆盖七种来源、节点/Hub、宽窄屏和明暗主题；
-[Agy 历史套件](../tests/agy_history_browser.py)验证不支持来源保持原生数据及可见不可选状态。
+[Agy 历史套件](../tests/agy_history_browser.py)验证仅有镜像时显示不可选原因并保留原生数据。
+
+选择迁移套件的 `--agy-only --peer <测试节点>` 场景覆盖多级子代理、运行中保护、备用正文、
+WAL、附件、目标冲突、冻结、交接前补偿、交接后重试、旧链接跳转、重启及 CLI 回迁。
+[真实 Agy 套件](../tests/agy_real_browser.py) 的 `--move-peer <测试节点>` 使用两个临时 HOME 和本地模拟网关，
+在目标续聊并迁回，再通过 CLI 和 Hub SDK 分别发消息，检查两端实际模型请求中的前文和回复。
 
 [Droid 移动浏览器套件](../tests/droid_move_browser.py)通过私有 SSH 节点覆盖设置、文件回退快照、共享内容及回迁。
 [后台迁移浏览器套件](../tests/session_background_browser.py)覆盖关闭窗口、无浏览器时的 Hub 重启续跑、

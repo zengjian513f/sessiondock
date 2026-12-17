@@ -427,7 +427,12 @@ def main():
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--ptyhost', type=Path, default=REPO / 'target/debug/ptyhost')
     parser.add_argument('--report', type=Path, default=Path(tempfile.gettempdir()) / 'sessiondock-agy-real-browser-report.md')
+    parser.add_argument('--move-peer', help='Only exercise real Agy move, resume and return via a private SSH peer')
     args = parser.parse_args()
+    if args.move_peer:
+        from agy_move_fixtures import exercise_move
+        exercise_move(args.binary, args.move_peer, args.report.parent / 'agy-real-move', agy=args.agy)
+        return
     agy, binary, host = (path.resolve(strict=True) for path in (args.agy, args.binary, args.ptyhost))
     browser_cache = os.environ.get('PLAYWRIGHT_BROWSERS_PATH', str(
         Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'ms-playwright'))

@@ -84,9 +84,14 @@ def main():
     parser.add_argument('--binary', type=Path, default=BINARY)
     parser.add_argument('--peer', default='lyra', help='Private SSH peer with the shared checkout')
     parser.add_argument('--screenshots', type=Path, default=Path('target/selected-move-review'))
+    parser.add_argument('--agy-only', action='store_true', help='Move Agy and its native agents between private nodes')
     parser.add_argument('--cli-catalog-matrix', action='store_true',
                         help='Run the private cross-machine CLI move matrix for all four file-based sources')
     args = parser.parse_args()
+    if args.agy_only:
+        from agy_move_fixtures import exercise_move
+        exercise_move(args.binary, args.peer, args.screenshots)
+        return
     if args.cli_catalog_matrix:
         from session_cli_move_matrix_fixtures import check_move_matrix
         with sync_playwright() as pw:

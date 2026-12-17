@@ -554,6 +554,7 @@ impl TransferService {
         }
         self.outside_references(&op, snapshot)?;
         self.relocate_selection_nest(&op, false)?;
+        self.retire_agy(&op, false)?;
         super::native::retire(&op.native, false)?;
         op.phase = "retiring".into();
         self.save(&op)?;
@@ -571,6 +572,10 @@ impl TransferService {
         }
         if let Some(plan) = &op.file_plan {
             for file in &plan.files {
+                // The alternate transcript store is read-only, even on moves.
+                if file.provider == "agy" && file.source != plan.roots["agy"].join(&file.relative) {
+                    continue;
+                }
                 if file.provider == "droid"
                     && super::droid::shared_content(&plan.roots["droid"], &file.source)
                 {
@@ -614,7 +619,11 @@ impl TransferService {
                     cwd: member.cwd.clone(),
                     created: String::new(),
                     updated: String::new(),
-                    origin: member.path.clone(),
+                    origin: if provider == "agy" {
+                        roots[&provider].join(super::agy::database(&member.sid))
+                    } else {
+                        member.path.clone()
+                    },
                     root: roots[&provider].clone(),
                     deleted_at: crate::trash::manifest::rfc3339(now),
                     deleted_at_unix: now,
@@ -686,6 +695,7 @@ impl TransferService {
             manifest.write(&directory).map_err(trash_error)?;
         }
         super::native::retire(&op.native, true)?;
+        self.retire_agy(&op, true)?;
         if let Some(metadata) = &self.metadata {
             metadata
                 .transfer_rows(&op.metadata_before, true)

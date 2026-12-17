@@ -328,7 +328,9 @@ fn build_app(
     capabilities["session_clone_local_codex"] = serde_json::json!(
         cfg!(target_os = "linux")
             && config.state_dir.is_some()
-            && (config.roots.codex.is_some() || config.roots.droid.is_some())
+            && (config.roots.codex.is_some()
+                || config.roots.droid.is_some()
+                || config.agy_home.is_some())
     );
     capabilities["terminal_transport"] = serde_json::json!(terminal.is_some());
     capabilities["terminal"] = serde_json::json!(terminal.is_some());
@@ -535,16 +537,25 @@ fn build_app(
         builder.create(&root)?;
         sessions::opencode::Mirror::new(database, root).spawn(shutdown.clone())?;
     }
-    if let (Some(home), Some(root)) = (config.agy_home.clone(), config.roots.agy.clone()) {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&root)?;
-        sessions::agy::Mirror::new(home, root)
-            .with_transcript_home(config.agy_transcript_home.clone())
-            .spawn(shutdown.clone())?;
-    }
+    let agy_transfer =
+        if let (Some(home), Some(root)) = (config.agy_home.clone(), config.roots.agy.clone()) {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(&root)?;
+            let mirror = sessions::agy::Mirror::new(home.clone(), root.clone())
+                .with_transcript_home(config.agy_transcript_home.clone())
+                .spawn(shutdown.clone())?;
+            Some(transfer::agy::Store {
+                home,
+                root: root.canonicalize()?,
+                transcript_home: config.agy_transcript_home.clone(),
+                mirror,
+            })
+        } else {
+            None
+        };
     // The canonical spelling rows carry in `path`.
     let opencode_root = config
         .roots
@@ -556,6 +567,7 @@ fn build_app(
             || config.roots.claude.is_some()
             || config.roots.grok.is_some()
             || config.roots.droid.is_some()
+            || agy_transfer.is_some()
             || config.roots.codebuddy.is_some()
             || config.roots.omp.is_some())
     {
@@ -568,6 +580,7 @@ fn build_app(
                     config.roots.clone(),
                     metadata.clone(),
                     config.codex_index.clone(),
+                    agy_transfer,
                 )
             })
             .transpose()

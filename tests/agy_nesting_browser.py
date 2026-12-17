@@ -176,6 +176,11 @@ def run(binary, screenshots):
                             if not child.is_visible():
                                 caret.click()
                             expect(child).to_be_visible()
+                            if restart:
+                                # The initial compact catalog can precede the
+                                # mirror's first restored background-task update.
+                                page.wait_for_function('''([uid, child]) => S.sessions.find(r => r.uid === uid)
+                                    ?.agent_items?.some(a => a.id === child && a.active)''', arg=[parent['uid'], CHILD])
                             agents = page.evaluate('uid => S.sessions.find(r => r.uid === uid).agent_items', parent['uid'])
                             agents = {row['id']: row for row in agents}
                             assert agents[CHILD]['active'] and agents[GRANDCHILD]['active']

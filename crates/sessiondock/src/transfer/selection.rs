@@ -19,11 +19,7 @@ pub struct Selection {
 }
 
 pub fn supported(member: &Member) -> bool {
-    !member.grok_unified
-        && matches!(
-            member.source.as_str(),
-            "claude" | "codex" | "grok" | "droid"
-        )
+    !member.grok_unified && super::group::DeriveMode::Move.supports_source(&member.source)
 }
 
 fn history_units(group: &Group) -> HashMap<&str, Arc<[&str]>> {
@@ -204,14 +200,26 @@ impl TransferService {
                 }
             } else {
                 entries.get(member.uid.as_str()).and_then(|entry| {
-                    entry.owner.clone().or_else(|| entry.summary.codex.as_ref().and_then(|codex|
+                    entry.summary.agent.as_ref().filter(|_| member.source == "agy")
+                        .and_then(|agent| agent.parent_sid.as_ref())
+                        .and_then(|sid| resolve(&member.source, sid))
+                        .or_else(|| entry.owner.clone()).or_else(|| entry.summary.codex.as_ref().and_then(|codex|
                         resolve("codex", &codex.parent_thread_id).or_else(|| resolve("codex", &codex.forked_from_id))))
                         .or_else(|| entry.summary.forked_from_id.as_ref().and_then(|sid| resolve(&member.source, sid)))
                 })
             };
+            let unavailable = if member.grok_unified {
+                Some(super::GROK_PROJECTION_READ_ONLY)
+            } else if !supported(member) {
+                Some("此来源尚不支持迁移")
+            } else if member.source == "agy" {
+                self.agy_unavailable(member)
+            } else {
+                None
+            };
             json!({"uid":member.uid,"sid":member.sid,"title":member.title,"source":member.source,
                 "cwd":member.cwd,"agent":member.agent,"parent_uid":parent,"nest_parent":nest,
-                "selectable":supported(member),"disabled_reason":if member.grok_unified{super::GROK_PROJECTION_READ_ONLY}else if supported(member){""}else{"此来源尚不支持迁移"},
+                "selectable":unavailable.is_none(),"disabled_reason":unavailable.unwrap_or(""),
                 "required_uids":units[member.uid.as_str()].as_ref()})
         }).collect();
         json!({"selection":true,"uid":group.selected,"sessions":sessions})
