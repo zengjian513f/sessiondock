@@ -509,6 +509,9 @@ fn bounded(
     for name in DENIED_ENV {
         command.env_remove(name);
     }
+    if profile.source == Source::Kiro && command.get_args().last() == Some("--version".as_ref()) {
+        super::launcher::suppress_kiro_probe_updates(&mut command);
+    }
     if let Some(home) = profile
         .env
         .get("HOME")

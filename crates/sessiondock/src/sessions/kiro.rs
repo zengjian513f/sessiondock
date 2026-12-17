@@ -927,7 +927,7 @@ impl Catalog {
     /// keep their own command and update policy.
     async fn open_catalog_connection(&self, cwd: &Path) -> Result<CatalogConnection, String> {
         let mut command = self.command(&cwd.to_string_lossy());
-        command.env("KIRO_NO_AUTO_UPDATE", "1");
+        crate::lifecycle::launcher::suppress_kiro_probe_updates(command.as_std_mut());
         let mut spec = sdkhost_client::LaunchSpec::from_command(&command);
         spec.lifetime_ms = Some(CATALOG_HOST_LIFETIME.as_millis() as u64);
         let key = format!("kiro-catalog-{}", random_key()?);

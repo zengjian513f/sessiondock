@@ -198,7 +198,8 @@ Claude：原生 statusLine JSON 中的 `rate_limits.five_hour`、`seven_day`、`
 提取 used_percentage 与 resets_at。没有额度字段的回调保留已有快照。
 
 Kiro：与 SDK 相同的命令、HOME 作用域及 `acp --agent-engine=v3 --auth-method=cli`，
-只发 `initialize` 与 `_kiro/account/getUsage`，不建会话、不推理。DELTA：该方法未列入
+只发 `initialize` 与 `_kiro/account/getUsage`，不建会话、不推理。额度、模型、目录及版本查询
+进程设置 `KIRO_NO_AUTO_UPDATE=1`，避免短进程反复下载更新包。DELTA：该方法未列入
 `extensionMethods`，`kiro-cli 2.24.1` 与 `3.8.1` 实测可用；不支持时按查询失败保留旧快照。
 要求 `success=true`；每个 `usageBreakdowns[]` 一个 `monthly` 窗口，额度组为 `planName`，
 剩余为 `100 − used×100/limit`（原生 `percentage` 取整，不用于显示），附 used/limit/单位。

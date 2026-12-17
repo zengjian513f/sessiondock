@@ -297,6 +297,8 @@ class FakeKiroAcp:
             return
 
         if method == "initialize":
+            if params.get("clientInfo", {}).get("name") == "sessiondock-quota":
+                assert os.environ.get("KIRO_NO_AUTO_UPDATE") == "1", "Quota probe can download updates"
             self.reply(message, {
                 "protocolVersion": 1,
                 "agentInfo": {"name": "kiro-cli", "version": "2.24.1"},
@@ -814,6 +816,7 @@ def main():
         sys.stdout.flush()
         return
     if "--list-models" in args:
+        assert os.environ.get("KIRO_NO_AUTO_UPDATE") == "1", "Model probe can download updates"
         sys.stdout.write(json.dumps({
             "models": [
                 {"model_id": "auto", "model_name": "Auto", "default_effort": "medium", "efforts": ["low", "medium", "high", "max"]},

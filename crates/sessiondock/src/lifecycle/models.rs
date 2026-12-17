@@ -1151,6 +1151,9 @@ fn run_bounded(
     timeout: Duration,
 ) -> Option<String> {
     let mut command = crate::sdk_common::host::command(profile);
+    if profile.source == Source::Kiro {
+        super::launcher::suppress_kiro_probe_updates(command.as_std_mut());
+    }
     #[cfg(windows)]
     if profile.source == Source::Agy {
         // Agy's background updater starts its own visible console for --version.

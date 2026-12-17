@@ -438,6 +438,11 @@ pub(crate) fn background_command(command: &mut Command) {
     let _ = command;
 }
 
+/// Read-only Kiro probes may finish while a startup update is still downloading.
+pub(crate) fn suppress_kiro_probe_updates(command: &mut Command) {
+    command.env("KIRO_NO_AUTO_UPDATE", "1");
+}
+
 /// Whether the profile's command is positively absent: the executable cannot
 /// be started, or it ends with a shell's "command not found" / "not
 /// executable" status (127/126, e.g. a `with-zshrc grok` wrapper on a machine
@@ -461,6 +466,9 @@ fn cli_absent(profile: &CliProfile) -> bool {
     command.envs(&profile.env);
     for name in DENIED_ENV {
         command.env_remove(name);
+    }
+    if profile.source == Source::Kiro {
+        suppress_kiro_probe_updates(&mut command);
     }
     if let Some(home) = profile
         .env

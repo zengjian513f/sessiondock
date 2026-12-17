@@ -446,6 +446,7 @@ async fn kiro_query(
     profile: &CliProfile,
     home: Option<&Path>,
 ) -> Result<Value, ()> {
+    crate::lifecycle::launcher::suppress_kiro_probe_updates(command.as_std_mut());
     if !profile.env.contains_key("HOME")
         && let Some(home) = home
     {
