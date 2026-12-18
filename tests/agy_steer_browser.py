@@ -825,7 +825,7 @@ def check_executor_rebuild(page, fixture, uid, shots, label):
     fixture.release('executor-steer')
     wait_snapshot(page, uid, lambda raw: not raw['running'])
 
-    choose(page, 'model', 'synthetic-agy')
+    expect(page.locator('#sdk-model')).to_have_value('synthetic-agy')
     choose(page, 'effort', 'high')
     send(page, 'hold:executor-fifo')
     expect(messages).to_contain_text('Agy running executor-fifo')

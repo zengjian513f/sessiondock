@@ -349,6 +349,7 @@ impl Native {
             })
             && let Some(observed) = super::transcript::model(&process, sid)
                 .await
+                .map(|notice| notice.id)
                 .filter(|m| crate::lifecycle::models::valid_resume_model(m))
         {
             command

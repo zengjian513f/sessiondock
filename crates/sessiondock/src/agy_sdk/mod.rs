@@ -11,6 +11,7 @@ mod swarm;
 mod transcript;
 mod transport;
 
+use crate::sessions::agy::TranscriptModel;
 use actor::{Runtime, actor};
 use project::{flush_dirty_publish, insert_before_pending_users, project, project_frame};
 
@@ -71,6 +72,7 @@ struct Data {
     // The native selection can fill in a continuation's model without becoming
     // an explicit setting for future launches.
     observed_model: Option<String>,
+    model_notice: Option<TranscriptModel>,
     effort: Option<String>,
     error: Option<String>,
     error_kind: Option<&'static str>,
@@ -684,7 +686,7 @@ impl Bridge {
                 mode: None,
             });
         let live = self.install(key, sid, cwd, settings)?;
-        live.observe_model(observed_model);
+        live.observe_transcript_model(observed_model);
         if let Some(mut binding) = binding.filter(|_| recover) {
             let mut data = live.data.lock().unwrap();
             // Concurrent opens share the installed actor and its receipt.
@@ -785,6 +787,7 @@ impl Bridge {
                 cancelling: false,
                 model: settings.model,
                 observed_model: None,
+                model_notice: None,
                 effort: settings.effort,
                 error: None,
                 error_kind: None,
@@ -800,7 +803,15 @@ impl Bridge {
         });
         sessions.native.insert(sid, live.clone());
         sessions.keys.insert(key, live.clone());
-        context::watch(self.process.clone(), live.clone(), self.shutdown.clone());
+        context::watch(
+            self.process.clone(),
+            self.mirror
+                .join("cli")
+                .join(&live.sid)
+                .join(crate::sessions::agy::SUMMARY_FILE),
+            live.clone(),
+            self.shutdown.clone(),
+        );
         let process = self.process.clone();
         let running = live.clone();
         let shutdown = self.shutdown.clone();
@@ -869,7 +880,7 @@ impl Bridge {
                 mode: None,
             },
         )?;
-        live.observe_model(observed_model);
+        live.observe_init_model(observed_model, false);
         live.diagnostic(diagnostics);
         let data = live.data.lock().unwrap();
         let receipt = json!({"uid":uid,"session_id":sid,"cwd":native_cwd,
@@ -893,13 +904,32 @@ impl Bridge {
 }
 
 impl Live {
-    fn observe_model(&self, model: Option<String>) {
+    fn observe_init_model(&self, model: Option<String>, recovering: bool) {
         if let Some(model) = model {
             let mut data = self.data.lock().unwrap();
-            if data.observed_model.as_ref() != Some(&model) {
+            // A reattached process replays its original init, before any switches.
+            if !(recovering && data.model_notice.is_some())
+                && data.observed_model.as_ref() != Some(&model)
+            {
                 data.observed_model = Some(model);
                 self.publish(&mut data);
             }
+        }
+    }
+
+    fn observe_transcript_model(&self, notice: Option<TranscriptModel>) {
+        let Some(notice) = notice else { return };
+        let mut data = self.data.lock().unwrap();
+        if data.model_notice.as_ref().is_some_and(|seen| {
+            seen == &notice || (seen.created, seen.step_index) > (notice.created, notice.step_index)
+        }) {
+            return;
+        }
+        let changed = data.observed_model.as_ref() != Some(&notice.id);
+        data.observed_model = Some(notice.id.clone());
+        data.model_notice = Some(notice);
+        if changed {
+            self.publish(&mut data);
         }
     }
 

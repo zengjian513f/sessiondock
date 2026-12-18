@@ -6,10 +6,15 @@ use super::{
     transport::ProcessConfig,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
-pub(super) fn watch(process: Arc<ProcessConfig>, live: Arc<Live>, shutdown: CancellationToken) {
+pub(super) fn watch(
+    process: Arc<ProcessConfig>,
+    model_summary: PathBuf,
+    live: Arc<Live>,
+    shutdown: CancellationToken,
+) {
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -18,6 +23,16 @@ pub(super) fn watch(process: Arc<ProcessConfig>, live: Arc<Live>, shutdown: Canc
                 _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
             }
             if live.events.receiver_count() > 0 {
+                // A Swarm executor switch can write the active native transcript
+                // without sending a step notification on this headless stream.
+                if let Ok(bytes) = tokio::fs::read(&model_summary).await
+                    && let Ok(summary) = serde_json::from_slice::<Value>(&bytes)
+                    && summary["transcript_missing"] == false
+                {
+                    live.observe_transcript_model(
+                        serde_json::from_value(summary["session"]["model"].clone()).ok(),
+                    );
+                }
                 refresh(&process, &live).await;
             }
         }

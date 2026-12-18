@@ -101,8 +101,10 @@ impl Bridge {
                         data.effort.clone(),
                     )
                 };
-                let observed_model = super::transcript::model(&self.process, &sid)
-                    .await
+                let model_notice = super::transcript::model(&self.process, &sid).await;
+                let observed_model = model_notice
+                    .as_ref()
+                    .map(|notice| notice.id.clone())
                     .or(observed);
                 let forked = self.install(
                     uid.clone(),
@@ -114,7 +116,8 @@ impl Bridge {
                         mode: None,
                     },
                 )?;
-                forked.observe_model(observed_model.clone());
+                forked.observe_init_model(observed_model.clone(), false);
+                forked.observe_transcript_model(model_notice);
                 result["uid"] = json!(uid);
                 result["session"] = json!({"uid":uid,"source":"agy","sid":sid,"cwd":live.cwd,
                     "path":path,"title":"分支会话","model":model.or(observed_model)});

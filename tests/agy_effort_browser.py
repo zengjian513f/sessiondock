@@ -10,6 +10,7 @@ from agy_model_browser import pictures, seed_model, selected
 from history_fixtures import BINARY, REPO
 from native_sdk_queue_browser import open_page, send
 from native_sdk_queue_fixtures import NativeQueueFixture
+from sdk_usage_fixtures import reveal, select_sdk_model
 
 CATALOG = [('synthetic-agy-low', 'Synthetic Agy (Low)'),
            ('synthetic-agy-high', 'Synthetic Agy (High)'),
@@ -23,10 +24,11 @@ CATALOG = [('synthetic-agy-low', 'Synthetic Agy (Low)'),
 
 def choose(page, key, value):
     control = page.locator('#sdk-' + key)
-    if not control.is_visible():
-        page.locator('#sdk-more').click()
     with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/settings')) as response:
-        control.select_option(value)
+        if key == 'model':
+            select_sdk_model(page, value)
+        else:
+            reveal(page, '#sdk-' + key).select_option(value)
     assert response.value.ok, response.value.text()
     expect(control).to_be_enabled()
     page.keyboard.press('Escape')

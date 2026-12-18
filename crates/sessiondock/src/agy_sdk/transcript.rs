@@ -1,7 +1,7 @@
 //! Metadata-only headless notifications refer to the selected SID's native
 //! transcript. Never render their transport fields as conversational content.
 use super::{Live, Turn, project, transport::ProcessConfig};
-use crate::sessions::agy::steps;
+use crate::sessions::agy::{TranscriptModel, steps};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -19,7 +19,7 @@ fn records(bytes: &[u8]) -> impl DoubleEndedIterator<Item = Value> + '_ {
         .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
 }
 
-pub(super) async fn model(process: &ProcessConfig, sid: &str) -> Option<String> {
+pub(super) async fn model(process: &ProcessConfig, sid: &str) -> Option<TranscriptModel> {
     let bytes = tokio::fs::read(process.transcript_path(sid)).await.ok()?;
     let active = crate::sessions::agy::active_transcript(&process.native_path(sid), &bytes);
     crate::sessions::agy::transcript_model(&active)
@@ -463,10 +463,10 @@ impl Pending {
                     continue;
                 }
                 let mut step = self.steps.remove(&index).unwrap();
+                if let Some(value) = crate::sessions::agy::record_model(&record) {
+                    model = Some(value);
+                }
                 if kind == StepKind::UserInput {
-                    if let Some(value) = crate::sessions::agy::record_model(&record) {
-                        model = Some(value);
-                    }
                     continue;
                 }
                 let text = record["content"].as_str().unwrap_or_default();
@@ -506,7 +506,7 @@ impl Pending {
             }
             break;
         }
-        live.observe_model(model);
+        live.observe_transcript_model(model);
         assistant
     }
 }

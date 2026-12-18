@@ -64,14 +64,48 @@ fn user_model(text: &str) -> Option<String> {
         .next_back()
 }
 
-pub(crate) fn record_model(record: &Value) -> Option<String> {
-    (record["type"] == "USER_INPUT" && record["status"] == "DONE")
-        .then(|| user_model(record["content"].as_str()?))
-        .flatten()
+const SYSTEM_INTRO: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n";
+const ACTIVITY_PROJECTION: u64 = 10;
+
+#[derive(Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct TranscriptModel {
+    pub id: String,
+    pub created: Option<i64>,
+    pub step_index: Option<u64>,
+}
+
+pub(crate) fn record_model(record: &Value) -> Option<TranscriptModel> {
+    if record["status"] != "DONE" {
+        return None;
+    }
+    let content = record["content"].as_str()?;
+    let id = match record["type"].as_str()? {
+        "USER_INPUT" => user_model(content)?,
+        "SYSTEM_MESSAGE" if record["source"] == "SYSTEM" => {
+            let message = super::providers::envelopes::whole(
+                content.strip_prefix(SYSTEM_INTRO)?,
+                "SYSTEM_MESSAGE",
+            )?;
+            let id = message
+                .trim()
+                .strip_prefix("You switched to the model ")?
+                .strip_suffix(". Continue coordinating the swarm from where you left off.")?;
+            if id.is_empty() || id.chars().any(char::is_whitespace) {
+                return None;
+            }
+            id.to_owned()
+        }
+        _ => return None,
+    };
+    Some(TranscriptModel {
+        id,
+        created: steps::record_created_second(record),
+        step_index: record["step_index"].as_u64(),
+    })
 }
 
 /// Latest complete native model notice; a partial line is not yet evidence.
-pub(crate) fn transcript_model(bytes: &[u8]) -> Option<String> {
+pub(crate) fn transcript_model(bytes: &[u8]) -> Option<TranscriptModel> {
     bytes
         .split_inclusive(|byte| *byte == b'\n')
         .rev()
@@ -83,8 +117,7 @@ pub(crate) fn transcript_model(bytes: &[u8]) -> Option<String> {
 /// Agy's exact system injection envelope; ordinary user/code tags are never
 /// passed here. Unrecognized or incomplete layouts stay verbatim.
 pub(crate) fn system_message(text: &str) -> (String, Value) {
-    const INTRO: &str = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n";
-    let wrapped = text.strip_prefix(INTRO).unwrap_or(text);
+    let wrapped = text.strip_prefix(SYSTEM_INTRO).unwrap_or(text);
     let body = super::providers::envelopes::whole(wrapped, "SYSTEM_MESSAGE")
         .map(str::trim)
         .unwrap_or(text);
@@ -185,7 +218,7 @@ struct TranscriptSummary {
     tasks: BTreeMap<String, (Option<BackgroundTimer>, Option<Value>)>,
     cancellations: BTreeSet<String>,
     latest: Option<chrono::DateTime<chrono::FixedOffset>>,
-    model: Option<String>,
+    model: Option<TranscriptModel>,
     created: Option<Value>,
     seen_line: bool,
 }
@@ -331,11 +364,7 @@ impl TranscriptSummary {
             if let Some(created) = &self.created {
                 session["time_created"] = created.clone();
             }
-            session["model"] = self
-                .model
-                .as_ref()
-                .map(|name| json!({"id":name}))
-                .unwrap_or(Value::Null);
+            session["model"] = json!(self.model);
         }
         session["transcript_updated"] = json!(self.latest.map(|value| value.to_rfc3339()));
         session["background_tasks"] = json!(self.tasks.len());
@@ -511,7 +540,7 @@ fn catalog_session_matches(
     let (Some(last_map), Some(cur_map)) = (last_session.as_object(), session.as_object()) else {
         return false;
     };
-    let activity_projection = Value::from(9);
+    let activity_projection = Value::from(ACTIVITY_PROJECTION);
     if last_map.get("native_database_version") != Some(database_version)
         || last_map.get("activity_projection") != Some(&activity_projection)
     {
@@ -872,7 +901,7 @@ impl Mirror {
         let mut cache_session = session.clone();
         cache_session["native_database_version"] = database_version.clone();
         // Recompute existing mirrors when the transcript projection changes.
-        cache_session["activity_projection"] = json!(9);
+        cache_session["activity_projection"] = json!(ACTIVITY_PROJECTION);
         let mut value = session.clone();
         let transcript_missing = current.is_none();
         let previous_bytes = fs::read(&summary).ok();

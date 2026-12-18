@@ -608,7 +608,7 @@ async fn execute(
             )
             .await?,
         );
-        live.observe_model(slot.as_ref().unwrap().model.clone());
+        live.observe_init_model(slot.as_ref().unwrap().model.clone(), turn.recovering);
     }
     let native = slot.as_mut().unwrap();
     if turn.recovering && turn.idle_checkpoint {

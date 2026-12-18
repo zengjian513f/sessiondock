@@ -48,7 +48,7 @@ def agy_selected(page, effort):
     expect(page.locator('#sdk-effort')).to_have_value(effort)
 
 
-def pictures(page, uid, directory, prefix):
+def pictures(page, uid, directory, prefix, *, effort=False):
     if not directory:
         return
     directory.mkdir(parents=True, exist_ok=True)
@@ -57,7 +57,8 @@ def pictures(page, uid, directory, prefix):
         for theme in ('light', 'dark'):
             page.emulate_media(color_scheme=theme)
             page.screenshot(path=str(directory / f'{prefix}-{width}-{theme}.png'), full_page=True)
-            if not page.locator('#sdk-model:visible, #sdk-model-pick:visible').is_visible():
+            if (not page.locator('#sdk-model:visible, #sdk-model-pick:visible').is_visible()
+                    or effort and not page.locator('#sdk-effort').is_visible()):
                 page.locator('#sdk-more').click()
                 page.screenshot(path=str(directory / f'{prefix}-{width}-{theme}-menu.png'), full_page=True)
                 page.keyboard.press('Escape')
@@ -75,7 +76,7 @@ def exercise(browser, fixture, screenshots):
             expect(page.locator('.dhead')).to_contain_text('Synthetic Agy (Low)')
             expect(page.locator(f'#side .item[data-uid="{uid}"]')).to_contain_text('Synthetic Agy (Low)')
             assert not fixture.inputs(), 'reading model evidence must not send a prompt'
-            page.locator('#sdk-model').click()
+            page.get_by_role('button', name='模型：Synthetic Agy').click()
             page.keyboard.press('Escape')
             send(page, 'hold:model-observed')
             expect(page.locator('.sdk-live')).to_contain_text('Agy running model-observed')
@@ -168,6 +169,62 @@ def init_model(browser, fixture):
     print('PASS Agy model: unknown stays unknown; native init on send/create supplies model', flush=True)
 
 
+def swarm_models(browser, fixture, screenshots):
+    seed_model(fixture)
+    (fixture.root / 'init-model').write_text(MODEL)
+    (fixture.root / 'models.tsv').write_text(
+        'synthetic-agy-low\tSynthetic Agy (Low)\n'
+        'synthetic-agy-high\tSynthetic Agy (High)\n'
+        'synthetic-relay-high\tSynthetic Relay (High)\n')
+    with fixture.server() as base:
+        context, page, uid = open_page(browser, base, fixture)
+        try:
+            agy_selected(page, 'low')
+            send(page, 'hold:swarm-model')
+            item = page.get_by_role('button', name=(
+                '系统消息 Swarm member worker switched to the model synthetic-relay-high.'))
+            expect(item).to_be_visible()
+            agy_selected(page, 'low')
+            pid = fixture.native_pid()
+            fixture.peer.release('swarm-first-switch')
+            agy_selected(page, 'high')
+            fixture.peer.release('swarm-second-switch')
+            expect(page.locator('#sdk-model')).to_have_value('synthetic-relay', timeout=15000)
+            selected(page, 'Synthetic Relay', 'synthetic-relay')
+            expect(page.get_by_role('button', name='模型：Synthetic Relay')).to_be_visible()
+            expect(page.locator('#sdk-effort')).to_have_value('high')
+            assert len(fixture.inputs()) == 1 and fixture.native_pid() == pid
+            assert page.evaluate('NativeSdkView.raw.running')
+            pictures(page, uid, screenshots, 'swarm-switched', effort=True)
+            page.reload(wait_until='domcontentloaded')
+            expect(page.locator('#sdk-input')).to_be_enabled()
+            selected(page, 'Synthetic Relay', 'synthetic-relay')
+        finally:
+            context.close()
+    with fixture.server() as base:
+        context, page, uid = open_page(browser, base, fixture)
+        try:
+            selected(page, 'Synthetic Relay', 'synthetic-relay')
+            page.wait_for_function('NativeSdkView.raw?.running')
+            page.locator('#sdk-input').fill('continue with the switched model')
+            with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/steer')) as response:
+                page.locator('#sdk-input').press('Control+Enter')
+            assert response.value.ok, response.value.text()
+            steer = fixture.peer.steers('continue with the switched model')[-1]
+            assert steer['model'] == 'synthetic-relay-high' and steer['pid'] == pid, steer
+            fixture.peer.release('swarm-finish')
+            expect(page.locator('.native-sdk-pane')).to_contain_text('Swarm continued on the new model.')
+            selected(page, 'Synthetic Relay', 'synthetic-relay')
+            assert fixture.native_pid() == pid
+            page.locator('#a-chat').click()
+            expect(page.locator('.dhead')).to_contain_text('synthetic-relay-high')
+            page.locator('#a-sdk').click()
+            selected(page, 'Synthetic Relay', 'synthetic-relay')
+        finally:
+            context.close()
+    print('PASS Agy Swarm models: self switches, transcript-only switch, restored footer and same-runtime steer', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
@@ -186,6 +243,7 @@ def main():
                 options['executable_path'] = os.environ['PLAYWRIGHT_CHROMIUM_EXECUTABLE']
             browser = pw.chromium.launch(**options)
             try:
+                swarm_models(browser, NativeQueueFixture(root / 'swarm', 'agy', args.binary.resolve(), args.ptyhost), args.screenshots)
                 exercise(browser, NativeQueueFixture(root / 'restore', 'agy', args.binary.resolve(), args.ptyhost), args.screenshots)
                 init_model(browser, NativeQueueFixture(root / 'init', 'agy', args.binary.resolve(), args.ptyhost))
             finally:

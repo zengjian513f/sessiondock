@@ -388,6 +388,40 @@ for line in sys.stdin:
         native_record('SYSTEM_MESSAGE','<SYSTEM_MESSAGE>\n[Message] timestamp=2026-10-20T06:32:23Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] Native runtime restarted; background tasks have stopped.\n</SYSTEM_MESSAGE>')
         step('system_message',state='DONE');advance()
     first_input=False
+    if text=='hold:swarm-model':
+        intro='The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n'
+        def switch_notice(model):
+            return intro+'<SYSTEM_MESSAGE>\nYou switched to the model '+model+'. Continue coordinating the swarm from where you left off.\n</SYSTEM_MESSAGE>'
+        def gate(token):
+            deadline=time.monotonic()+60
+            while not (root/'release'/token).exists():
+                if time.monotonic()>deadline:raise RuntimeError('fixture swarm gate: '+token)
+                threading.Event().wait(0.02)
+        # Tool output can quote the exact notice. A coordinator can also
+        # switch a different member without changing its own model.
+        native_record('GENERIC',switch_notice('synthetic-relay-high'))
+        step('tool',state='DONE',tool_name='swarm');advance()
+        native_record('SYSTEM_MESSAGE',intro+'<SYSTEM_MESSAGE>\nSwarm member worker switched to the model synthetic-relay-high.\n</SYSTEM_MESSAGE>',source='SYSTEM')
+        step('system_message',state='DONE');advance()
+        gate('swarm-first-switch')
+        native_record('SYSTEM_MESSAGE',switch_notice('synthetic-agy-high'),source='SYSTEM')
+        step('system_message',state='DONE');advance()
+        gate('swarm-second-switch')
+        # The replacement executor writes transcript output. The original
+        # hosted headless stream never receives this step.
+        native_record('SYSTEM_MESSAGE',switch_notice('synthetic-relay-high'),source='SYSTEM')
+        advance()
+        gate('swarm-finish')
+        while not steered_queue.empty():
+            steer_id,steer_text=steered_queue.get_nowait()
+            native_record('USER_INPUT','<USER_REQUEST>\n'+steer_text+'\n</USER_REQUEST>',client_message_id=steer_id)
+            step('user_input',state='DONE');advance()
+        native_record('PLANNER_RESPONSE','Swarm continued on the new model.')
+        step('agent_response',state='DONE');advance()
+        with sqlite3.connect(native/'conversation_summaries.db') as catalog:
+            catalog.execute('UPDATE conversation_summaries SET step_count=? WHERE conversation_id=?',(index,sid))
+        result('SUCCESS','Swarm continued on the new model.')
+        continue
     if text.startswith('__TOOL_BATCH__ '):
         record_tool_batch(text.split()[-1])
         continue
