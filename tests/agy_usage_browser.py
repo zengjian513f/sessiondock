@@ -302,28 +302,49 @@ def exercise_pending_model(browser, base, fixture, sibling_sid, screenshots, sur
         (fixture.root/'foreground-status').write_text('RUNNING')
         send(page, 'hold:' + token)
         expect(page.locator('.sdk-msgs')).to_contain_text('Agy running ' + token)
+        # Preview the chosen account pool even before the settings request
+        # returns. A failed choice restores the last confirmed pool.
+        held_settings = []
+        page.route('**/api/native-sdk/settings', lambda route: held_settings.append(route), times=1)
+        with page.expect_request('**/api/native-sdk/settings'):
+            select_sdk_model(page, 'claude-synthetic')
+        expect(page.locator('#sdk-model')).to_have_value('claude-synthetic')
+        expect_pool('Claude/GPT', 43)
+        assert page.evaluate('NativeSdkView.raw.model') == 'gemini-synthetic'
+        held_settings.pop().fulfill(status=503, json={'error':'synthetic settings failure'})
+        expect_pool('Gemini', 72)
+
         select_sdk_model(page, 'claude-synthetic')
         expect(page.locator('#sdk-model')).to_have_value('claude-synthetic')
         expect(notice).to_contain_text('当前回合使用 Gemini Synthetic。下一回合将使用 Claude Synthetic。')
+        expect_pool('Claude/GPT', 43)
+        page.wait_for_function('!NativeSdkView.settingChoices.size')
+        select_sdk_model(page, 'gemini-synthetic')
         expect_pool('Gemini', 72)
+        expect(notice).to_be_hidden()
+        page.wait_for_function('!NativeSdkView.settingChoices.size')
+        select_sdk_model(page, 'claude-synthetic')
+        expect(notice).to_contain_text('当前回合使用 Gemini Synthetic。下一回合将使用 Claude Synthetic。')
+        expect_pool('Claude/GPT', 43)
+        assert fixture.inputs('hold:' + token)[0]['model'] == 'gemini-synthetic'
         page.screenshot(path=str(screenshots/f'agy-pending-busy-{surface}-1280-light.png'))
         select_sdk(page, sibling)
         expect_pool('Gemini', 72)
         select_sdk(page, original)
         expect(notice).to_contain_text('当前回合使用 Gemini Synthetic')
-        expect_pool('Gemini', 72)
+        expect_pool('Claude/GPT', 43)
         (fixture.root/'foreground-status').write_text('IDLE')
         expect(notice).to_contain_text('当前会话使用 Gemini Synthetic。下一条消息使用 Claude Synthetic。')
-        expect_pool('Gemini', 72)
+        expect_pool('Claude/GPT', 43)
         for width in (1280,390):
             resize_sdk(page, original, width)
             expect(notice).to_contain_text('当前会话使用 Gemini Synthetic')
             for theme in ('light','dark'):
                 page.emulate_media(color_scheme=theme)
-                expect_pool('Gemini', 72)
+                expect_pool('Claude/GPT', 43)
                 page.screenshot(path=str(screenshots/f'agy-pending-{surface}-{width}-{theme}.png'))
                 page.locator('#sdk-more').click()
-                expect(page.locator('#sdk-more-menu .sdk-quota-name')).to_have_text('Claude/GPT')
+                expect(page.locator('#sdk-more-menu .sdk-quota-name')).to_have_text('Gemini')
                 page.screenshot(path=str(screenshots/f'agy-pending-menu-{surface}-{width}-{theme}.png'))
                 page.keyboard.press('Escape')
         fixture.release(token)
@@ -337,7 +358,7 @@ def exercise_pending_model(browser, base, fixture, sibling_sid, screenshots, sur
         page.wait_for_function('!NativeSdkView.running')
         select_sdk_model(page, 'gemini-synthetic')
         expect_pool('Gemini', 72)
-        print(f'PASS Agy quota model on {surface}: same active pool across sessions until pending settings apply', flush=True)
+        print(f'PASS Agy quota model on {surface}: immediate selection, settings failure, session isolation and native apply', flush=True)
     finally:
         context.close()
 

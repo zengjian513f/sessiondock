@@ -264,11 +264,9 @@ const NativeSdkControls = {
     const quota=UsageUI.quota(view.uid) || view.usageData?.quota;
     view.usageData.quota=quota;
     const historyModel=view.historyData?.model || '';
-    let model=view.nativeModel || historyModel;
-    if(source==='agy') {
-      const pendingLaunch=view.raw?.pending_launch;
-      if(pendingLaunch)model=pendingLaunch.active_model || historyModel;
-    } else model=sdkSettingValue(view,'model',model);
+    const model=source==='agy'
+      ? sdkSettingValue(view,'model',view.nativeModel || '') || historyModel
+      : sdkSettingValue(view,'model',view.nativeModel || historyModel);
     const billing=view.raw?.billing || view.usageData?.billing;
     const rate=view.raw?.rate_limits || view.usageData?.rate_limits;
     const usageErrors=view.raw?.usage_errors || null;
