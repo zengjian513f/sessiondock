@@ -14,8 +14,9 @@ from types import SimpleNamespace
 from sdk_ui_fixtures import start_sdk
 from playwright.sync_api import expect, sync_playwright
 
+from browser_runtime import wait_for_async
 from codex_sdk_browser import server
-from history_fixtures import BINARY
+from history_fixtures import BINARY, REPO
 from hub_fixtures import Hub, free_port
 from kiro_sdk_browser import api, api_raw
 from kiro_sdk_fixtures import KiroFixture
@@ -24,14 +25,20 @@ from sdkhost_fixtures import stop_private_sdkhosts
 from send_browser import initialize
 
 
+def wait_for_kiro_uid(page, sid):
+    return wait_for_async(page, """async sid => {
+        await loadSessions(true);
+        return S.sessions.find(row => row.sid === sid)?.uid;
+    }""", arg=sid, polling=250)
+
+
 def exercise(browser, base, fixture, label, width, theme, screenshots, baseline=False):
     context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme,
                                   service_workers="block")
     page = context.new_page()
     page.set_default_timeout(20000)
     page.goto(base, wait_until="domcontentloaded")
-    page.wait_for_function("async sid => { await loadSessions(true); return S.sessions.some(s => s.sid === sid); }", arg=fixture.sid)
-    uid = page.evaluate("sid => S.sessions.find(s => s.sid === sid).uid", fixture.sid)
+    uid = wait_for_kiro_uid(page, fixture.sid)
     if page.evaluate('uid => !!S.sessions.find(s=>s.uid===uid)?.fork_parent', uid):
         page.evaluate('uid => setForkParentVisibility([uid], true)', uid)
     page.locator(f'#side .item[data-uid="{uid}"]').click()
@@ -180,8 +187,7 @@ def exercise(browser, base, fixture, label, width, theme, screenshots, baseline=
 def capability_gating(browser, base, fixture):
     page = browser.new_page()
     page.goto(base, wait_until='domcontentloaded')
-    page.wait_for_function('async sid => { await loadSessions(true); return S.sessions.some(s => s.sid === sid); }', arg=fixture.sid)
-    uid = page.evaluate('sid => S.sessions.find(s => s.sid === sid).uid', fixture.sid)
+    uid = wait_for_kiro_uid(page, fixture.sid)
     api(page, 'stop', {'uid': uid})
     marker = fixture.sessions / 'no-fork-message-id'
     marker.touch()
@@ -213,8 +219,7 @@ def exercise_live_prompt(browser, base, fixture, label, screenshots):
                                   service_workers="block")
     page = context.new_page()
     page.goto(base, wait_until="domcontentloaded")
-    page.wait_for_function("async sid => { await loadSessions(true); return S.sessions.some(s => s.sid === sid); }", arg=fixture.sid)
-    uid = page.evaluate("sid => S.sessions.find(s => s.sid === sid).uid", fixture.sid)
+    uid = wait_for_kiro_uid(page, fixture.sid)
     page.evaluate("uid => setForkParentVisibility([uid], true)", uid)
     page.locator(f'#side .item[data-uid="{uid}"]').click()
     start_sdk(page)
@@ -239,12 +244,12 @@ def exercise_live_prompt(browser, base, fixture, label, screenshots):
     rows = [json.loads(line) for line in (fixture.v3_dir / "messages.jsonl").read_text().splitlines()]
     first, first_reply, second, _ = rows[-4:]
     assert first["id"] != second["id"]
-    page.wait_for_function("""async ([uid, text, expected]) => {
+    wait_for_async(page, """async ([uid, text, expected]) => {
         const response = await fetch('/api/messages/' + encodeURIComponent(uid));
         if (!response.ok) return false;
         const messages = (await response.json()).messages.filter(row => row.role === 'user' && row.text === text);
         return messages.map(row => row.message_id).join(',') === expected.join(',');
-    }""", arg=[uid, text, [first["id"], second["id"]]])
+    }""", arg=[uid, text, [first["id"], second["id"]]], polling=250)
     loads_before = len(fixture.received("session/load"))
     action = "回退" if label == "hub" else "分支"
     button = bubbles.first.get_by_role("button", name=action, exact=True)
@@ -299,7 +304,11 @@ def verify_rewind_chain(page, base, fixture, original_sid, middle_sid):
     prior_count = len(fixture.received('session/prompt'))
     draft = {'uid':middle,'request_id':'same-turn-through-lineage','text':'verify original receipt'}
     api(page, 'turn', draft)
-    page.wait_for_function("async uid => ['completed'].includes((await (await fetch('/api/session/submission?' + new URLSearchParams({uid,request_id:'same-turn-through-lineage'}))).json()).state)", arg=middle)
+    wait_for_async(page, """async uid => {
+        const query = new URLSearchParams({uid, request_id: 'same-turn-through-lineage'});
+        const response = await fetch('/api/session/submission?' + query);
+        return response.ok && (await response.json()).state === 'completed';
+    }""", arg=middle, polling=250)
     # Opening a stopped provider loads the original history again. Its own
     # request receipt and the private input ledger survive the restart.
     # The durable admission response can precede the ACP wire write.
@@ -371,6 +380,9 @@ def main():
     parser.add_argument('--baseline', action='store_true')
     parser.add_argument('--only', choices=['node', 'hub'])
     args = parser.parse_args()
+    args.binary = args.binary.resolve()
+    sdkhost = next(path for path in (args.binary.with_name("sdkhost"), REPO / "target/release/sdkhost",
+                                    REPO / "target/debug/sdkhost") if path.is_file())
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sd-kfork-') as temporary:
@@ -388,6 +400,7 @@ def main():
         initialize('--initialize-lifecycle', root / 'ledger', args.binary.resolve())
         port = free_port()
         env = {**fixture.env, **node_env(root, port, '127.0.0.0/8'),
+               'SESSIONDOCK_SDKHOST_BIN': str(sdkhost),
                'SESSIONDOCK_NATIVE_SDKS': 'auto', 'SESSIONDOCK_LIFECYCLE_DIR': str(root / 'ledger'),
                'SESSIONDOCK_STATE_DIR': str(root / 'state'), 'SESSIONDOCK_PTYHOST_DIR': str(fixture.host_dir)}
         try:
