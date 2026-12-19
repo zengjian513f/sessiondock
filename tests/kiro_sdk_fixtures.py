@@ -524,6 +524,7 @@ class FakeKiroAcp:
         }
         with (self.session_dir / "messages.jsonl").open("a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return rec["id"]
 
     def call_client(self, req_id: str, method: str, params: dict) -> dict | None:
         ev = threading.Event()
@@ -541,7 +542,15 @@ class FakeKiroAcp:
     def run_prompt(self, message):
         blocks = message["params"].get("prompt") or []
         text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict)).strip()
-        self.append_v3_message("user", text)
+        mid = self.append_v3_message("user", text)
+        if mid:
+            gate = self.sessions_root / "wait-user-message-id"
+            deadline = time.monotonic() + 15
+            while gate.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.update("session_info_update", _meta={"kiro": {
+                "kind": "user_message_id_assigned", "userMessageId": mid,
+            }})
 
         if text == "steer-blocked-tool":
             self.held_steers = []

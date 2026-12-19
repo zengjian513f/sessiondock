@@ -982,7 +982,7 @@ const NativeSdkView = {
         old._sdkRawItem = rawItem;
         old._sdkItemTs = item.ts;
         old._sdkItemShape = null;
-        if (source === 'agy' && item.role === 'user') NativeSdkControls.decorate(this, old, item);
+        if ((source === 'agy' || source === 'kiro') && item.role === 'user') NativeSdkControls.decorate(this, old, item);
         markMatches(old);
         updatedAny = true;
       }
@@ -1007,7 +1007,7 @@ const NativeSdkView = {
           old._sdkItemTs = item.ts;
           old._sdkTurnMeta = nativeSdkTurnMeta(item);
           old._sdkItemShape = null;
-          if (source === 'agy' && item.role === 'user') NativeSdkControls.decorate(this, old, item);
+          if ((source === 'agy' || source === 'kiro') && item.role === 'user') NativeSdkControls.decorate(this, old, item);
           continue;
         }
         // Every snapshot replays the whole item list. Rebuilding an unchanged

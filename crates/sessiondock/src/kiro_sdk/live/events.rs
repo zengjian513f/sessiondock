@@ -384,6 +384,22 @@ impl LiveState {
                     self.interrupt_subtasks();
                 }
                 if !is_replay {
+                    let meta = &u["_meta"]["kiro"];
+                    if self.running
+                        && self.active_prompt.is_some()
+                        && meta["kind"] == "user_message_id_assigned"
+                        && let Some(id) = meta["userMessageId"].as_str().filter(|id| !id.is_empty())
+                        && let Some(index) = self
+                            .items
+                            .iter()
+                            .rposition(|item| item["role"] == "user" && item["steered"] != true)
+                        && self.items[index]["message_id"].is_null()
+                    {
+                        // Kiro confirms its persisted ID after SessionDock has shown the prompt.
+                        self.items.edit_metadata(index)["message_id"] = json!(id);
+                        self.history_dirty.insert(index);
+                        self.projection_dirty = true;
+                    }
                     for (id, text, status) in steering_updates(u) {
                         self.update_steer(id, text, status);
                     }

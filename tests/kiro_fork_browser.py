@@ -202,8 +202,73 @@ def capability_gating(browser, base, fixture):
     bad = api_raw(page, 'fork', {'uid': uid, 'messageId': 'unknown-native-id', 'request_id': 'unknown-position'})
     assert 'MESSAGE_NOT_FOUND' in json.dumps(bad), bad
     assert not fixture.received('session/prompt')
+    api(page, 'stop', {'uid': uid})
     print('PASS missing position capability: hidden per-turn action, backend refusal, whole-session fork retained; invalid ID surfaces native error', flush=True)
     page.close()
+
+
+def exercise_live_prompt(browser, base, fixture, label, screenshots):
+    width, theme = (390, "dark") if label == "hub" else (1280, "light")
+    context = browser.new_context(viewport={"width": width, "height": 900}, color_scheme=theme,
+                                  service_workers="block")
+    page = context.new_page()
+    page.goto(base, wait_until="domcontentloaded")
+    page.wait_for_function("async sid => { await loadSessions(true); return S.sessions.some(s => s.sid === sid); }", arg=fixture.sid)
+    uid = page.evaluate("sid => S.sessions.find(s => s.sid === sid).uid", fixture.sid)
+    page.evaluate("uid => setForkParentVisibility([uid], true)", uid)
+    page.locator(f'#side .item[data-uid="{uid}"]').click()
+    start_sdk(page)
+    page.wait_for_function("SdkView.connected && !SdkView.readOnly && SdkView.capabilities.fork_at_message")
+    text = f"核对刚发送的消息能否创建新会话（{label}）"
+    bubbles = page.locator('.sdk-live .msg[data-role="user"]').filter(has_text=text)
+    replies = page.locator('.sdk-live .msg[data-role="assistant"]').filter(has_text=text)
+    for count in (1, 2):
+        gate = fixture.sessions / "wait-user-message-id"
+        gate.touch()
+        page.locator("#sdk-input").fill(text)
+        page.locator("#sdk-send").click()
+        expect(bubbles).to_have_count(count)
+        bubble = bubbles.nth(count - 1)
+        expect(bubble.get_by_role("button", name="回退", exact=True)).to_have_count(0)
+        gate.unlink()
+        expect(replies).to_have_count(count)
+        page.wait_for_function("SdkView.raw?.last_turn?.status === 'completed' && !SdkView.running")
+        expect(bubble.get_by_role("button", name="回退", exact=True)).to_be_visible()
+        expect(bubble.get_by_role("button", name="分支", exact=True)).to_be_visible()
+
+    rows = [json.loads(line) for line in (fixture.v3_dir / "messages.jsonl").read_text().splitlines()]
+    first, first_reply, second, _ = rows[-4:]
+    assert first["id"] != second["id"]
+    page.wait_for_function("""async ([uid, text, expected]) => {
+        const response = await fetch('/api/messages/' + encodeURIComponent(uid));
+        if (!response.ok) return false;
+        const messages = (await response.json()).messages.filter(row => row.role === 'user' && row.text === text);
+        return messages.map(row => row.message_id).join(',') === expected.join(',');
+    }""", arg=[uid, text, [first["id"], second["id"]]])
+    loads_before = len(fixture.received("session/load"))
+    action = "回退" if label == "hub" else "分支"
+    button = bubbles.first.get_by_role("button", name=action, exact=True)
+    button.scroll_into_view_if_needed()
+    if screenshots:
+        page.screenshot(path=str(screenshots / f"{label}-new-message.png"), full_page=True)
+    button.click()
+    confirmation = page.locator("dialog.app-popup[open]")
+    expect(confirmation).to_contain_text("新会话保留该轮及回复")
+    assert len(fixture.received("session/load")) == loads_before, "Message actions required reopening the source"
+    if screenshots:
+        page.screenshot(path=str(screenshots / f"{label}-new-message-confirm.png"), full_page=True)
+    with page.expect_response(lambda r: r.url.endswith("/api/native-sdk/fork")) as fork:
+        confirmation.get_by_role("button", name=action, exact=True).click()
+    assert fork.value.ok, fork.value.text()
+    assert fork.value.request.post_data_json["messageId"] == first["id"]
+    result = fork.value.json()
+    page.wait_for_function("uid => SdkView.uid === uid && SdkView.connected", arg=result["uid"])
+    expect(bubbles).to_have_count(1)
+    expect(replies).to_have_count(1)
+    target = fixture.sessions / "bucket_v3" / result["session_id"] / "messages.jsonl"
+    assert json.loads(target.read_text().splitlines()[-1])["id"] == first_reply["id"]
+    print(f"PASS {label}: {action} from a just-sent prompt, with distinct native IDs for duplicate text", flush=True)
+    context.close()
 
 
 def verify_rewind_chain(page, base, fixture, original_sid, middle_sid):
@@ -345,6 +410,9 @@ def main():
                                 if args.baseline:
                                     return
                         capability_gating(browser, base, fixture)
+                        for label, url in [('node', base), ('hub', f'http://127.0.0.1:{hub.port}')]:
+                            if not args.only or args.only == label:
+                                exercise_live_prompt(browser, url, fixture, label, args.screenshots)
                     finally:
                         browser.close()
             recover_native_receipt(root, args.binary, env, fixture)

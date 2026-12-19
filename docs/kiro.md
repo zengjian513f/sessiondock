@@ -144,7 +144,8 @@ Linux 外部 ACP 读取活进程
 DELTA：Kiro 的回退沿用原生 rewind 语义：保留所选用户消息所在整轮（包括回复），
 在新会话继续，原会话和工作区文件保持原样；不提供原地截断历史的回退。
 消息菜单显示“回退”和“分支”，只在消息具有原生 `message_id` 且
-`sessionCapabilities.fork._meta.kiro.messageId=true` 时显示。请求使用
+`sessionCapabilities.fork._meta.kiro.messageId=true` 时显示。当前 SDK 发送的消息收到
+`user_message_id_assigned` 后更新原气泡和历史投影，可直接操作。请求使用
 `session/fork` 的 `_meta.kiro.messageId` 与 `createdReason=rewind`，成功后加载新会话；
 两项均保留到选中轮次，不会把已保留的用户消息再填入输入框。
 “回退”在新会话成功打开后隐藏旧分支，“分支”保留旧分支可见；
