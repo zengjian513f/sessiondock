@@ -1179,7 +1179,8 @@ const SdkUI = {
         const members = new Set(run);
         while (members.has(before)) before = before.nextElementSibling;
       }
-      const group = earlier || groupNode(items, view.running, run);
+      const running = view.running ?? (view.turn?.status === 'inProgress');
+      const group = earlier || groupNode(items, running, run);
       if (earlier) group._syncExternalTools(items, run);
       group.classList.add('sdk-tool-group');
       group.dataset.toolGroupKey = key;

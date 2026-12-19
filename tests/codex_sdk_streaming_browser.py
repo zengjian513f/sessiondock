@@ -6,9 +6,11 @@ from pathlib import Path
 import tempfile
 
 from playwright.sync_api import sync_playwright, expect
+from codex_sdk_actions_browser import environment
 from codex_sdk_browser import THREAD, build, server, open_sdk
 from codex_sdk_fixtures import FakeAppServer
-from history_fixtures import BINARY, codex_message, encoded
+from history_fixtures import BINARY, codex_message, codex_row, encoded
+from private_hosts import private_hosts
 from sdk_ui_fixtures import start_sdk
 
 
@@ -22,8 +24,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix='sd-sdk-streaming-') as tmp, sync_playwright() as p:
         root = Path(tmp)
         corpus = build(root)
-        (root/'state').mkdir()
-        with FakeAppServer(root/'app.sock', corpus.paths['sdk'], THREAD) as fake, server(corpus, args.binary, root/'app.sock', {'SESSIONDOCK_STATE_DIR':str(root/'state')}) as base:
+        env = environment(root, args.binary)
+        with (private_hosts(root),
+              FakeAppServer(root/'app.sock', corpus.paths['sdk'], THREAD) as fake,
+              server(corpus, args.binary, root/'app.sock', env) as base):
             browser = p.chromium.launch(headless=True)
             for theme, width in [('light', 1440), ('dark', 390)]:
                 context = browser.new_context(viewport={'width': width, 'height': 900}, color_scheme=theme)
@@ -122,11 +126,18 @@ def main():
                 emit('item/completed', {'item':{'id':'dense-answer','type':'agentMessage','text':'FINAL AUTHORITATIVE BODY'}})
                 expect(page.locator('[data-sdk-item="dense-answer"] .mb')).to_have_text('FINAL AUTHORITATIVE BODY')
 
-                tool_count = 20 if width < 600 else 200
-                for index in range(tool_count):
-                    emit('item/started', {'item': {'id': f'counted-tool-{index}',
-                        'type': 'commandExecution', 'command': f'completed-check-{index}',
-                        'status': 'completed', 'aggregatedOutput': 'unchanged tool output'}})
+                emit('item/started', {'item': {'id':'tool-series-marker', 'type':'agentMessage',
+                    'text':'Checking the remaining synthetic jobs.'}})
+                tool_count = 300
+
+                async def completed_tools():
+                    for index in range(tool_count):
+                        await notify('item/started', {'item': {'id': f'counted-tool-{index}',
+                            'type': 'commandExecution', 'command': f'completed-check-{index}',
+                            'status': 'completed',
+                            'aggregatedOutput': '\n'.join(f'Line {line}: checked synthetic task {index}'
+                                                          for line in range(24))}})
+                asyncio.run_coroutine_threadsafe(completed_tools(), fake.loop).result(15)
                 expect(page.locator(f'[data-sdk-item="counted-tool-{tool_count - 1}"]')).to_be_attached()
                 page.evaluate('''() => {
                     window.countedGroup = document.querySelector('[data-sdk-item="counted-tool-0"]').closest('.sdk-tool-group');
@@ -145,6 +156,40 @@ def main():
                 assert page.evaluate('appendObserver.disconnect(); movedExistingTools') == 0
                 assert page.evaluate("document.querySelector('[data-sdk-item=new-command]').parentElement === countedGroup")
                 print(f'PASS live tool group: {tool_count} existing cards, 0 moved on next command start/completion', flush=True)
+
+                # Real native-history polling overlaps keyboard input on a long
+                # running turn. Neither its cursor-only update nor new history
+                # outside the replay seam should move the mounted tool cards.
+                editor = page.locator('#sdk-input')
+                editor.fill('')
+                editor.click()
+                page.evaluate('''() => {
+                    movedExistingTools = 0;
+                    appendObserver.observe(document.querySelector('.sdk-live'), {childList:true, subtree:true});
+                }''')
+                rollout = corpus.paths['sdk']
+                for record in (
+                    codex_row('event_msg', {'type':'token_count', 'info':None, 'rate_limits':None}),
+                    codex_message('user', f'Native history checkpoint {theme}'),
+                ):
+                    with rollout.open('ab') as file:
+                        file.write(encoded(record))
+                        checkpoint = file.tell()
+                    editor.press_sequentially('继续输入', delay=60)
+                    page.wait_for_function('end => SdkView.active.historyData?.end === end', arg=checkpoint)
+                moves = page.evaluate('appendObserver.disconnect(); movedExistingTools')
+                assert moves == 0, f'history updates moved {moves} unchanged live tool nodes during typing'
+                expect(editor).to_have_value('继续输入继续输入')
+                expect(editor).to_be_focused()
+                page.wait_for_function('''() => {
+                    const draft = composerDrafts.get(composerDraftOwner(S.sel));
+                    return draft?.text === '继续输入继续输入' && draft.savedVersion === draft.editVersion;
+                }''')
+                if args.screenshots:
+                    page.screenshot(path=str(args.screenshots / f'{theme}-{width}-typing.png'))
+                print(f'PASS {theme}/{width}: typing and draft save, {moves} live tool nodes moved across two native updates',
+                      flush=True)
+                editor.fill('unsent draft ' + theme)
 
                 # An appended plain paragraph keeps its text node. Once the
                 # reply grows multiple blocks, a settled block stays mounted.

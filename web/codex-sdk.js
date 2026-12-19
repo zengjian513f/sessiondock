@@ -586,21 +586,25 @@ const CodexSdkView = {
     SdkUI.paintHistory(this, messages, {tailComplete, showCompaction: true,
       decorate: (node, message) => CodexSdkActions.decorate(this, node, message)});
     SdkUI.refreshMessageTimes(this);
-    SdkUI.ungroupTools(this);
     CodexSdkQuestions.paint(this);
     // 已经落盘的回合从实时区移除，避免同一回合出现两次。
     for (const [id, node] of this.nodes) {
       if (!this.items.has(id) || this.replayOmitted.has(id)) { node.remove(); this.nodes.delete(id); }
     }
-    let next = SdkUI.skipOperationRecords(this.live.firstChild);
+    const ordered = [];
     for (const item of this.items.values()) {
       if (!this.nodes.has(item.id) && !this.replayOmitted.has(item.id)) this.paintItem(item);
       const node = this.nodes.get(item.id);
-      if (!node) continue;
-      if (node !== next) this.live.insertBefore(node, next);
-      next = SdkUI.skipOperationRecords(node.nextSibling);
+      if (node) ordered.push(node);
     }
-    SdkUI.groupTools(this);
+    // Polling can advance the rollout cursor while the same turn is still
+    // streaming. Reconcile membership without detaching its mounted groups.
+    SdkUI.initToolGroups(this);
+    const previousTools = this.toolGroupNodes, tools = new Map();
+    SdkUI.placeLiveTools(this, this.live, ordered, previousTools, tools);
+    SdkUI.retainLiveTools(this, previousTools, tools);
+    this.toolGroupNodes = tools;
+    SdkUI.refreshLiveTools(this);
     SdkUI.syncAssistantBubbles(this);
     if (this.summary) this.paintStatus();
   },
