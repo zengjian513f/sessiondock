@@ -1837,16 +1837,16 @@ function scheduleDiffRecovery(uid, agent = null) {
 
 function watchSession(uid, agent = S.agent) {
   closeWatch();
-  // SDK streams already carry live output. Keep the existing incremental
-  // polling for persisted history without a third long-lived HTTP/1 connection.
   const e = cache.get(viewKey(uid, agent));
-  // watch 从当前缓存游标开始，建立过程中不需要 tickSync 立刻再发一条相同
-  // 增量请求；SDK 视图虽然不建第三条 watch SSE，刚读完窗口后同样从此刻计时。
+  // 从当前缓存游标建立 watch；建连期间不用立即发一条相同的增量请求。
   if (e && S.sel === uid && S.agent === agent) S.lastSync = Date.now();
   scheduleTickSync();
+  // Reserve the HTTP/1 connection while a separate SDK stream is opening or
+  // active. An SDK history-only pane still needs the native history watch.
   if (typeof SdkView !== 'undefined' && SdkView.pane
-      && SdkView.uid === uid && SdkView.agent === agent) return;
-  if (SessionDockNetwork.paused) return;
+      && SdkView.uid === uid && SdkView.agent === agent
+      && SdkView.es && SdkView.es.readyState !== EventSource.CLOSED) return;
+  if (SessionDockNetwork.paused || document.hidden) return;
   if (migrationReadPaused(uid, agent)) { renderMigrationReadFailure(uid, agent); return; }
   if (!e || !window.EventSource) return;
   const connectionId = requestId();

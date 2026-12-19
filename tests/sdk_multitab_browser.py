@@ -14,6 +14,7 @@ from codex_sdk_browser import THREAD, build, server
 from codex_sdk_queue_browser import QueueServer
 from history_fixtures import BINARY
 from native_sdk_queue_fixtures import NativeQueueFixture
+from sdk_ui_fixtures import start_sdk
 
 
 def replaced_history(browser, base, uid, screenshots, source):
@@ -70,6 +71,7 @@ def main():
                 page.on('pageerror', lambda error: errors.append(str(error)))
                 page.goto(base, wait_until='domcontentloaded')
                 page.locator(f'#side .item[data-uid="{corpus.uid("sdk")}"]').click()
+                start_sdk(page)
                 expect(page.locator('#sdk-input')).to_be_enabled()
                 page.wait_for_function('CodexSdkView.connected && !_es')
                 return page

@@ -117,8 +117,8 @@ OpenCode 读取原生 session model/variant，Claude 使用 init/assistant 与�
 Agy 保留 init/原生历史模型证据和下一轮设置，未知的有效 effort 不伪造回读。
 
 网页离开、SSE 断开或切换视图不取消已接受工作；重开取桥接快照，不重发输入。
-五种 SDK 使用实时流与增量轮询同步落盘历史，不额外占用历史 watch 长连接。
-离开 SDK 后恢复当前会话的历史 watch，不恢复旧会话连接。共享 facade 负责切换，
+SDK 实时流占用连接时，落盘历史由增量轮询同步。只有原生历史可读、实时流关闭或
+切回普通对话时，当前会话通过历史 watch 接收新增记录。
 [双标签页回归](../tests/sdk_multitab_browser.py)覆盖发送与撤销。
 
 五种 SDK 的模型、强度、模式、权限、Fast、服务档位和原生代理选中后立即调用本来源设置接口，

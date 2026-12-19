@@ -124,25 +124,61 @@ def exercise_process_reentry(page, path, snapshots, label):
         page.screenshot(path=str(snapshots/f'{label}-resumed-tools.png'))
 
 
+def exercise_external_history(page, base, path, screenshots, label):
+    page.goto(base, wait_until='networkidle')
+    page.locator('#side .item').filter(has_text='external synthetic CLI question').click()
+    history = page.locator('.sdk-history')
+    gap = history.locator('.history-gap-load')
+    expect(gap).to_be_visible()
+    page.wait_for_function('CodexSdkView.readOnly && !CodexSdkView.es && !S.live.has(S.sel)')
+    before = page.evaluate('CodexSdkView.historyData.end')
+    gap_label = gap.inner_text()
+    progress = '外部 CLI 刚写入的进展'
+    # Simulate a CLI writing completed records while the server cannot see its process.
+    with path.open('ab') as native:
+        native.write(encoded(codex_row('event_msg', {'type': 'task_started', 'turn_id': 'external-cli'})))
+        row = codex_message('assistant', progress)
+        row['payload'].update(turn_id='external-cli', phase='commentary')
+        native.write(encoded(row))
+    expect(history.get_by_text(progress, exact=True)).to_be_visible(timeout=4000)
+    assert page.evaluate('_es?.readyState === EventSource.OPEN && _esUid === S.sel')
+    assert page.evaluate('CodexSdkView.historyData.end') > before
+    expect(gap).to_have_text(gap_label)
+    if screenshots:
+        screenshots.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(screenshots/f'{label}-external-cli.png'))
+
+
 def exercise(browser, binary, mode, width, theme, screenshots):
     with tempfile.TemporaryDirectory(prefix='sd-sdk-pages-') as tmp:
         root = Path(tmp)
         corpus = build(root)
         path = corpus.paths['sdk']
-        with path.open('a') as native:
-            for index in range(750):
-                for role in ('user', 'assistant'):
-                    row = codex_message(role, f'{role} history row {index:04d} / 中间历史按需读取')
-                    row['payload']['turn_id'] = f'past-turn-{index}'
-                    native.write(json.dumps(row, ensure_ascii=False) + '\n')
-        with StatusDaemon(root/'app.sock', path, THREAD) as fake, runtime(corpus, binary, root, mode) as base:
+        history_rows = []
+        for index in range(750):
+            for role in ('user', 'assistant'):
+                row = codex_message(role, f'{role} history row {index:04d} / 中间历史按需读取')
+                row['payload']['turn_id'] = f'past-turn-{index}'
+                history_rows.append(row)
+        with path.open('ab') as native:
+            native.write(b''.join(map(encoded, history_rows)))
+        corpus.put('external', 'codex', [codex_row('session_meta', {'id': 'external-cli-thread', 'cwd': '/synthetic/cli'}),
+                   codex_message('user', 'external synthetic CLI question'), *history_rows], [])
+        with StatusDaemon(root/'app.sock', path, THREAD), runtime(corpus, binary, root, mode) as base:
+            context = browser.new_context(viewport={'width': width, 'height': 900}, color_scheme=theme)
+            try:
+                exercise_external_history(context.new_page(), base, corpus.paths['external'], screenshots, f'{mode}-{width}-{theme}')
+            finally:
+                context.close()
             context = browser.new_context(viewport={'width': width, 'height': 900}, color_scheme=theme)
             page = context.new_page()
             errors, reads, held = [], [], []
             page.on('pageerror', lambda error: errors.append(str(error)))
             page.on('request', lambda request: reads.append(request.url) if '/api/messages/' in request.url else None)
             page.goto(base, wait_until='networkidle')
-            page.locator('#side .item').filter(has_text='earlier synthetic question').first.click()
+            row = page.locator('#side .item').filter(has_text='earlier synthetic question').first
+            row.click()
+            sdk_uid = row.get_attribute('data-uid')
             history = page.locator('.sdk-history')
             gap = history.locator('.history-gap-load')
             expect(gap).to_be_visible()
@@ -281,7 +317,7 @@ def exercise(browser, binary, mode, width, theme, screenshots):
             path.write_text(path.read_text().replace('earlier synthetic question', 'rewritten synthetic question', 1))
             if width < 500:
                 page.locator('#detail .mobile-back').click()
-            page.locator('#side .item').first.click()
+            page.locator(f'#side .item[data-uid="{sdk_uid}"]').click()
             expect(history).to_contain_text('rewritten synthetic question')
             expect(history.locator('.history-gap-load')).to_be_visible()
             expect(history).not_to_contain_text('assistant history row 0300')

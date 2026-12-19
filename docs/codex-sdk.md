@@ -950,9 +950,10 @@ Use a leading space to send a literal command-shaped prefix such as `/tmp 请检
 CLI account/plugin management commands remain outside this view.
 
 Validation:
-SDK 实时流启用时暂停额外的历史 watch，落盘历史仍由增量轮询追上；
-离开 SDK 后恢复当前会话 watch。此行为避免 HTTP/1 两个标签页占满连接池后
-撤销/停止请求无法发送，见[双标签页回归](../tests/sdk_multitab_browser.py)。
+SDK 实时流建连与运行期间使用增量轮询追上落盘历史，给 HTTP/1 的撤销和停止请求
+留出连接。只有原生历史可读时，SDK 视图沿用当前游标的历史 watch，外部 CLI 新写入的
+记录随推送显示。关闭 SDK 实时流或切回普通对话后恢复历史 watch。见
+[双标签页回归](../tests/sdk_multitab_browser.py)和[历史窗口回归](../tests/codex_sdk_history_pages_browser.py)。
 
 DELTA：按原生回合或消息身份接续实时与落盘消息。当前回合尚未落盘时保留已加载历史，
 相同正文不构成同一条输入的证据。已连接快照确认没有活动回合时，较旧的历史运行状态

@@ -1906,13 +1906,22 @@ const SdkUI = {
       job.timer = setTimeout(prepare, 0);
     },
 
+    restoreHistoryWatch() {
+      if (this.pane && this.uid === S.sel && this.agent === S.agent && !_es)
+        watchSession(this.uid, this.agent);
+    },
+
     openSdkEventStream(generation, endpoint, params, {onResumed, onStall, onPacket, onError}) {
       const uid = this.uid;
       const query = new URLSearchParams({uid, agent: this.agent || '', ...params, resume: '1'});
       if (this.sdkCursor) query.set('cursor', this.sdkCursor);
       identifySdkStream(query, uid);
+      if (uid === S.sel && this.agent === S.agent) closeWatch();
       const es = new EventSource(appUrl(`${endpoint}?${query}`));
       this.es = es;
+      const restoreHistory = () => {
+        if (es.readyState === EventSource.CLOSED && this.current(generation)) this.restoreHistoryWatch();
+      };
       const activity = () => {
         if (!this.current(generation) || this.es !== es) return;
         clearTimeout(this.streamWatchdog);
@@ -1920,6 +1929,7 @@ const SdkUI = {
           if (!this.current(generation) || this.es !== es) return;
           browserAuditEvent('sdk.stream.reconnect', {reason: 'heartbeat_timeout'}, {uid});
           onStall(es, query);
+          restoreHistory();
         }, 30000);
       };
       es.addEventListener('resumed', () => {
@@ -1936,10 +1946,12 @@ const SdkUI = {
         try { packet = JSON.parse(event.data); } catch { return; }
         activity();
         onPacket(packet, event, es);
+        restoreHistory();
       });
       es.onerror = () => {
         if (!this.current(generation) || this.es !== es) return;
         onError(es, query);
+        restoreHistory();
       };
       activity();
       return {es, query};

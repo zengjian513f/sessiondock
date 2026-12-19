@@ -1981,7 +1981,7 @@ const SdkView = new Proxy({
       this.active.input.onclick = null;
       this.active.setNotice('确认状态中', 'neutral');
     }
-    closeWatch();
+    if (!this.discovering) this.active.restoreHistoryWatch();
   },
   async startSession(uid, agent = null) {
     if (S.liveExternalSdk.has(uid) || this.historyOnlyReason(uid, agent)) return;
@@ -2006,6 +2006,7 @@ const SdkView = new Proxy({
       this.awaitingRunning = false;
       const pane = this.pane, agent = this.agent;
       this.active.open(uid, pane, agent, {readOnly: true});
+      this.active.restoreHistoryWatch();
     }
     refreshSessionRunControls();
     paintLive();
