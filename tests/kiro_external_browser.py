@@ -134,6 +134,22 @@ def main():
         assert not fixture.received('session/load')
         page.locator('#sdk-composer .composer-run-action').click()
         page.wait_for_function('SdkView.connected && !SdkView.readOnly')
+        # V3's hosted launcher delegates to a Node worker holding the load log.
+        START.update({710: 10000, 711: 10100, 712: 10200})
+        proc_pid(fixture.proc, 710, 'sdkhost', ['sdkhost'], 1)
+        proc_pid(fixture.proc, 711, 'kiro-cli', ['kiro-cli', 'acp', '--agent-engine=v3'], 710)
+        proc_pid(fixture.proc, 712, 'node', ['node', '/private/kiro/acp-server.js', '--transport=stdio'],
+                 711, fds={21: log})
+        page.evaluate('refreshLive(true)')
+        assert page.evaluate('uid=>S.liveSdk.has(uid) && !S.liveExternalSdk.has(uid)', arg=uid)
+        expect(page.locator('#sdk-composer .sdk-status')).to_contain_text('就绪')
+        expect(page.locator('#sdk-input')).to_be_enabled()
+        expect(page.locator('#native-sdk-permission_mode')).to_be_enabled()
+        page.locator('#sdk-model-pick').click()
+        expect(page.locator('#sdk-model-menu')).to_be_visible()
+        page.keyboard.press('Escape')
+        if args.screenshots:
+            page.screenshot(path=str(args.screenshots/'kiro-managed-ready.png'), full_page=True)
         page.locator('#sdk-input').fill('Managed SDK after external exit')
         page.locator('#sdk-send').click()
         expect(page.locator('.sdk-msgs')).to_contain_text('Kiro ACP V3 final answer for: Managed SDK after external exit')

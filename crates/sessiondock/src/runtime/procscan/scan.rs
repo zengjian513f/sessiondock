@@ -343,25 +343,44 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
             continue;
         }
         let main = is_cli(&cmd);
+        let kiro_acp_cmd = is_kiro_acp_cmd(&cmd);
         if tree.is_sdkhost_descendant(pid) {
             // A CLI launched by another CLI (such as `agy -p`, `droid exec`,
             // `codex exec`, `claude -p`, `grok -p`, `kiro-cli`, `codebuddy`)
             // can own its own native session even when the parent CLI is hosted
             // by sdkhost. Direct sdkhost-hosted CLIs have no CLI ancestor below
             // sdkhost and remain owned exclusively by their SDK adapter.
-            let nested_cli = (main || is_kiro_acp_cmd(&cmd))
+            if !main && !kiro_acp_cmd {
+                continue;
+            }
+            let Some(parent) = tree.parent(pid) else {
+                continue;
+            };
+            let Some(owner) = tree.sdk_host_cli_ancestor(parent.ppid) else {
+                continue;
+            };
+            // Kiro V3 delegates ACP to a Node worker. Its open log belongs
+            // to the hosted adapter, not to a second, external ACP owner.
+            if kiro_acp_cmd
+                && owner == parent.ppid
+                && cmd
+                    .split_ascii_whitespace()
+                    .any(|arg| arg == "acp-server.js" || arg.ends_with("/acp-server.js"))
+                && tree.cmdline(owner).is_some_and(|launcher| {
+                    cli_family(argv0_of(&launcher)) == Some("kiro") && is_kiro_acp_cmd(&launcher)
+                })
                 && tree
-                    .parent(pid)
-                    .and_then(|parent| tree.sdk_host_cli_ancestor(parent.ppid))
-                    .is_some();
-            if !nested_cli {
+                    .parent(owner)
+                    .and_then(|p| tree.sdk_host_cli_ancestor(p.ppid))
+                    .is_none()
+            {
                 continue;
             }
         }
         // V3 chat (including first headless launches without --resume-id)
         // delegates native execution to an ACP child. Its own open log names
         // the session; attribute that evidence to the enclosing Kiro CLI only.
-        if is_kiro_acp_cmd(&cmd) {
+        if kiro_acp_cmd {
             let observed = kiro::sessions(&tree, pid);
             let cli = tree.cli_ancestor(pid).filter(|owner| {
                 tree.cmdline(*owner)

@@ -33,7 +33,9 @@ turn identity records timestamped after this process started count. The scan rea
 these regular log files (including unlinked open logs), never ACP pipes. SID/cwd
 text in a command line and native metadata status alone are insufficient.
 `external_sdk_uids` is federated separately from managed `sdk_uids`; observed ACP
-PIDs never enter stop/takeover ownership. See [Kiro](kiro.md).
+PIDs never enter stop/takeover ownership. The V3 `acp-server.js` worker launched
+by a managed `kiro-cli acp` belongs to that SDK session; its log does not make
+the ready session read-only. See [Kiro](kiro.md).
 
 Results are cached for 3 s counted from the moment a scan completes (a slow
 scan must not expire its own result), refreshes are single-flight (waiters
