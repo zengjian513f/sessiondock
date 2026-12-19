@@ -138,6 +138,7 @@ class KiroFixture:
     ):
         doc = {
             "schemaVersion": 1,
+            "dataModelVersion": 1,
             "id": sid,
             "sessionId": sid,
             "cwd": cwd,
@@ -404,8 +405,10 @@ class FakeKiroAcp:
                 if index is None:
                     self.error(message, -32000, "MESSAGE_NOT_FOUND")
                     return
-                # V3 retains the selected user turn, through its assistant reply.
-                end = next((i for i in range(index + 1, len(rows)) if rows[i]["message"]["kind"] == "user"), len(rows))
+                end = index + 1
+                if self.native_message(rows[index])[0] == "user":
+                    end = next((i for i in range(end, len(rows))
+                                if self.native_message(rows[i])[0] == "user"), len(rows))
                 lines = lines[:end]
             fork_sid = "sess_" + str(uuid.uuid4())
             target = self.sessions_root / "bucket_v3" / fork_sid
@@ -496,6 +499,13 @@ class FakeKiroAcp:
             self.error(message, -32601, f"Unsupported method {method}")
 
     @staticmethod
+    def native_message(row):
+        if "payload" in row:
+            return row["payload"]["type"], row["payload"].get("content", "")
+        msg = row["message"]
+        return msg["kind"], msg["data"]["content"][0]["data"]
+
+    @staticmethod
     def history_updates(directory):
         path = directory / "messages.jsonl"
         if not path.exists():
@@ -503,9 +513,11 @@ class FakeKiroAcp:
         result = []
         for line in path.read_text().splitlines():
             row = json.loads(line)
-            msg = row["message"]
-            result.append({"sessionUpdate": "user_message_chunk" if msg["kind"] == "user" else "agent_message_chunk",
-                           "content": {"type": "text", "text": msg["data"]["content"][0]["data"]},
+            role, text = FakeKiroAcp.native_message(row)
+            if role not in ("user", "assistant"):
+                continue
+            result.append({"sessionUpdate": "user_message_chunk" if role == "user" else "agent_message_chunk",
+                           "content": {"type": "text", "text": text},
                            "_meta": {"kiro": {"messageId": row["id"], "timestamp": row["timestamp"], "replay": True}}})
         return result
 
@@ -517,10 +529,7 @@ class FakeKiroAcp:
         rec = {
             "id": f"msg-{uuid.uuid4().hex[:8]}",
             "timestamp": now,
-            "message": {
-                "kind": kind,
-                "data": {"content": [{"kind": "text", "data": text}]},
-            },
+            "payload": {"type": kind, "content": text},
         }
         with (self.session_dir / "messages.jsonl").open("a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")

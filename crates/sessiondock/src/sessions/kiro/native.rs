@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
     time::{Instant, SystemTime},
 };
@@ -151,6 +151,36 @@ fn try_append_mirror(path: &Path, expected: Stamp, suffix: &[u8]) -> Option<Stam
 }
 
 impl Catalog {
+    pub(crate) fn rewind_before(
+        &self,
+        entry: &super::Entry,
+        selected: &str,
+    ) -> Result<Option<String>, String> {
+        // Prefer native turn boundaries when the complete local transcript is present.
+        if let Ok(buckets) = std::fs::read_dir(&self.native_root)
+            && Path::new(&entry.sid).file_name() == Some(std::ffi::OsStr::new(&entry.sid))
+        {
+            for bucket in buckets.flatten() {
+                let directory = bucket.path().join(&entry.sid);
+                let Ok(summary) = std::fs::read(directory.join("session.json")) else {
+                    continue;
+                };
+                let Ok(summary) = serde_json::from_slice::<Value>(&summary) else {
+                    continue;
+                };
+                if summary["id"] == entry.sid
+                    && summary["dataModelVersion"] == 1
+                    && let Ok(file) = File::open(directory.join("messages.jsonl"))
+                {
+                    return rewind_boundary(file, selected, false);
+                }
+            }
+        }
+        let file = File::open(entry.path.join("messages.jsonl"))
+            .map_err(|error| format!("Kiro 无法读取会话历史：{error}"))?;
+        rewind_boundary(file, selected, true)
+    }
+
     pub(super) fn observe_native(&self) -> Result<(), String> {
         // Only bucket/session level: never descend into snapshots or workspaces.
         let buckets = match std::fs::read_dir(&self.native_root) {
@@ -324,6 +354,45 @@ impl Catalog {
         }
         Ok(())
     }
+}
+
+fn rewind_boundary(file: File, selected: &str, projected: bool) -> Result<Option<String>, String> {
+    let mut previous = None;
+    let mut previous_user = false;
+    let mut boundary_known = true;
+    for line in BufReader::new(file).lines() {
+        let record: Value = serde_json::from_str(&line.map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+        let (role, id, steered) = if projected {
+            let item = &record["item"];
+            (
+                item["role"].as_str(),
+                item["message_id"].as_str(),
+                item["steered"] == true,
+            )
+        } else {
+            let payload = &record["payload"];
+            (
+                payload["type"].as_str(),
+                record["id"].as_str(),
+                payload["source"] == "steer",
+            )
+        };
+        if id == Some(selected) && role == Some("user") {
+            if !boundary_known || steered && previous_user {
+                return Err("Kiro 无法确认这条消息之前的原生回退位置。".into());
+            }
+            return Ok(previous);
+        }
+        if (!projected && matches!(role, Some("assistant" | "turn_end")))
+            || role == Some("user") && !steered
+        {
+            previous = id.filter(|id| !id.is_empty()).map(str::to_owned);
+            previous_user = role == Some("user");
+            boundary_known = previous.is_some();
+        }
+    }
+    Err("Kiro 历史中未找到所选消息，请刷新后重试。".into())
 }
 
 fn is_image_block(value: &Value) -> bool {

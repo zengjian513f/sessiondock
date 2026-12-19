@@ -270,7 +270,7 @@ pub(super) fn help(cmd: &str, mode: Option<&str>) -> &'static str {
             "支持 codex、claude、grok、agy、opencode、kiro、droid、omp。CodeBuddy stream-json 没有改名。除 Codex 外可用 --request-id 关联节点审计记录，其中 Kiro、Droid 和 OMP 还按请求去重。"
         }
         ("fork" | "rewind", _) => {
-            "九个 SDK 按原生历史标识操作。Codex 选轮次 ID，Claude、CodeBuddy、Droid、OpenCode 选原生消息标识，Grok 选数字提示序号或 prompt:N，Agy 选 step:N，Kiro 选已持久化的原生消息 ID，OMP 选原生条目 ID（仅支持 fork，不支持 rewind）。Kiro 的回退从所选整轮分支，OpenCode 暂存对话回退，Droid 回退创建新会话。--last-seen 仅用于 Claude 回退。除 Codex 外各分支接口接受 --request-id。回退接受该参数的来源是 claude、grok、agy、kiro、codebuddy、droid。"
+            "九个 SDK 按原生历史标识操作。Codex 选轮次 ID，Claude、CodeBuddy、Droid、OpenCode 选原生消息标识，Grok 选数字提示序号或 prompt:N，Agy 选 step:N，Kiro 选已持久化的原生消息 ID，OMP 选原生条目 ID（仅支持 fork，不支持 rewind）。Kiro 的回退在所选轮次之前建立新会话，OpenCode 暂存对话回退，Droid 回退创建新会话。--last-seen 仅用于 Claude 回退。除 Codex 外各分支接口接受 --request-id。回退接受该参数的来源是 claude、grok、agy、kiro、codebuddy、droid。"
         }
         _ => "",
     }

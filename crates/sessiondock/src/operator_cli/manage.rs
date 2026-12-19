@@ -246,7 +246,7 @@ async fn history_action(cmd: &str, args: &Args, client: &Client, uid: &str) -> R
                 "kiro" => {
                     method = "fork";
                     body["intent"] = json!("rewind");
-                    body["messageId"] = json!(before);
+                    body["before"] = json!(before);
                 }
                 _ => {
                     method = "revert";

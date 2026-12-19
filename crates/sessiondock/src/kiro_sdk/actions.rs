@@ -1033,9 +1033,11 @@ impl Bridge {
         cwd: &str,
         payload: &Value,
     ) -> Result<Value, String> {
-        if ["before", "nth_user", "turn_index", "prompt_index"]
+        let rewind = payload["intent"] == "rewind";
+        if ["nth_user", "turn_index", "prompt_index"]
             .iter()
             .any(|key| payload.get(*key).is_some_and(|value| !value.is_null()))
+            || !payload["before"].is_null() && (!rewind || !payload["messageId"].is_null())
         {
             return Err(
                 "kiro_sdk_fork_position_unavailable: Kiro 按整轮分支，请使用原生 messageId".into(),
@@ -1052,27 +1054,51 @@ impl Bridge {
             .as_str()
             .filter(|value| !value.is_empty())
             .ok_or("Kiro 分叉请求缺少稳定 request_id")?;
-        let rewind = payload["intent"] == "rewind";
-        if rewind && !payload["messageId"].is_string() {
+        let before = payload["before"].as_str().filter(|id| !id.is_empty());
+        if rewind && before.is_none() && !payload["messageId"].is_string() {
             return Err("Kiro 回退需要原生 messageId".into());
         }
         let mut params = json!({"sessionId":source.sid, "cwd":cwd, "mcpServers":[]});
-        if let Some(message_id) = payload.get("messageId").filter(|value| !value.is_null()) {
+        let (method, message_id) = if let Some(selected) = before {
+            let catalog = self.catalog.clone();
+            let entry = source.clone();
+            let selected = selected.to_owned();
+            match tokio::task::spawn_blocking(move || catalog.rewind_before(&entry, &selected))
+                .await
+                .map_err(|error| error.to_string())??
+            {
+                Some(id) => ("session/fork", Some(id)),
+                None => {
+                    let mut settings = json!({"policyPreset":super::startup_policy(payload)});
+                    if let Some(model) = source.metadata["_meta"]["kiro"]["modelId"]
+                        .as_str()
+                        .or_else(|| source.metadata["model"].as_str())
+                    {
+                        settings["modelId"] = json!(model);
+                    }
+                    params = json!({"cwd":cwd,"mcpServers":[],"_meta":{"kiro":settings}});
+                    ("session/new", None)
+                }
+            }
+        } else if let Some(message_id) = payload.get("messageId").filter(|value| !value.is_null()) {
             let message_id = message_id
                 .as_str()
                 .filter(|value| !value.is_empty())
                 .ok_or("Kiro 分支需要非空原生 messageId")?;
-            // Kiro V3 rewind retains the selected turn in a new session.
-            // The extension lives under _meta, not the standard fork fields.
+            ("session/fork", Some(message_id.to_owned()))
+        } else {
+            ("session/fork", None)
+        };
+        if let Some(message_id) = message_id {
             params["_meta"] = json!({"kiro":{"messageId":message_id,"createdReason":"rewind"}});
         }
         let result = self
             .mutate_once(
                 &format!("fork:{}:{request_id}", source.uid),
-                "session/fork",
+                method,
                 cwd,
                 params,
-                rewind,
+                rewind.then_some(source.sid.as_str()),
             )
             .await?;
         let sid = result["sessionId"]
@@ -1111,7 +1137,7 @@ impl Bridge {
             "session/delete",
             &entry.cwd,
             json!({"sessionId":entry.sid}),
-            false,
+            None,
         )
         .await?;
         self.catalog.mark_deleted(uid).await?;

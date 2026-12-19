@@ -3489,6 +3489,7 @@ async function followSelectedTimeline(followFork = true, operation = null) {
   // let a background poll detach the editor before the action restores text.
   const pending = typeof CodexSdkActions !== 'undefined' && CodexSdkActions.pending;
   if (pending?.timelineUid === current.uid && pending !== operation) return false;
+  if (current.source === 'kiro' && SdkView.uid === current.uid && SdkView.active?.nativeActionPending) return false;
   // 手机停在列表页时不把人拽进详情；父会话已从列表消失，点开分支即可。
   if (MOBILE.matches && store.get('mobilePage', 'list') !== 'detail') return false;
   const heading = $('#detail > .dhead');

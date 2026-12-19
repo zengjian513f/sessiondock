@@ -272,7 +272,7 @@ Agy 的 `step_update.usage` 是步骤统计，`result.usage` 是累计统计；�
 [原生动作](../crates/sessiondock/src/codex_sdk/actions.rs)、
 [HTTP 动作](../crates/sessiondock/src/api/codex_sdk_actions.rs)。
 CodeBuddy 2.182.0 的原生 CLI fork 与 `rewind(scope:Conversation)` 已接入相同消息入口，
-按原生检查点返回可用性；Kiro 保留其原生整轮分支/隐藏源会话语义，Droid 保留原生分支及可选择文件恢复的语义。
+按原生检查点返回可用性；Kiro 分支保留所选整轮，回退从所选消息之前继续并隐藏源会话，Droid 保留原生分支及可选择文件恢复的语义。
 
 Grok 回退默认 `RewindMode::All`，OpenCode revert 可涉及文件；实现时必须保持
 该表的 conversation-only 口径。审查尤其不能只因接口名含 review 就认定可启动审查。

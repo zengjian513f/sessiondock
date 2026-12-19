@@ -228,8 +228,8 @@ def check_history(cmd, page, source, peer, root, cwd):
     sid = raw['session_id']
     if source == 'kiro':
         rows = (peer.sessions/'bucket_v3'/sid/'messages.jsonl').read_text().splitlines()
-        boundary = next(row['id'] for row in map(json.loads, rows) if row['message']['kind'] == 'user'
-                        and 'matrix retained conversation' in str(row['message']['data']))
+        boundary = next(row['id'] for row in map(json.loads, rows) if row['payload']['type'] == 'user'
+                        and 'matrix retained conversation' in row['payload']['content'])
     elif source == 'agy':
         boundary = f"step:{user['native']['step_index']}"
     elif source == 'grok':
@@ -261,7 +261,10 @@ def check_history(cmd, page, source, peer, root, cwd):
         if source == 'agy':
             return (peer.native/'brain'/native_sid/'.system_generated/logs/transcript_full.jsonl').read_text()
         if source == 'kiro':
-            return (peer.sessions/'bucket_v3'/native_sid/'messages.jsonl').read_text()
+            directory = peer.sessions/'bucket_v3'/native_sid
+            assert (directory/'session.json').is_file()
+            messages = directory/'messages.jsonl'
+            return messages.read_text() if messages.is_file() else ''
         return json.dumps(cmd('history', uid))
 
     fork_boundary = 'prompt:'+boundary if source == 'grok' else boundary
@@ -292,6 +295,8 @@ def check_history(cmd, page, source, peer, root, cwd):
     result = cmd('rewind', uid, *options, '--confirm')
     if source in ('kiro', 'droid'):
         assert result.get('uid') and result['uid'] != uid, result
+        if source == 'kiro':
+            assert 'matrix retained conversation' not in contents(result['uid'], result['session_id'])
     else:
         assert result.get('ok') or result.get('reverted'), result
     page.reload(wait_until='domcontentloaded')

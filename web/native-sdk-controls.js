@@ -585,7 +585,8 @@ const NativeSdkControls = {
     const generation=view.generation,droid=view.uid.startsWith('droid:');
     const agyCompact=method==='compact' && view.uid.startsWith('agy:');
     const agyRevert=method==='revert' && view.uid.startsWith('agy:');
-    const trackPending=droid || agyCompact || agyRevert;
+    const kiroRewind=method==='fork' && view.uid.startsWith('kiro:') && !!body.hide_source;
+    const trackPending=droid || agyCompact || agyRevert || kiroRewind;
     const reverting = '正在回退对话…';
     view.setFeedback('');
     if (['fork', 'revert', 'compact'].includes(method)) {
@@ -601,7 +602,7 @@ const NativeSdkControls = {
     if(agyCompact && view.capabilities.compact===true && view.raw?.compact_available!==true){
       view.setFeedback('压缩需要此会话已有 Agy SDK 运行实例。',true);return false;
     }
-    if((droid || agyRevert) && view.nativeActionPending){view.setNotice('会话操作正在进行，请稍候。');return false;}
+    if((droid || agyRevert || kiroRewind) && view.nativeActionPending){view.setNotice('会话操作正在进行，请稍候。');return false;}
     if(droid && method==='fork' && (body.before!=null || body.prompt_index!=null) && !view.capabilities.fork_before){view.setFeedback('当前原生接口尚未提供按消息分支，输入已保留。',true);return false;}
     const kiroAllowed=view.uid.startsWith('kiro:') && method==='compact' && view.capabilities.compact!==false;
     if(!this.supportsAction(view,method) && !kiroAllowed){view.setFeedback('当前原生接口未提供此操作',true);return false;}
@@ -609,9 +610,9 @@ const NativeSdkControls = {
     try{
       if(droid && method==='compact' && view.capabilities.compact_creates_session && !await appConfirm('压缩当前上下文？原生将压缩会话记录；若生成新会话，将切换到新会话继续。',{ok:'压缩'}))return false;
       if(method==='fork'){
-        const kiro=view.uid.startsWith('kiro:') && body.messageId;
+        const kiro=view.uid.startsWith('kiro:') && (body.messageId || body.before);
         const text=kiro ? body.hide_source
-          ? '回退并从所选轮次继续？新会话保留该轮及回复，原会话会隐藏。原会话内容和工作区文件保持不变。'
+          ? '回退到所选消息之前？新会话会带回这条输入，原会话会隐藏。原会话内容和工作区文件保持不变。'
           : '从所选轮次创建分支？新会话保留该轮及回复，原会话保持不变。'
           : body.after_reply
             ? '保留到此回复创建分支？将在新会话中继续，此回复之后的对话不会进入新分支，原会话保持不变。'
@@ -664,7 +665,7 @@ const NativeSdkControls = {
         body.last_seen_user_message_uuid=messages.map(item=>this.messageIdentity(view,item)).filter(Boolean).at(-1);
       }
       const {restore_text,hide_source,command_text,after_reply,...nativeBody}=body;
-      if (method === 'fork' && view.uid.startsWith('kiro:') && hide_source) nativeBody.intent = 'rewind';
+      if (kiroRewind) nativeBody.intent = 'rewind';
       const sourceUid=view.uid;
       const rewindBefore = method === 'revert' ? body.message_id
         : method === 'rewind' && !droid && body.prompt_index != null ? `prompt:${body.prompt_index}` : null;
@@ -892,8 +893,8 @@ const NativeSdkControls = {
     if(view.uid.startsWith('kiro:')){
       if(item.message_id && view.capabilities.fork && view.capabilities.fork_at_message)
         SdkUI.decorateUserBubble(view,node,[
-          ['回退',()=>this.action(view,'fork',{messageId:item.message_id,hide_source:true}),
-            '回退到此轮：保留本轮及助手回复创建新会话，并隐藏原会话（原会话与工作区文件不变）'],
+          ['回退',()=>this.action(view,'fork',{before:item.message_id,hide_source:true,restore_text:item.text || ''}),
+            '回退到此轮之前：创建新会话并带回这条输入，原会话隐藏'],
           ['分支',()=>this.action(view,'fork',{messageId:item.message_id}),
             '从本轮创建分支：保留本轮及助手回复在新会话继续，原会话保持可见'],
         ]);

@@ -393,7 +393,12 @@ impl Bridge {
             Err(e) => return Err(e.to_string()),
         };
         let intent: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        if intent["rewind"] != true || intent["params"]["sessionId"] != sid {
+        if intent["rewind"] != true
+            || intent["rewind_source"]
+                .as_str()
+                .or_else(|| intent["params"]["sessionId"].as_str())
+                != Some(sid)
+        {
             return Ok(None);
         }
         let Some(id) = intent["result"]["sessionId"]
@@ -417,7 +422,7 @@ impl Bridge {
         method: &str,
         cwd: &str,
         params: Value,
-        rewind: bool,
+        rewind_source: Option<&str>,
     ) -> Result<Value, String> {
         let key = format!("mutation:{operation_id}");
         let lock = self.lock_for(&key);
@@ -432,7 +437,8 @@ impl Bridge {
                 false,
             ),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (
-                json!({"method":method,"params":params,"cwd":cwd,"rewind":rewind,"host_key":format!("kiro_mutation_{}",random_key()?)}),
+                json!({"method":method,"params":params,"cwd":cwd,"rewind":rewind_source.is_some(),
+                    "rewind_source":rewind_source,"host_key":format!("kiro_mutation_{}",random_key()?)}),
                 true,
             ),
             Err(e) => return Err(e.to_string()),
@@ -440,7 +446,12 @@ impl Bridge {
         if intent["method"] != method
             || intent["params"] != params
             || intent["cwd"] != cwd
-            || (intent["rewind"] == true) != rewind
+            || (intent["rewind"] == true) != rewind_source.is_some()
+            || rewind_source.is_some()
+                && intent["rewind_source"]
+                    .as_str()
+                    .or_else(|| intent["params"]["sessionId"].as_str())
+                    != rewind_source
         {
             return Err("Kiro mutation request reused with different arguments".into());
         }
@@ -494,7 +505,10 @@ impl Bridge {
             .unwrap()
             .insert(key.clone(), session.clone());
         let init=session.request_once("mutation:initialize","initialize",json!({"protocolVersion":1,"clientInfo":{"name":"sessiondock","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{}})).await?;
-        let advertised = if let Some(name) = method.strip_prefix("session/") {
+        let advertised = if method == "session/new" {
+            init["agentCapabilities"]["sessionCapabilities"]["fork"]["_meta"]["kiro"]["messageId"]
+                == true
+        } else if let Some(name) = method.strip_prefix("session/") {
             init["agentCapabilities"]["sessionCapabilities"][name].is_object()
         } else {
             init["agentCapabilities"]["_meta"]["kiro"]["extensionMethods"]

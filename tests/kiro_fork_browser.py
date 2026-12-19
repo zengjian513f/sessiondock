@@ -50,7 +50,7 @@ def exercise(browser, base, fixture, label, width, theme, screenshots, baseline=
         expect(no_identity).to_have_count(1)
         expect(no_identity.locator('.sdk-bubble-menu')).to_have_count(0)
     # Older turns are projected history; newer turns arrive in the live snapshot.
-    turn = 4 if theme == 'light' else 43
+    turn = 4 if theme == 'light' else 44
     bubble = page.locator('.sdk-history .msg[data-role="user"], .sdk-live .msg[data-role="user"]').filter(has_text=f'审查第 {turn:02d} 轮：')
     expect(bubble).to_have_count(1)
     menu = bubble.locator('.sdk-bubble-menu')
@@ -67,6 +67,8 @@ def exercise(browser, base, fixture, label, width, theme, screenshots, baseline=
     expect(menu.get_by_role('button', name='回退', exact=True)).to_be_visible()
     expect(menu.get_by_role('button', name='分支', exact=True)).to_be_visible()
     action = '回退' if width == 390 else '分支'
+    retained = turn - 1 if action == '回退' else turn
+    draft = f'审查第 {turn:02d} 轮：核对会话历史、工具调用与恢复边界。' if action == '回退' else ''
     requests = []
     page.on('request', lambda request: requests.append(request.post_data_json)
             if request.url.endswith('/api/native-sdk/fork') else None)
@@ -75,7 +77,7 @@ def exercise(browser, base, fixture, label, width, theme, screenshots, baseline=
     page.locator('#sdk-input').fill('取消时保留草稿')
     menu.get_by_role('button', name=action, exact=True).click()
     confirmation = page.locator('dialog.app-popup[open]')
-    expect(confirmation).to_contain_text('新会话保留该轮及回复')
+    expect(confirmation).to_contain_text('新会话会带回这条输入' if action == '回退' else '新会话保留该轮及回复')
     if action == '回退': expect(confirmation).to_contain_text('原会话会隐藏')
     assert not requests
     if screenshots: page.screenshot(path=str(screenshots / f'{label}-{width}-{theme}-confirm.png'), full_page=True)
@@ -106,10 +108,14 @@ def exercise(browser, base, fixture, label, width, theme, screenshots, baseline=
     new_uid = result['uid']
     assert new_uid != uid and ('~' in new_uid) == ('~' in uid), result
     page.wait_for_function('uid => S.sel === uid && SdkView.uid === uid && SdkView.connected && !SdkView.readOnly', arg=new_uid)
-    expect(page.locator('.sdk-live')).to_contain_text(f'第 {turn:02d} 轮审查完成')
-    expect(page.locator('#sdk-input')).to_have_value('')
+    expect(page.locator('.sdk-live')).to_contain_text(f'第 {retained:02d} 轮审查完成')
+    expect(page.locator('#sdk-input')).to_have_value(draft)
+    if draft:
+        wait_for_async(page, '''async ([uid, text]) =>
+            (await readServerComposerDraft(uid)).value?.text === text''',
+            arg=[new_uid, draft], polling=250)
     expect(page.locator('.native-history-warning:visible')).to_have_count(0)
-    page.wait_for_function('turn => !SdkView.items.some(i => i.text?.includes(`审查第 ${String(turn+1).padStart(2,"0")} 轮：`))', arg=turn)
+    expect(page.locator('.sdk-msgs')).not_to_contain_text(f'审查第 {retained + 1:02d} 轮：')
     try:
         page.wait_for_function('([uid, visible]) => { const row=S.sessions.find(s=>s.uid===uid); return row?.fork_parent && !!row.fork_parent_visible===visible; }', arg=[uid, action == '分支'])
     except Exception:
@@ -147,13 +153,14 @@ def exercise(browser, base, fixture, label, width, theme, screenshots, baseline=
     assert info['session']['starred'] is True, info
     mark = page.request.post(base + '/api/session/star', params=scope, data={'sid':new_uid,'starred':False})
     assert mark.ok, mark.text()
-    assert request['messageId'] == f'user-{turn:02d}', request
+    assert request['before' if action == '回退' else 'messageId'] == f'user-{turn:02d}', request
     params = fixture.received('session/fork')[-1]['params']
-    assert params['_meta']['kiro'] == {'messageId': f'user-{turn:02d}', 'createdReason': 'rewind'}, params
+    anchor = f'answer-{retained:02d}' if action == '回退' else f'user-{turn:02d}'
+    assert params['_meta']['kiro'] == {'messageId': anchor, 'createdReason': 'rewind'}, params
     assert 'messageId' not in params and 'before' not in params
     native_fork = fixture.sessions / 'bucket_v3' / result['session_id'] / 'messages.jsonl'
     rows = [json.loads(line) for line in native_fork.read_text().splitlines()]
-    assert len(rows) == (turn + 1) * 2 and rows[-1]['id'] == f'answer-{turn:02d}'
+    assert len(rows) == (retained + 1) * 2 and rows[-1]['id'] == f'answer-{retained:02d}'
     assert (fixture.v3_dir / 'messages.jsonl').read_bytes() == native_before
     forks = len(fixture.received('session/fork'))
     assert api(page, 'fork', request)['uid'] == new_uid
@@ -169,7 +176,8 @@ def exercise(browser, base, fixture, label, width, theme, screenshots, baseline=
           live:[...S.liveSdk], row:S.sessions.find(s=>s.uid===S.sel),
           text:document.querySelector('#detail')?.innerText})'''), flush=True)
         raise
-    expect(page.locator('.sdk-live')).to_contain_text(f'第 {turn:02d} 轮审查完成')
+    expect(page.locator('.sdk-live')).to_contain_text(f'第 {retained:02d} 轮审查完成')
+    expect(page.locator('#sdk-input')).to_have_value(draft)
     page.wait_for_function('([uid, visible]) => { const row=S.sessions.find(s=>s.uid===uid); return row?.fork_parent && !!row.fork_parent_visible===visible; }', arg=[uid, action == '分支'])
     if action == '回退':
         page.locator('#a-fork-chain').click()
@@ -259,20 +267,21 @@ def exercise_live_prompt(browser, base, fixture, label, screenshots):
         page.screenshot(path=str(screenshots / f"{label}-new-message.png"), full_page=True)
     button.click()
     confirmation = page.locator("dialog.app-popup[open]")
-    expect(confirmation).to_contain_text("新会话保留该轮及回复")
+    expect(confirmation).to_contain_text("新会话会带回这条输入" if action == "回退" else "新会话保留该轮及回复")
     assert len(fixture.received("session/load")) == loads_before, "Message actions required reopening the source"
     if screenshots:
         page.screenshot(path=str(screenshots / f"{label}-new-message-confirm.png"), full_page=True)
     with page.expect_response(lambda r: r.url.endswith("/api/native-sdk/fork")) as fork:
         confirmation.get_by_role("button", name=action, exact=True).click()
     assert fork.value.ok, fork.value.text()
-    assert fork.value.request.post_data_json["messageId"] == first["id"]
+    assert fork.value.request.post_data_json["before" if action == "回退" else "messageId"] == first["id"]
     result = fork.value.json()
     page.wait_for_function("uid => SdkView.uid === uid && SdkView.connected", arg=result["uid"])
-    expect(bubbles).to_have_count(1)
-    expect(replies).to_have_count(1)
+    expect(bubbles).to_have_count(0 if action == "回退" else 1)
+    expect(replies).to_have_count(0 if action == "回退" else 1)
+    expect(page.locator("#sdk-input")).to_have_value(text if action == "回退" else "")
     target = fixture.sessions / "bucket_v3" / result["session_id"] / "messages.jsonl"
-    assert json.loads(target.read_text().splitlines()[-1])["id"] == first_reply["id"]
+    assert json.loads(target.read_text().splitlines()[-1])["id"] == (rows[-5]["id"] if action == "回退" else first_reply["id"])
     print(f"PASS {label}: {action} from a just-sent prompt, with distinct native IDs for duplicate text", flush=True)
     context.close()
 
@@ -470,10 +479,39 @@ def exercise_old_prompt_ids(root, binary, env, fixture, port, screenshots):
                 with page.expect_response(lambda response: response.url.endswith("/api/native-sdk/fork")) as fork:
                     confirmation.get_by_role("button", name=action, exact=True).click()
                 assert fork.value.ok, fork.value.text()
-                assert fork.value.request.post_data_json["messageId"] == ids[index]
+                assert fork.value.request.post_data_json["before" if action == "回退" else "messageId"] == ids[index]
                 page.wait_for_function("uid => SdkView.uid === uid && SdkView.connected", arg=fork.value.json()["uid"])
-                expect(bubbles).to_have_count(index + 1)
+                expect(bubbles).to_have_count(index if action == "回退" else index + 1)
+                if action == "分支":
+                    first_branch = fork.value.json()["session_id"]
                 context.close()
+
+            page = browser.new_page()
+            page.goto(base, wait_until="domcontentloaded")
+            uid = wait_for_kiro_uid(page, first_branch)
+            page.locator(f'#side .item[data-uid="{uid}"]').click()
+            start_sdk(page)
+            new_count = len(fixture.received("session/new"))
+            def refresh_before_receipt(route):
+                response = route.fetch()
+                assert response.ok, response.text()
+                page.evaluate("loadSessions(true)")
+                assert page.evaluate("S.sel") == uid
+                route.fulfill(response=response)
+            page.route("**/api/native-sdk/fork", refresh_before_receipt)
+            page.locator('.sdk-live .msg[data-role="user"]').get_by_role("button", name="回退", exact=True).click()
+            with page.expect_response(lambda response: response.url.endswith("/api/native-sdk/fork")) as rewind:
+                page.locator("dialog.app-popup[open]").get_by_role("button", name="回退", exact=True).click()
+            assert rewind.value.ok, rewind.value.text()
+            receipt = rewind.value.json()
+            page.wait_for_function("uid => SdkView.uid === uid && SdkView.connected", arg=receipt["uid"])
+            expect(page.locator('.sdk-msgs .msg[data-role="user"]')).to_have_count(0)
+            expect(page.locator("#sdk-input")).to_have_value(text)
+            assert len(fixture.received("session/new")) == new_count + 1
+            page.unroute("**/api/native-sdk/fork")
+            assert api(page, "fork", rewind.value.request.post_data_json)["uid"] == receipt["uid"]
+            assert len(fixture.received("session/new")) == new_count + 1
+            page.close()
         browser.close()
     print("PASS node and Hub: recovered old prompt IDs without reloading the native session", flush=True)
 
@@ -500,11 +538,13 @@ def main():
             for kind, mid, text in [('user', 'user', f'审查第 {turn:02d} 轮：核对会话历史、工具调用与恢复边界。'),
                                     ('assistant', 'answer', f'第 {turn:02d} 轮审查完成，保留此前已确认的上下文。')]:
                 rows.append({'id': None if kind == 'user' and turn == 42 else f'{mid}-{turn:02d}', 'timestamp': '2026-10-22T00:00:00Z',
-                             'message': {'kind': kind, 'data': {'content': [{'kind': 'text', 'data': text}]}}})
+                             'payload': {'type': kind, 'content': text}})
         (fixture.v3_dir / 'messages.jsonl').write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows))
         initialize('--initialize-lifecycle', root / 'ledger', args.binary.resolve())
         port = free_port()
         env = {**fixture.env, **node_env(root, port, '127.0.0.0/8'),
+               'SESSIONDOCK_KIRO_ROOT': str(fixture.sessions),
+               'SESSIONDOCK_FILE_ROOTS': str(root), 'SESSIONDOCK_FILE_WRITE_ROOTS': str(root),
                'SESSIONDOCK_SDKHOST_BIN': str(sdkhost),
                'SESSIONDOCK_NATIVE_SDKS': 'auto', 'SESSIONDOCK_LIFECYCLE_DIR': str(root / 'ledger'),
                'SESSIONDOCK_STATE_DIR': str(root / 'state'), 'SESSIONDOCK_PTYHOST_DIR': str(fixture.host_dir)}
