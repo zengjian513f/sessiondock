@@ -543,7 +543,7 @@ class FakeKiroAcp:
         blocks = message["params"].get("prompt") or []
         text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict)).strip()
         mid = self.append_v3_message("user", text)
-        if mid:
+        if mid and not (self.sessions_root / "omit-user-message-id").exists():
             gate = self.sessions_root / "wait-user-message-id"
             deadline = time.monotonic() + 15
             while gate.exists() and time.monotonic() < deadline:

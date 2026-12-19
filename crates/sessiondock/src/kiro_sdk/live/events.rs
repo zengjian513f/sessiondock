@@ -286,13 +286,7 @@ impl LiveState {
             .as_str()
             .or_else(|| u["type"].as_str())
             .unwrap_or("");
-        let is_replay = self.loading
-            || params["_meta"]["kiro"]["replay"].as_bool() == Some(true)
-            || u["_meta"]["kiro"]["replay"].as_bool() == Some(true)
-            || params["_meta"]["isReplay"].as_bool() == Some(true)
-            || u["_meta"]["isReplay"].as_bool() == Some(true)
-            || params["isReplay"].as_bool() == Some(true)
-            || u["isReplay"].as_bool() == Some(true);
+        let is_replay = self.loading || marked_replay(params, u);
         self.message_time =
             crate::sdk_message_time::MessageTime::new(u, if is_replay { None } else { received });
 
@@ -384,21 +378,16 @@ impl LiveState {
                     self.interrupt_subtasks();
                 }
                 if !is_replay {
-                    let meta = &u["_meta"]["kiro"];
                     if self.running
                         && self.active_prompt.is_some()
-                        && meta["kind"] == "user_message_id_assigned"
-                        && let Some(id) = meta["userMessageId"].as_str().filter(|id| !id.is_empty())
+                        && let Some(id) = assigned_prompt_id(params)
                         && let Some(index) = self
                             .items
                             .iter()
                             .rposition(|item| item["role"] == "user" && item["steered"] != true)
-                        && self.items[index]["message_id"].is_null()
                     {
                         // Kiro confirms its persisted ID after SessionDock has shown the prompt.
-                        self.items.edit_metadata(index)["message_id"] = json!(id);
-                        self.history_dirty.insert(index);
-                        self.projection_dirty = true;
+                        self.set_prompt_message_id(index, id);
                     }
                     for (id, text, status) in steering_updates(u) {
                         self.update_steer(id, text, status);
@@ -856,6 +845,27 @@ fn extract_question_options(obj: &Value) -> Vec<Value> {
             }
         })
         .collect()
+}
+
+fn marked_replay(params: &Value, update: &Value) -> bool {
+    [params, update].iter().any(|value| {
+        value["_meta"]["kiro"]["replay"] == true
+            || value["_meta"]["isReplay"] == true
+            || value["isReplay"] == true
+    })
+}
+
+pub(super) fn assigned_prompt_id(params: &Value) -> Option<&str> {
+    let update = params.get("update").unwrap_or(params);
+    let meta = &update["_meta"]["kiro"];
+    if update["sessionUpdate"] == "session_info_update"
+        && meta["kind"] == "user_message_id_assigned"
+        && meta["agentSubtaskId"].is_null()
+        && !marked_replay(params, update)
+    {
+        return meta["userMessageId"].as_str().filter(|id| !id.is_empty());
+    }
+    None
 }
 
 pub(super) fn steering_updates(update: &Value) -> Vec<(&str, Option<&str>, &'static str)> {

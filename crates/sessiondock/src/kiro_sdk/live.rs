@@ -27,6 +27,8 @@ pub(super) struct LiveState {
     #[serde(default)]
     steer_evidence: bool,
     #[serde(default)]
+    prompt_id_evidence: bool,
+    #[serde(default)]
     pub(super) effort_evidence: bool,
     #[serde(default)]
     pub(super) subtasks: std::collections::BTreeMap<String, Subtask>,
@@ -156,6 +158,7 @@ impl LiveState {
         Self {
             transcript_version: 2,
             steer_evidence: true,
+            prompt_id_evidence: true,
             effort_evidence: true,
             subtasks: Default::default(),
             journal: Vec::new(),
@@ -325,7 +328,116 @@ impl LiveState {
             .filter_map(|block| block["text"].as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        self.begin_turn(&text, rpc.request_key.as_deref(), None, None, None);
+        let request_id = rpc
+            .key
+            .strip_prefix("prompt:")
+            .or(rpc.request_key.as_deref());
+        self.begin_turn(&text, request_id, None, None, None);
+    }
+
+    /// Recover assigned IDs from the original prompt receipts on reattachment.
+    pub(super) fn upgrade_prompt_ids(&mut self, stdout: &std::path::Path) {
+        use std::io::{BufRead, BufReader, Read};
+        if self.prompt_id_evidence {
+            return;
+        }
+        let missing: HashMap<_, _> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item["role"] == "user" && item["message_id"].is_null())
+            .filter_map(|(index, item)| Some((item["request_id"].as_str()?, index)))
+            .collect();
+        if missing.is_empty() {
+            self.prompt_id_evidence = true;
+            return;
+        }
+        let opened = self.journal.iter().find_map(|rpc| {
+            if matches!(
+                rpc.frame["method"].as_str(),
+                Some("session/load" | "session/new")
+            ) && rpc.response.as_ref()?.get("result").is_some()
+            {
+                rpc.id
+            } else {
+                None
+            }
+        });
+        let Some(opened) = opened else { return };
+        let mut prompts = self
+            .journal
+            .iter()
+            .filter(|rpc| {
+                rpc.frame["method"] == "session/prompt"
+                    && rpc.frame["params"]["sessionId"] == self.session_id
+            })
+            .filter_map(|rpc| {
+                let id = rpc.id?;
+                let target = rpc
+                    .key
+                    .strip_prefix("prompt:")
+                    .and_then(|key| missing.get(key))
+                    .copied();
+                Some((id, target))
+            })
+            .peekable();
+        let reader = sdkhost_client::segments::Reader::new(stdout.to_path_buf());
+        let mut consumed = reader.take(self.stdout_offset);
+        let mut started = false;
+        let mut candidates = HashSet::new();
+        let mut restored = Vec::new();
+        for line in BufReader::new(&mut consumed).lines() {
+            let Ok(line) = line else { return };
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let reply = frame["id"]
+                .as_u64()
+                .filter(|_| frame.get("method").is_none());
+            if !started {
+                started = reply == Some(opened);
+                continue;
+            }
+            let Some(&(rpc, target)) = prompts.peek() else {
+                break;
+            };
+            if reply == Some(rpc) {
+                if let Some(index) = target
+                    && candidates.len() == 1
+                {
+                    restored.push((index, candidates.drain().next().unwrap()));
+                }
+                candidates.clear();
+                prompts.next();
+            } else if target.is_some()
+                && frame["method"] == "session/update"
+                && frame["params"]["sessionId"] == self.session_id
+                && let Some(id) = events::assigned_prompt_id(&frame["params"])
+            {
+                candidates.insert(id.to_owned());
+            }
+        }
+        // Only the last, checkpointed active prompt may lack a reply.
+        if consumed.limit() == 0
+            && let Some((rpc, Some(index))) = prompts.next()
+            && Some(rpc) == self.active_prompt
+            && prompts.next().is_none()
+            && candidates.len() == 1
+        {
+            restored.push((index, candidates.drain().next().unwrap()));
+        }
+        for (index, id) in restored {
+            self.set_prompt_message_id(index, &id);
+        }
+        self.prompt_id_evidence = true;
+    }
+
+    fn set_prompt_message_id(&mut self, index: usize, id: &str) {
+        if self.items[index]["message_id"].is_null() {
+            self.items.edit_metadata(index)["message_id"] = json!(id);
+            self.history_dirty.insert(index);
+            self.projection_dirty = true;
+        }
     }
 
     /// Reconcile legacy user echoes with the native events already consumed

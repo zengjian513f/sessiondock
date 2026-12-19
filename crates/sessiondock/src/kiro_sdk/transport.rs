@@ -241,6 +241,7 @@ impl Session {
         let stdout = dir.join(&clean_key).join("stdout");
         let mut state = tokio::task::spawn_blocking(move || {
             state.upgrade_transcript(&stdout)?;
+            state.upgrade_prompt_ids(&stdout);
             state.upgrade_steer_evidence(&stdout);
             state.repair_prompt_error();
             state.upgrade_effort_evidence(&stdout);

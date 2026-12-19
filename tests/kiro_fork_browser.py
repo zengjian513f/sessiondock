@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+import gzip
 import json
 import time
 import sqlite3
@@ -373,6 +374,110 @@ def recover_native_receipt(root, binary, env, fixture):
     print('PASS recovered confirmed rewind after interrupted publication without another native fork', flush=True)
 
 
+def exercise_old_prompt_ids(root, binary, env, fixture, port, screenshots):
+    from urllib.parse import quote
+
+    text = "补齐原消息的回退与分支"
+    sid = fixture.empty_sid
+    def open_source(page, base):
+        page.goto(base, wait_until="domcontentloaded")
+        uid = wait_for_kiro_uid(page, sid)
+        page.locator(f'#side .item[data-uid="{uid}"]').click()
+        start_sdk(page)
+        return uid
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        with server(SimpleNamespace(root=root), binary, "off", env) as base:
+            page = browser.new_page()
+            open_source(page, base)
+            replies = page.locator('.sdk-live .msg[data-role="assistant"]').filter(has_text=text)
+            omit = fixture.sessions / "omit-user-message-id"
+            for count in (1, 2, 3):
+                if count == 2:
+                    omit.touch()
+                page.locator("#sdk-input").fill(text)
+                page.locator("#sdk-send").click()
+                expect(replies).to_have_count(count)
+                page.wait_for_function("SdkView.raw?.last_turn?.status === 'completed' && !SdkView.running")
+                if count == 2:
+                    omit.unlink()
+            page.locator("#sdk-input").fill("steer-hold")
+            page.locator("#sdk-send").click()
+            expect(page.locator(".sdk-live")).to_contain_text("Partial response before stop")
+            page.wait_for_function("SdkView.running")
+            page.close()
+        before = {method: len(fixture.received(method)) for method in ("session/load", "session/prompt")}
+        native_rows = [json.loads(line) for line in (fixture.empty_dir / "messages.jsonl").read_text().splitlines()]
+        ids = [row["id"] for row in native_rows[::2]]
+        assert len(set(ids)) == 4, ids
+
+        # Simulate an old node checkpoint with the original hosted ACP output intact.
+        stripped = []
+        for database in (root / "state/sdk-adapters/kiro").glob("*.sqlite"):
+            with sqlite3.connect(database) as db:
+                state = db.execute("SELECT json_extract(state, '$.session_id') FROM checkpoint").fetchone()
+                if state != (sid,):
+                    continue
+                db.execute("UPDATE checkpoint SET state=json_remove(state, '$.prompt_id_evidence')")
+                for ordinal, value in db.execute("SELECT ordinal, value FROM items WHERE owner='[]'").fetchall():
+                    row = json.loads(gzip.decompress(value) if isinstance(value, bytes) else value)
+                    if row.get("role") == "user" and (mid := row.pop("message_id", None)):
+                        stripped.append(mid)
+                        db.execute("UPDATE items SET value=? WHERE owner='[]' AND ordinal=?",
+                                   (json.dumps(row), ordinal))
+        assert stripped == [ids[0], ids[2], ids[3]], stripped
+
+        with ExitStack() as stack:
+            base = stack.enter_context(server(SimpleNamespace(root=root), binary, "off", env))
+            hub_root = root / "hub-old-prompts"
+            hub_root.mkdir()
+            hub = Hub(binary.with_name("sessiondock-hub"), hub_root,
+                      [SimpleNamespace(name="KiroNode", token=TOKEN, port=port)])
+            hub.start()
+            stack.callback(hub.stop)
+            for label, url, action, index in (
+                ("node", base, "分支", 0), ("hub", f"http://127.0.0.1:{hub.port}", "回退", 2),
+            ):
+                context = browser.new_context(viewport={"width": 390 if label == "hub" else 1280, "height": 900},
+                                              color_scheme="dark" if label == "hub" else "light")
+                page = context.new_page()
+                uid = open_source(page, url)
+                bubbles = page.locator('.sdk-live .msg[data-role="user"]').filter(has_text=text)
+                expect(bubbles).to_have_count(3)
+                for position in (0, 2):
+                    bubble = bubbles.nth(position)
+                    for name in ("回退", "分支"):
+                        expect(bubble.get_by_role("button", name=name, exact=True)).to_be_visible()
+                expect(bubbles.nth(1).locator(".sdk-bubble-menu")).to_have_count(0)
+                page.wait_for_function("SdkView.running")
+                active = page.locator('.sdk-live .msg[data-role="user"]').filter(has_text="steer-hold")
+                expect(active.get_by_role("button", name="分支", exact=True)).to_be_visible()
+                history = page.request.get(f"{url}/api/messages/{quote(uid, safe='')}")
+                assert history.ok, history.text()
+                assert [row.get("message_id") for row in history.json()["messages"] if row["role"] == "user"] == [
+                    ids[0], None, ids[2], ids[3],
+                ]
+                # Only the branch from the previous iteration can have started a load.
+                assert len(fixture.received("session/load")) == before["session/load"] + (label == "hub")
+                assert len(fixture.received("session/prompt")) == before["session/prompt"]
+                button = bubbles.nth(index).get_by_role("button", name=action, exact=True)
+                button.scroll_into_view_if_needed()
+                if screenshots:
+                    page.screenshot(path=str(screenshots / f"{label}-old-prompt-ids.png"), full_page=True)
+                button.click()
+                confirmation = page.locator("dialog.app-popup[open]")
+                with page.expect_response(lambda response: response.url.endswith("/api/native-sdk/fork")) as fork:
+                    confirmation.get_by_role("button", name=action, exact=True).click()
+                assert fork.value.ok, fork.value.text()
+                assert fork.value.request.post_data_json["messageId"] == ids[index]
+                page.wait_for_function("uid => SdkView.uid === uid && SdkView.connected", arg=fork.value.json()["uid"])
+                expect(bubbles).to_have_count(index + 1)
+                context.close()
+        browser.close()
+    print("PASS node and Hub: recovered old prompt IDs without reloading the native session", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
@@ -429,6 +534,7 @@ def main():
                     finally:
                         browser.close()
             recover_native_receipt(root, args.binary, env, fixture)
+            exercise_old_prompt_ids(root, args.binary, env, fixture, port, args.screenshots)
         finally:
             stop_private_sdkhosts(root)
     print('Kiro message fork browser: PASS')
