@@ -731,6 +731,7 @@ async fn execute(
                             continue;
                         }
                         let mut continuation_launch = None;
+                        let mut previous_model = None;
                         if let Some(input) = fifo_input {
                             let ready = {
                                 let data = live.data.lock().unwrap();
@@ -753,11 +754,13 @@ async fn execute(
                                 continue;
                             }
                             // Settings may change while the foreground RPC is in flight.
-                            let selected = LaunchSettings::requested(&live.data.lock().unwrap(), &input);
+                            let data = live.data.lock().unwrap();
+                            let selected = LaunchSettings::requested(&data, &input);
                             if !selected.can_continue_from(&LaunchSettings::active_for_turn(turn)) {
                                 let _ = reply.send(Err(FIFO_DEFERRED.into()));
                                 continue;
                             }
+                            previous_model = data.model.clone();
                             continuation_launch = Some(selected);
                         } else {
                             let (pending, cancelling, idle, settings_pending) = {
@@ -808,10 +811,17 @@ async fn execute(
                                 }
                                 let receipt = json!({"accepted":true,"queued":true,"sdkhost":process.host_dir.is_some(),
                                     "request_id":steer.id,"session_id":live.sid,"consumption":"unverified","capabilities":capabilities()});
-                                let steers_snapshot = {
+                                {
                                     let mut data = live.data.lock().unwrap();
                                     data.foreground_idle = false;
-                                    data.active_launch = Some(LaunchSettings::active_for_turn(turn));
+                                    let active = LaunchSettings::active_for_turn(turn);
+                                    // Like ordinary turns, a FIFO model choice becomes the
+                                    // default unless settings changed during the native call.
+                                    let model_changed = steer.fifo && data.model == previous_model && data.model != active.model;
+                                    if model_changed {
+                                        data.model = active.model.clone();
+                                    }
+                                    data.active_launch = Some(active);
                                     if steer.fifo || steer.after_cancel {
                                         foreground = steer.id.clone();
                                         data.cancelling = false;
@@ -821,23 +831,18 @@ async fn execute(
                                     data.steers.push(steer.clone());
                                     data.receipts.insert(steer.id.clone(), receipt.clone());
                                     data.steer_outcomes.insert(steer.id.clone(), Ok(receipt.clone()));
+                                    if let Err(error) = write_binding(
+                                        process.adapter_dir.as_deref(), &live.sid, &live.cwd, turn, &data.steers,
+                                    ) {
+                                        log_turn("warn", "agy.sdk.steer_binding_failed", live, turn, json!({"steer_id":steer.id,"error":error}));
+                                    }
+                                    if model_changed {
+                                        let settings = LaunchSettings::requested(&data, &Value::Null);
+                                        if let Err(error) = write_settings(process.adapter_dir.as_deref(), &live.sid, &settings) {
+                                            log_turn("warn", "agy.sdk.steer_settings_failed", live, turn, json!({"error":error}));
+                                        }
+                                    }
                                     live.publish(&mut data);
-                                    data.steers.clone()
-                                };
-                                if let Err(error) = write_binding(
-                                    process.adapter_dir.as_deref(),
-                                    &live.sid,
-                                    &live.cwd,
-                                    turn,
-                                    &steers_snapshot,
-                                ) {
-                                    log_turn(
-                                        "warn",
-                                        "agy.sdk.steer_binding_failed",
-                                        live,
-                                        turn,
-                                        json!({"steer_id":steer.id,"error":error}),
-                                    );
                                 }
                                 Ok(receipt)
                             }

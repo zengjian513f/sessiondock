@@ -32,6 +32,8 @@ from sdk_send_gesture_fixtures import exercise_idle_send_gestures, exercise_send
 from sdkhost_fixtures import stop_private_sdkhosts
 from send_browser import initialize
 
+FIFO_SWITCH_MODEL = 'synthetic-relay-high'
+
 
 def capture(page, shots: Path | None, name: str):
     if not shots:
@@ -782,7 +784,7 @@ def check_waiting_steer(page, fixture, uid, shots, label):
     page.emulate_media(color_scheme='light')
 
 
-def check_executor_rebuild(page, fixture, uid, shots, label):
+def check_executor_rebuild(page, fixture, uid, shots, label, restart_server):
     root = fixture.root
     (root / 'init-model').write_text('Synthetic Agy (Low)')
     (root / 'native-echo-store').touch()
@@ -844,6 +846,61 @@ def check_executor_rebuild(page, fixture, uid, shots, label):
     assert not fixture.inputs(text) and not (root / 'release/executor-fifo').exists()
     assert not any(row['kind'] == 'executor-error' for row in fixture.events())
     capture(page, shots, f'{label}-executor-fifo-delivered')
+
+    settings = root / 'state' / 'sdk-adapters' / 'agy' / f'{SID}.settings.json'
+    previous_settings = settings.read_text()
+    previous_mtime = settings.stat().st_mtime_ns
+    wait_snapshot(page, uid, lambda raw: raw['foreground_idle'])
+    # A CLI client can supply the new model on the input itself, bypassing settings.
+    turn_url = '**/api/native-sdk/turn'
+    page.route(turn_url, lambda route: route.continue_(
+        post_data={**route.request.post_data_json, 'model': FIFO_SWITCH_MODEL}))
+    switch_text = 'Switch model in the existing Agy runtime'
+    try:
+        send(page, switch_text)
+    finally:
+        page.unroute(turn_url)
+    expect(messages).to_contain_text('Agy steered: ' + switch_text)
+    switched, = fixture.steers(switch_text)
+    assert (switched['model'], switched['pid'], switched['sid']) == (FIFO_SWITCH_MODEL, active['pid'], active['sid'])
+    expect(page.locator('#sdk-model')).to_have_value('synthetic-relay')
+    expect(page.locator('#sdk-effort')).to_have_value('high')
+    expect(page.locator('[data-agy-next-launch]')).to_be_hidden()
+    assert json.loads(settings.read_text())['model'] == FIFO_SWITCH_MODEL
+    for width, theme in product((1280, 390), ('light', 'dark')):
+        resize_sdk(page, uid, width)
+        page.emulate_media(color_scheme=theme)
+        picker = page.get_by_role('button', name='模型：Synthetic Relay')
+        if not picker.is_visible():
+            page.locator('#sdk-more').click()
+        expect(picker).to_be_visible()
+        capture(page, shots, f'{label}-fifo-model-switched-{width}-{theme}')
+        page.keyboard.press('Escape')
+    resize_sdk(page, uid, 1280)
+    page.emulate_media(color_scheme='light')
+
+    def restore_old_settings():
+        # Reproduce a pre-fix checkpoint in the private fixture.
+        settings.write_text(previous_settings)
+        os.utime(settings, ns=(previous_mtime, previous_mtime))
+
+    page.goto(restart_server(restore_old_settings), wait_until='domcontentloaded')
+    open_sdk(page, fixture, expect, uid=uid)
+    expect(page.locator('#sdk-model')).to_have_value('synthetic-relay')
+    expect(page.locator('[data-agy-next-launch]')).to_be_hidden()
+    wait_snapshot(page, uid, lambda raw: raw['foreground_idle'])
+    following = 'Keep using the switched model'
+    send(page, following)
+    expect(messages).to_contain_text('Agy steered: ' + following)
+    continued, = fixture.steers(following)
+    assert (continued['model'], continued['pid'], continued['sid']) == (FIFO_SWITCH_MODEL, active['pid'], active['sid'])
+
+    # An actual setting saved after delivery still controls the next input.
+    choose(page, 'model', 'synthetic-agy')
+    page.goto(restart_server(), wait_until='domcontentloaded')
+    open_sdk(page, fixture, expect, uid=uid)
+    expect(page.locator('#sdk-model')).to_have_value('synthetic-agy')
+    expect(page.locator('[data-agy-next-launch]')).to_contain_text('Synthetic Relay (High)')
     fixture.release('executor-fifo')
     wait_snapshot(page, uid, lambda raw: not raw['running'])
 
@@ -854,7 +911,7 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
     errors = []
     page.set_default_timeout(15000)
     page.on('pageerror', lambda error: (print('PAGEERROR', error, flush=True), errors.append(error.stack or str(error))))
-    page.on('response', lambda response: print('SDK HTTP error', response.status, response.url, response.text(), flush=True) if '/api/native-sdk/' in response.url and response.status >= 400 else None)
+    page.on('response', lambda response: print('SDK HTTP error', response.status, response.url, flush=True) if '/api/native-sdk/' in response.url and response.status >= 400 else None)
     page.goto(base, wait_until='domcontentloaded')
     page.wait_for_function('T.listLoaded')
     row = page.locator('#side .item[data-uid]').filter(has_text=TITLE).first
@@ -868,7 +925,7 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
     expect(button).to_have_text('发送')
 
     if executor_rebuild_only:
-        check_executor_rebuild(page, fixture, uid, shots, label)
+        check_executor_rebuild(page, fixture, uid, shots, label, restart_server)
         assert not errors, errors
         return
 
@@ -1233,6 +1290,11 @@ def main():
                             'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n'
                             'gemini-4-neon-high\tGemini 4 Neon (High)\n'
                             'gemini-4-carbon-high\tGemini 4 Carbon (High)\n')
+                    elif case == 'executor-rebuild':
+                        (root / 'models.tsv').write_text(
+                            'synthetic-agy-low\tSynthetic Agy (Low)\n'
+                            'synthetic-agy-high\tSynthetic Agy (High)\n'
+                            f'{FIFO_SWITCH_MODEL}\tSynthetic Relay (High)\n')
                     corpus = Corpus(root)
                     corpus.put('navigation-history', 'claude', [
                         claude_row('navigation-history', 'user', 'navigation-user', None, '辅助导航会话。'),
@@ -1279,7 +1341,7 @@ def main():
                             while_stopped()
                         node_base = start_node()
                         return f'http://127.0.0.1:{hub.port}' if hub_mode else node_base
-                    if hub_mode and not model_switch:
+                    if hub_mode and case == 'full':
                         restart_cb = None
 
                     context = browser.new_context(viewport={'width': 1280, 'height': 900}, color_scheme='light', service_workers='block')

@@ -234,6 +234,18 @@ struct Binding {
     steers: Vec<Steer>,
 }
 
+impl Binding {
+    fn newer_fifo_model(&self, settings_written: std::time::SystemTime) -> Option<&str> {
+        let applied = self.turn.continuation_launch.as_ref()?.model.as_deref()?;
+        let delivery = self.steers.iter().rfind(|steer| steer.fifo)?;
+        let received =
+            chrono::DateTime::parse_from_rfc3339(delivery.received_at.as_deref()?).ok()?;
+        // Older adapters checkpointed the switched model only in the binding.
+        // A settings choice written after delivery still takes precedence.
+        (settings_written < received.into()).then_some(applied)
+    }
+}
+
 fn log_turn(level: &str, event: &str, live: &Live, turn: &Turn, mut fields: Value) {
     fields["source"] = json!("agy");
     fields["session_id"] = json!(live.sid);
@@ -685,7 +697,7 @@ impl Bridge {
                 effort: None,
                 mode: None,
             });
-        let live = self.install(key, sid, cwd, settings)?;
+        let live = self.install(key, sid, cwd, settings, binding.as_ref())?;
         live.observe_transcript_model(observed_model);
         if let Some(mut binding) = binding.filter(|_| recover) {
             let mut data = live.data.lock().unwrap();
@@ -740,6 +752,7 @@ impl Bridge {
         sid: String,
         cwd: String,
         mut settings: LaunchSettings,
+        binding: Option<&Binding>,
     ) -> Result<Arc<Live>, String> {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(live) = sessions.native.get(&sid).cloned() {
@@ -750,10 +763,18 @@ impl Bridge {
             return Ok(live);
         }
         if let Some(dir) = &self.process.adapter_dir {
-            match std::fs::read(dir.join(format!("{sid}.settings.json"))) {
+            let path = dir.join(format!("{sid}.settings.json"));
+            match std::fs::read(&path) {
                 Ok(bytes) => {
                     settings = serde_json::from_slice(&bytes)
                         .map_err(|e| format!("agy_sdk_settings: {e}"))?;
+                    if let Some(binding) = binding
+                        && let Ok(written) =
+                            std::fs::metadata(&path).and_then(|meta| meta.modified())
+                        && let Some(model) = binding.newer_fifo_model(written)
+                    {
+                        settings.model = Some(model.into());
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(format!("agy_sdk_settings: {error}")),
@@ -879,6 +900,7 @@ impl Bridge {
                 effort,
                 mode: None,
             },
+            None,
         )?;
         live.observe_init_model(observed_model, false);
         live.diagnostic(diagnostics);

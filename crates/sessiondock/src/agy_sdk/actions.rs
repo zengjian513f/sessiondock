@@ -115,6 +115,7 @@ impl Bridge {
                         effort,
                         mode: None,
                     },
+                    None,
                 )?;
                 forked.observe_init_model(observed_model.clone(), false);
                 forked.observe_transcript_model(model_notice);
