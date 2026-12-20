@@ -269,6 +269,12 @@ impl Quotas {
                 {
                     value = fresh;
                     *completed = Some(Instant::now());
+                    if auto_start::observe_activation(dir, profile.source, &[&value])
+                        .await
+                        .is_err()
+                    {
+                        eprintln!("quota auto-start: {source} cannot save activation");
+                    }
                 }
             }
             value["configured"] = json!(true);

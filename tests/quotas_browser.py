@@ -64,7 +64,11 @@ luna = 'gpt-6-luna'
 codex_model_key = 'codex-30d' if restart else 'codex-7d'
 
 def ping_path(model):
-    return root / (codex_model_key if model == luna else model)
+    if model == luna:
+        return root / codex_model_key
+    if restart and model == gemini:
+        return root / 'gemini-early-reset'
+    return root / model
 
 def ping(model):
     assert args[-1] == 'ping. Reply only pong, without tools.'
@@ -75,7 +79,7 @@ def ping(model):
         log.write(model + '\n')
 
 def pinged(model):
-    return (not restart or model != gemini) and prompts.exists() and ping_path(model).exists()
+    return prompts.exists() and ping_path(model).exists()
 
 def reset_time(model, floating):
     return int(ping_path(model).read_text()) if pinged(model) else floating
@@ -201,6 +205,15 @@ def auto_start_browser(browser, binary, root):
             page.wait_for_timeout(300)
         raise AssertionError(f'quota observation timed out: {arg!r}')
 
+    def wait_for_capture(captured):
+        wait_for(
+            """async captured => {
+                const {agents} = await (await fetch('/api/quotas')).json();
+                return agents.filter(agent => ['agy', 'codex'].includes(agent.source))
+                  .every(agent => Date.parse(agent.captured_at) > Date.parse(captured));
+            }""", captured)
+        wait_for(collector_idle)
+
     try:
         settings.write_text('{"enabled":false,"interval_seconds":1}')
         seed()
@@ -216,7 +229,9 @@ def auto_start_browser(browser, binary, root):
             seed(restart)
             with server() as (base, _):
                 page.goto(base + '/api/quotas')
-                expected = ['3p-fortnight', 'codex:primary'] if restart else ['gemini-weekly', 'codex:secondary']
+                expected = ['gemini-weekly', '3p-fortnight', 'codex:primary'] if restart else [
+                    'gemini-weekly', 'codex:secondary',
+                ]
                 wait_for(
                     """async ids => {
                         const {agents} = await (await fetch('/api/quotas')).json();
@@ -228,7 +243,9 @@ def auto_start_browser(browser, binary, root):
                 pings = (root / 'pings').read_text().splitlines()
                 allowed = ['gpt-6-luna', 'gemini-4-hydrogen-low']
                 if restart:
-                    allowed.extend(['gpt-6-luna', 'claude-sonnet-5-5-low'])
+                    # The 7-day Gemini window was active before this restart.
+                    # The provider reset it early while the service was down.
+                    allowed.extend(['gpt-6-luna', 'gemini-4-hydrogen-low', 'claude-sonnet-5-5-low'])
                 assert sorted(pings) == sorted(allowed), pings
                 assert not Path((root / 'temporary-home').read_text()).exists()
                 assert not (auth.parent / 'history.jsonl').exists()
@@ -246,6 +263,20 @@ def auto_start_browser(browser, binary, root):
                 page.get_by_role('button', name='刷新', exact=True).click()
                 expect(page.locator('#quota-refresh')).to_be_enabled()
                 expect(deadline).to_have_attribute('data-deadline', expected_reset)
+        # The active Codex window can reset again at the same length. The
+        # unresolved Agy attempts stay suppressed across the same restart.
+        (root / 'pings').unlink()
+        for key in ('codex-30d', 'gemini-early-reset', 'claude-sonnet-5-5-low'):
+            (root / key).unlink()
+        attempted = iso(time.time() - 31 * 86400)
+        (quotas / 'auto-start-agy.json').write_text(json.dumps({
+            'gemini-604800': attempted, '3p-1209600': attempted,
+        }))
+        captured = seed(restart=True)
+        with server() as (base, _):
+            page.goto(base + '/api/quotas')
+            wait_for_capture(captured)
+            assert (root / 'pings').read_text().splitlines() == ['gpt-6-luna']
         # A copied configuration must stay inactive on a second node with the same login.
         for source in ('codex', 'agy'):
             (quotas / f'auto-start-{source}.json').unlink()
@@ -253,13 +284,7 @@ def auto_start_browser(browser, binary, root):
         captured = seed(restart=True)
         with server('quota-replica') as (base, _):
             page.goto(base + '/api/quotas')
-            wait_for(
-                """async captured => {
-                    const {agents} = await (await fetch('/api/quotas')).json();
-                    return agents.filter(agent => ['agy', 'codex'].includes(agent.source))
-                      .every(agent => Date.parse(agent.captured_at) > Date.parse(captured));
-                }""", captured)
-            wait_for(collector_idle)
+            wait_for_capture(captured)
             assert not (root / 'pings').exists()
     finally:
         page.close()

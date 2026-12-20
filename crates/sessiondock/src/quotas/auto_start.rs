@@ -1,5 +1,6 @@
 use super::{CliProfile, Source, Value, background_cli, now, read_snapshot, save_async};
 use chrono::{DateTime, FixedOffset};
+use serde_json::Map;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -74,6 +75,68 @@ fn follows_clock(
     elapsed >= 60 && (new_reset - old_reset).num_seconds().abs_diff(elapsed) <= 30
 }
 
+fn active_after(snapshot: &Value, prefix: &str, span: i64, attempt: DateTime<FixedOffset>) -> bool {
+    let (Some(rows), Some(captured)) = (
+        snapshot["buckets"].as_array(),
+        time(&snapshot["captured_at"]),
+    ) else {
+        return false;
+    };
+    if !snapshot["error"].is_null() || captured < attempt {
+        return false;
+    }
+    let mut windows = rows
+        .iter()
+        .filter(|row| {
+            row["id"].as_str().is_some_and(|id| id.starts_with(prefix))
+                && duration(&row["window"]) == Some(span)
+        })
+        .peekable();
+    windows.peek().is_some()
+        && windows.all(|row| {
+            let Some(resets) = time(&row["resets_at"]) else {
+                return false;
+            };
+            let remaining = (resets - captured).num_seconds();
+            (1..=span.saturating_add(120)).contains(&remaining)
+                && row["remaining_percent"].as_f64().is_some_and(|left| {
+                    (0.0..100.0).contains(&left) || (left == 100.0 && remaining < span - 120)
+                })
+        })
+}
+
+fn attempts_path(dir: &Path, source: Source) -> PathBuf {
+    dir.join(format!("auto-start-{}.json", source.as_str()))
+}
+
+pub(super) async fn observe_activation(
+    dir: &Path,
+    source: Source,
+    snapshots: &[&Value],
+) -> std::io::Result<Map<String, Value>> {
+    let path = attempts_path(dir, source);
+    let mut attempts = match read_snapshot(&path, "").await {
+        Some(Value::Object(attempts)) => attempts,
+        _ => return Ok(Map::new()),
+    };
+    let previous_count = attempts.len();
+    attempts.retain(|key, recorded| {
+        let prefix = key.trim_end_matches(|c: char| c.is_ascii_digit());
+        let (Ok(span), Some(attempt)) = (key[prefix.len()..].parse::<i64>(), time(recorded)) else {
+            return true;
+        };
+        // An attempt suppresses retries while that window is still idle. An
+        // observed activation ends the idle episode, including after an early reset.
+        !snapshots
+            .iter()
+            .any(|snapshot| active_after(snapshot, prefix, span, attempt))
+    });
+    if attempts.len() != previous_count {
+        save_async(path, Value::Object(attempts.clone())).await?;
+    }
+    Ok(attempts)
+}
+
 pub(super) async fn run(
     profile: &CliProfile,
     dir: &Path,
@@ -89,17 +152,21 @@ pub(super) async fn run(
         ],
         _ => return false,
     };
+    let source = profile.source.as_str();
+    let path = attempts_path(dir, profile.source);
+    let mut attempts = match observe_activation(dir, profile.source, &[previous, current]).await {
+        Ok(attempts) => attempts,
+        Err(_) => {
+            eprintln!("quota auto-start: {source} cannot save activation");
+            return false;
+        }
+    };
     if !previous["error"].is_null() {
         return false;
     }
-    let (Some(rows), Some(captured)) =
-        (current["buckets"].as_array(), time(&current["captured_at"]))
-    else {
+    let Some(rows) = current["buckets"].as_array() else {
         return false;
     };
-    let source = profile.source.as_str();
-    let path = dir.join(format!("auto-start-{source}.json"));
-    let mut attempts = read_snapshot(&path, "").await.unwrap_or_default();
     let mut sent = false;
     for &(prefix, model) in groups {
         let group = || {
@@ -119,10 +186,9 @@ pub(super) async fn run(
             .filter_map(|(id, row)| {
                 let span = duration(&row["window"])?;
                 let key = format!("{prefix}{span}");
-                let recent = time(&attempts[&key])
-                    .is_some_and(|last| (captured - last).num_seconds() < span);
-                (!recent && follows_clock(previous, bucket(previous, id)?, current, row, span))
-                    .then_some((id, key))
+                (!attempts.contains_key(&key)
+                    && follows_clock(previous, bucket(previous, id)?, current, row, span))
+                .then_some((id, key))
             })
             .collect();
         let Some((id, _)) = pending.first() else {
@@ -145,19 +211,32 @@ pub(super) async fn run(
         };
         // Persist before invoking the model so shutdown or an ambiguous failure
         // cannot repeat a potentially billed request.
-        if !attempts.is_object() {
-            attempts = serde_json::json!({});
-        }
         let attempted_at = now();
         for (_, key) in &pending {
-            attempts[key] = attempted_at.clone().into();
+            attempts.insert(key.clone(), attempted_at.clone().into());
         }
-        if save_async(path.clone(), attempts.clone()).await.is_err() {
+        if save_async(path.clone(), Value::Object(attempts.clone()))
+            .await
+            .is_err()
+        {
             eprintln!("quota auto-start: {source} {id} cannot save attempt");
             continue;
         }
+        let Ok(mut child) = command.spawn() else {
+            for (_, key) in &pending {
+                attempts.remove(key);
+            }
+            if save_async(path.clone(), Value::Object(attempts.clone()))
+                .await
+                .is_err()
+            {
+                eprintln!("quota auto-start: {source} {id} cannot clear unlaunched attempt");
+            }
+            eprintln!("quota auto-start: {source} {id} cannot launch {model}");
+            continue;
+        };
         sent = true;
-        let result = tokio::time::timeout(Duration::from_secs(30), command.status()).await;
+        let result = tokio::time::timeout(Duration::from_secs(30), child.wait()).await;
         let outcome = match result {
             Ok(Ok(status)) if status.success() => "completed",
             _ => "failed",
