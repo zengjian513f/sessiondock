@@ -213,9 +213,9 @@ fn topic(cmd: &str, sub: Option<&str>) -> Result<Topic> {
             "tree SID",
         ),
         ("parent", _) => (
-            "parent SID [PARENT_UID | --clear]",
+            "parent SID [PARENT_SID | --clear]",
             "会话挂载关系，与运行模式无关。",
-            "只给 SID 读取父级；提供 PARENT_UID 重新挂载，--clear 解除挂载。跨机父级可用完整节点 SID。改变或解除归属须用户授权。",
+            "只给 SID 读取父级。提供 PARENT_SID 重新挂载，--clear 解除挂载。跨机父级通过 Hub 指定，可用完整节点 SID 或 NODE/SOURCE:SID。改变或解除归属须用户授权。",
             "parent SID",
         ),
         ("group", _) => (

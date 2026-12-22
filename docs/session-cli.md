@@ -48,6 +48,8 @@ sessiondock wait --node build-node --job-id "$job_id"
 
 创建会话时如需指定跨节点父会话，通过 `--hub` 或 `SESSIONDOCK_URL` 连接 Hub。`--node` 选子会话所在节点，`--parent` 可用完整 Hub SID，或用 `节点名/来源:原生SID` 单独选父节点。
 
+已有会话可用 `parent SID PARENT_SID` 挂载。通过 Hub 跨机挂载时，父会话支持相同的两种节点限定写法。
+
 ```sh
 sessiondock create sdk --node build-node --source codex --cwd /work/demo -p '整理测试清单'
 sessiondock tree "$parent_sid"

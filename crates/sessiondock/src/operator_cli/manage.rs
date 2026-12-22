@@ -327,10 +327,8 @@ async fn metadata(cmd: &str, args: &Args, client: &Client, uid: &str) -> Result<
             )
             .await
     } else {
-        // A qualified parent can belong to another node. The Hub verifies and binds it.
         let parent = match arg {
-            Some(s) if crate::hub::namespace::split(s, true).is_ok() => Some(s.clone()),
-            Some(s) => Some(client.resolve(s).await?),
+            Some(reference) => Some(super::session::relation_uid(client, reference).await?),
             None => None,
         };
         client

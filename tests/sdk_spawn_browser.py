@@ -4,6 +4,7 @@ import argparse
 import http.client
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -223,6 +224,25 @@ def exercise_operator(browser, root, args):
                 if caret.get_attribute('aria-expanded') == 'false':
                     caret.click()
                 expect(row).to_have_attribute('data-depth', '1')
+                child_ref = scoped(child['session']['node_id'], f"codex:{child['thread_id']}")
+                parent_ref = scoped(caller_id, f'agy:{AGY_SID}')
+
+                def set_parent(selection):
+                    result = subprocess.run(
+                        [str(binary), '--hub', base, '--node', 'Target', '--json', 'parent', child_ref, selection],
+                        env={}, capture_output=True, text=True, timeout=30,
+                    )
+                    assert result.returncode == 0, (selection, result.stderr)
+                    return json.loads(result.stdout)
+
+                assert set_parent('--clear')['nest_parent'] is None
+                expect(row).to_have_attribute('data-depth', '0', timeout=15000)
+                assert set_parent(parent_ref)['nest_parent'] == relation
+                assert set_parent(f'Caller/agy:{AGY_SID}')['nest_parent'] == relation
+                expect(caret).to_be_visible()
+                if caret.get_attribute('aria-expanded') == 'false':
+                    caret.click()
+                expect(row).to_have_attribute('data-depth', '1', timeout=15000)
                 if args.screenshots:
                     args.screenshots.mkdir(parents=True, exist_ok=True)
                     for width, height in ((1280, 900), (390, 844)):
@@ -240,7 +260,7 @@ def exercise_operator(browser, root, args):
                 expect(page.locator('#session-content-view')).to_contain_text(child_prompt)
         finally:
             hub.stop()
-    print('PASS Agy CLI dispatch → Hub → Codex: persisted cross-node parent and opened nested history', flush=True)
+    print('PASS Agy CLI dispatch and reattach by full SID: persisted cross-node parent and opened nested history', flush=True)
 
 
 def main():
