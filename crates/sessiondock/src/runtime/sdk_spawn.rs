@@ -72,9 +72,14 @@ async fn capture_from_rows(
     let Some((snapshot, owner, scan)) = caller else {
         return Ok(None);
     };
-    // The CLI scan skips sdkhost trees. Dedicated SDKs independently verify
-    // ownership through their native session checkpoints and live host status.
-    let sdk_owners = if scan.tree.is_sdkhost_descendant(owner.pid) {
+    // Start above the socket owner: the sessiondock operator command is a
+    // client here, even though its executable name also identifies a host.
+    // Dedicated SDKs verify ownership through checkpoints and live host status.
+    let inside_sdkhost = snapshot
+        .entries
+        .get(&owner.pid)
+        .is_some_and(|entry| scan.tree.is_sdkhost_descendant(entry.parent));
+    let sdk_owners = if inside_sdkhost {
         state.native_sdks.resource_process_owners(&rows).await
     } else {
         Vec::new()

@@ -5,6 +5,7 @@ import http.client
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
@@ -12,7 +13,9 @@ from agy_sdk_browser import select_sdk, send
 from agy_sdk_fixtures import SID as AGY_SID
 from codex_sdk_browser import THREAD, build as codex_corpus
 from history_fixtures import BINARY, Corpus, codex_row, codex_message
+from hub_fixtures import Hub, scoped
 from new_session_model_browser import choose_model, open_dialog
+from node_auth_fixtures import TOKEN
 from sdk_start_stop_fixtures import StartDaemon, provider
 from spawned_by_fixtures import proc_pid
 
@@ -166,10 +169,85 @@ def exercise(browser, base, source, peer, root, proc, parent_uid, args, *, agy=N
     print(f'PASS {parent_source} → {source}: caller socket, click create, nested sidebar, retry/reload, explicit detach, ordinary create', flush=True)
 
 
+def exercise_operator(browser, root, args):
+    caller = root/'caller'
+    target = root/'target'
+    caller.mkdir()
+    target.mkdir()
+    binary = args.binary.resolve()
+    with provider('agy', caller, binary, extra_env={'SESSIONDOCK_PROC_ROOT': '/proc'}) as (
+        local, agy, caller_env,
+    ), provider('codex', target, binary) as (_, _, target_env):
+        nodes = [SimpleNamespace(name=name, token=TOKEN, port=int(env['SESSIONDOCK_NODE_BIND'].rsplit(':', 1)[1]))
+                 for name, env in (('Caller', caller_env), ('Target', target_env))]
+        hub = Hub((args.hub_binary or binary.with_name('sessiondock-hub')).resolve(), root, nodes)
+        caller_id = Path(caller_env['SESSIONDOCK_NODE_ID_FILE']).read_text().strip()
+        child_prompt = 'Review dispatched to a different node'
+        parent_prompt = 'Dispatch through SessionDock CLI'
+        hub.start()
+        try:
+            base = f'http://127.0.0.1:{hub.port}'
+            (agy.root/'operator-dispatch.json').write_text(json.dumps({
+                'argv': [str(binary), '--hub', base, '--json', 'create', 'sdk', '--node', 'Target',
+                         '--source', 'codex', '--cwd', str(target), '-p', child_prompt],
+                'env': {'SESSIONDOCK_LOCAL_URL': local, 'SESSIONDOCK_IDENTITY': 'legacy'},
+            }))
+            with browser.new_context(viewport={'width':1280,'height':900}, color_scheme='light') as context:
+                page = context.new_page()
+                page.goto(base, wait_until='domcontentloaded')
+                page.wait_for_function('T.listLoaded')
+                parent_uid = select_sdk(page)
+                assert parent_uid.startswith(scoped(caller_id, 'agy:'))
+                send(page, parent_prompt)
+                expect(page.locator('.native-sdk-pane .msgs')).to_contain_text(
+                    'Synthetic Agy reply: ' + parent_prompt, timeout=35000)
+                dispatch, = [event for event in agy.events() if event['kind'] == 'operator-dispatch']
+                assert dispatch['code'] == 0, dispatch
+                child = json.loads(dispatch['stdout'])
+                relation = child['session'].get('nest_parent') or {}
+                assert (relation.get('node_id'), relation.get('source'), relation.get('sid')) == (
+                    caller_id, 'agy', AGY_SID,
+                ), child['session']
+                local_uid = 'codex:' + child['uid'].split('~', 1)[1]
+                metadata = json.loads((target/'state/session-metadata.json').read_text())
+                assert metadata['sessions'][local_uid]['nest_parent'] == relation
+                page.reload(wait_until='domcontentloaded')
+                page.wait_for_function('T.listLoaded')
+                if not page.evaluate('S.nest'):
+                    page.locator('#nest-toggle').click()
+                page.wait_for_function('uid => sidebarSessions().some(row => row.uid === uid && row.nest_parent)',
+                                       arg=child['uid'])
+                caret = page.locator(f'#side .item[data-uid="{parent_uid}"] .nest-caret')
+                row = page.locator(f'#side .item[data-uid="{child["uid"]}"]')
+                expect(caret).to_be_visible()
+                if caret.get_attribute('aria-expanded') == 'false':
+                    caret.click()
+                expect(row).to_have_attribute('data-depth', '1')
+                if args.screenshots:
+                    args.screenshots.mkdir(parents=True, exist_ok=True)
+                    for width, height in ((1280, 900), (390, 844)):
+                        page.set_viewport_size({'width':width,'height':height})
+                        back = page.locator('#detail .mobile-back')
+                        if back.is_visible():
+                            back.click()
+                        for theme in ('light', 'dark'):
+                            page.emulate_media(color_scheme=theme)
+                            expect(page.locator('html')).to_have_attribute('data-theme', theme)
+                            expect(row).to_be_visible()
+                            page.screenshot(path=str(args.screenshots/f'agy-cli-codex-{width}-{theme}.png'),
+                                            animations='disabled')
+                row.click()
+                expect(page.locator('#session-content-view')).to_contain_text(child_prompt)
+        finally:
+            hub.stop()
+    print('PASS Agy CLI dispatch → Hub → Codex: persisted cross-node parent and opened nested history', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
-    parser.add_argument('--sources', default='codex,kiro,claude,grok,agy,opencode,codebuddy,agy-to-codex')
+    parser.add_argument('--hub-binary', type=Path)
+    parser.add_argument('--sources', default='codex,kiro,claude,grok,agy,opencode,codebuddy,agy-to-codex,agy-cli-to-codex')
     parser.add_argument('--screenshots', type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='sd-sdk-spawn-') as tmp, sync_playwright() as pw:
@@ -177,6 +255,9 @@ def main():
         try:
             for source in args.sources.split(','):
                 root = Path(tmp)/source; root.mkdir()
+                if source == 'agy-cli-to-codex':
+                    exercise_operator(browser, root, args)
+                    continue
                 proc = root/'request-proc'; proc.mkdir()
                 (proc/'stat').write_text('btime 1700000000\n')
                 (proc/'net').mkdir()

@@ -388,6 +388,10 @@ for line in sys.stdin:
         native_record('SYSTEM_MESSAGE','<SYSTEM_MESSAGE>\n[Message] timestamp=2026-10-20T06:32:23Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] Native runtime restarted; background tasks have stopped.\n</SYSTEM_MESSAGE>')
         step('system_message',state='DONE');advance()
     first_input=False
+    if text=='Dispatch through SessionDock CLI':
+        dispatch=json.loads((root/'operator-dispatch.json').read_text())
+        receipt=subprocess.run(dispatch['argv'],env=dispatch['env'],capture_output=True,text=True,timeout=30)
+        record(dict(kind='operator-dispatch',code=receipt.returncode,stdout=receipt.stdout,stderr=receipt.stderr))
     if text=='hold:swarm-model':
         intro='The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n'
         def switch_notice(model):
