@@ -130,6 +130,12 @@ def exercise_move(binary, host, screenshots, agy=None):
             seed(native, cwd, ids[1], '子代理', sid)
             seed(native, cwd, ids[2], '嵌套子代理', ids[1], fallback=alternate)
             seed(native, cwd, survivor, source_keep)
+            # A user rename lives only in Agy's per-conversation annotation;
+            # the CLI rebuilds the catalog title from it on the next open.
+            for i, name in ((sid, '用户改名 · 主会话'), (survivor, '用户改名 · 留在源端')):
+                note = native / 'annotations' / (i + '.pbtxt')
+                note.parent.mkdir(exist_ok=True)
+                note.write_bytes(f'title:"{name}"'.encode())
         database = native / 'conversations' / (sid + '.db')
         source.paths['agy'] = database
         nodes = [SimpleNamespace(name=name, nid=key * 32, port=free_port(), token=TOKEN)
@@ -384,7 +390,11 @@ def exercise_move(binary, host, screenshots, agy=None):
             assert '回答 嵌套子代理' in peer.read(native / full).decode()
             assert (alternate / full).is_file()
             assert not (native / 'brain' / sid / 'artifacts/summary.json').exists()
-            print('PASS nested agents, fallback transcript, arbitrary artifacts, binary fields and SQLite WAL', flush=True)
+            renamed = Path('annotations', sid + '.pbtxt')
+            assert peer.read(native / renamed).decode() == 'title:"用户改名 · 主会话"'
+            assert not (native / renamed).exists()
+            assert (native / 'annotations' / (survivor + '.pbtxt')).is_file()
+            print('PASS nested agents, fallback transcript, rename annotation, arbitrary artifacts, binary fields and SQLite WAL', flush=True)
         peer.call('stop')
         peer.call('start')
         hub.stop()
@@ -400,6 +410,9 @@ def exercise_move(binary, host, screenshots, agy=None):
         assert done['phase'] == 'complete' and done['result']['target_uid'] == original, done
         assert local_rows() == expected and set(remote_rows()) == {existing}
         assert cmd('group', original)['group'] == 'Agy migration'
+        if not agy:
+            assert (native / 'annotations' / (sid + '.pbtxt')).read_text() == 'title:"用户改名 · 主会话"'
+            print('PASS user rename annotation moves with the session and returns', flush=True)
         if agy:
             native_turn(agy, native, cwd, 'AGY_CONTINUE_BACK', sid, [title, next_turn])
             native_turn(agy, native, cwd, 'AGY_SOURCE_UNRELATED', survivor, [source_keep])

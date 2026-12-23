@@ -70,7 +70,7 @@ DELTA：连通组只用于发现候选树，不再要求搬走所有逻辑亲属
 | Codex | 所选线程的全部代次、归档及固定前缀依赖；当前 rollout 选择和原生数据库投影 | 进程、队列、内存工具句柄 |
 | Grok | 完整会话目录、summary、chat/update、checkpoints 及子代理元数据 | 进程和运行中执行状态 |
 | Droid | JSONL、同名 settings、会话快照 manifest 和有效边界引用的内容文件 | 进程、认证、共享快照库中其他会话的数据 |
-| Agy | 所选 SID 的会话数据库、非空 WAL、brain 文件及原生索引行 | 共享索引整库、其他会话、登录配置、SHM、私有镜像和运行状态 |
+| Agy | 所选 SID 的会话数据库、非空 WAL、brain 文件、改名注记及原生索引行 | 共享索引整库、其他会话、登录配置、SHM、私有镜像和运行状态 |
 
 迁移原生文件遵守最小改动原则；固定身份时保留原历史，不重排 JSON、改写用户正文或
 重新序列化整条记录。目录中必要的附件、外部结果引用和原生 schema 仍按适配器核对。
@@ -106,7 +106,9 @@ CLI 版本和动态工具执行器核验结果作为可见提示，缺少版本�
 两端 `SESSIONDOCK_AGY_HOME` 的绝对路径一致、存储独立，且原生索引的字段顺序与类型兼容。
 两端的私有镜像 `SESSIONDOCK_AGY_ROOT` 可以不同，目标节点按自己的路径计算 UID，用于冻结、显示设置和历史读取。
 
-每个成员保留 `conversations/<sid>.db`、非空的 `.db-wal` 和 `brain/<sid>/` 内的文件与链接。
+每个成员保留 `conversations/<sid>.db`、非空的 `.db-wal`、`brain/<sid>/` 内的文件与链接，
+以及存在时的用户改名注记 `annotations/<sid>.pbtxt`。Agy 再次打开会话时按该注记重建索引标题，
+缺少注记会清空用户改过的标题（BUG-20261223-150354-d6c5cf）。
 原生子代理按 `parent_conversation_id` 逐级联动。任何一级仍运行、缺少可恢复的数据库或
 缺少已有历史的完整正文时，整组不能迁移。主目录缺少正文时，可以读取
 [`SESSIONDOCK_AGY_TRANSCRIPT_HOME`](agy.md) 的同 SID 完整正文，写入目标主目录。

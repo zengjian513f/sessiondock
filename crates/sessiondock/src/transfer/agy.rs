@@ -1,5 +1,6 @@
 //! Agy's inventory is a private projection. Move only the selected native
-//! conversations, their brain files and their rows in the shared catalog.
+//! conversations, their brain files, title annotations and their rows in the
+//! shared catalog.
 mod catalog;
 pub(super) use catalog::Catalog;
 
@@ -58,6 +59,12 @@ fn brain(sid: &str) -> PathBuf {
     Path::new("brain").join(sid)
 }
 
+// Agy keeps user renames in this per-conversation file and rewrites the
+// catalog title from it whenever the conversation is opened again.
+fn annotation(sid: &str) -> PathBuf {
+    Path::new("annotations").join(format!("{sid}.pbtxt"))
+}
+
 pub(super) fn transcript(sid: &str) -> PathBuf {
     brain(sid).join(".system_generated/logs/transcript_full.jsonl")
 }
@@ -91,7 +98,10 @@ pub(super) fn allowed(member: &Member, file: &files::File) -> bool {
     }
     let sid = &member.sid;
     let path = &file.relative;
-    if path == &database(sid) || path == &database(sid).with_extension("db-wal") {
+    if path == &database(sid)
+        || path == &database(sid).with_extension("db-wal")
+        || path == &annotation(sid)
+    {
         return !file.is_symlink();
     }
     let dir = brain(sid);
@@ -148,6 +158,19 @@ impl Store {
         let dir = self.home.join(brain(sid));
         if dir.try_exists()? {
             files::walk(&dir, &mut paths)?;
+        }
+        check_parents(&self.home, &annotation(sid))?;
+        let title = self.home.join(annotation(sid));
+        match fs::symlink_metadata(&title) {
+            Ok(meta) if meta.is_file() => paths.push(title),
+            Ok(_) => {
+                return Err(TransferError::new(
+                    "move_path",
+                    "Agy 会话标题注记不是普通文件",
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
         }
         if !self.home.join(transcript(sid)).try_exists()?
             && let Some(fallback) = self.fallback(sid)
