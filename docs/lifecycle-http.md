@@ -83,7 +83,7 @@ bodies ignore unrelated dictionary members. The local-only middleware applies.
 
 | Route | Input | Meaning |
 | --- | --- | --- |
-| POST `/api/term/create` | `source`, `cwd`; optional `request_id`, `create_cwd`, `model`, `effort`, `cols`, `rows` | Persist/replay a creation receipt, request confirmation before creating a missing directory, start at most once, verify guarded readiness |
+| POST `/api/term/create` | `source`, `cwd`, optional `request_id`, `create_cwd`, `model`, `effort`, `cols`, `rows` and [parent selection](metadata.md#创建时指定父会话) | Persist/replay a creation receipt, request confirmation before creating a missing directory, start at most once, verify guarded readiness |
 | POST `/api/term/kill` | `record_id`, `instance_id` | Persist cancellation, retire input authority, for a shell receipt EOF (`C-d`) then up to 1.2 s for the shell's own exit, guarded stop, verify exit |
 | POST `/api/term/discard` | `record_id`, `instance_id` | Drop a finished (Exited/Failed) or durably cancelled receipt from `term/list.pending` together with the input the conversation service retained for it (a draft shared with a native session still in the catalog stays; an alias to a trashed UID does not keep it). A `new_assigned` launch also moves the matching empty native session into trash, so Grok's startup `summary.json` cannot rebuild the row; a shell receipt's recordings are deleted with it; 409 `launch_not_finished` while the instance may still run; the receipt stays queryable |
 | POST `/api/session/stop` | `uid` | Stop a managed instance through guarded host control or terminate process IDs attributed to this exact external native session; an already-stopped session succeeds with `stopped:false` |

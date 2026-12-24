@@ -44,17 +44,26 @@ sessiondock wait --node build-node --job-id "$job_id"
 
 ## 父子关系
 
-在已有会话内调用 `create` 新建会话时，SessionDock 默认记录调用会话为父会话，父子可以位于不同节点。自动化脚本可通过 `SESSIONDOCK_SESSION_SID` 传入调用会话的完整 Hub SID。`--parent SID` 显式指定父会话，`--no-parent` 创建独立会话，这两个选项互斥。有原生历史的普通 exec 完成后也可以关联到父会话。无痕 exec 仅在作业信息中记录 `nest_parent`。普通终端没有可识别的上游会话时，可直接创建独立会话。
+`create` 和 `continue` 可用 `--parent` 显式指定父会话。`send` 向已有会话投递消息，不建立父子关系。
 
-创建会话时如需指定跨节点父会话，通过 `--hub` 或 `SESSIONDOCK_URL` 连接 Hub。`--node` 选子会话所在节点，`--parent` 可用完整 Hub SID，或用 `节点名/来源:原生SID` 单独选父节点。
+**跨节点指定父会话需要连接 Hub**。`--hub URL` 和 `SESSIONDOCK_URL` 只选择服务地址。用 `GET /api/meta` 核对入口，`mode` 应为 `hub`。`local` 表示单节点服务。遇到“需要连接 Hub”时，保留父会话参数，改连 Hub。也可通过 SSH 到能访问 Hub 的机器上运行 CLI。
 
-已有会话可用 `parent SID PARENT_SID` 挂载。通过 Hub 跨机挂载时，父会话支持相同的两种节点限定写法。
+例如，父会话在 `review-node`，其 Agy 原生 ID 为 `$parent_native_sid`。用 `--node` 选择子节点，`--parent` 可传 `节点名/来源:原生SID` 或完整 Hub SID。
 
 ```sh
-sessiondock create sdk --node build-node --source codex --cwd /work/demo -p '整理测试清单'
-sessiondock tree "$parent_sid"
-sessiondock create cli --node build-node --source claude --cwd /work/demo --no-parent
+sessiondock --hub "$SESSIONDOCK_URL" --json create sdk \
+  --node build-node --source codex --cwd /work/demo \
+  --parent "review-node/agy:$parent_native_sid" --request-id review-demo-02 \
+  -p '整理测试清单'
 ```
+
+先核对 SDK 创建回执的 `session.nest_parent`。将回执的 `sid` 存入 `child_sid`，会话出现在 `sessiondock list` 后可用 `sessiondock parent "$child_sid"` 只读复核。列表更新前立即查询可能暂报“会话不存在”，不要因此重复创建。
+
+经授权改挂已有会话时，使用 `parent CHILD_SID PARENT_SID`，跨节点父会话沿用上述写法。
+
+`--no-parent` 明确关闭自动关联，与 `--parent` 互斥。两者都省略时，CLI 尝试识别发起会话。脚本可通过 `SESSIONDOCK_SESSION_SID` 提供完整 Hub SID。缺少可识别的身份或[进程证据](metadata.md#sidebar-parent)时，会话可能留在顶层。
+
+有原生历史的普通 exec 完成后也可以关联到父会话。无痕 exec 仅在作业信息中记录 `nest_parent`。
 
 ## 已有会话
 

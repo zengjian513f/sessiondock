@@ -160,12 +160,12 @@ the ancestor can also be a dedicated SDK process verified through its native
 binding and live host status. Shared daemons are not callers.
 Codex and native SDK creation persist the original caller decision before replying; create receipts and
 pending SDK list rows carry the same metadata as native rows; pending identities
-can also use the node attachment/detachment endpoint. Continuations are
-not nested. Retries do not replace an initialized or explicitly detached parent.
-Ordinary browser creation, Hub/proxy requests and requests without process evidence
-remain independent; a successful create records that initial decision so another
-caller retrying its request ID cannot attach it later. No directory or prompt-text
-matching is used.
+can also use the node attachment/detachment endpoint. A predecessor alone does
+not establish a parent. Retries do not replace an initialized or explicitly detached parent.
+Without an [explicit parent](#创建时指定父会话), ordinary browser creation, Hub
+requests and requests without process evidence remain independent. A successful
+create records that initial decision so another caller retrying its request ID
+cannot attach it later. No directory or prompt-text matching is used.
 SSH-launched loopback SDK callers also use the coordinator's verified process
 binding, preserving the remote parent node ID. The observed user process chain
 is kept when it ends at the privileged SSH monitor. When the caller's ancestry exposes
@@ -192,6 +192,36 @@ A private `nest_initialized` decision marker preserves automatic initialization
 and explicit attach/detach across scans, exits and restarts; it is not a second
 relationship or a public row field. Existing manual parents always win. Legacy
 `nest_independent: true` migrates to a decided empty parent. Absent decision markers do not establish a prior user attach/detach choice.
+
+### 创建时指定父会话
+
+`POST /api/native-sdk/create`、`/api/codex-sdk/create`、`/api/term/create` 和
+`/api/exec/create` 共用以下 JSON 字段。通过 [CLI](session-cli.md#父子关系) 调用时用 `--parent`。
+
+| 请求方式 | 父会话字段 | 取值 |
+| --- | --- | --- |
+| 默认 UID 接口 | `launch_parent_uid` | 父会话的 `uid`，通过 Hub 创建时用 Hub 返回的完整 UID |
+| URL 加 `?identity=sid` | `launch_parent_sid` | 同节点直连用 `agy:<原生SID>`，跨节点用 `agy:<父节点ID>~<原生SID>` |
+
+默认 UID 接口会忽略 `launch_parent_sid`，即使创建成功也无法据此确认归属。
+SID 模式的 SDK 创建回执用 `sid` 替代 `uid`。两种父会话字段只选一个。
+`no_parent: true` 显式关闭自动关联，与指定父会话互斥。
+
+跨节点显式挂载时，将请求发给 Hub。例如，在另一节点创建 Codex 子会话时，
+向 `POST /api/codex-sdk/create?identity=sid` 提交以下正文，`_node` 选择子节点。
+
+```json
+{
+  "_node": "<子节点ID>",
+  "request_id": "review-sdk-01",
+  "cwd": "/work/demo",
+  "launch_parent_sid": "agy:<父节点ID>~<原生SID>"
+}
+```
+
+Hub 向父节点核实身份，再向子节点转发内部字段 `remote_launch_parent`。Hub 会移除客户端
+传入的同名字段，直连节点自行提交该描述会收到 403。SDK 创建后可在回执的
+`session.nest_parent` 中核对父级的 `source`、`sid` 和跨节点时的 `node_id`。
 
 ### `spawned_by`
 

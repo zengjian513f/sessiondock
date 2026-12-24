@@ -152,9 +152,15 @@ DELTA（BUG-20261125-154646-6c656a）：单个会话、批量和会话树删除�
 所有请求均由节点校验所选 UID/agent 对应的 inventory 身份。Hub 沿用 UID
 命名空间和单节点代理；新建使用 `_node` 指定节点。
 
+创建子会话时，已有父会话 UID 的脚本在 `POST /api/native-sdk/create` 正文中传
+`launch_parent_uid`，继续用回执的 `uid` 投递。使用原生 SID 时，改用
+`POST /api/native-sdk/create?identity=sid` 并传 `launch_parent_sid`，后续投递给
+`POST /api/native-sdk/turn?identity=sid` 时传回执的 `sid`。
+只换字段名会漏掉显式父级。跨节点示例和参数限制见[创建时指定父会话](metadata.md#创建时指定父会话)。
+
 | 接口 | 输入与行为 |
 | --- | --- |
-| POST `/api/native-sdk/create` | `{source, request_id, cwd, create_cwd?, model?, effort?}`；原生创建，返回 UID、SID、session 与能力 |
+| POST `/api/native-sdk/create` | `{source, request_id, cwd, create_cwd?, model?, effort?, launch_parent_uid?, no_parent?}`。原生创建，返回会话身份、session 与能力 |
 | POST `/api/native-sdk/open` | `{uid, agent?}`；恢复原生会话，返回能力 |
 | GET `/api/native-sdk/events?uid=&agent=` | SSE `sdk` 事件：原子快照与订阅，之后持续发布快照；可带 `snapshot_delta=1` 接收首次快照与后续增量；滞后时要求重连 |
 | POST `/api/native-sdk/turn` | `{uid, agent?, request_id, text, attachments?, quotes?, model?, effort?}`；先持久排队再调用原生 |

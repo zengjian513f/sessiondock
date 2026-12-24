@@ -56,7 +56,7 @@ DELTA：对话中的原生思考正文以无边框的「思考记录」显示一
 | 能力 | 行为 |
 | --- | --- |
 | open | 使用 inventory 已解析的 SID/cwd；原生数据库缺失时不从镜像伪造恢复载体 |
-| create | 无提示词启动，读取原生 init 的 SID/cwd，关闭空输入；不调用模型来换取身份 |
+| create | 无提示词启动，读取原生 init 的 SID/cwd，关闭空输入。无需调用模型取得身份。指定侧栏父会话时按[创建接口](native-sdk.md#http-与事件)选用 `launch_parent_uid` 或 SID 模式的 `launch_parent_sid` |
 | turn | 服务端逐会话 FIFO；重复 request_id 返回原回执，不重复发送 |
 | steer | 调用本实例的原生 `SendUserCascadeMessage`（`MESSAGE_DELIVERY_STRATEGY_NEXT_INVOCATION`），`clientMessageId` 使用独立 `request_id`；不中断当前工具或进程，结果不确定绝不自动重发；配合持久队列支持 `queue_steer` |
 | interrupt | 调用本实例的原生 `CancelCascadeInvocation`，`killBackgroundTasks=false`、`notifyParent=false`；不发送 SIGINT/SIGKILL，不因取消超时终结进程；重复请求幂等 |

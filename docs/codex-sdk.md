@@ -375,7 +375,7 @@ a native turn directly.
 
 | Route | Effect |
 | --- | --- |
-| POST `/api/codex-sdk/create` `{request_id, cwd, create_cwd?, model?, effort?, service_tier?}` | `thread/start`, with `serviceTier` for an explicit tier; returns `{uid, session, cwd, thread_id, raw}`; a missing directory returns `needs_create` before starting anything |
+| POST `/api/codex-sdk/create` `{request_id, cwd, create_cwd?, model?, effort?, service_tier?, launch_parent_uid?, no_parent?}` | Calls `thread/start` with `serviceTier` for an explicit tier. Returns `{uid, session, cwd, thread_id, raw}` or `needs_create` before startup if the directory is missing. See [parent selection](metadata.md#创建时指定父会话) for `launch_parent_sid` in SID mode. |
 | POST `/api/codex-sdk/discard` `{uid}` | Unsubscribe and remove an unpersisted create receipt; native history is preserved if it appeared meanwhile |
 | POST `/api/codex-sdk/open` `{uid}` | Connect/resume; returns `{thread_id, raw: summary}` |
 | GET `/api/codex-sdk/events?uid=` | SSE: first a `snapshot`, then every thread event |
