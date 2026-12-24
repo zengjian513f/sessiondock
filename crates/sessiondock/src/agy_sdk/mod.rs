@@ -85,6 +85,9 @@ struct Data {
     usage_errors: Value,
     mode: Option<String>,
     runtime: Option<Turn>,
+    // Set when a started native runtime exits or is not retained. Explicit
+    // open/create keeps this false until stop or a started runtime closes.
+    closed: bool,
 }
 
 impl Data {
@@ -413,23 +416,7 @@ impl Bridge {
         tokio::time::timeout(std::time::Duration::from_secs(10), live.done.cancelled())
             .await
             .map_err(|_| "Agy SDK 停止尚未确认")?;
-        {
-            let mut sessions = self.sessions.lock().unwrap();
-            if sessions
-                .keys
-                .get(uid)
-                .is_some_and(|current| Arc::ptr_eq(current, &live))
-            {
-                sessions.keys.remove(uid);
-            }
-            if sessions
-                .native
-                .get(&live.sid)
-                .is_some_and(|current| Arc::ptr_eq(current, &live))
-            {
-                sessions.native.remove(&live.sid);
-            }
-        }
+        self.remove_live(uid, &live);
         if let Some(path) = self.binding_path(&live.sid) {
             match std::fs::remove_file(path) {
                 Ok(()) => {}
@@ -438,6 +425,66 @@ impl Bridge {
             }
         }
         Ok(true)
+    }
+
+    fn remove_live(&self, key: &str, live: &Arc<Live>) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions
+            .keys
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, live))
+        {
+            sessions.keys.remove(key);
+        }
+        if sessions
+            .native
+            .get(&live.sid)
+            .is_some_and(|current| Arc::ptr_eq(current, live))
+        {
+            sessions.native.remove(&live.sid);
+        }
+    }
+
+    async fn evict_transient(&self, key: &str, live: &Arc<Live>) {
+        let idle = {
+            let data = live.data.lock().unwrap();
+            data.outstanding == 0 && data.runtime.is_none() && data.receipts.is_empty()
+        };
+        if !idle {
+            return;
+        }
+        live.stop.cancel();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), live.done.cancelled()).await;
+        self.remove_live(key, live);
+    }
+
+    pub(crate) async fn retire_closed(&self, uid: &str, sid: &str) -> Result<(), String> {
+        let closed = self
+            .sessions
+            .lock()
+            .unwrap()
+            .keys
+            .get(uid)
+            .cloned()
+            .filter(|live| {
+                let data = live.data.lock().unwrap();
+                data.outstanding == 0 && data.runtime.is_none() && data.closed
+            });
+        if let Some(live) = closed {
+            live.stop.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), live.done.cancelled())
+                .await;
+            self.remove_live(uid, &live);
+        }
+        if let Some(path) = self.binding_path(sid) {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("agy_sdk_binding: {error}")),
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn discard_released_creation(&self, uid: &str) -> Result<Value, String> {
@@ -451,13 +498,22 @@ impl Bridge {
     }
 
     pub fn loaded_uids(&self) -> Vec<String> {
-        self.sessions
+        let entries: Vec<(String, Arc<Live>)> = self
+            .sessions
             .lock()
             .unwrap()
             .keys
-            .keys()
-            .filter(|key| key.split(':').count() == 2)
-            .cloned()
+            .iter()
+            .filter(|(key, _)| key.split(':').count() == 2)
+            .map(|(key, live)| (key.clone(), live.clone()))
+            .collect();
+        entries
+            .into_iter()
+            .filter(|(_, live)| {
+                let data = live.data.lock().unwrap();
+                data.outstanding > 0 || data.runtime.is_some() || !data.closed
+            })
+            .map(|(key, _)| key)
             .collect()
     }
 
@@ -516,7 +572,8 @@ impl Bridge {
             "open" => {
                 let live = self.open(&target).await?;
                 self.process.check_available(live.sid.clone()).await?;
-                let data = live.data.lock().unwrap();
+                let mut data = live.data.lock().unwrap();
+                data.closed = false;
                 Ok(json!({"session_id":live.sid,"cwd":live.cwd,"capabilities":capabilities(),"raw":live.raw(&data)}))
             }
             "observe_queue" => {
@@ -580,13 +637,20 @@ impl Bridge {
                 receiver.await.map_err(|_| "agy_sdk_shutdown".to_owned())?
             }
             "rename" => {
-                let title = text(&input,"title")?.trim().to_owned();
-                if title.is_empty() { return Err("会话名称不能为空".into()); }
-                let live = self.open(&target).await?;
-                self.process.check_available(live.sid.clone()).await?;
-                let (sender,receiver) = oneshot::channel();
-                live.commands.send(Command::Rename(title,sender)).map_err(|_| "agy_sdk_shutdown")?;
-                receiver.await.map_err(|_| "agy_sdk_shutdown".to_owned())?
+                let title = text(&input, "title")?.trim().to_owned();
+                if title.is_empty() {
+                    return Err("会话名称不能为空".into());
+                }
+                if let Some(live) = self.open_session(&target, true).await? {
+                    self.process.check_available(live.sid.clone()).await?;
+                    let (sender, receiver) = oneshot::channel();
+                    live.commands
+                        .send(Command::Rename(title, sender))
+                        .map_err(|_| "agy_sdk_shutdown")?;
+                    receiver.await.map_err(|_| "agy_sdk_shutdown".to_owned())?
+                } else {
+                    self.rename_stopped(&target, title).await
+                }
             }
             "interrupt" => {
                 let live = self.lookup(&key(&target)?)?;
@@ -746,22 +810,12 @@ impl Bridge {
         }
     }
 
-    fn install(
+    fn load_settings(
         &self,
-        key: String,
-        sid: String,
-        cwd: String,
+        sid: &str,
         mut settings: LaunchSettings,
         binding: Option<&Binding>,
-    ) -> Result<Arc<Live>, String> {
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(live) = sessions.native.get(&sid).cloned() {
-            if live.cwd != cwd {
-                return Err("agy_sdk_identity_changed".into());
-            }
-            sessions.keys.insert(key, live.clone());
-            return Ok(live);
-        }
+    ) -> Result<LaunchSettings, String> {
         if let Some(dir) = &self.process.adapter_dir {
             let path = dir.join(format!("{sid}.settings.json"));
             match std::fs::read(&path) {
@@ -780,6 +834,65 @@ impl Bridge {
                 Err(error) => return Err(format!("agy_sdk_settings: {error}")),
             }
         }
+        Ok(settings)
+    }
+
+    async fn rename_stopped(&self, target: &Value, title: String) -> Result<Value, String> {
+        let sid = text(target, "session_id")?;
+        let cwd = text(target, "cwd")?;
+        transport::validate_sid(&sid)?;
+        self.process.check_available(sid.clone()).await?;
+        if !self.process.native_path(&sid).is_file() {
+            return Err(
+                "agy_sdk_native_missing: 原生 conversation 数据库不存在，不能从只读镜像恢复。"
+                    .into(),
+            );
+        }
+        let binding = self.read_binding(&sid)?;
+        let default = binding
+            .as_ref()
+            .map(|binding| LaunchSettings::active_for_turn(&binding.turn))
+            .unwrap_or(LaunchSettings {
+                model: None,
+                effort: None,
+                mode: None,
+            });
+        let settings = self.load_settings(&sid, default, binding.as_ref())?;
+        let mut native = Native::start(
+            self.process.clone(),
+            Some(&sid),
+            std::path::Path::new(&cwd),
+            settings.model.as_deref(),
+            settings.effort.as_deref(),
+            settings.mode.as_deref(),
+            self.shutdown.clone(),
+            None,
+        )
+        .await?;
+        let result = native.rename(&title).await;
+        let closed = native.close(self.shutdown.clone()).await;
+        result?;
+        closed?;
+        Ok(json!({"renamed":true,"session_id":sid,"title":title}))
+    }
+
+    fn install(
+        &self,
+        key: String,
+        sid: String,
+        cwd: String,
+        settings: LaunchSettings,
+        binding: Option<&Binding>,
+    ) -> Result<Arc<Live>, String> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(live) = sessions.native.get(&sid).cloned() {
+            if live.cwd != cwd {
+                return Err("agy_sdk_identity_changed".into());
+            }
+            sessions.keys.insert(key, live.clone());
+            return Ok(live);
+        }
+        let settings = self.load_settings(&sid, settings, binding)?;
         let (commands, receiver) = mpsc::unbounded_channel();
         let events = crate::sdk_frames::Frames::new(256);
         let live = Arc::new(Live {
@@ -820,6 +933,7 @@ impl Bridge {
                 usage_errors: json!({}),
                 mode: settings.mode,
                 runtime: None,
+                closed: false,
             }),
         });
         sessions.native.insert(sid, live.clone());

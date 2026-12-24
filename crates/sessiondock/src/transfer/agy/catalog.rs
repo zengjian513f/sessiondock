@@ -103,6 +103,10 @@ impl Catalog {
         !matches!(self.cell(sid, "step_count"), Some(Cell::Integer(0)))
     }
 
+    pub(super) fn is_reused(&self, sid: &str) -> bool {
+        self.reused.contains(sid)
+    }
+
     pub(super) fn validate(&self, group: &Group) -> Result<(), TransferError> {
         if !self.reused.is_empty() || self.rows.keys().ne(selected(group).iter()) {
             return Err(changed());

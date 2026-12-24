@@ -136,6 +136,13 @@ def exercise_move(binary, host, screenshots, agy=None):
                 note = native / 'annotations' / (i + '.pbtxt')
                 note.parent.mkdir(exist_ok=True)
                 note.write_bytes(f'title:"{name}"'.encode())
+            # Seed host-local sidecars & presence locks that Agy leaves behind:
+            # retirement must clean them for moved sessions and leave survivors alone.
+            (native / 'presence').mkdir(exist_ok=True)
+            for i in (sid, ids[1], survivor):
+                (native / 'conversations' / (i + '.db-shm')).write_bytes(b'shm-' + i.encode())
+                (native / 'presence' / (i + '.lock')).write_text(f'pid=1\n')
+            (native / 'conversations' / (ids[1] + '.db-wal')).write_bytes(b'')
         database = native / 'conversations' / (sid + '.db')
         source.paths['agy'] = database
         nodes = [SimpleNamespace(name=name, nid=key * 32, port=free_port(), token=TOKEN)
@@ -256,8 +263,10 @@ def exercise_move(binary, host, screenshots, agy=None):
             return accepted.value.json()['request']
 
         if not agy:
-            def unavailable(name, reason):
+            def unavailable(name, reason, notice_parts=()):
                 dialog = tree(reason)
+                for part in notice_parts:
+                    expect(dialog.locator('.transfer-notice')).to_contain_text(part)
                 page.screenshot(path=str(screenshots / f'agy-{name}.png'), full_page=True)
                 dialog.locator('.clone-cancel').click()
                 expect(dialog).not_to_be_visible()
@@ -265,19 +274,22 @@ def exercise_move(binary, host, screenshots, agy=None):
             # Catalog + cached projection alone must not enable a partial move.
             full = alternate / 'brain' / ids[-1] / '.system_generated/logs/transcript_full.jsonl'
             backup = full.rename(root / 'hidden-full.jsonl')
-            unavailable('missing', '缺少 Agy 完整原生正文')
+            unavailable('missing', '缺少 Agy 完整原生正文',
+                        ('源机器有 3 个会话暂不可迁移', '2 个受原生依赖影响', '1 个其他原因'))
             backup.rename(full)
             agent_db = database.with_name(ids[1] + '.db')
             proc_pid(source.root / 'proc', 100, 'agy', ['agy', '--conversation', ids[1]], 1,
                      cwd=str(cwd), fds={3: agent_db})
-            unavailable('running', '会话正在运行')
+            unavailable('running', '会话正在运行',
+                        ('源机器有 3 个会话暂不可迁移', '2 个正在运行', '1 个受原生依赖影响'))
             (source.root / 'proc/100').rename(root / 'stopped')
-            print('PASS missing native transcript and active child disable the entire unit', flush=True)
+            print('PASS missing native transcript and active child disable the entire unit and show skipped notice', flush=True)
 
         for width, theme in ((390, 'dark'), (1280, 'light')):
             page.set_viewport_size({'width': width, 'height': 900})
             page.emulate_media(color_scheme=theme)
             dialog = tree()
+            expect(dialog.locator('.transfer-notice')).to_be_hidden()
             page.screenshot(path=str(screenshots / f'agy-ready-{width}-{theme}.png'), full_page=True)
             if width == 390:
                 dialog.locator('.clone-cancel').click()
@@ -390,11 +402,24 @@ def exercise_move(binary, host, screenshots, agy=None):
             assert '回答 嵌套子代理' in peer.read(native / full).decode()
             assert (alternate / full).is_file()
             assert not (native / 'brain' / sid / 'artifacts/summary.json').exists()
+            assert not (native / 'brain' / sid).exists()
+            assert not (native / 'brain' / ids[1]).exists()
+            assert not (native / 'conversations' / (sid + '.db-shm')).exists()
+            assert not (native / 'conversations' / (ids[1] + '.db-shm')).exists()
+            assert not (native / 'conversations' / (ids[1] + '.db-wal')).exists()
+            assert not (native / 'presence' / (sid + '.lock')).exists()
+            assert not (native / 'presence' / (ids[1] + '.lock')).exists()
+            assert (native / 'conversations' / (survivor + '.db-shm')).is_file()
+            assert (native / 'presence' / (survivor + '.lock')).is_file()
             renamed = Path('annotations', sid + '.pbtxt')
             assert peer.read(native / renamed).decode() == 'title:"用户改名 · 主会话"'
             assert not (native / renamed).exists()
             assert (native / 'annotations' / (survivor + '.pbtxt')).is_file()
-            print('PASS nested agents, fallback transcript, rename annotation, arbitrary artifacts, binary fields and SQLite WAL', flush=True)
+            print('PASS nested agents, fallback transcript, rename annotation, sidecar cleanup, arbitrary artifacts, binary fields and SQLite WAL', flush=True)
+            # Simulate an older pre-fix leftover (0-byte .db-wal + stale .db-shm)
+            # on the original node before returning a session that carries a non-empty WAL.
+            (native / 'conversations' / (sid + '.db-wal')).write_bytes(b'')
+            (native / 'conversations' / (sid + '.db-shm')).write_bytes(b'stale-shm')
         peer.call('stop')
         peer.call('start')
         hub.stop()
@@ -412,7 +437,10 @@ def exercise_move(binary, host, screenshots, agy=None):
         assert cmd('group', original)['group'] == 'Agy migration'
         if not agy:
             assert (native / 'annotations' / (sid + '.pbtxt')).read_text() == 'title:"用户改名 · 主会话"'
-            print('PASS user rename annotation moves with the session and returns', flush=True)
+            assert (native / 'conversations' / (sid + '.db-wal')).stat().st_size > 0
+            shm = native / 'conversations' / (sid + '.db-shm')
+            assert not shm.exists() or shm.read_bytes() != b'stale-shm'
+            print('PASS user rename annotation and non-empty WAL return cleanly over orphaned sidecars', flush=True)
         if agy:
             native_turn(agy, native, cwd, 'AGY_CONTINUE_BACK', sid, [title, next_turn])
             native_turn(agy, native, cwd, 'AGY_SOURCE_UNRELATED', survivor, [source_keep])

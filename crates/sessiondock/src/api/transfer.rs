@@ -547,6 +547,13 @@ pub async fn retire_source(
         })
         .await
         .map_err(|e| TransferError::new("move_io", e.to_string()))??;
+        for member in op.group().members.iter().filter(|m| m.source == "agy") {
+            state
+                .native_sdks
+                .retire_agy(&member.uid, &member.sid)
+                .await
+                .map_err(|e| TransferError::new("move_cleanup", e))?;
+        }
         let mut retired_launches = std::collections::HashSet::new();
         if let Some(lifecycle) = &state.lifecycle {
             let aliases = if let Some(conversations) = &state.conversations {

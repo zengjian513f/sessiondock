@@ -132,18 +132,20 @@ function migrationMembers(rows) {
   const groups = new Map();
   for (const member of rows) {
     const key = `${nodeOf(member.uid)}:${member.source}:${member.sid || member.uid}`;
-    const group = groups.get(key) || {member, aliases:new Set(), required:new Set(), cwds:new Set(), parents:[], selectable:true};
+    const group = groups.get(key) || {member, aliases:new Set(), required:new Set(), cwds:new Set(), parents:[], selectable:true, disabled_reason:''};
     if (member.uid === S.sel || (visible.has(member.uid) && !visible.has(group.member.uid))) group.member = member;
     for (const uid of member.member_uids || [member.uid]) group.aliases.add(uid);
     for (const uid of member.required_uids || [member.uid]) group.required.add(uid);
     if (member.cwd?.startsWith('/')) group.cwds.add(member.cwd);
     if (member.parent_uid) group.parents.push(member.parent_uid);
     group.selectable &&= member.selectable !== false;
+    if (!group.disabled_reason && member.disabled_reason) group.disabled_reason = member.disabled_reason;
     groups.set(key, group);
   }
   const owners = new Map([...groups.values()].flatMap(group => [...group.aliases].map(uid => [uid, group.member.uid])));
   return [...groups.values()].map(group => ({...group.member,
-    selectable:group.selectable, member_uids:[...group.aliases], required_uids:[...group.required], cwds:[...group.cwds],
+    selectable:group.selectable, disabled_reason:group.member.disabled_reason || group.disabled_reason,
+    member_uids:[...group.aliases], required_uids:[...group.required], cwds:[...group.cwds],
     parent_uid:group.parents.map(uid => owners.get(uid) || uid).find(uid => uid !== group.member.uid) || null,
   }));
 }
@@ -225,9 +227,30 @@ async function cloneSessionGroup(uid, resumed = null) {
     if (mode() === 'move') return '移动需要选择另一台机器。';
     return '';
   };
+  const skippedSourceNotice = () => {
+    if (!tree || resumed || operationStarted || checkingDirectories) return '';
+    let total = 0, running = 0, missingDir = 0, dependency = 0, other = 0;
+    for (const member of tree.sessions) {
+      if (nodeOf(member.uid) !== sourceId || selectable(member)) continue;
+      const why = member.disabled_reason || '';
+      if (why === '此来源尚不支持迁移' || why.startsWith('统一会话投影只读')) continue;
+      total++;
+      if (why === '会话正在运行，请先停止' || why.startsWith('Codex 原生线程尚未卸载')) running++;
+      else if (!why && directoryIssues.has(member.uid)) missingDir++;
+      else if (why === '原生历史依赖当前不可迁移') dependency++;
+      else other++;
+    }
+    if (!total) return '';
+    const parts = [];
+    if (running) parts.push(`${running} 个正在运行`);
+    if (missingDir) parts.push(`${missingDir} 个目标缺少工作目录`);
+    if (dependency) parts.push(`${dependency} 个受原生依赖影响`);
+    if (other && parts.length) parts.push(`${other} 个其他原因`);
+    return `源机器有 ${total} 个会话暂不可迁移${parts.length ? `（${parts.join('，')}）` : ''}，本次不会迁移。`;
+  };
   const renderSelection = () => {
     const reason = blockedReason();
-    notice.textContent = [reason, checkingDirectories ? '正在核验目标工作目录…' : directoryNotice, operationStarted && (backgroundAccepted
+    notice.textContent = [reason, checkingDirectories ? '正在核验目标工作目录…' : directoryNotice, skippedSourceNotice(), operationStarted && (backgroundAccepted
       ? '关闭窗口后迁移仍会继续。可通过「迁移任务」查看进度和结果。'
       : '提交后，可通过「迁移任务」查看进度和结果。')].filter(Boolean).join(' ');
     notice.hidden = !notice.textContent;

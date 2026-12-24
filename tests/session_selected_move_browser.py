@@ -524,6 +524,7 @@ def main():
             expect(checked('7')).to_be_enabled()
             expect(checked('7')).not_to_be_checked()
             expect(checked('6')).to_be_checked()
+            expect(dialog.locator('.transfer-notice')).to_contain_text('源机器有 2 个会话暂不可迁移（2 个目标缺少工作目录），本次不会迁移。')
             expect(dialog.locator('#transfer-select-all')).to_have_js_property('indeterminate', True)
             checked('9').scroll_into_view_if_needed()
             page.screenshot(path=str(args.screenshots/f'tree-dirs-missing-{width}-{theme}.png'), full_page=True)

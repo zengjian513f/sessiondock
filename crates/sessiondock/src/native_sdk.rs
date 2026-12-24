@@ -439,6 +439,15 @@ impl NativeSdks {
         Ok(result)
     }
 
+    pub(crate) async fn retire_agy(&self, uid: &str, sid: &str) -> Result<(), String> {
+        let _mode = self.mode_lock("agy", uid).lock_owned().await;
+        if let Some(Provider::Agy(bridge)) = self.providers.get("agy") {
+            bridge.retire_closed(uid, sid).await?;
+        }
+        self.remember_binding(&json!({"source": "agy", "uid": uid}), false)?;
+        Ok(())
+    }
+
     /// Management deletion remains available after an explicit SDK stop.
     /// Provider confirmation precedes removal of SessionDock's own receipts.
     pub async fn discard_native(

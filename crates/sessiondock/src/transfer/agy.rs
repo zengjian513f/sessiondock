@@ -59,10 +59,90 @@ fn brain(sid: &str) -> PathBuf {
     Path::new("brain").join(sid)
 }
 
+fn presence_lock(sid: &str) -> PathBuf {
+    Path::new("presence").join(format!("{sid}.lock"))
+}
+
 // Agy keeps user renames in this per-conversation file and rewrites the
 // catalog title from it whenever the conversation is opened again.
 fn annotation(sid: &str) -> PathBuf {
     Path::new("annotations").join(format!("{sid}.pbtxt"))
+}
+
+fn remove_orphan_sidecars(db: &Path) -> Result<(), TransferError> {
+    let mut removed = false;
+    for (ext, require_empty) in [("db-shm", false), ("db-wal", true)] {
+        let path = db.with_extension(ext);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && (!require_empty || meta.len() == 0) => {
+                fs::remove_file(&path)?;
+                removed = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if removed && let Some(parent) = db.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn remove_orphan_presence_lock(home: &Path, sid: &str) -> Result<(), TransferError> {
+    let lock_rel = presence_lock(sid);
+    if check_parents(home, &lock_rel).is_err() {
+        return Ok(());
+    }
+    let lock = home.join(lock_rel);
+    match fs::symlink_metadata(&lock) {
+        Ok(meta) if meta.is_file() => {
+            fs::remove_file(&lock)?;
+            if let Some(parent) = lock.parent() {
+                fs::File::open(parent)?.sync_all()?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn prune_empty_dirs(path: &Path) -> std::io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mut empty = true;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let child = entry.path();
+        if fs::symlink_metadata(&child)?.is_dir() {
+            prune_empty_dirs(&child)?;
+            if fs::symlink_metadata(&child).is_ok() {
+                empty = false;
+            }
+        } else {
+            empty = false;
+        }
+    }
+    if empty {
+        match fs::remove_dir(path) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn transcript(sid: &str) -> PathBuf {
@@ -386,6 +466,12 @@ impl TransferService {
                 }
             }
         }
+        for sid in &ids {
+            let db_path = store.home.join(database(sid));
+            if !catalog.is_reused(sid) && !db_path.try_exists()? {
+                remove_orphan_sidecars(&db_path)?;
+            }
+        }
         Ok(())
     }
 
@@ -406,6 +492,20 @@ impl TransferService {
             let store = self.agy.as_ref().ok_or_else(unconfigured)?;
             catalog.remove(store, apply)?;
             if apply {
+                for sid in selected(op.group()) {
+                    let db = database(&sid);
+                    let db_path = store.home.join(&db);
+                    if !catalog.is_reused(&sid) && !db_path.try_exists()? {
+                        if check_parents(&store.home, &db).is_ok() {
+                            remove_orphan_sidecars(&db_path)?;
+                        }
+                        remove_orphan_presence_lock(&store.home, &sid)?;
+                        let brain_rel = brain(&sid);
+                        if check_parents(&store.home, &brain_rel).is_ok() {
+                            prune_empty_dirs(&store.home.join(brain_rel))?;
+                        }
+                    }
+                }
                 store.mirror.sync()?;
             }
         }

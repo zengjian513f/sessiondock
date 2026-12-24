@@ -109,6 +109,7 @@ async fn admit_turn(
     data.items.push(json!({"id":format!("agy:request:{request}"),"role":"user","content":content,"request_id":request,"status":"queued","received_at":crate::sdk_message_time::now()}));
     data.receipts.insert(request, receipt.clone());
     data.outstanding += 1;
+    data.closed = false;
     data.error = None;
     data.error_kind = None;
     live.publish(&mut data);
@@ -297,6 +298,7 @@ pub(super) async fn actor(
                                 live.diagnostic(native.diagnostics().await);
                                 let mut data = live.data.lock().unwrap();
                                 data.runtime = None;
+                                data.closed = true;
                                 data.diagnostics.push_str(&format!("\n{error}\n"));
                                 // EOF describes the runtime, not the completed turn.
                                 // In particular, replaying an old exited host must
@@ -398,6 +400,7 @@ pub(super) async fn actor(
                 {
                     let mut data = live.data.lock().unwrap();
                     data.active = Some(turn.id.clone());
+                    data.closed = false;
                     data.rewound_foreground = turn.rewound_foreground.clone();
                     data.active_launch = Some(LaunchSettings::active_for_turn(&turn));
                     data.foreground_idle = false;
@@ -452,6 +455,7 @@ pub(super) async fn actor(
                 data.active_launch = None;
                 if !retained || runtime.native.is_none() {
                     data.foreground_idle = false;
+                    data.closed = true;
                 }
                 data.cancel_pending = false;
                 data.cancel_error = None;

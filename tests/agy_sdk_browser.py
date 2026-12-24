@@ -1450,6 +1450,82 @@ def exercise_swarm_board(browser, base, fixture, screenshots, surface):
             context.close()
 
 
+def exercise_liveness(browser, base, fixture):
+    """Stopped rename/fork and exited runtimes must not stick in sdk_uids or block move."""
+    import signal
+    import uuid
+    with browser.new_context(viewport={'width': 1280, 'height': 900}) as context:
+        page = context.new_page()
+        page.set_default_timeout(20000)
+        page.goto(base, wait_until='domcontentloaded')
+        page.wait_for_function('T.listLoaded')
+        uid = page.evaluate('sid => S.sessions.find(r => r.sid === sid).uid', SID)
+
+        def live_uids():
+            return page.request.get(base + '/api/live?force=1').json().get('sdk_uids', [])
+
+        def tree_member(target_uid=uid):
+            res = page.request.post(base + '/api/session/transfer/tree', data={'uid': target_uid})
+            assert res.ok, res.text()
+            return next(row for row in res.json()['sessions'] if row['uid'] == target_uid)
+
+        assert uid not in live_uids() and tree_member()['selectable'] is True
+
+        # 1. One-shot rename on a stopped session must not register it as live.
+        renamed = post(page, base, 'rename', {
+            'uid': uid, 'title': '停止态改名', 'request_id': str(uuid.uuid4()),
+        })
+        assert renamed['renamed'] is True, renamed
+        assert uid not in live_uids(), live_uids()
+        assert tree_member()['selectable'] is True, tree_member()
+
+        # 2. One-shot fork from a stopped source must not leave the source live.
+        forked = post(page, base, 'fork', {
+            'uid': uid, 'request_id': str(uuid.uuid4()),
+        })
+        child_uid = forked['uid']
+        assert child_uid in live_uids(), live_uids()
+        assert uid not in live_uids(), live_uids()
+        assert tree_member()['selectable'] is True, tree_member()
+        post(page, base, 'stop', {'uid': child_uid})
+        assert child_uid not in live_uids(), live_uids()
+
+        # 3. Runtime crash during a turn clears sdk_uids and unblocks move,
+        # while keeping the open pane able to send a follow-up turn.
+        select_sdk(page, uid)
+        watch(page, uid)
+        assert uid in live_uids() and tree_member()['selectable'] is False
+        send(page, '__CRASH__')
+        idle(page)
+        assert uid not in live_uids(), live_uids()
+        assert tree_member()['selectable'] is True, tree_member()
+
+        # 4. Sending again starts a new persistent runtime; killing that idle
+        # runtime (EOF) clears sdk_uids and unblocks move without needing Stop.
+        send(page, 'recover after crash')
+        expect(page.locator('.sdk-msgs')).to_contain_text('Synthetic Agy reply: recover after crash')
+        idle(page)
+        assert uid in live_uids() and tree_member()['selectable'] is False
+        pid = fixture.inputs('recover after crash')[-1]['pid']
+        os.kill(pid, signal.SIGKILL)
+        page.wait_for_function("() => (NativeSdkView.raw?.diagnostics || '').includes('agy_sdk_runtime_closed')")
+        assert uid not in live_uids(), live_uids()
+        assert tree_member()['selectable'] is True, tree_member()
+
+        # 5. Reload after idle EOF stays read-only; explicit open restores sdk_uids
+        # and blocks CLI takeover until Stop.
+        page.reload(wait_until='domcontentloaded')
+        page.wait_for_function('T.listLoaded')
+        assert uid not in live_uids(), live_uids()
+        post(page, base, 'open', {'uid': uid})
+        assert uid in live_uids() and tree_member()['selectable'] is False
+        takeover = page.request.post(base + '/api/term/takeover', data={'uid': uid, 'force': False})
+        assert takeover.status == 409 and 'sdk_session_busy' in takeover.text(), takeover.text()
+        post(page, base, 'stop', {'uid': uid})
+        assert uid not in live_uids() and tree_member()['selectable'] is True
+        print('PASS Agy SDK liveness: stopped rename/fork, crash exit, and idle EOF do not block move', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
@@ -1468,6 +1544,8 @@ def main():
                        help='Create an Agy session despite delayed EOF and send its first input')
     scope.add_argument('--draft-recovery-only', action='store_true',
                        help='Exercise Hub draft save recovery during an Agy send')
+    scope.add_argument('--liveness-only', action='store_true',
+                       help='Exercise Agy stopped rename/fork and exited-runtime liveness for move')
     args = parser.parse_args()
     os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', str(Path.home() / '.cache/ms-playwright'))
     if args.frontend:
@@ -1481,7 +1559,7 @@ def main():
             claude_row('navigation-history', 'user', 'navigation-user', None,
                        '另一个会话的历史，用于验证 SDK 切换。'),
         ], [])
-        port = None if args.writer_check_only or args.create_close_only else free_port()
+        port = None if args.writer_check_only or args.create_close_only or args.liveness_only else free_port()
         extra_env = dict(fixture.extra_env)
         if port is not None:
             extra_env.update(node_env(root, port, '127.0.0.0/8'))
@@ -1500,13 +1578,15 @@ def main():
                         args.screenshots.mkdir(parents=True, exist_ok=True)
                     if args.create_close_only:
                         recovered_sids = exercise_create_close(browser, base, fixture, args.binary)
+                    elif args.liveness_only:
+                        exercise_liveness(browser, base, fixture)
                     elif args.swarm_only:
                         exercise_swarm_board(browser, base, fixture, args.screenshots, 'node')
                     elif args.writer_check_only:
                         blocked_input, warm_input = exercise_writer_admission(browser, base, fixture, args.screenshots)
                     elif not (args.rewind_echo_only or args.draft_recovery_only):
                         blocked_input, warm_input = exercise(browser, base, fixture, args.screenshots)
-                    if not (args.writer_check_only or args.swarm_only or args.draft_recovery_only or args.create_close_only):
+                    if not (args.writer_check_only or args.swarm_only or args.draft_recovery_only or args.create_close_only or args.liveness_only):
                         exercise_rewind_echo(browser, base, fixture, args.screenshots)
                     if port is not None:
                         hub_root = root / 'hub'
@@ -1530,7 +1610,7 @@ def main():
             recovered = [row for row in diagnostic_events(fixture)
                          if row['event'] == 'agy.sdk.create_close_recovered']
             assert len(recovered) == 2 and {row['session_id'] for row in recovered} == recovered_sids, recovered
-        elif not (args.rewind_echo_only or args.swarm_only or args.draft_recovery_only):
+        elif not (args.rewind_echo_only or args.swarm_only or args.draft_recovery_only or args.liveness_only):
             events = diagnostic_events(fixture)
             check_writer_logs(events, blocked_input, warm_input)
             if not args.writer_check_only:
