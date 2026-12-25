@@ -13,9 +13,10 @@ included source, browser tools, service templates and guides. Uncommitted work,
 private `.git`, historical references, internal operational documents, fleet
 targets and runtime data are not copied. The public documentation has its own
 index. Tools tied to the private index, environment guide and route ledger
-stay in the private checkout. The core `process-links` library is
-included; `resource-agent` source and its standalone installation guide are
-included as an optional component. Labdesk and FileDock source are not included.
+stay in the private checkout. Include the whole Cargo workspace, the shared
+`crates/runtime_log.rs` module and the usage collector files embedded by
+`agent_usage.rs`. The optional resource collector needs both systemd services
+and the resctrl mount template. Labdesk and FileDock source are not included.
 
 The exporter checks documentation links and suite documentation in the resulting
 tree. It rejects symlinks/gitlinks and known personal project-path/private-key
@@ -27,12 +28,16 @@ Without a root `LICENSE`, `LICENSE.md` or `LICENSE.txt`, only `--draft` is allow
 Draft snapshots carry `PUBLICATION-DRAFT.txt`. Once licensing is settled, export
 again without `--draft`; do not merely delete that marker from an unreviewed tree.
 
-Require every workspace member and shared source dependency to be present in the
-exported tree; check Cargo metadata before building. Outstanding distribution work
-is tracked in [TODO](../TODO.md#public-distribution).
+From the draft root, verify the workspace and compile the documented commands
+in isolation. The SDK host is a separate build in the binary distribution.
 
-Validate the exported tree independently using its README build command and
-browser suites. For a first public repository, `--init-git` optionally initializes
+```sh
+cargo metadata --no-deps --locked --format-version 1
+cargo build --locked -p sessiondock -p ptyhost -p sdkhost
+```
+
+Run the [browser checks](validation.md) in the exported tree. See [distribution tasks](../TODO.md#public-distribution).
+For a first public repository, `--init-git` optionally initializes
 an empty Git repository on `main`; it creates no commit or remote and copies no
 history. Make the first public commit from the reviewed files, then point that
 new repository at the chosen public remote. Do not add the private repository as

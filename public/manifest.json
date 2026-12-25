@@ -4,8 +4,11 @@
     "Cargo.toml", "Cargo.lock", ".gitignore",
     "crates/sessiondock/", "crates/process-links/", "crates/resource-agent/",
     "crates/ptyhost/", "crates/ptyhost-client/", "crates/ptyhost-screen/",
+    "crates/sdkhost/", "crates/sdkhost-client/", "crates/runtime_log.rs",
+    "tools/agent_usage.py", "tools/agent_usage_kiro.py",
+    "tools/agent_usage_prices.py", "tools/agent_usage_prices.json",
     "web/", "tests/", "deploy/release.py", "deploy/ci_plan.py", "deploy/testplan.py", "deploy/check.py",
-    "deploy/resource-agent.service",
+    "deploy/resource-agent.service", "deploy/resource-agent-pss.service",
     "deploy/sys-fs-resctrl.mount", "docs/resource-agent.md"
   ],
   "optional": ["LICENSE", "LICENSE.md", "LICENSE.txt"],

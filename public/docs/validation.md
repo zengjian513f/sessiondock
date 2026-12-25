@@ -3,8 +3,8 @@
 Build the core and install Python Playwright with Chromium:
 
 ```sh
-cargo build --locked -p sessiondock -p ptyhost
-cargo build --release --locked -p sessiondock -p ptyhost
+cargo build --locked -p sessiondock -p ptyhost -p sdkhost
+cargo build --release --locked -p sessiondock -p ptyhost -p sdkhost
 python3 -m pip install playwright
 python3 -m playwright install chromium
 python3 tests/check_docs_links.py

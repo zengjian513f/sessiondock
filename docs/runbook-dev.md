@@ -36,8 +36,8 @@ explicit ptyhost directory and coordinate use of the shared Cargo target directo
 ## 1. Build
 
 ```sh
-cargo build --release -p sessiondock
-cargo build -p ptyhost
+cargo build --release --locked -p sessiondock -p sdkhost
+cargo build --locked -p sessiondock -p ptyhost -p sdkhost
 ```
 
 The `sessiondock` package also builds `sessiondock-hub`; use `--bin sessiondock-hub`

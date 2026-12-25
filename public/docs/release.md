@@ -9,8 +9,9 @@ python3 deploy/release.py --ref HEAD --component resource-agent
 ```
 
 The default package contains `sessiondock`, `sessiondock-hub`,
-`sessiondock-transfer`, `ptyhost`, and `web/`. It does not compile or install the
-collector. The separate `resource-agent` package requires the Linux BPF compiler
+`sessiondock-transfer`, `ptyhost`, and `web/`. Install the optional
+[SDK host](install.md#sdk-host) separately for SDK sessions.
+The `resource-agent` package requires the Linux BPF compiler
 and headers described in the [collector guide](resource-agent.md), and includes
 the service files and installation guide.
 

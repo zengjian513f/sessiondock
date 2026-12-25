@@ -25,6 +25,7 @@ for root selection, synthetic data and authenticated deployment.
 | `crates/sessiondock` and `web/` | Node service and browser UI | Yes |
 | `crates/process-links` | Shared process attribution and protocol | Built with the node |
 | `crates/ptyhost`, `ptyhost-client`, `ptyhost-screen` | Independent terminal hosts, client and screen model | For managed terminals |
+| `crates/sdkhost` and `sdkhost-client` | Independent SDK host and client library | For SDK sessions |
 | `sessiondock-hub` binary | Multi-node browser entry and federation | No |
 | `crates/resource-agent` | Linux resource collector with an embedded BPF program | No |
 | Labdesk, FileDock | External research and directory-browser integrations | No; not included |

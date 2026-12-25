@@ -85,6 +85,7 @@ python3 tests/kiro_sdk_real_browser.py --auth-environment "$isolated_login" \
 - Release `target/release/sessiondock` for browser suites that take `--binary`
   (the runner's `cargo_build` suite produces it first)
 - Built `target/debug/ptyhost` for terminal, lifecycle, and host suites
+- A matching [SDK host](sdkhost.md) for SDK suites, normally next to the test node binary
 - Python with `playwright` installed; child suites use the runner's interpreter
 - Playwright Chromium installed under `~/.cache/ms-playwright/chromium-*` via
   `PLAYWRIGHT_CHROMIUM_EXECUTABLE` (unset: highest `chromium-*` under that cache)

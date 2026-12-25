@@ -44,6 +44,14 @@ directory to override its default.
 | `SESSIONDOCK_DROID_ROOT` | `.factory/sessions` |
 | `SESSIONDOCK_OMP_ROOT` | `.omp/agent/sessions` |
 
+## SDK host
+
+For SDK sessions, run `cargo build --release --locked -p sdkhost` from
+the matching source revision. The node checks `SESSIONDOCK_SDKHOST_BIN`,
+then `SDKHOST`, then `sdkhost` (`sdkhost.exe` on Windows) beside the node
+executable. The prebuilt core package requires a separate host installation
+for SDK use.
+
 ## State and terminals
 
 `SESSIONDOCK_STATE_DIR` enables persistent SessionDock metadata. Create the private

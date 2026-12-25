@@ -10,14 +10,14 @@
 browser → SessionDock 协议适配层 → 私有本地 IPC → sdkhost → stdin/stdout/stderr → CLI
 ```
 
-DELTA（统一宿主）：所有八个 harness（Codex、OpenCode、Claude、CodeBuddy、Droid、Grok、Agy、Kiro）
-统一经过 sdkhost。适配层负责来源协议和业务投影；宿主持有运行实例及持续通信通道，
+DELTA（统一宿主）[各 SDK 来源](native-sdk.md)共用 sdkhost。适配层负责来源协议和业务投影；宿主持有运行实例及持续通信通道，
 不能只用统一启动函数代替宿主。开发模式未配置 state dir 时也使用进程专属的私有临时
 目录，不再直接启动原生子进程；临时目录不提供跨节点进程的自动发现。
 
 | 来源 | 宿主持有的运行实例与通道 | 服务重启后的恢复依据 |
 | --- | --- | --- |
 | Claude、CodeBuddy、Droid | 原生双向流进程及三条标准流 | 协议检查点、待回答请求、公共持久发送账本 |
+| [OMP](omp-sdk.md) | `omp --mode rpc` 与三条标准流 | UID、SID、协议检查点和原始输出游标 |
 | Grok、Kiro | ACP 进程及三条标准流 | RPC 账本、投影检查点及原始输出游标 |
 | Agy | headless 原生进程及三条标准流 | 原生身份、输入绑定、原始输出起点 |
 | Codex | 长期 WebSocket 通道；本节点启动的 app-server listener 也由宿主持有 | 同一原生连接、初始化结果、RPC 编号、输出游标及待回答请求 |
@@ -134,6 +134,11 @@ CLI 接管也检查持久宿主关联，不以 SDK ready 或
 Claude、CodeBuddy、Droid 的写入失败、无原生副作用、重试一次及重载回执。
 
 ## 发布与验证
+
+源码构建使用 `cargo build --release --locked -p sdkhost`。
+[客户端](../crates/sdkhost-client/src/client.rs)先检查 `SESSIONDOCK_SDKHOST_BIN`，
+再检查 `SDKHOST`，默认使用与节点程序同目录的 `sdkhost`（Windows 为 `sdkhost.exe`）。
+[核心二进制包](release.md)需另装匹配版本的宿主。
 
 正常节点或前端发布不包含 sdkhost，也不重启已有宿主。首次安装或修改宿主代码时
 显式使用 `deploy --with-sdkhost --targets ...`；二进制按现有部署工具原子替换并备份，

@@ -289,10 +289,8 @@
 
 ## Public distribution
 
-- [ ] 补齐公共源码导出清单的 workspace 依赖：`public/manifest.json` 未包含
-  `crates/sdkhost/`、`crates/sdkhost-client/` 及共享的 `crates/runtime_log.rs`。
-  在临时导出树验证 Cargo 元数据、构建和文档；同步核对独立 SDK 宿主的二进制打包与安装说明。
-  未完成前不把公共导出视为可构建发行物。实际缺项以所选提交的依赖闭包为准。
+- [ ] 首次公开发行前确认许可证、引入代码的分发权和快照范围。
+  按[公开快照流程](docs/public-release.md)从待发布提交独立验收，草稿仅供检查。
 
 ## Architecture follow-up
 

@@ -128,8 +128,7 @@ peer credentials. It adds no TCP listener or network token. Its capability
 bounding set permits tracing, process inspection and socket ownership; it does
 not grant privileges to SessionDock or its frontend.
 
-Connection evidence survives collector restarts within the
-[retention contract](process-links.md#independent-linux-service). The default is
+Connection evidence survives collector restarts. The default retention is
 24 hours after closure for absent processes, plus the matching tolerance; live
 process records and necessary supersession witnesses remain. Missing-close
 records use the persisted last live connection observation (connect time for legacy
@@ -152,8 +151,9 @@ save. The final orderly flush also writes those timestamps in the previous
 metadata layout for rollback to an older SQLite collector.
 Cumulative usage history is a separate ledger.
 Rolling back to a JSON-only binary needs an explicit SQLite export; the backup
-cannot recover later changes. Total configured CPU and task budgets do not increase; the memory setting
-is unchanged. Four persistent request workers share a bounded pending queue;
+cannot recover later changes.
+
+Four persistent request workers share a bounded pending queue;
 backpressure waits for capacity without rejecting valid requests. New connections
 do not create threads. Health reads a completed snapshot independently of
 attribution work, and unchanged bindings reuse prepared resource samples.
@@ -201,9 +201,7 @@ with a new collector report unsampled PSS with an upgrade explanation. New Hub
 with old nodes retains compact/full-snapshot fallback. Old pages' drawer polling
 renews demand through updated nodes; hidden/closed pages stop polling, and new
 pages also stop on page sleep. Nodes without collectors retain explicit unknown
-metrics. The intermediate sidebar-removal release retains background sampling.
-Neither main/PSS quotas, weights, priority nor task limits change. I/O diagnostic
-leases remain independent and keep their existing semantics.
+metrics. I/O diagnostic leases remain independent.
 
 Thread-local write counters retain open proc I/O descriptors for live threads.
 [Linux pins these descriptors to their original task](https://www.kernel.org/doc/html/v6.11/filesystems/proc.html),
