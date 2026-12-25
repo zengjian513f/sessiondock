@@ -27,12 +27,15 @@ TRIPLE_RE = re.compile(
     r'\(\s*StatusCode::([A-Z_]+)\s*,\s*("(?:\\.|[^"\\])*")\s*,\s*("(?:\\.|[^"\\])*")\s*\)', re.S)
 KIND_RE = re.compile(r"const\s+(\w+):\s*Kind\s*=\s*Kind\s*\{([^}]+)\}", re.S)
 FIELD_RE, STR_RE = re.compile(r'(\w+)\s*:\s*("(?:\\.|[^"\\])*")'), re.compile(r'"(?:\\.|[^"\\])*"')
-INTRO = (
-    "# HTTP error codes\n\nThis file is produced by `tests/error_codes.py`. "
-    "Handlers return JSON `{\"error\": \"<message>\", \"code\": \"<code>\"}`. "
-    "Status **501** identifies an unsupported operation or a required service "
-    "that is not configured. Session errors use `unsupported_history` at 501 "
-    "and `session_error` otherwise. Regenerate:\n\n```sh\npython3 tests/error_codes.py --write\n```\n")
+INTRO = """# HTTP error codes
+
+Find a response by HTTP status and JSON `code`. This index links the Rust files
+where the scanner finds literal error codes. Dynamic codes and runtime messages
+can differ. See the [router](../crates/sessiondock/src/api/mod.rs) and [error envelope](../crates/sessiondock/src/error.rs).
+
+Run `python3 tests/error_codes.py --json` for extracted strings, handlers, line
+numbers and route hints. Update this index with `python3 tests/error_codes.py --write`.
+"""
 
 def close(text, i, opn="(", cls=")"):
     depth, n = 0, len(text)
@@ -133,7 +136,10 @@ def scan_file(path, table, rows):
                 emit(rows, 500 if code in ("move_io", "move_native_database") else 409,
                      code, found[1:], rel, line, handler, table)
             continue
-        code = found[0] if found else None
+        # The second argument is the code. A dynamic code may be followed
+        # by a literal message (e.g. state::admit), which is never a code.
+        literal = re.match(r'[^,]+,\s*"([a-zA-Z0-9_]+)"', inner)
+        code = literal.group(1) if literal else None
         if st is None or code is None:
             for name, c, msg in TRIPLE_RE.findall(body):
                 emit(rows, STATUS.get(name), unquote(c), [unquote(msg)], rel, line, handler, table)
@@ -161,24 +167,19 @@ def collect():
         for site in item["sites"]: site["lines"].sort()
     return errors
 
-def where(site):
-    link = f"[`{site['file']}`](../crates/sessiondock/src/{site['file']})"
-    text = f"{link} `{site['handler']}` " + ", ".join(f"L{n}" for n in site["lines"])
-    return text + (" → " + ", ".join(f"`{r}`" for r in site["routes"]) if site["routes"] else "")
-
 def render(errors):
-    parts, prev = [INTRO.rstrip(), "",
-                   f"Scanned `{SRC.relative_to(ROOT).as_posix()}`: **{len(errors)}** "
-                   f"(status, code) pairs.", ""], None
+    parts, prev = [INTRO.rstrip(), ""], None
     for item in errors:
         if item["status"] != prev:
-            parts += [f"## {item['status']} {PHRASE.get(item['status'], '')}".rstrip(), ""]
+            if prev is not None:
+                parts.append("")
             prev = item["status"]
-        notes = [m.replace("|", "\\|").replace("\n", " ") for m in item["messages"]] or ["(dynamic)"]
-        body = ([f"- {notes[0]} — {where(item['sites'][0])}"] if len(notes) == 1 and len(item["sites"]) == 1
-                else [f"- {m}" for m in notes] + [f"- {where(s)}" for s in item["sites"]])
-        parts += [f"### `{item['code']}`", ""] + body + [""]
-    return "\n".join(parts).rstrip() + "\n"
+            parts.extend([f"## {prev} {PHRASE.get(prev, '')}".rstrip(), "",
+                          "| Code | Sources |", "| --- | --- |"])
+        files = dict.fromkeys(site["file"] for site in item["sites"])
+        links = " · ".join(f"[`{name}`](../crates/sessiondock/src/{name})" for name in files)
+        parts.append(f"| `{item['code']}` | {links} |")
+    return "\n".join(parts) + "\n"
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)

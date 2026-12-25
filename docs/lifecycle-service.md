@@ -12,8 +12,8 @@ This is a local, explicitly configured create/status/cancel chain.
 an initialized ledger. It never initializes, selects defaults, resets
 corruption or discovers CLI homes. Configuration supplies server-owned CLI definitions; see the store
 and launcher contracts. The passed terminal service must be the same instance
-used for browser claims. The caller must enforce configuration/root separation
-and HTTP authorization. The service never guesses native scope.
+used for browser claims. The caller provides the configured directories and enforces
+HTTP authorization. The service never guesses native scope.
 
 - `create(request_id, LaunchSpec)` durably prepares and starts a new intent,
   performs one spawn, then returns its private receipt. Exact duplicates query
@@ -168,5 +168,5 @@ claims exactly-once external execution or support for arbitrary filesystems.
 
 ## Validation
 
-Default check is `python3 tests/lifecycle_browser.py`. The repository
-has no unit tests.
+See [creation, replay and binding](lifecycle-http.md#acceptance-evidence) and
+[terminal suites](validation-suites.md#terminal-and-lifecycle).

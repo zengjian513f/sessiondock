@@ -73,7 +73,7 @@ Codex 原生数据库回执采用流式 JSON 和最多 64 KiB 的 SQLite BLOB �
 历史能力名 `session_clone_local_codex` 继续表示节点具有迁移原生适配器，覆盖 Claude、Codex、目录格式的 Grok、Droid 和 Agy。
 同节点新建复制已停用。`/api/session/clone` 保留给认证传输层在接收节点发布，以及恢复已有记录；
 新计划只接受跨机移动及保留 ID。页面和能力说明见[迁移合同](session-move.md)与
-[能力合同](capabilities.md#group-cloning)。
+[能力合同](capabilities.md#session-migration)。
 
 ## 当前跨节点复制
 

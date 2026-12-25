@@ -79,10 +79,12 @@ cross-filesystem round trips, symlink moves, restore conflicts, and batch result
 ## Whole session trees
 
 `session_delete_tree` adds a separate **删除会话树** action to the session menu
-and detail actions. Its scope is the same connected component as whole-group
-copy: ancestors, sibling branches, descendants, subagents, manually nested
-sessions and every physical history generation. Claude, Codex and Grok may
-coexist in one tree. Ordinary single-session and batch deletion use the deferred-parent behavior
+and detail actions. It covers the entire connected component, including
+ancestors, sibling branches, descendants, subagents, manually nested
+sessions and every physical history generation. On Linux with state and trash
+configured, the node advertises eligible roots in `session_delete_tree_sources`
+(Claude, Codex, directory-based Grok, Droid, CodeBuddy and OMP). Agy and Grok
+Unified remain outside tree deletion. Ordinary single-session and batch deletion use the deferred-parent behavior
 above. The tree-delete entry is disabled while the selected
 session is running, with the same unavailable styling and input guard as tree
 migration. Both the detail action and an open sidebar menu update when liveness

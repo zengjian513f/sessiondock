@@ -1,7 +1,7 @@
 # 会话迁移传输层
 
-传输层只交付私有 tar 包。计划、确认、锁、最小字节身份改写、目标验证、发布、执行归属交接
-及源端清理仍遵守 [移动](session-move.md) 和 [复制](session-clone.md) 合同。
+传输层只交付私有 tar 包。计划、确认、锁、保留原生身份、目标验证、发布、执行归属交接
+及源端清理仍遵守 [移动](session-move.md) 和 [事务恢复](session-clone.md) 合同。
 支持 `hub` 默认中转与 `scp` 网络组直传；未实现 rclone、多路并行及断点续传。
 
 ## 配置
@@ -32,7 +32,6 @@ Hub 环境变量 `SESSIONDOCK_HUB_TRANSFER_CONFIG` 指向管理员维护的 JSON
 不按 CIDR、主机名、地址后缀或 Hub 可达性自动推断。组名用于页面显示。
 源与目标共同所属组中，`priority` 最大者优先（缺省 0）；同优先级按配置先后选择。
 没有共同组、未配置或旧节点缺少 `scp_transfer` 能力时使用 Hub。
-同节点复制保持原有本地流程。
 
 目标节点以服务用户运行 `scp`，用该用户已有的 SSH 密钥和 `known_hosts` 拉取源节点。
 需要可用的 SCP/SFTP 客户端、源端 SFTP 服务和目标到源的免密连接；反向迁移相应要求反向连接。
@@ -64,11 +63,8 @@ journal 恢复规则处理。节点重启清理未落账的私有 `incoming-*` �
 
 ## 验证
 
-`tests/session_transport_browser.py` 用 Chromium 真正选择目标、确认复制、打开目标历史和取消。
-隔离的模拟 SCP 覆盖网络优先级、无共同网络、旧节点、部分失败后回退、损坏包不回退、
-响应丢失、完成后重启重试、执行中 Hub 重启及取消后的进程/暂存清理。
-
-真实两机 SCP 复用 `tests/session_bundle_browser.py` 的临时目录和浏览器验收：
+[选择迁移](../tests/session_selected_move_browser.py)检查目标选择、预检、确认与结果。
+两机 SCP 验收用[迁移套件](../tests/session_bundle_browser.py)的私有临时目录。
 
 ```sh
 python3 tests/session_bundle_browser.py --binary <BINARY> --peer <SSH_ALIAS> \

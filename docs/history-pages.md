@@ -279,7 +279,7 @@ all omitted events remain available through history pages. This intentionally
 uses a smaller opening window than the frozen Python 100/500-event window.
 SSE resets also use a bounded window; ordinary append semantics remain unchanged.
 
-The operator CLI can start at the earliest event with `history UID --limit N`.
+The [operator CLI](session-cli.md) can start at the earliest event with `history SID --limit N`.
 It requests `GET /api/messages/{uid}/page?cursor=first&limit=N`. The node takes
 a checkpoint of the selected session and agent, returns up to N events in
 chronological order, and issues the same opaque continuation grants used by
@@ -401,8 +401,8 @@ branch, opens its retained process and fills the gap on a node and through the H
 
 ### Page grouping targets
 
-- Each page selects at most `SESSIONDOCK_HISTORY_PAGE_EVENTS` events (default
-  2000, 1–10000), 128 typed native image
+- The node accepts a positive `SESSIONDOCK_HISTORY_PAGE_EVENTS` (default 2000).
+  The page store caps the effective count at 10,000. Other grouping targets include 128 typed native image
   references and 24 MiB estimated embedded compressed-image bytes — so a
   page normally groups as much as fits in 8 MiB, and the 51 MB / 7,426-message real
   Claude session fills its gap in a handful of pages. Initial head/tail

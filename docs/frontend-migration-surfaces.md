@@ -1,18 +1,10 @@
 # 现有前端用户可见功能清单
 
-`web/`（`/sessiondock/`）是唯一的前端，使用原生 JavaScript 静态资源，无构建步骤。
-
-本清单描述当前用户可见行为、入口与对应浏览器路径。
-
-设置对话框各页由 `app.js` 直接驱动现有 DOM。`tests/frontend_framework_browser.py` 通过用户操作覆盖这些设置。
-
-浏览器套件是定位既有操作的锚点，不是完整覆盖统计。生产行为以列出的实际代码为准。
-
-相对链接都指向当前仓库里已有的文件。
-
 ## 怎么用这份清单
 
-按批对照时，每一节都给出：用户看到什么、默认是什么、出错或不可用时页面怎么说、关键函数、相关存储键或 API、已有的 `tests/*browser.py`。函数名是锚点，不是新接口。
+按页面查找入口、默认值、异常提示和相关浏览器套件。函数名用于定位
+[前端源码](../web/)，验收范围见[验证手册](validation.md)。
+设置页由 [app.js](../web/app.js) 驱动，见[设置回归](../tests/frontend_framework_browser.py)。
 
 能力开关来自页面上的 `<meta name="sessiondock-capabilities">`，解析在 [`web/capabilities.js`](../web/capabilities.js)。没有这张标签时 `declared:false`，行为保持放开，存储前缀仍是 `sessiondock.`。标签存在但 JSON 不是对象时失败关闭：`read_only`、关掉 live/outbox/audit/search/files，并显示「能力配置无效，请检查服务配置。」（`#backend-notice`，[`app.js` `configuration_error` 分支](../web/app.js)）。健康页面没有常驻横幅。`allows(name)` 的含义是 `config[name] !== false`，缺键仍允许。完整旗标表见 [`docs/capabilities.md`](capabilities.md)。
 
@@ -336,7 +328,7 @@ DELTA：侧栏资源列及旧偏好已移除；会话资源从右侧「资源」
 
 会话内高亮：全文词也会标到已打开的消息上（`markMatches` / `markRegexMatches`）。标题栏出现上一处/下一处（`jumpMark`）和计数。高亮数量达到上限时，导航停在当前面板已标出的范围内。自动展开按查询和消息面板计算额度。
 
-**DELTA（BUG-20261030-073051-f84944）：** 普通对话与七种 SDK 的历史、实时消息共用
+**DELTA（BUG-20261030-073051-f84944）：** 普通对话与SDK 的历史、实时消息共用
 关键词高亮，计数与跳转使用当前视图，高亮预算按消息面板计算。修改查询或匹配选项
 只更新标注，保留正文节点、滚动与手动展开状态；清空查询同时清除高亮和命中边框。
 同一查询在面板增量刷新或复用历史节点后继续使用原有额度。短消息和始终完整显示的回答
@@ -374,9 +366,9 @@ DELTA（BUG-20261111-113726-0d1e21）：本轮过程摘要采用中性色边框�
 不从历史调用错误推导。普通对话、SDK 历史与实时回放共用此规则。
 验收见 [SDK 回合折叠](../tests/sdk_turns_browser.py)。
 
-连续工具并成一组（`groupNode`），单条调用也使用 `×1` 摘要。执行期间也默认显示调用数量、前三条摘要与其余项数；只有整个消息流以工具调用结束时，该调用才在摘要下独立显示，与完成/失败状态无关；后面出现任何新消息便并入摘要。普通对话和六种 SDK 使用同一摘要样式。用户打开过的组，后续追加仍保持打开。[`tests/tool_group_fold_browser.py`](../tests/tool_group_fold_browser.py)。大组默认折叠，只为消息流末尾露出的工具建立 DOM，其余展开才建立；再折叠再打开内容还在。[`tests/conversation_performance_browser.py`](../tests/conversation_performance_browser.py)。单组不必再包一层过程外壳。
+连续工具并成一组（`groupNode`），单条调用也使用 `×1` 摘要。执行期间也默认显示调用数量、前三条摘要与其余项数；只有整个消息流以工具调用结束时，该调用才在摘要下独立显示，与完成/失败状态无关；后面出现任何新消息便并入摘要。普通对话和SDK 使用同一摘要样式。用户打开过的组，后续追加仍保持打开。[`tests/tool_group_fold_browser.py`](../tests/tool_group_fold_browser.py)。大组默认折叠，只为消息流末尾露出的工具建立 DOM，其余展开才建立；再折叠再打开内容还在。[`tests/conversation_performance_browser.py`](../tests/conversation_performance_browser.py)。单组不必再包一层过程外壳。
 
-DELTA（BUG-20261022-070639-43d4b2）：普通会话和六种 SDK 共用工具行（`toolEntry`）。
+DELTA（BUG-20261022-070639-43d4b2）：普通会话和SDK 共用工具行（`toolEntry`）。
 连续组默认收起；仅整个消息流最末尾的工具留在摘要外，后续文字、思考、用户输入或其它消息都会结束该例外。
 工具组顶部摘要及按钮在展开后保留原位，同一按钮再次点击收起，切换时保持滚动位置；不提供底部长条收起按钮。
 展开组后按原有工具样式显示全部条目，不再逐条折成一行；参数按钮仅切换原始参数，
@@ -442,7 +434,7 @@ DELTA（BUG-20261126-063413-4c1ccb）：用户输入、命令与回答的绿色�
 DELTA（BUG-20261020-081844-534008）：正文增量更新保留同位置、同内容及语言的代码围栏
 节点、高亮、语言标签和滚动位置；后续文字增长不再使已完成代码反复退回纯文本。
 代码内容或语言改变时重新渲染。沿用按内容收缩的气泡宽度，不固定生成中的气泡大小。
-五种 SDK 的增量事件、宽窄屏及明暗主题覆盖见
+SDK 的增量事件、宽窄屏及明暗主题覆盖见
 [`tests/sdk_shared_ui_browser.py`](../tests/sdk_shared_ui_browser.py)。
 
 DELTA（BUG-20261012-054602-f0bb43）：Markdown 同类列表条目之间的空行不再切断列表，
@@ -572,7 +564,9 @@ DELTA（BUG-20261015-135638-c5bbf6）：信息页根文档允许垂直滚动，�
 
 ### 新建会话
 
-DELTA（BUG-20261025-064641-d33d0e）：所有 agent 选择与展示列表统一按 Codex、Kiro、Agy、Grok、Claude、OpenCode 排序；SSH 仍排末尾。不支持或未安装的来源按原能力规则隐藏/禁用，剩余项保持相对顺序。新建的初始来源从 Claude 改为 Codex；报告的 Codex 默认及已保存的显式选择保留。覆盖筛选条及菜单、新建/报告弹窗、启动设置、客户端矩阵和额度页。
+DELTA（BUG-20261025-064641-d33d0e）新建和报告初始选择 Codex，保留已保存的显式选择。
+[新建表单](../web/index.html)按 Codex、Kiro、CodeBuddy、Droid、OMP、Agy、Grok、
+Claude、OpenCode、SSH 排列。来源按机器能力隐藏或禁用，接续时隐藏 SSH。
 
 DELTA（SDK 默认模式）：启用 SDK 的节点上，新建 Codex 直接使用 app-server
 `thread/start`，先显示未落盘创建回执，首条消息才由 Codex 写原生历史；UID 不变。
@@ -580,17 +574,36 @@ Codex 主会话默认打开 SDK，旧对话和终端视图保留为退役过渡�
 模型来源见 [codex-sdk.md](codex-sdk.md)，验收见
 [`tests/codex_sdk_create_browser.py`](../tests/codex_sdk_create_browser.py)。
 
-`#new-session-dialog`（`openNewSessionDialog` / `createNewSession`）。来源：Codex（默认）、Kiro、CodeBuddy、Droid、Agy、Grok、Claude、OpenCode、SSH。Hub 上先选机器。模型和推理强度按该来源自己的目录（`createModelPicker`，SDK 模式走 `POST api/native-sdk/models` / `GET api/codex-sdk/models`，CLI 模式走 `GET api/term/models`），服务端按 profile 指纹将各来源模型目录暂存在内存与 `<SESSIONDOCK_STATE_DIR>/models/*.json` 以避免每次打开弹窗临时启动子进程；模型行右侧附带刷新按钮（`#new-model-refresh`）触发显式探测更新，失败保留旧列表。超过 10 项可搜索。记忆的模型和 effort 按 `storeKey` 写入浏览器。工作目录：最近 8 条（`newDirs` 或 Hub 的 `newDirs.<nodeId>`）、常用目录、Tab 补全（`GET api/term/complete-dir`）。**DELTA：**Hub 新建目录候选还包含其他机器的会话目录和保存的近期目录，但须经当前所选机器确认存在；路径去重，未确认或不存在的跨机器路径不加入。打开弹窗及切换机器时重新检查，旧响应不能覆盖新列表，候选更新保留用户已输入的文字。创建后侧栏出现待落盘行，阶段文案来自 `pendingStageMessage` / `workerStatusMessage`。可停止、删除或丢弃。记录还没出现时有明确缺失文案（`pendingRecordMissing`）。启动回执在 Hub 列表不完整时仍以真实退出为准。[`tests/hub_pending_state_browser.py`](../tests/hub_pending_state_browser.py)、[`tests/pending_create_discard_browser.py`](../tests/pending_create_discard_browser.py)、[`tests/new_session_model_browser.py`](../tests/new_session_model_browser.py)、[`tests/new_session_follow_browser.py`](../tests/new_session_follow_browser.py)、[`tests/lifecycle_cli_browser.py`](../tests/lifecycle_cli_browser.py)。
+`#new-session-dialog` 由 [new-session.js](../web/new-session.js) 的
+`openNewSessionDialog` 打开，`createNewSession` 提交。
 
-DELTA（新建默认目录）：每次打开新建弹窗，默认使用当前会话所在机器和工作目录（包括尚未落盘的启动会话），当前会话机器优先于列表机器筛选及上次新建机器；没有当前会话时，沿用机器选择回退规则，目录留空。打开及切换机器共用目录存在性检查：目录在所选机器仍存在就原样保留，否则（包括空值及无法确认存在）清空，不填入该机器的默认目录或近期目录。检查使用去除首尾空白后的路径，保留时不改写原输入。当前会话目录不再单独置顶或补入推荐列表，沿用普通最近使用与常用排序、路径去重及存在性检查。检查期间的新输入、再次切换机器或重新打开弹窗使旧结果失效；候选列表更新不改写输入。输入框右侧「×」清空目录并将焦点留在输入框，重新显示最近目录；空目录直接提交仍提示「请选择启动目录」。[`tests/hub_pending_state_browser.py`](../tests/hub_pending_state_browser.py)。
+- **模型**　`createModelPicker` 按来源读取 `POST api/native-sdk/models`、
+  `GET api/codex-sdk/models` 或 `GET api/term/models`。超过 10 项可搜索。
+  浏览器记住模型和推理强度。模型目录缓存于内存和状态目录下的 `models/*.json`，
+  `#new-model-refresh` 触发探测，失败保留旧列表。
+- **启动回执**　侧栏用 `pendingStageMessage` 和 `workerStatusMessage` 显示待落盘进度。
+  记录缺失时 `pendingRecordMissing` 给出提示。支持停止、删除或丢弃。
+  Hub 列表暂缺行时仍按真实退出证据处理。单个来源根目录缺失不影响其他来源。
+- **验收**　[模型](../tests/new_session_model_browser.py)、
+  [跟随新会话](../tests/new_session_follow_browser.py)、[丢弃](../tests/pending_create_discard_browser.py)、
+  [CLI](../tests/lifecycle_cli_browser.py)、[缺少根目录](../tests/missing_roots_browser.py)。
 
-DELTA（BUG-20261014-151919-677616）：启动目录为空时仅显示「输入或选择目录」操作提示，不显示看似已填入的示例路径；占位文字不是目录值，空值提交仍提示选择目录。清空、切换机器及当前会话目录继承规则不变。[`tests/hub_pending_state_browser.py`](../tests/hub_pending_state_browser.py)。
+#### 新建机器与目录
 
-DELTA（推荐目录打开跳变）：打开或切换机器时，推荐区保持固定高度并显示「正在读取目录…」，目录检查完成后一次呈现合并排序结果，不先显示本机候选再重排。继承当前会话目录不触发匹配模式，打开后仍显示「最近使用」；用户输入后才按输入匹配，后台结果保留当前模式与输入。无须检查时直接完成加载；检查失败的跨机候选仍不加入。[`tests/hub_pending_state_browser.py`](../tests/hub_pending_state_browser.py)。
+DELTA（新建默认目录、推荐目录打开跳变、BUG-20261014-151919-677616、
+BUG-20261015-153714-49d7c5）由 [nodes.js](../web/nodes.js) 和
+[new-session.js](../web/new-session.js) 处理，见 [Hub 回归](../tests/hub_pending_state_browser.py)。
 
-DELTA（BUG-20261015-153714-49d7c5）：最近目录的会话来源排除附属会话（`nest_parent.sid`）及原生子代理（`agent_id`），它们不增加候选、会话计数或目录检查请求；主会话使用相同路径时仍正常保留。手动新建保存的近期目录不受影响。跨机器候选使用 `POST api/term/check-dirs` 一次批量确认实际目录，不再逐条调用补全接口扫描父目录；排序、一次呈现、失败不加入及过期响应保护不变。
-
-丢失根目录时，其它来源和新建仍可用。[`tests/missing_roots_browser.py`](../tests/missing_roots_browser.py)。
+1. Hub 优先选当前会话所在机器，其次是唯一筛选的机器或上次选择。首选不可用时选第一台可用机器。
+   项目视图用项目目录。普通新建继承当前会话目录（含待落盘会话），无当前会话时留空。
+2. 普通新建在打开或换机时检查去掉首尾空白的路径，确认可用则保留原输入，否则清空。
+   目录框空时显示「输入或选择目录」，提交提示「请选择启动目录」。
+   「×」清空后保留焦点并显示最近目录，Tab 通过 `GET api/term/complete-dir` 补全。
+3. 推荐目录合并保存的最近 8 条（`newDirs` 或 `newDirs.<nodeId>`）、常用目录和可用的主目录。
+   附属会话和原生子代理不参与统计。继承目录不置顶。Hub 跨机候选去重后由目标机
+   `POST api/term/check-dirs` 批量确认，无法确认的候选不加入。
+4. 加载期间推荐区保持高度，显示「正在读取目录…」，完成后一次呈现排序结果。
+   默认显示最近使用，用户输入后才按文本匹配。新输入、换机或重开后，旧请求不能覆盖当前选择。
 
 ### 迁移会话树
 
@@ -833,12 +846,12 @@ SSH 会话结束后，主控制台原地只读显示宿主退出时留下的最�
 
 视觉复用现有 `style.css`、`typography.css`、
 `session-resources.css`；不引入像素补偿。验收锚点为本文中的浏览器操作与临时 loopback，
-不增加单元测试或产品检查。FileDock、ptyhost 线协议及克隆/移动的字节身份改写
+不增加单元测试或产品检查。FileDock、ptyhost 线协议及迁移时的原生身份和字节保留
 继续按各自合同执行。
 
 ### DELTA：纯文字反馈呈现
 
-按用户要求，正常 CLI 退出（含 Ctrl+D）、停止成功、此前已退出、整组复制／移动完成只更新原界面。停止／冻结／恢复／启动失败、单次停止结果不确定、主动打开／接管终端失败用现有 `appAlert` 确认框；后台自动重连不弹框。批量停止继续用按钮旁的进度和展开错误详情。
+按用户要求，正常 CLI 退出（含 Ctrl+D）、停止成功、此前已退出、迁移完成只更新原界面。停止／冻结／恢复／启动失败、单次停止结果不确定、主动打开／接管终端失败用现有 `appAlert` 确认框；后台自动重连不弹框。批量停止继续用按钮旁的进度和展开错误详情。
 
 控制台结构性不可用和筛选不可用复用原生 tooltip。终端连接状态、输出错误、文件粘贴进度放在终端内 `#term-output-notice`，按终端视图隔离；禁用文件粘贴和剪贴板读取失败显示四秒，上传完成或连接恢复后清除相应状态。输入就绪说明按[输入提示条件](composer-input.md#delta输入状态提示)显示，不盖正文、终端和发送按钮。普通会话未运行或已结束时保留 composer，说明阻塞发送的原因并禁用发送；点击输入框沿用现有启动条件开启 CLI，保留对话视图和草稿，不自动发送。
 

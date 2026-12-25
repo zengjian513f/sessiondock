@@ -1,10 +1,10 @@
 # Oh My Pi（OMP）CLI 接入合同
 
-核对版本：`omp/19.4.11`（`/home/zj/.local/bin/omp`）。
+核对版本：`omp/19.4.11`。
 
 ## 原生存储与读模型
 
-- 默认根目录：`~/.omp/agent/sessions`（由 `SESSIONDOCK_OMP_ROOT` 配置；设为空值禁用）。
+- 用 `SESSIONDOCK_OMP_ROOT` 选择原生目录，见[默认路径和禁用条件](read-model.md#读取目录与默认值)。
 - 目录结构：
   - 主会话：`<root>/<encoded-cwd>/<timestamp>_<uuid>.jsonl`
   - 子代理：`<root>/<encoded-cwd>/<timestamp>_<uuid>/<agent>.jsonl`（隐藏锁文件 `.*.lock.os` 与 `.project-move.lock` 跳过）。

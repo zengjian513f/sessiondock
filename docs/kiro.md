@@ -1,7 +1,7 @@
 # Kiro sessions
 
-Kiro 使用同一原生 SID 提供 CLI 与 ACP SDK 两种模式。CLI 可在普通对话与终端之间切换。接入边界见
-[实施计划](../implementation_plan_codex_for_kiro.md)与[SDK 桥接](kiro-sdk.md)。
+Kiro 使用同一原生 SID 提供 CLI 与 ACP SDK 两种模式。CLI 可在普通对话与终端之间切换。协议见[SDK 桥接](kiro-sdk.md)。
+[实施计划](../implementation_plan_codex_for_kiro.md)只记录接入前的设想。
 普通对话读取原生 V3 历史，发送前按[当前终端输入区](composer-input.md)核对就绪状态。
 
 ## 全局规则与共享 Markdown
@@ -77,7 +77,7 @@ Kiro CLI 2.24.1 的 `acp` 默认使用 V2；仅传 `--model`、`--trust-all-tool
 [V3 SDK 合同](kiro-sdk.md)适配初始化、模型及权限参数；切换启动参数不会迁移
 已有 V2 会话，不可将其 SID 直接当作 V3 会话恢复。
 
-`SESSIONDOCK_KIRO_ROOT` 标识账号配置作用域及 V3 原生只读会话根。
+`SESSIONDOCK_KIRO_ROOT` 标识账号配置作用域及 V3 原生只读会话根，见[读取目录与默认值](read-model.md#读取目录与默认值)。
 CLI profile 的 HOME/XDG/Kiro 环境决定原生认证作用域。私有投影默认放在
 `<state>/kiro-catalog/<scope>`；`SESSIONDOCK_KIRO_PROJECTION_ROOT` 可设置其基目录。
 切换 HOME／配置作用域时目录、历史和创建回执隔离；切回原作用域保留原身份。

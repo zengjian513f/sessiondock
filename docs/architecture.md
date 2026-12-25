@@ -2,41 +2,28 @@
 
 ## 当前可运行链路
 
-当前生产链路：`web/` → Axum API → 有界 blocking 工作池 →
-`sessions` 原生记录解析 / 版本缓存；详情增量通过 SSE 返回。
-静态资源在启动时读取为内存快照，HTML 注入模式、build 与能力；
-请求不访问静态目录中的动态路径。无需 Node.js 服务，前端也没有构建步骤。
-
-`ptyhost-client` 是独立的异步本地协议库；仅配置私有 host 目录时，HTTP才接入
-claim/WS传输。受控host匹配full SID/UID，缺少/冲突证据保留unknown；
-关联快照本身不授权控制，claim重新观察唯一关联并固定instance，随后只使用
-guarded attach。legacy已接手动控制台；受控创建需要额外显式配置，发送走服务端会话服务。
-`web/` 是纯 JS 静态资源，按提交原样部署；设置对话框各页由 `app.js` 驱动
-`index.html` 中的控件。
-
-`search-controller.js` 独立管理搜索输入、全文请求、取消代际、输入防抖与 NDJSON
-进度/结果展示；`app.js` 显式传入视图状态和渲染适配函数。请求计数、计时器和
-AbortController 保留在控制器内部，侧栏和终端通过既有的搜索动作入口调用。
+| 从哪里开始 | 请求经过什么 | 详细合同 |
+| --- | --- | --- |
+| [浏览器](../web/) | 原生 JS 无构建步骤。服务启动时加载静态资源快照，向 HTML 注入模式、版本和能力。 | [能力](capabilities.md) · [前端入口](frontend-migration-surfaces.md) |
+| [Axum API](../crates/sessiondock/src/api/) | 会话列表读取索引，打开详情才解析记录，增量经 SSE 返回。 | [路由](route-ledger.md) · [读模型](read-model.md) |
+| [搜索](../web/search-controller.js) | 控制器管理输入防抖、请求代际和取消，按 NDJSON 展示进度与命中。 | [搜索语义](read-model.md#搜索) |
+| [SDK](native-sdk.md) | Codex 使用 app-server，其他来源按适配器连接各自的原生协议。 | [来源差异](sdk-feature-audit.md) · [SDK 视图](sdk-ui.md) |
+| [终端](terminal-ownership.md) | 配置私有宿主目录后，认领和 WebSocket 通过 `ptyhost-client` 访问独立的 `ptyhost`。 | [启动](lifecycle-http.md) · [发送](conversation.md) |
 
 ## 后端与宿主
 
-host 输出由每客户端独立有界队列隔离慢读者，退出完整性与进程身份分别验证。
+- **启动**　[生命周期服务](lifecycle-integration.md) 持久化 Prepared 和 Starting，
+  各阶段只发一次授权。中途崩溃后 Starting 恢复为 Uncertain。Web 退出不杀宿主。
+  宿主为每个客户端单独排队，慢读者互不阻塞。
+- **绑定**　无原生身份时用 `LaunchTarget` 验证启动实例。宿主只允许绑定一次，
+  保留原始元数据。原生目录能证明记录身份，进程归属还需独立证据。认领时重新检查
+  唯一关联，固定实例后使用 guarded attach。证据缺失或冲突时保留 unknown。
+  详见[绑定意图与恢复](lifecycle-binding.md)。
+- **取消**　先保存意图、撤销输入租约，再对核实的实例执行一次 guarded kill。
+  待绑定租约不会自动升级，后续原生租约仍受持久取消约束。4002 只表示租约终止，
+  未确认进程退出时仍为 Uncertain。
 
-独立的 `LaunchTarget`/host launch guard 与同步 `lifecycle` 回执库：
-前者在没有SID/UID时验证真实启动实例，后者在持久化Prepared/Starting后才返回
-一次性授权，并将崩溃后的Starting恢复为Uncertain。已接显式版本化
-launcher、排队 coordinator 和 pending HTTP/WS；独立 child reaper 保留
-进程句柄，Web退出不杀host。取消先保存意图、退休输入租约，再一次guarded kill，
-未确认退出仍是Uncertain；4002退休通知不冒充进程退出。
-native BoundTarget不接受launch身份替代，详见
-[生命周期接线合同](lifecycle-integration.md)。
-
-host内有独立的write-once native binding，不修改immutable meta/record。
-服务schema3保存操作者确认的关联意图，guarded Info才能确认完整原生身份；
-恢复与离线先降Uncertain。NativeScope证明记录身份，不证明进程归属，因此禁止
-自动猜测；新绑定使用同snapshot的真实ID目录，旧metadata目录与其分离。
-pending租约不升级，衍生native租约仍受launch退休及持久取消约束。
-
+异步请求由 `SESSIONDOCK_ASYNC_WORKERS` 控制的 Tokio 线程处理。
 读工作池 `SESSIONDOCK_READ_WORKERS`（默认 `clamp(核数/2, 8, 32)`）个 blocking
 worker；请求排队直到取得许可或自身取消。探测、
 历史页/媒体/文件写/生命周期响应池按比例派生（表见
@@ -67,9 +54,8 @@ checkpoint仍核对投影。
 - `sessions/mod.rs` 的 `SessionStore` 只是门面：列表 = 索引行 + 元数据装饰 +
   重签名（打开会话不改变 `sig`）；打开 = 从索引取候选文件，经 `views` 打开；
   运行时目录、回收站文件集、续接身份都取自索引，不解析文件。
-- 普通读模型不修改原生数据。用户确认的整组复制、移动和回收站操作按各自合同
-  发布、移动或清理文件；克隆保留源组，只重写目标必需的身份、路径和依赖偏移字节。
-  见 [移动与克隆](session-move.md)、[回收站](trash.md)。
+- 普通读取不改原生数据。跨机移动保留原生 ID，显示的关系树和实际迁移集合可以不同。
+  文件操作见[选择会话](session-move.md)、[事务恢复](session-clone.md)及[回收站](trash.md)。
 
 ## 搜索与工具展示
 
@@ -91,7 +77,7 @@ checkpoint仍核对投影。
 - 工具changes是原生参数的纯投影，不读取被编辑文件。完整Write/片段Edit和
   patch保持原有before/after可信程度；生成差异超预算时保留原始参数并解释原因。
 
-## 后续实现原则
+## 文件与元数据
 
 文件读取由当前会话引用或已签发路径引用确定目标；兼容配置中的 file roots
 不充当授权边界。路径解析保留目录能力句柄，读响应保留已检查文件；按 HTTP 消费者

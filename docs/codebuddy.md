@@ -9,8 +9,7 @@ CodeBuddy Code（腾讯，npm 包 `@tencent-ai/codebuddy-code`）提供
 
 ## 原生存储
 
-- 根：`SESSIONDOCK_CODEBUDDY_ROOT`，缺省 `$HOME/.codebuddy/projects`（规则同 Kiro：
-  其他已配置根位于该 HOME 下，或都未配置）。空值关闭。
+- 用 `SESSIONDOCK_CODEBUDDY_ROOT` 选择原生目录，见[默认路径和禁用条件](read-model.md#读取目录与默认值)。
 - 主记录：`<root>/<项目目录>/<sid>.jsonl`。
   项目目录名＝工作目录绝对路径中的每个 `/` 换成 `-`，再去掉开头的 `-`
   （`/tmp/cb-probe/.hid/a.b` 为 `tmp-cb-probe-.hid-a.b`）；空格、点、下划线和非 ASCII
@@ -50,7 +49,7 @@ DELTA（2.182.0）：原生分支/回退保持追加日志；出现回退标记�
 - 列表、历史、搜索和标题走通用文件管线（`sessions/index/summary/codebuddy.rs`、
   `sessions/providers/codebuddy.rs`）。摘要不推断回合状态（`turn` 不输出）。
 - 删除走文件回收站：只移动主会话的 jsonl，可恢复。子代理文件留在原目录，恢复主会话后重新可见。
-- 不支持移动、克隆（混合组会列出阻碍项）和问题报告处理会话。
+- 跨机移动时此来源不可选。可作为[报告处理会话](bug-report.md)，SDK 提交沿用原生标题。
 - 进程识别：npm 包是 Node 脚本，`node …/codebuddy --session-id|--resume <sid>` 按脚本名
   归为 `codebuddy`，会话 ID 取命令行。
 

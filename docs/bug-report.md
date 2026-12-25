@@ -1,17 +1,14 @@
-# Bug reports and their workers (M7)
+# Bug reports and their workers
 
-`POST /api/bug-report` captures a self-contained diagnostic bundle
-and optionally starts a managed CLI instance that investigates it. The Rust implementation lives in
-`bug_report/mod.rs` (bundle), `bug_report/worker.rs` (launch + prompt
-injection), `audit/query.rs` (server-side audit events and the time-window
-query), `api/bug_report.rs` (route, validation, the `uid=bug-report` upload)
-and `files/write.rs` (`bug_report_upload`). The route is `501
-bug_report_disabled` and `capabilities.bug_report` is `false` until every
-dependency is configured.
+`POST /api/bug-report` saves a diagnostic bundle by default. An enabled worker can
+investigate it in an SDK or CLI session. For the capture-only response and permissions
+see [optional workers](#optional-worker-and-portable-instructions).
 
-Worker investigation follows the problem: diagnostic files and native ledgers are
-reference evidence to read when relevant, not a mandatory first step or a requirement
-to read every bundle file in full. Bundle capture remains available for investigation.
+Start with evidence relevant to the symptom. Read the saved bundle on the processing
+machine. Additional native records and delivery or lifecycle ledgers belong to the
+problem machine. Follow [the capture handler](../crates/sessiondock/src/api/bug_report.rs)
+to [bundle creation](../crates/sessiondock/src/bug_report/mod.rs) and
+[CLI launch](../crates/sessiondock/src/bug_report/worker.rs).
 
 ## SDK / CLI launch preference
 
@@ -47,29 +44,19 @@ DELTA（BUG-20261031-145343-8da58e）：Hub 报告提交沿用原生 SDK 创建�
 | Setting | Meaning |
 | --- | --- |
 | `SESSIONDOCK_BUG_REPORT_DIR` | Bundle root. Created as needed and chmodded to `0700` on Unix. |
-| `SESSIONDOCK_BUG_REPORT_WORKER` | Default `false`: save diagnostics only. Set `true` to start the configured CLI after saving. |
+| `SESSIONDOCK_BUG_REPORT_WORKER` | Default `false` saves the report only. Set `true` to start a worker in the selected mode. |
 | `SESSIONDOCK_BUG_REPORT_REPO` | The repository the worker investigates: the worker's cwd and the parent of `sessiondock_attachments/`. Ordinary filesystem paths are accepted. |
 
-The two variables are all-or-nothing (`--check-config` prints
-`bug_report_dir=` / `bug_report_repo=`). The route additionally needs the
-audit directory (`events.jsonl` is the core of a bundle), the terminal
-transport and the lifecycle service (initialized ledger + launcher);
-otherwise the capability stays `false` and the route `501`.
+Set `SESSIONDOCK_BUG_REPORT_DIR` and `SESSIONDOCK_BUG_REPORT_REPO` together.
+The [report capability](capabilities.md#flags) also requires audit, terminal transport,
+lifecycle, metadata and file writes, including for capture-only submissions.
 
 ### Which CLI the worker runs
 
-The report dialog shares the new-session client's choices for Codex, Kiro,
-CodeBuddy, Droid, Agy, Grok, Claude, OpenCode and OMP. Availability follows the
-chosen machine and the client's SDK or CLI preference.
-
-Agy is accepted by the current backend and legacy report-source picker. It
-reuses ordinary model selection, `new_pending`, native binding and composer
-SEND. The real CLI browser test verifies the complete report prompt and native
-reply using a private HOME and loopback synthetic gateway ([Agy](agy.md)).
-
-The worker is the source's one
-configured CLI, selected exactly as `POST /api/term/create` selects it
-(`LifecycleService::entry_for`). The dialog has the new-session picker's
+The picker shares the new-session sources and the selected machine's per-source
+launch preferences. The backend accepts [AI sources](native-sdk.md), excluding shell.
+SDK mode checks the source's bridge. CLI mode uses the same launcher entry as
+`POST /api/term/create`. The dialog has the new-session picker's
 model, effort, and model-refresh (`#bug-report-model-refresh`) controls, listing the worker machine's cached/persisted catalog
 (`POST /api/native-sdk/models`, `GET /api/codex-sdk/models`, or `GET /api/term/models`, with explicit refresh via `{refresh:true}` / `?refresh=1`); an optional `model`/`effort` in the body is passed
 to the worker CLI exactly like a new session's
@@ -157,18 +144,20 @@ both capture steps, including when the selected session belongs to another node.
 | `403 terminal_disabled` | terminal transport off |
 | `501 bug_report_disabled` | any dependency above missing |
 | `400` `不支持的处理会话类型: …` | unknown `source` |
-| `503` `本机找不到 <source> 命令` | the source has no unique configured CLI |
+| `503 bug_report_sdk_unavailable` | the requested SDK worker has no available bridge |
+| `503 bug_report_source_unavailable` | the CLI worker has no unique configured launcher |
 | `400` `模型或推理强度名称无效` (`launch_model`) | a `model`/`effort` that is empty after trim is ignored; one longer than 200 bytes, with whitespace or control characters, or starting with `-` is refused |
 | `400` (`请描述遇到的问题`, `问题描述不能超过 50000 字`, attachment messages) | validation before the directory exists |
 | `500 bug_report_capture_failed {error, report_id, path}` | a bundle file could not be written after the directory was created |
 | `500 bug_report_worker_failed {error, report_id, path}` | capture succeeded, the worker launch failed (manifest `status: failed`, audit `bug_report.worker_launch_failed`) |
-| `202 {ok, report_id, path, worker: {name, source, sid, cwd, token, title, kind: "bug-report", report_id, record_id, launch_id, instance_id, profile, cols, rows}}` | worker started; the prompt injection continues in the background |
+| `201`, `worker: null` | [capture only](#optional-worker-and-portable-instructions) |
+| `202` with `worker` | [SDK submission](#sdk--cli-launch-preference) or managed CLI launch |
 
-`worker.sid` is the declared session id of a Claude, Grok or OpenCode worker
-(OpenCode's is pre-created with the repository as its directory; `null` for
-Codex and Agy, whose identities stay pending like any other launch); `token` is that sid or the
-launch id. The extra identity fields let the legacy page
-open the pending console exactly as after `term/create`.
+For CLI workers, `worker.sid` comes from the lifecycle record's declared SID.
+When that value is absent, `worker.token` holds the launch ID until the
+[native binding](lifecycle-http.md) can be resolved. The CLI receipt also supplies
+the host, profile, cwd, record, launch and instance identities used to open the
+pending console.
 
 Bug-report worker titles use `BUG: <first nonempty line of the user description>` (trimmed).
 Before the first Codex CLI report task, the server submits `/rename <title>` as a
@@ -407,10 +396,7 @@ without another task SEND or `/status` command.
 DELTA: a configured report service saves a diagnostic bundle by default, returning
 `201 {ok, report_id, path, worker: null}` with manifest status `captured`. It does
 not require an installed CLI for the chosen source and does not start a process.
-The current report composer still uses the configured conversation, attachment,
-audit and lifecycle services listed above; capture-only does not remove those
-storage/service prerequisites. With `SESSIONDOCK_BUG_REPORT_WORKER=true`, the
-existing launch flow and `202` worker response remain. Report buttons are hidden
+Report buttons are hidden
 when the report capability is absent; the source/model controls are hidden when
 only capture is configured. Hub uses each node’s report capability for the picker and
 submission. Both the report and new-session pickers use registry health for the offline

@@ -1,9 +1,8 @@
 # Private lifecycle creation receipts
 
-`lifecycle::{model, store}` implements a synchronous, private creation-intent
-ledger. It does not launch or discover a process, connect to ptyhost, bind native
-UID/SID, expose HTTP/configuration, or complete the lifecycle migration. All test
-inputs and directories are synthetic; no CLI or paid model is invoked.
+`lifecycle::{model, store}` records creation intent and issues one-time
+authority to the [coordinator](lifecycle-service.md). The
+[launcher](lifecycle-launcher.md) handles process startup.
 
 ## Explicit directory and specification
 
@@ -11,20 +10,16 @@ inputs and directories are synthetic; no CLI or paid model is invoked.
 ledger. `open(directory)` requires the existing valid ledger. Neither method creates
 the directory, chooses a home/default path, or resets missing data.
 
-The only specification is `LaunchSpec::new(Source, adapter_id, absolute_cwd)`,
-where Source is Claude, Codex or Grok. It expands and resolves the requested
-working directory. New create and begin-start calls revalidate the directory; serde
-decoding cannot bypass those checks. Reading/replaying an existing receipt does
-not require its historical cwd to still exist.
+`LaunchSpec::new` describes fixed argv. `profile_new` chooses the source's
+default [launch kind](lifecycle-http.md#launch-identity-kinds). `with_launch`
+also accepts an explicit launch kind, including resume. The nonempty adapter
+ID selects a server-owned catalog entry. Clients cannot supply an executable,
+arbitrary argv, environment or runtime file paths through the spec.
 
-There are no arbitrary command strings, shell snippets, argv, environment
-variables, credentials, model calls, or client-selected runtime-file paths.
-Adapter IDs use 1–64 ASCII letters/digits/underscore/hyphen. An adapter ID is an
-identity, **not an executable path or permission to invoke any program**. A future
-trusted launcher must resolve it through its server-owned CLI catalog and
-verify that it supports the declared source. It must revalidate cwd immediately
-before launch or use an appropriately retained directory capability. These
-point-in-time checks cannot prevent a malicious same-user rename race.
+Construction expands the requested working directory, requires an absolute path
+and resolves it to an existing directory. Creation and begin-start revalidate
+the directory. Reading an old receipt does not require the original directory
+to exist. These checks cannot prevent a concurrent same-user rename.
 
 ## Durable authority and state transitions
 
@@ -35,7 +30,7 @@ point-in-time checks cannot prevent a malicious same-user rename race.
   durable success does it return `Some(PreparedAuthority)`.
 - The same request ID and complete canonical spec returns the existing record
   with `prepared: None`, in any state, without a write or fresh authority.
-- The same request ID with any different source, adapter or cwd returns Conflict.
+- The same request ID with a different canonical spec returns Conflict.
 
 IDs/nonces use 128 bits of operating-system randomness. A host name has the fixed
 `sessiondock-` prefix and a fresh random suffix; it is a routing label, not process
@@ -160,5 +155,5 @@ HTTP cancellation.
 
 ## Validation
 
-Default check is `python3 tests/lifecycle_browser.py`.
-The repository has no unit tests.
+See [creation, replay and binding](lifecycle-http.md#acceptance-evidence) and
+[terminal suites](validation-suites.md#terminal-and-lifecycle).

@@ -246,10 +246,9 @@ inaccessible, and `~other` completion inputs return an empty list.
 ## Launch identity
 
 Every launch carries a generated launch ID and instance ID in immutable host
-metadata. Claude and Grok new sessions also carry their generated UUID. Codex
-new sessions remain pending until native records identify them. Resume resolves
-the SID and UID from the frozen native catalog; the client cannot supply a SID
-or argv.
+metadata. [Launch kinds](lifecycle-http.md#launch-identity-kinds) determine
+when the native identity is known. Resume resolves the SID and UID from the
+native catalog. The client cannot supply arbitrary argv.
 
 A bug-report worker launches the source's one configured CLI through the same
 selection as `term/create`; there is no worker-specific profile table or model
@@ -257,6 +256,6 @@ policy (a leftover `bug_report_profiles` key is ignored).
 
 ## Validation
 
-Default check is `python3 tests/lifecycle_browser.py` and
-`python3 tests/lifecycle_cli_browser.py` when the launcher argv or environment
-changes. The repository has no unit tests.
+See [creation, replay and binding](lifecycle-http.md#acceptance-evidence) and
+[terminal suites](validation-suites.md#terminal-and-lifecycle).
+For argv or environment changes also run [CLI launches](../tests/lifecycle_cli_browser.py).

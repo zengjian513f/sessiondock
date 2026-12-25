@@ -7,18 +7,16 @@ optional Hub for multiple nodes. The production frontend is plain JavaScript in
 
 ## Start locally
 
-Use a Rust toolchain supporting edition 2024. The current development toolchain
-is Rust 1.98.1; a minimum supported version has not yet been established.
+Use a Rust toolchain supporting edition 2024. From a POSIX shell, start with an empty inventory.
 
 ```sh
 cargo build --locked -p sessiondock -p ptyhost
-cargo run --locked -p sessiondock --bin sessiondock
+env -i PATH="$PATH" ./target/debug/sessiondock
 ```
 
-Open <http://127.0.0.1:8741>. With no configured session roots, the list is empty.
-SessionDock does not automatically import your CLI home. See the
-[installation guide](docs/install.md) for synthetic sample data, native roots,
-and authenticated deployment.
+Open <http://127.0.0.1:8741>. A normal launch inherits your environment and can
+discover sessions under `HOME`. See the [installation guide](docs/install.md)
+for root selection, synthetic data and authenticated deployment.
 
 ## Components
 

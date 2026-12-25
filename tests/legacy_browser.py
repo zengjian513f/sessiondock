@@ -38,7 +38,10 @@ def main():
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
         base = f"http://127.0.0.1:{port}"
+        # This suite exercises the ordinary conversation, terminal and watch path.
         environment.update({"SESSIONDOCK_BIND": f"127.0.0.1:{port}",
+            "SESSIONDOCK_CODEX_APP_SERVER": "off",
+            "SESSIONDOCK_NATIVE_SDKS": "off",
             "SESSIONDOCK_CLAUDE_ROOT": str(data / "claude"),
             "SESSIONDOCK_CODEX_ROOT": str(data / "codex"),
             "SESSIONDOCK_GROK_ROOT": str(data / "grok")})

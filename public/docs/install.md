@@ -4,7 +4,7 @@ Run these commands from the repository root with a Rust 2024 toolchain:
 
 ```sh
 cargo build --release --locked -p sessiondock -p ptyhost
-SESSIONDOCK_WEB_DIR=web ./target/release/sessiondock
+env -i PATH="$PATH" SESSIONDOCK_WEB_DIR=web ./target/release/sessiondock
 ```
 
 The service listens on `127.0.0.1:8741`. The frontend is served directly from
@@ -16,23 +16,39 @@ restart the service after changing its assets. Node.js is not required.
 The checked-in fixtures are synthetic. They do not start a CLI:
 
 ```sh
-SESSIONDOCK_CLAUDE_ROOT=crates/sessiondock/tests/fixtures/claude \
-SESSIONDOCK_CODEX_ROOT=crates/sessiondock/tests/fixtures/codex \
-SESSIONDOCK_GROK_ROOT=crates/sessiondock/tests/fixtures/grok \
-./target/release/sessiondock
+env -i PATH="$PATH" SESSIONDOCK_CODEX_APP_SERVER=off SESSIONDOCK_NATIVE_SDKS=off \
+  SESSIONDOCK_CLAUDE_ROOT=crates/sessiondock/tests/fixtures/claude \
+  SESSIONDOCK_CODEX_ROOT=crates/sessiondock/tests/fixtures/codex \
+  SESSIONDOCK_GROK_ROOT=crates/sessiondock/tests/fixtures/grok \
+  ./target/release/sessiondock
 ```
 
 Copy fixtures to a private temporary directory before exercising writes.
-For your own sessions, explicitly set the corresponding native root. Do not
-commit that data or local environment values. SessionDock does not load `.env`
-automatically. `sessiondock --check-config` validates configuration without
-starting a listener or CLI.
+
+## Select session roots
+
+The POSIX examples above clear inherited configuration. For your own sessions,
+set native roots in the service environment. SessionDock does not read `.env`.
+Keep data and local settings out of Git. Run `sessiondock --check-config`
+to validate configuration without starting a listener or CLI.
+
+When `HOME` is set and the Claude, Codex, Grok, OpenCode and Agy roots are
+all unset or at least one is under `HOME`, the node derives these defaults.
+Set a variable to an empty string to disable that source, or set a specific
+directory to override its default.
+
+| Variable | Default under `HOME` |
+| --- | --- |
+| `SESSIONDOCK_KIRO_ROOT` | `.kiro/sessions` (also needs private projection storage) |
+| `SESSIONDOCK_CODEBUDDY_ROOT` | `.codebuddy/projects` |
+| `SESSIONDOCK_DROID_ROOT` | `.factory/sessions` |
+| `SESSIONDOCK_OMP_ROOT` | `.omp/agent/sessions` |
 
 ## State and terminals
 
-`SESSIONDOCK_STATE_DIR` enables persistent SessionDock metadata. Keep it private,
-for example under an ignored `.runtime/` directory. Terminal hosting is optional:
-configure `SESSIONDOCK_PTYHOST_DIR` explicitly and provide lifecycle storage and
+`SESSIONDOCK_STATE_DIR` enables persistent SessionDock metadata. Create the private
+directory before launch. For terminal hosting, also configure an existing
+private `SESSIONDOCK_PTYHOST_DIR` and provide lifecycle storage and
 a launcher configuration when enabling create/resume/stop operations. The source
 configuration contract is `crates/sessiondock/src/config.rs`; example launcher
 fixtures live in `tests/lifecycle_fixtures.py`.

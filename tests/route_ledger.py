@@ -44,7 +44,10 @@ def is_tmpl(part: str) -> bool:
 
 
 def loose_match(left: str, right: str) -> bool:
+    # Only the registered Hub proxy has a variable-length tail.
     a, b = segments(left), segments(right)
+    if b and b[-1].startswith("{*") and len(a) >= len(b):
+        a, b = a[:len(b) - 1], b[:-1]
     if len(a) != len(b):
         return False
     for x, y in zip(a, b):
@@ -68,17 +71,8 @@ def rust_inventory(text: str) -> dict[str, str]:
 
 
 def hub_inventory(text: str) -> set[str]:
-    """The hub binary's self-answered routes (`api::hub::HUB_ROUTES`).
-
-    `{nid}`/`{*path}` template segments become `{param}` so they match the
-    frontend `/api/nodes/${id}/…` calls exactly like the node router's paths.
-    """
-    routes = set()
-    for path in HUB_ROUTE_RE.findall(text):
-        normalized = "/".join("{param}" if is_tmpl(part.replace("*", "")) else part
-                              for part in path.split("/"))
-        routes.add(api_path(normalized))
-    return routes
+    """Keep router parameter names, including the Hub proxy catch-all."""
+    return {api_path(path) for path in HUB_ROUTE_RE.findall(text)}
 
 
 def ledger_inventory(text: str) -> dict[str, tuple[str, str]]:
@@ -165,9 +159,9 @@ def build() -> dict:
         rows.append(
             {"route": path, "rust": status, "ledger_status": "-", "group": "-", "frontend": []}
         )
-    # Hub-only routes (settings-page writes, aggregates the node never serves).
+    # Hub-only routes also need a documented ledger entry.
     for path in sorted(hub - set(rust)):
-        rows.append({"route": path, "rust": "hub", "ledger_status": "hub mode", "group": "Hub", "frontend": []})
+        rows.append({"route": path, "rust": "hub", "ledger_status": "-", "group": "-", "frontend": []})
     for path, (group, status) in ledger.items():
         row = find_row(rows, path, loose=False)
         if row is None:
@@ -185,6 +179,9 @@ def build() -> dict:
     summary = {
         "implemented": sum(row["rust"] == "implemented" for row in rows),
         "501": sum(row["rust"] == "501" for row in rows),
+        "in router but absent from ledger": sum(
+            row["ledger_status"] == "-" and row["rust"] != "missing" for row in rows
+        ),
         "in ledger but absent from router": sum(
             row["ledger_status"] != "-" and row["rust"] == "missing" for row in rows
         ),
@@ -205,13 +202,7 @@ def render_table(data: dict) -> str:
         lines.append(f"| {row['route']} | {row['rust']} | {row['ledger_status']} | {files} |")
     summary = data["summary"]
     lines.append("")
-    lines.append(f"implemented: {summary['implemented']}")
-    lines.append(f"501: {summary['501']}")
-    lines.append(f"in ledger but absent from router: {summary['in ledger but absent from router']}")
-    lines.append(
-        "used by frontend but absent from router: "
-        f"{summary['used by frontend but absent from router']}"
-    )
+    lines.extend(f"{key}: {value}" for key, value in summary.items())
     return "\n".join(lines)
 
 

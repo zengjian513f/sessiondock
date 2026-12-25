@@ -110,6 +110,5 @@ Old Hub bookmarks use this resolver when their original row is absent or stale.
 LabDesk and other callers keep their original links unchanged. Opening an old URL
 runs the resolver inside SessionDock; callers need no migration lookup or extra
 integration. Catalog identity, historical host and recorded URLs remain unchanged.
-[The Chromium lineage suite](../tests/session_link_lineage_browser.py) covers copies,
-deletions, subagents, restarts and offline origins; the bundle browser suite covers
+The [bundle browser suite](../tests/session_bundle_browser.py) exercises
 links after real moves between private nodes.

@@ -9,7 +9,7 @@
     "deploy/sys-fs-resctrl.mount", "docs/resource-agent.md"
   ],
   "optional": ["LICENSE", "LICENSE.md", "LICENSE.txt"],
-  "exclude": ["tests/env_reference.py"],
+  "exclude": ["tests/docs_index.py", "tests/env_reference.py", "tests/route_ledger.py"],
   "overlays": {
     "public/README.md": "README.md",
     "public/AGENTS.md": "AGENTS.md",

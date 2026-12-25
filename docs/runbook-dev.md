@@ -1,8 +1,7 @@
 # Local developer runbook
 
-Run SessionDock against synthetic or explicitly authorized data. Ordinary reads
-preserve native histories. Explicit clone, move and trash operations change only
-the confirmed group/files under their contracts; test those in a synthetic tree.
+Use synthetic data in private temporary directories for tests, including
+[migration](session-move.md), [recovery](session-clone.md) and [trash](trash.md).
 
 ## 修改前、验收与交付
 
@@ -17,7 +16,7 @@ the confirmed group/files under their contracts; test those in a synthetic tree.
 | 缓存、异步读取 | 已有内容先显示再刷新；失败保留旧值及真实时间；旧请求不串会话，缓存不授予写权限 | 阻塞请求期间检查首屏，再释放/失败/切换；[额度](quotas.md)、[SDK 界面](sdk-ui.md) |
 | 身份、生命周期 | 节点、来源、UID、agent、原生 SID 与实例各司其职；无证据不猜配；切视图不接管进程或重发输入 | 打开、重开、跨节点及独立分支路径；[终端身份](terminal-identity.md)、[SDK](native-sdk.md) |
 | 草稿、发送、队列 | 保留后续编辑；分清保存、接收、入队、原生消费与完成；取消、steer、停止不能混同；不确定结果不自动重放 | 实际发送、双页面、丢响应、刷新及恢复；[草稿](conversation.md)、[CLI 状态](cli-state.md)、[SDK 队列](native-sdk.md#持久输入与失败恢复) |
-| 复制、移动、删除、分页 | 最小身份字节修改；保全物理依赖及用户关系决定；迁移可恢复交接；补页不移动实时检查点 | 页面操作及对应原生结果；[克隆](session-clone.md)、[移动](session-move.md)、[回收站](trash.md)、[分页](history-pages.md) |
+| 移动、恢复、删除、分页 | 移动保留原生 ID，只改必要字节；保全物理依赖及用户关系决定；迁移可恢复交接；补页不移动实时检查点 | 页面操作及对应原生结果；[事务恢复](session-clone.md)、[移动](session-move.md)、[回收站](trash.md)、[分页](history-pages.md) |
 | 测试与结论 | 最终版本走受影响 Chromium 用户路径；不放宽断言掩盖错误；区分合成、真实 CLI、视觉、未覆盖与环境阻断 | [验证清单](validation.md)；静态检查或截图生成不能替代交互与视觉验收 |
 | 文档与交付 | 当前合同只写现行事实；未完成只进 TODO；按产物选择检查和发布范围，隔离并发改动，保留回滚 | 文档检查；按 AGENTS 提交推送；需要发布时先看 dry-run，再核对重启和健康结果，离线目标如实记录 |
 
@@ -46,22 +45,21 @@ when selecting that binary alone for Hub federation.
 
 ## 2. Synthetic corpus
 
-Point the read roots at the checked-in synthetic fixtures (see the README):
-`crates/sessiondock/tests/fixtures/{claude,codex,grok}`. Copy them into a
-private directory first when exercising writes.
+Use the [quick start](../README.md) to read only the synthetic Claude, Codex and Grok records.
+Copy the fixtures to a private directory before exercising writes. Inheriting `HOME` can enable
+[additional roots](read-model.md#读取目录与默认值).
 
 ## 3. Minimal environment
 
+After the release build, run with a clean environment to serve an empty inventory.
+
 ```sh
-export SESSIONDOCK_BIND=127.0.0.1:8741
-export SESSIONDOCK_WEB_DIR=web
-# export the desired native read roots
-./target/release/sessiondock
+env -i PATH="$PATH" SESSIONDOCK_BIND=127.0.0.1:8741 SESSIONDOCK_WEB_DIR=web ./target/release/sessiondock
 ```
 
-`sessiondock --check-config` parses and reports the effective configuration
-without binding a listener or starting a CLI. The hostname defaults to the system
-hostname and can be overridden with `SESSIONDOCK_HOSTNAME`.
+Add `--check-config` to validate without binding a listener or starting a CLI.
+The output covers selected fields. See the [configuration reference](environment.md)
+for the options, including `SESSIONDOCK_HOSTNAME`.
 
 ## 4. Optional private runtime services
 
@@ -70,7 +68,7 @@ trash and bug-report data. The runtime follows each module's documented format;
 it does not impose a blanket disjoint-root or 0700 policy on otherwise valid
 layouts.
 
-**Metadata — `SESSIONDOCK_STATE_DIR`.** Metadata reloads on every operation.
+**Metadata — `SESSIONDOCK_STATE_DIR`.** Create the private directory before launch. Metadata reloads on every operation.
 Missing, damaged or unsupported data behaves as empty; external edits are
 allowed. See [metadata.md](metadata.md).
 
@@ -85,7 +83,7 @@ choose executable and fixed arguments; HTTP supplies session identity and cwd.
 External sessions use the same observed-instance confirmation path.
 
 **Files and attachments.** File reading is available without a separate root
-grant. Writes are enabled with terminal operation. Test uploads and mutations
+grant. Test uploads and mutations
 inside the synthetic tree; see [files.md](files.md).
 
 **Hub.** Configure the node listener as a complete peer/protocol/token set. The
@@ -100,10 +98,9 @@ Open the loopback URL printed by SessionDock. `web/` is served directly.
 
 ## 6. Banner and capabilities
 
-The injected capabilities describe current runtime support. Conversation SEND
-needs metadata, terminal transport, lifecycle and file writes. File reads are available; file writes track
-terminal operation. A false capability should reflect a truly unavailable
-service or unsupported operation.
+Check [capabilities](capabilities.md) for the active services. The ordinary CLI
+SEND path depends on the conversation service and terminal integration.
+[File writes](files.md) and [SDK delivery](native-sdk.md) have separate requirements.
 
 ## 7. Watch a session
 

@@ -2,10 +2,9 @@
 
 SessionDock serves the existing browser application and follows the
 backend's accepted inputs. Ordinary reads do not modify native histories.
-Explicitly confirmed clone, move and trash operations can publish, move or clean
-native files under their [contracts](session-move.md); cloning preserves the
-source and rewrites only required identity, path and dependent offset bytes.
-Optional services
+[Selected moves](session-move.md) preserve native IDs. Confirmed moves,
+[recovery of existing transactions](session-clone.md) and [trash operations](trash.md)
+may change only the files and bytes required by their contracts. Optional services
 are enabled by their concrete runtime configuration; configuration is not used
 to invent narrower product inputs.
 
@@ -39,16 +38,11 @@ out of public errors. See [hub.md](hub.md).
 
 ## Explicit configuration
 
-Native Claude, Codex, Grok, OpenCode and Agy inputs and the ptyhost directory remain explicit;
-there is no CLI-home discovery. State, lifecycle, launcher, audit,
-trash, node and Hub variables select their corresponding stores or services.
-Use `sessiondock --check-config` to inspect the effective configuration.
-
-The single-file API resolves the selected session’s references and checked grants.
-Attachment writes are available when terminal operation is enabled. A
-launcher cwd is an execution choice, not file authorization. Configuration does
-not require unrelated paths to be disjoint or require state/metadata directories
-to have a Rust-only mode.
+[Session root selection](read-model.md#读取目录与默认值) covers explicit paths,
+conditional discovery under `HOME` and how to disable it. The ptyhost directory
+is explicit. Use `sessiondock --check-config` to inspect configuration.
+Unrelated paths may overlap. State and metadata directories do not require
+a special application-specific permission mode.
 
 Metadata is reloaded for each operation. Missing, damaged or unsupported metadata
 is treated as empty, and external edits may be observed and overwritten by a
@@ -60,7 +54,7 @@ lock or permanent uncertain/frozen state. See [metadata.md](metadata.md).
 Single-file reads use selected-session references and checked grants, with normal
 OS permissions. A request cwd alone grants no file access. Attachments stream
 through the existing upload contract. Directory navigation and file management
-belong to optional FileDock. Session clone, move and trash retain their explicit
+belong to optional FileDock. Session moves and trash retain their explicit
 confirmation contracts; see [files.md](files.md) and [trash.md](trash.md).
 
 ## Media tokens

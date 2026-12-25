@@ -6,7 +6,7 @@ DELTA：Factory Droid 接入原生 JSON-RPC，复用 SessionDock 的 SDK 界面�
 
 ## 配置与身份
 
-- 原生根为 `SESSIONDOCK_DROID_ROOT`，默认 `$HOME/.factory/sessions`；空值关闭。
+- 原生根为 `SESSIONDOCK_DROID_ROOT`，见[默认路径和禁用条件](read-model.md#读取目录与默认值)。
   默认根沿用其他来源的 HOME 作用域规则，不创建缺失目录。
 - launcher 配置唯一 `source:"droid"` profile，使用本机 Droid 可执行文件及其环境。
   SDK 校验 `FACTORY_HOME_OVERRIDE`（否则 HOME）下的 `.factory/sessions` 与读根一致。

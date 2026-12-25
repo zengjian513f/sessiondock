@@ -84,17 +84,13 @@ the composer of each SDK-mode session created from the frame, for example to
 name the page item being discussed. It is never sent automatically and is
 ignored outside a same-origin project view; terminal-mode sessions start empty.
 
-## Group cloning
+## Session migration
 
-历史能力名 `session_clone_local_codex` 表示节点具有原生迁移适配器，覆盖 Claude、Codex、目录格式的 Grok、Droid 和 Agy。
-缺失或 false 不启用入口。页面使用可选树，支持且停止的成员默认选中，不支持来源置灰。
-Hub 的 `session_move_remote` 表示跨机移动服务；`session_clone_remote` 为 false。
-新计划仅支持移动且保留原生 ID，不提供同机/跨机复制或新身份开关。
-
-源配置回收站，目标配置兼容的独立 CLI 存储，检查所选会话及其原生依赖、原生 schema、
-工作目录存在性和历史明确引用的外部文件，不扫描整个工作目录。
-目标发布保持执行围栏，源持久化交接后清理所选历史，再开放目标；失败按同一事务恢复。
-显示父子关系可跨节点，见[迁移合同](session-move.md)和[事务恢复](session-clone.md)。
+`session_clone_local_codex` is the historical name of the node's migration capability.
+The Hub advertises `session_move_remote`, sets `session_clone_remote` to false and
+requires confirmation. Supported sources, selection and physical dependencies are
+defined in [session moves](session-move.md). Existing receipts still use
+[the legacy transaction names](session-clone.md).
 
 ## Unavailable controls
 
@@ -105,19 +101,22 @@ focusable. Available and unavailable controls both use native `title` tooltips;
 the browser controls their hover delay and position. Unavailable reasons are also
 provided through `aria-description`. Passing the pointer, focusing, clicking or
 touching a control does not create a custom overlay, modal or toast.
-Unavailable controls do not change filters or request a clone plan, including
+Unavailable controls do not change filters or request a migration plan, including
 right-click/long-press shortcuts. Live status/filter refresh restores availability
-and normal title hints automatically; the backend still rechecks group liveness
+and normal title hints automatically; the backend still rechecks liveness of selected sessions
 before publishing.
 
 ## Flags
 
-| Flag | Value | Legacy UI (`config.<flag>` / `allows('<flag>')`) | Doc |
+| Flag | Value | Browser behavior | Doc |
 | --- | --- | --- | --- |
 | `backend` | `"rust"` | identifies the server implementation | [architecture.md](architecture.md) |
 | `stage` | `"replacement"` | no `config`/`allows` gate | [architecture.md](architecture.md) |
 | `read_only` | `false` (`true` only in the fail-closed fallback above) | `true` never comes from the server; the fallback shows `#backend-notice` | [architecture.md](architecture.md) |
 | `storage_namespace` | node `"sessiondock."`; Hub `"sessiondock.hub."` | `localStorage` prefix (above) | [architecture.md](architecture.md) |
+| `cleanup_counts` | node and Hub | numeric age buckets from the latest counts | [history](history-pages.md) |
+| `session_relations` | node metadata enabled, Hub supports routing | predecessor and successor relationships | [metadata](metadata.md) |
+| `session_delete_tree` / `session_delete_tree_sources` | Linux node with trash, state and eligible roots | tree deletion checks the owning node's sources | [trash](trash.md) |
 | `sessions` | `true` | no `config`/`allows` gate | [architecture.md](architecture.md) |
 | `watch` | `true` | no `config`/`allows` gate (SSE is always on) | [architecture.md](architecture.md) |
 | `search` | `true` | else title-only filter, no NDJSON `/api/search` | [architecture.md](architecture.md) |
@@ -136,10 +135,14 @@ before publishing.
 | `terminal_complete_dir` | same as `terminal_create` | enables cwd directory suggestions | [lifecycle-http.md](lifecycle-http.md) |
 | `session_stop` | node: true when `terminal_create` and `terminal` are both true; Hub: true (each stop names its machine) | stop control for listed managed instances and inline outcome/refusal notice | [lifecycle-http.md](lifecycle-http.md#stopping-a-session) |
 | `session_freeze` | true on Linux when `terminal_create` and `terminal` are both true | freeze/resume button; otherwise a gray pause button with a hover reason | [lifecycle-http.md](lifecycle-http.md#freeze-a-diagnostic-scene-linux) |
+| `cli_chat_sources` | node list of sources with ordinary CLI chat | controls the choice of conversation or terminal | [view selection](sdk-ui.md#查看启动与停止) |
+| `exec_sources` | sources available to the node's job service | one-shot CLI tasks | [exec](session-cli.md#新建及首次派活) |
+| `conversation_path_completion` | follows `conversation_send` | resolves paths while typing | [completion](conversation.md#路径补全) |
 | `conversation_send` | node: metadata, terminal, lifecycle and file writes configured; Hub forwards to node | server-owned drafts, SEND and CLI echo tracking | [conversation.md](conversation.md) |
 | `voice_input` / `voice_providers` | node: `voice_input` is true when `<prefix>/etc/voice.json` (`SESSIONDOCK_VOICE_CONFIG`) or provider API key env vars configure at least one of `openai`, `google`, `openrouter` (`off` disables), with `voice_providers` listing configured providers; Hub: `voice_input` is true and forwards to an online `voice_input`-capable node or uses local config | mounts the composer microphone button, enables configured provider tabs, and stores `voiceModel` under `storage_namespace` | [sdk-ui.md](sdk-ui.md#语音输入) |
 | `web_ime` | node and Hub: true when `SESSIONDOCK_IME_URL` or `<prefix>/etc/ime.json` (`SESSIONDOCK_IME_CONFIG`) configures an upstream Pinyin Jiajia `ime-server` (`off` disables) | mounts the composer `拼` IME toggle across CLI, SDK, continue-session, and bug-report composers, proxies `/api/ime/*` and `/api/ime/ws`, and stores `webIme.v1` under `storage_namespace` | [route-ledger.md](route-ledger.md) |
-| `codex_sdk` | node: Unix, Codex app-server endpoint configured or derived from the Codex root (`SESSIONDOCK_CODEX_APP_SERVER` ≠ `off`); Hub: always, owning-node flag in `term/list.capabilities` | Default SDK view for Codex sessions and subagents, and direct lazy creation for main sessions; independent of terminal availability | [codex-sdk.md](codex-sdk.md) |
+| `codex_sdk` | a configured or derived app-server endpoint and no missing Codex CLI reported by lifecycle | Hub checks the owning node. Unix and Windows use different listener transports | [Codex](codex-sdk.md) |
+| `native_sdks` / `native_sdk_unavailable` | per-source availability and configuration errors | use the owning node's current `term/list` capabilities for creation | [SDK](native-sdk.md#配置与页面) |
 | `audit` | true when `SESSIONDOCK_AUDIT_DIR` is configured | queues `POST /api/audit/browser`; else no posts | [diagnostics.md](diagnostics.md) |
 | `research` / `labdesk_url` | explicit `SESSIONDOCK_LABDESK_URL`, unset disables | hide the research panel and send no external requests when absent; node and Hub inject their own config | [metadata.md](metadata.md) |
 | `file_browser` / `filedock_url` | explicit `SESSIONDOCK_FILEDOCK_URL`, unset disables | optional external directory manager; built-in single-file preview/download remain | [files.md](files.md) |
@@ -147,7 +150,7 @@ before publishing.
 | `bug_report` | true when `SESSIONDOCK_BUG_REPORT_DIR`/`REPO`, the audit directory, the terminal transport, the lifecycle service, the metadata store and file writes are all configured | report controls require an explicit true flag (Hub uses per-node flags); `POST /api/bug-report` and the `uid=bug-report` upload answer 501 while false | [bug-report.md](bug-report.md) |
 | `metadata` | true when `SESSIONDOCK_STATE_DIR` opens MetadataStore | enables stars and display preferences | [metadata.md](metadata.md) |
 | `files` | `true`; paths resolve from the selected session/cwd | opens referenced paths through the file browser | [files.md](files.md) |
-| `hub` | `false` | no `config`/`allows` gate (`sessiondock-mode` is `local`) | [hub.md](hub.md) |
+| `hub` | `false` on the node, `true` on the Hub | distinguishes local mode from federation | [hub.md](hub.md) |
 | `media` | `true` | no `config`/`allows` gate (local tokens still render) | [media.md](media.md) |
 | `media_remote` | `true` | browser renders HTTP(S) image references directly | [media.md](media.md) |
 | `media_lazy` | `true` | no eager `src`; GET on view + visible error/retry | [media.md](media.md) |

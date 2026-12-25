@@ -11,7 +11,9 @@ The destination must not exist. The exporter reads its allowlist and public
 document overlays from that same revision: `public/manifest.json` controls the
 included source, browser tools, service templates and guides. Uncommitted work,
 private `.git`, historical references, internal operational documents, fleet
-targets and runtime data are not copied. The core `process-links` library is
+targets and runtime data are not copied. The public documentation has its own
+index. Tools tied to the private index, environment guide and route ledger
+stay in the private checkout. The core `process-links` library is
 included; `resource-agent` source and its standalone installation guide are
 included as an optional component. Labdesk and FileDock source are not included.
 

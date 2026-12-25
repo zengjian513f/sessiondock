@@ -3,6 +3,11 @@
 Directory browsing and file-manager operations are optionally provided by the independent **FileDock** service. Set `SESSIONDOCK_FILEDOCK_URL` on the node or Hub serving the page; unset disables the external integration. Its entry points use `?node=ID&path=ABS` at that configured base. Both files and directories use this entry. A file is
 identified by its machine and absolute path; URL-encode query values.
 
+`SESSIONDOCK_FILE_ROOTS` and `SESSIONDOCK_FILE_WRITE_ROOTS` are compatibility
+settings. They do not define file access boundaries. Terminal operation or a
+nonempty write-root list enables the node's file write service. See
+[the file service setup](../crates/sessiondock/src/lib.rs) and [security model](security-model.md).
+
 SessionDock's `file.html` and `files.html` are entry adapters. They derive the node
 from the selected session's qualified UID (or `/api/meta` for a local node), resolve
 a relative conversation reference through `POST /api/session/resolve-files`, and
@@ -55,7 +60,7 @@ Conversation-specific responsibilities remain here:
 
 DELTA (BUG-20261020-032856-824de4): user-message lines produced by SEND,
 `附件N: ./sessiondock_attachments/<batch>/<file>` (including Windows separators),
-render image previews and file links in ordinary chat and all five SDK views.
+render image previews and file links in ordinary chat and SDK views.
 Reference resolution keeps the complete attachment path, including filename spaces.
 Live items use the existing checked single-file API; history reuses projected
 media without a second copy. If an SDK item precedes its native record/mirror,

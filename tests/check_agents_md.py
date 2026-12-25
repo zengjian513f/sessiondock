@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Keep AGENTS.md, docs/validation.md and the test directory consistent.
+"""Keep AGENTS.md, the validation guides and the test directory consistent.
 
 Checks discovered Python suites are named in AGENTS.md or
-docs/validation.md; AGENTS.md test/doc paths exist;
+the validation guides; AGENTS.md test/doc paths exist;
 every docs/*.md is linked from a hub or another doc; utility scripts carry
 the runner skip marker.
 """
@@ -20,8 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_validation import MAIN_RE, ROOT, SKIP_MARK, SKIP_PY
 
 AGENTS = ROOT / "AGENTS.md"
-VALIDATION = ROOT / "docs" / "validation.md"
 DOCS = ROOT / "docs"
+VALIDATION = (DOCS / "validation.md", DOCS / "validation-suites.md")
 HUBS = (
     ROOT / "README.md",
     AGENTS,
@@ -29,6 +29,7 @@ HUBS = (
     DOCS / "README.md",
 )
 TEST_RE = re.compile(r"tests/[A-Za-z0-9][A-Za-z0-9_.-]*\.py")
+SUITE_NAME_RE = re.compile(r"[\w.-]+\.py\b")
 DOC_RE = re.compile(r"docs/[A-Za-z0-9][A-Za-z0-9_.-]*\.md")
 LINK_RE = re.compile(r"\[[^\]\n]+\]\(\s*<?([^)\s>#]+)")
 SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*:", re.I)
@@ -90,8 +91,11 @@ def linked_doc_names():
 def collect():
     findings = []
     agents = AGENTS.read_text(encoding="utf-8")
-    validation = VALIDATION.read_text(encoding="utf-8") if VALIDATION.is_file() else ""
-    named = agents + "\n" + validation
+    # Public snapshots embed their suite inventory in validation.md.
+    validation = "\n".join(path.read_text(encoding="utf-8") for path in VALIDATION if path.is_file())
+    # A longer filename such as grok_send_echo_browser.py does not cover send_echo_browser.py.
+    documented = set(SUITE_NAME_RE.findall(validation))
+    named = documented.union(SUITE_NAME_RE.findall(agents))
 
     test_files = sorted((ROOT / "tests").glob("*.py"))
     with ThreadPoolExecutor(max_workers=16) as pool:
@@ -102,7 +106,7 @@ def collect():
         if path.name not in SKIP_PY and MAIN_RE.search(text) and SKIP_MARK not in head:
             if path.name not in named:
                 add(findings, "undocumented", str(path.relative_to(ROOT)))
-        if any(path.stem.endswith(suffix) for suffix in TOOLS) and path.name not in validation:
+        if any(path.stem.endswith(suffix) for suffix in TOOLS) and path.name not in documented:
             if SKIP_MARK not in head:
                 add(findings, "missing-skip", str(path.relative_to(ROOT)))
 

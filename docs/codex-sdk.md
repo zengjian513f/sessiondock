@@ -1,13 +1,9 @@
 # Codex SDK mode
 
-The SDK view is the default for idle Codex sessions and their subagents. Main
-sessions validate the previous view against current server SDK/CLI ownership
-before opening; see [view selection](native-sdk.md#配置与页面). 对话 and 终端
-remain available during their retirement transition. It drives the session through the Codex app-server JSON-RPC protocol
-(the interface used by rich Codex clients such as the IDE extension) instead of
-typing into a terminal. Persisted history still comes from the ordinary read
-model, so its bubbles are identical to the message view; only the in-flight
-turn, approvals and questions come from the app-server.
+Idle Codex sessions default to SDK mode when available. [View preferences and runtime
+ownership](sdk-ui.md#查看启动与停止) determine which view opens. The SDK talks to the Codex
+app-server over JSON-RPC. The ordinary read model supplies persisted history.
+The app-server supplies live turns, approvals and questions.
 
 Live items retain native timestamps when supplied. Otherwise the node records
 `received_at` on the first item notification, preserving it through deltas,

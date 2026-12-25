@@ -16,9 +16,16 @@ aliases. Historical names belong only in migration records.
 
 ## Identifiers
 
-**UID.** Local list key `source:sha1(path)[:16]`; Hub node namespaces must not mix UUIDs. It is an opaque inventory key; host metadata associates it with its source. See [history pages](history-pages.md).
+**UID.** Opaque inventory key used by the default HTTP API. Use the returned value.
+The Hub qualifies identities with their node. Several records can share one native SID.
 
-**SID.** Native session id from the record (`sessionId` / `session_meta.payload.id`), listed beside `uid/source/sid`. Display `sid`, filenames and cursor hashes are not native identity. See [native scope](delivery-scope.md#trusted-native-scope-selection).
+**SID.** A provider's session identifier. The [operator CLI](session-cli.md) defaults to
+SID addressing. A Hub reference includes the source and node. Use `--record` to
+disambiguate duplicate records. For HTTP parent selection use the
+[matching identity mode](metadata.md#创建时指定父会话) throughout the request sequence.
+
+**Launch reference.** The CLI's `launch_ref` identifies a managed launch before
+a native SID is known. See [creation and pending consoles](lifecycle-http.md).
 
 **Canonical owner UID.** Inventory owner of a view. History-page and media grants bind this UID; Claude/Codex children keep the parent's owner UID, never a child-path UID. See [history pages](history-pages.md#checkpoints-lifetime-and-errors).
 
@@ -28,9 +35,12 @@ aliases. Historical names belong only in migration records.
 
 **Native record.** One committed JSONL object projected by `providers/` (that layer does not open files). One record may emit several events. See [read model](read-model.md).
 
-**Index (lazy).** The session list source: directory walk + stat + a bounded head (96 KiB, ≤ 40 records) and tail (512 KiB) summary per file, cached by file stamp (dev/ino/size/mtime_ns), read in parallel; no startup parse, no session/byte caps, one file's change never fails the list. Ownership/fork graphs, native ids for the runtime catalog, lifecycle resume and trash file sets come from these summaries. See [read model](read-model.md).
+**Index (lazy).** The session list and ownership graph use cached, source-specific
+summaries. The index can refresh one changed file without constructing every conversation.
 
-**Row summary.** The per-file result of bounded head/tail reads plus source-specific scalar scans: title (custom > ai > generated), cwd, branch, created, model, native id, fork/agent relations, `supported` and `migration_warnings`. Derivations mirror the adapters' `list_sessions`. See [read model](read-model.md).
+**Row summary.** Title, cwd, branch, times, model, native identity, relationships and
+support indicators derived from bounded reads and scalar scans. See
+[read model](read-model.md#列表索引与摘要).
 
 **Logical view.** On-demand projection of one opened session's selected branch/agent: events, parent cuts and native-scope evidence, built only when the session is opened and kept in a bounded LRU; the session list never builds views. See [read model](read-model.md).
 
@@ -54,13 +64,16 @@ aliases. Historical names belong only in migration records.
 
 ## Windows and pages
 
-**Window.** First-screen slice of already parsed semantic history (`?window=1`): up to 500 latest then 100 earliest events, shrunk by media/JSON budgets. Not an unparsed file tail. See [history pages](history-pages.md#wire-contract).
+**Window.** The opening history slice (`?window=1`) includes a recent tail and an
+early head. Visible-event targets and media budgets are defined in the
+[wire contract](history-pages.md#wire-contract). The omitted range remains pageable.
 
 **History page.** `GET /api/messages/{uid}/page` filling the omitted middle range. No live `end`/`head`/`anchor`; inserting a page must not move the append checkpoint or watch stream. See [history pages](history-pages.md#wire-contract).
 
 **Media page.** `GET /api/messages/{uid}/media-page` continuing the typed images of one message (`media_more`). A page read never moves the live cursor. See [media continuation](media.md#continuation-and-errors).
 
-**Grant.** In-memory 128-bit token in `PageStore` (1024 entries, ten minutes, oldest eviction) binding canonical owner UID, exact agent and the producing view's checkpoint. Shared by history pages and media continuation. See [grants](history-pages.md#checkpoints-lifetime-and-errors).
+**Grant.** Temporary token binding the owner UID, agent and original view checkpoint
+to a page or media continuation. See [lifetime and errors](history-pages.md#checkpoints-lifetime-and-errors).
 
 ## Media
 
@@ -117,7 +130,7 @@ aliases. Historical names belong only in migration records.
 
 ## Launch and run state
 
-**Pending identity.** Create/attach key is the receipt + `launch_id` + `instance_id` tuple (`new_pending` for Codex/Grok). It never authorizes native binding or reliable send. See [pending](lifecycle-http.md#pending-terminal-identity-and-cancellation).
+**Pending identity.** Create/attach key is the receipt + `launch_id` + `instance_id` tuple ([`new_pending`](lifecycle-http.md#launch-identity-kinds)). It never authorizes native binding or reliable send. See [pending](lifecycle-http.md#pending-terminal-identity-and-cancellation).
 
 **Declared identity.** `declared_sid` / `declared_uid` on a launch (`new_assigned` or resume). Binding a launch that already declared identity is `409 launch_identity_declared`. See [launch kinds](lifecycle-http.md#launch-identity-kinds).
 

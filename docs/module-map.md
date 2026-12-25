@@ -1,539 +1,113 @@
 # Module map
 
-This file is produced by `tests/module_map.py`. It maps every `.rs` file under
-the crate `src` trees below with line counts and `mod` declarations.
-Behavioral contracts live in the topic documents linked from [the index](README.md).
-Regenerate:
-
-```sh
-python3 tests/module_map.py --write
-```
+Each workspace member links to its Rust sources, grouped by directory.
+Start at the [node router](../crates/sessiondock/src/api/mod.rs) for HTTP handlers. Regenerate with `python3 tests/module_map.py --write`.
 
 ## sessiondock
 
-`crates/sessiondock/src`: 332 files, 143163 lines.
-
-- `agent_usage.rs` (243 lines)
-- `agy_sdk/`
-  - `actions.rs` (307 lines)
-  - `context.rs` (112 lines)
-  - `control.rs` (341 lines)
-  - `control_log.rs` (118 lines)
-  - `echo.rs` (187 lines)
-  - `mod.rs` (1826 lines)
-    - mods: `actions`, `context`, `control`, `control_log`, `echo`, `transcript`, `transport`
-  - `transcript.rs` (512 lines)
-  - `transport.rs` (799 lines)
-- `api/`
-  - `agent_usage.rs` (23 lines)
-  - `audit.rs` (79 lines)
-  - `bug_report.rs` (839 lines)
-  - `bug_report_sdk.rs` (229 lines)
-  - `cleanup.rs` (30 lines)
-  - `codex_sdk.rs` (564 lines)
-  - `codex_sdk_actions.rs` (213 lines)
-  - `codex_sdk_controls.rs` (61 lines)
-  - `conversation.rs` (736 lines)
-  - `events.rs` (23 lines)
-  - `files.rs` (561 lines)
-  - `final_screen.rs` (54 lines)
-  - `health.rs` (46 lines)
-  - `hub.rs` (1514 lines)
-  - `lifecycle.rs` (1523 lines)
-  - `media.rs` (150 lines)
-  - `metadata.rs` (558 lines)
-  - `mod.rs` (439 lines)
-    - mods: `agent_usage`, `audit`, `bug_report`, `bug_report_sdk`, `cleanup`, `codex_sdk`, `codex_sdk_actions`, `codex_sdk_controls`, `conversation`, `events`, `files`, `final_screen`, `health`, `hub`, `lifecycle`, `media`, `metadata`, `native_sdk`, `node_auth`, `process_links`, `quotas`, `read`, `relations`, `runtime`, `sdk_resume`, `search`, `shell_env`, `syntax`, `terminal`, `transfer`, `trash`, `trash_tree`, `voice`
-  - `native_sdk.rs` (645 lines)
-    - mods: `snapshot_delta`
-  - `native_sdk/`
-    - `snapshot_delta.rs` (144 lines)
-  - `node_auth.rs` (103 lines)
-  - `process_links.rs` (176 lines)
-  - `quotas.rs` (25 lines)
-  - `read.rs` (792 lines)
-  - `relations.rs` (276 lines)
-  - `runtime.rs` (687 lines)
-  - `sdk_resume.rs` (148 lines)
-  - `search.rs` (183 lines)
-  - `shell_env.rs` (39 lines)
-  - `syntax.rs` (18 lines)
-  - `terminal.rs` (1313 lines)
-  - `transfer.rs` (1151 lines)
-    - mods: `fence`, `scp`
-  - `transfer/`
-    - `fence.rs` (215 lines)
-    - `scp.rs` (152 lines)
-  - `trash.rs` (799 lines)
-  - `trash_tree.rs` (165 lines)
-  - `voice.rs` (71 lines)
-- `assets.rs` (300 lines)
-- `audit.rs` (370 lines)
-  - mods: `intake`, `query`, `writer`
-- `audit/`
-  - `intake.rs` (260 lines)
-  - `query.rs` (201 lines)
-  - `writer.rs` (480 lines)
-- `bin/`
-  - `sessiondock-hub.rs` (220 lines)
-  - `sessiondock-transfer.rs` (152 lines)
-- `bridge/`
-  - `claude.rs` (430 lines)
-  - `codex.rs` (217 lines)
-  - `live.rs` (255 lines)
-  - `menus/`
-    - `agy.rs` (314 lines)
-    - `claude.rs` (712 lines)
-    - `codex.rs` (637 lines)
-    - `grok.rs` (566 lines)
-    - `mod.rs` (18 lines)
-      - mods: `agy`, `claude`, `codex`, `grok`, `opencode`
-    - `opencode.rs` (663 lines)
-  - `mod.rs` (14 lines)
-    - mods: `claude`, `codex`, `live`, `menus`
-- `bug_report/`
-  - `mod.rs` (1076 lines)
-    - mods: `worker`
-  - `worker.rs` (470 lines)
-- `claude_sdk/`
-  - `actions.rs` (233 lines)
-  - `background.rs` (174 lines)
-  - `hosted.rs` (507 lines)
-  - `mod.rs` (923 lines)
-    - mods: `actions`, `background`, `hosted`, `protocol`, `transport`, `usage`
-  - `protocol.rs` (637 lines)
-  - `transport.rs` (167 lines)
-  - `usage.rs` (110 lines)
-- `cleanup.rs` (133 lines)
-- `codebuddy_sdk/`
-  - `actions.rs` (161 lines)
-  - `background.rs` (208 lines)
-  - `hosted.rs` (541 lines)
-  - `mod.rs` (930 lines)
-    - mods: `actions`, `background`, `hosted`, `protocol`, `transport`, `usage`
-  - `protocol.rs` (557 lines)
-  - `transport.rs` (142 lines)
-  - `usage.rs` (19 lines)
-- `codex_sdk/`
-  - `actions.rs` (112 lines)
-  - `background.rs` (354 lines)
-  - `capacity.rs` (199 lines)
-  - `channel.rs` (379 lines)
-  - `connection.rs` (607 lines)
-  - `controls.rs` (64 lines)
-  - `creation.rs` (170 lines)
-  - `ledger.rs` (93 lines)
-  - `live.rs` (548 lines)
-  - `managed.rs` (205 lines)
-  - `mod.rs` (1214 lines)
-    - mods: `actions`, `background`, `capacity`, `channel`, `connection`, `controls`, `creation`, `ledger`, `live`, `managed`, `observation`, `providers`, `query`, `queue`, `receipts`, `retention`, `stopping`, `usage`, `websocket`
-  - `observation.rs` (73 lines)
-  - `providers.rs` (224 lines)
-  - `query.rs` (179 lines)
-  - `queue.rs` (604 lines)
-  - `receipts.rs` (164 lines)
-  - `retention.rs` (160 lines)
-  - `stopping.rs` (192 lines)
-  - `usage.rs` (87 lines)
-  - `websocket.rs` (85 lines)
-- `config.rs` (822 lines)
-- `conversation/`
-  - `cli_state.rs` (761 lines)
-  - `input.rs` (495 lines)
-  - `mod.rs` (1177 lines)
-    - mods: `cli_state`, `input`, `paths`, `report_name`, `rewind`, `store`, `uploads`
-  - `paths.rs` (73 lines)
-  - `report_name.rs` (222 lines)
-  - `rewind.rs` (134 lines)
-  - `store.rs` (950 lines)
-    - mods: `disk`
-  - `store/`
-    - `disk.rs` (134 lines)
-  - `uploads.rs` (248 lines)
-- `delivery/`
-  - `driver.rs` (976 lines)
-  - `mod.rs` (6 lines)
-    - mods: `driver`, `target`
-  - `target.rs` (204 lines)
-- `droid_sdk/`
-  - `actions.rs` (198 lines)
-  - `activity.rs` (491 lines)
-  - `hosted.rs` (478 lines)
-  - `mod.rs` (1025 lines)
-    - mods: `actions`, `activity`, `hosted`, `protocol`, `transport`, `writers`
-  - `protocol.rs` (388 lines)
-  - `transport.rs` (172 lines)
-  - `writers.rs` (319 lines)
-- `error.rs` (68 lines)
-- `file_version.rs` (55 lines)
-- `files/`
-  - `boundary.rs` (467 lines)
-  - `media.rs` (114 lines)
-  - `mod.rs` (286 lines)
-    - mods: `boundary`, `media`, `references`, `response`, `write`
-  - `references.rs` (277 lines)
-  - `response.rs` (519 lines)
-  - `write.rs` (922 lines)
-- `fingerprint.rs` (126 lines)
-- `grok_sdk/`
-  - `actions.rs` (425 lines)
-  - `background.rs` (327 lines)
-  - `live.rs` (653 lines)
-  - `mod.rs` (1043 lines)
-    - mods: `actions`, `background`, `live`, `steering`, `transport`
-  - `steering.rs` (100 lines)
-  - `transport.rs` (472 lines)
-- `hub/`
-  - `aggregate.rs` (1152 lines)
-  - `client.rs` (1311 lines)
-  - `groups.rs` (195 lines)
-  - `identity.rs` (112 lines)
-  - `mod.rs` (37 lines)
-    - mods: `aggregate`, `client`, `groups`, `identity`, `namespace`, `nest`, `process_links`, `proxy`, `registry`, `resources`, `session_links`, `terminal_transport`, `transfer`, `relations`, `snapshots`
-  - `namespace.rs` (346 lines)
-  - `nest.rs` (424 lines)
-  - `process_links.rs` (223 lines)
-  - `proxy.rs` (910 lines)
-  - `registry.rs` (1872 lines)
-  - `relations.rs` (86 lines)
-  - `resources.rs` (317 lines)
-  - `session_links.rs` (297 lines)
-  - `snapshots.rs` (165 lines)
-  - `terminal_transport.rs` (193 lines)
-  - `transfer.rs` (1669 lines)
-    - mods: `manifest`, `transport`
-  - `transfer/`
-    - `manifest.rs` (81 lines)
-    - `transport.rs` (158 lines)
-- `hub_config.rs` (145 lines)
-- `integrations.rs` (37 lines)
-- `json_compat.rs` (69 lines)
-- `kiro_sdk/`
-  - `actions.rs` (1133 lines)
-  - `checkpoint.rs` (310 lines)
-  - `live.rs` (2079 lines)
-  - `mod.rs` (945 lines)
-    - mods: `actions`, `checkpoint`, `live`, `retry`, `transport`
-  - `retry.rs` (97 lines)
-  - `transport.rs` (998 lines)
-- `lib.rs` (758 lines)
-  - mods: `agent_usage`, `agy_sdk`, `api`, `assets`, `audit`, `bridge`, `bug_report`, `claude_sdk`, `cleanup`, `codebuddy_sdk`, `codex_sdk`, `config`, `conversation`, `delivery`, `droid_sdk`, `error`, `files`, `fingerprint`, `grok_sdk`, `hub`, `hub_config`, `integrations`, `json_compat`, `kiro_sdk`, `lifecycle`, `list_sync`, `log`, `media`, `metadata`, `model_cache`, `native_replay`, `native_sdk`, `observe`, `opencode_sdk`, `polls`, `presentation`, `quota_statusline`, `quotas`, `runtime`, `sdk_common`, `sdk_message_time`, `search`, `security`, `sessions`, `shell_env`, `state`, `storage_maintenance`, `syntax`, `terminal`, `transfer`, `trash`, `ui_events`, `voice`, `session_links`, `file_version`
-- `lifecycle/`
-  - `agy_delete.rs` (431 lines)
-  - `autobind.rs` (446 lines)
-  - `clients.rs` (639 lines)
-  - `launcher.rs` (1658 lines)
-  - `mod.rs` (10 lines)
-    - mods: `autobind`, `clients`, `launcher`, `model`, `models`, `service`, `store`, `agy_delete`
-  - `model.rs` (746 lines)
-  - `models.rs` (1063 lines)
-  - `service.rs` (1888 lines)
-  - `store/`
-    - `disk.rs` (211 lines)
-    - `json.rs` (99 lines)
-    - `mod.rs` (782 lines)
-      - mods: `disk`, `json`
-- `list_sync.rs` (602 lines)
-- `log.rs` (143 lines)
-  - mods: `runtime`
-- `main.rs` (348 lines)
-- `media.rs` (631 lines)
-  - mods: `descriptors`, `discovery`, `file_media`, `native_media`
-- `media/`
-  - `descriptors.rs` (279 lines)
-  - `discovery.rs` (248 lines)
-  - `file_media.rs` (201 lines)
-  - `native_media.rs` (350 lines)
-- `metadata/`
-  - `disk.rs` (132 lines)
-  - `mod.rs` (271 lines)
-    - mods: `disk`, `model`, `relations`
-  - `model.rs` (881 lines)
-    - mods: `transfer`
-  - `relations.rs` (180 lines)
-  - `transfer.rs` (94 lines)
-- `model_cache.rs` (161 lines)
-- `native_replay.rs` (219 lines)
-- `native_sdk.rs` (1717 lines)
-  - mods: `input_queue`, `resources`
-- `native_sdk_queue.rs` (460 lines)
-- `native_sdk_resources.rs` (64 lines)
-- `observe.rs` (217 lines)
-- `opencode_sdk/`
-  - `actions.rs` (276 lines)
-  - `background.rs` (415 lines)
-  - `mod.rs` (1015 lines)
-    - mods: `actions`, `background`, `project`, `transport`
-  - `project.rs` (217 lines)
-  - `transport.rs` (200 lines)
-- `polls.rs` (371 lines)
-- `presentation.rs` (498 lines)
-- `quota_statusline.rs` (98 lines)
-- `quotas.rs` (517 lines)
-  - mods: `droid`
-- `quotas/`
-  - `droid.rs` (119 lines)
-- `runtime/`
-  - `freeze.rs` (146 lines)
-  - `mod.rs` (1424 lines)
-    - mods: `freeze`, `process`, `process_links`, `procscan`, `sdk_spawn`, `spawn`
-  - `process.rs` (468 lines)
-  - `process_links.rs` (840 lines)
-    - mods: `sync`
-  - `process_links/`
-    - `sync.rs` (225 lines)
-  - `procscan.rs` (1783 lines)
-    - mods: `activity`, `droid`, `kiro`
-  - `procscan/`
-    - `activity.rs` (185 lines)
-    - `droid.rs` (88 lines)
-    - `kiro.rs` (68 lines)
-  - `sdk_spawn.rs` (219 lines)
-  - `spawn.rs` (344 lines)
-- `sdk_common/`
-  - `commands.rs` (161 lines)
-  - `host.rs` (207 lines)
-  - `hosted.rs` (353 lines)
-  - `mod.rs` (152 lines)
-    - mods: `commands`, `host`, `hosted`, `outbox`, `projection`, `usage`, `writers`
-  - `outbox.rs` (59 lines)
-  - `projection.rs` (89 lines)
-  - `usage.rs` (125 lines)
-  - `writers.rs` (410 lines)
-- `sdk_message_time.rs` (61 lines)
-- `search.rs` (886 lines)
-  - mods: `cache`, `fold`, `prefilter`, `service`
-- `search/`
-  - `cache.rs` (977 lines)
-  - `fold.rs` (222 lines)
-  - `prefilter.rs` (163 lines)
-  - `service.rs` (391 lines)
-- `security.rs` (130 lines)
-- `session_links.rs` (148 lines)
-- `sessions/`
-  - `agy.rs` (919 lines)
-    - mods: `steps`
-  - `agy/`
-    - `steps.rs` (126 lines)
-  - `history.rs` (87 lines)
-  - `index/`
-    - `agent_stops.rs` (262 lines)
-    - `graph.rs` (977 lines)
-    - `mod.rs` (1880 lines)
-      - mods: `agent_stops`, `graph`, `names`, `native_state`, `summary`, `titles`, `watch`
-    - `names.rs` (200 lines)
-    - `native_state.rs` (395 lines)
-    - `summary/`
-      - `agy.rs` (133 lines)
-      - `claude.rs` (448 lines)
-      - `codebuddy.rs` (201 lines)
-      - `codex.rs` (225 lines)
-      - `droid.rs` (103 lines)
-      - `grok.rs` (167 lines)
-      - `kiro.rs` (73 lines)
-      - `mod.rs` (543 lines)
-        - mods: `agy`, `claude`, `codebuddy`, `codex`, `droid`, `grok`, `kiro`, `opencode`
-      - `opencode.rs` (107 lines)
-    - `titles.rs` (19 lines)
-    - `watch.rs` (1120 lines)
-  - `kiro.rs` (859 lines)
-    - mods: `native`
-  - `kiro/`
-    - `native.rs` (148 lines)
-  - `media_projection.rs` (216 lines)
-  - `mod.rs` (1606 lines)
-    - mods: `history`, `index`, `agy`, `kiro`, `native_input`, `native_media`, `opencode`, `pages`, `views`, `providers`, `records`, `scope`, `sidebar`, `text`, `media_projection`
-  - `native_input.rs` (336 lines)
-  - `native_media.rs` (89 lines)
-  - `opencode.rs` (648 lines)
-  - `pages.rs` (724 lines)
-  - `providers.rs` (1103 lines)
-    - mods: `agy`, `claude`, `codebuddy`, `droid`, `envelopes`, `grok`, `image_content`, `kiro`, `opencode`, `tools`
-  - `providers/`
-    - `agy.rs` (420 lines)
-    - `claude.rs` (1033 lines)
-      - mods: `background`
-    - `claude/`
-      - `background.rs` (282 lines)
-    - `codebuddy.rs` (305 lines)
-    - `droid.rs` (123 lines)
-    - `envelopes.rs` (275 lines)
-    - `grok.rs` (88 lines)
-    - `image_content.rs` (187 lines)
-    - `kiro.rs` (59 lines)
-    - `opencode.rs` (195 lines)
-    - `tools.rs` (1053 lines)
-  - `records.rs` (408 lines)
-    - mods: `native_images`, `native_records`, `scanner`, `summary_projection`, `string_reader`, `tool_envelopes`
-  - `records/`
-    - `native_images.rs` (531 lines)
-    - `native_records.rs` (230 lines)
-      - mods: `replay_source`
-    - `native_records/`
-      - `replay_source.rs` (184 lines)
-    - `scanner.rs` (1031 lines)
-    - `string_reader.rs` (255 lines)
-    - `summary_projection.rs` (91 lines)
-    - `tool_envelopes.rs` (244 lines)
-  - `scope.rs` (140 lines)
-  - `sidebar.rs` (105 lines)
-  - `text.rs` (623 lines)
-  - `views/`
-    - `body.rs` (273 lines)
-    - `encoded.rs` (264 lines)
-    - `mod.rs` (2393 lines)
-      - mods: `body`, `encoded`
-- `shell_env.rs` (224 lines)
-- `state.rs` (236 lines)
-- `storage_maintenance.rs` (87 lines)
-- `syntax/`
-  - `chunks.rs` (68 lines)
-  - `mod.rs` (210 lines)
-    - mods: `chunks`
-- `terminal/`
-  - `device.rs` (44 lines)
-  - `final_screen.rs` (165 lines)
-  - `input.rs` (165 lines)
-  - `mod.rs` (31 lines)
-    - mods: `device`, `final_screen`, `input`, `ownership`, `receipts`, `service`
-  - `ownership.rs` (785 lines)
-  - `receipts.rs` (196 lines)
-  - `service.rs` (1253 lines)
-- `transfer/`
-  - `bundle.rs` (800 lines)
-    - mods: `dependencies`
-  - `claude_tools.rs` (95 lines)
-  - `cleanup.rs` (140 lines)
-  - `code_mode.rs` (331 lines)
-  - `codex.rs` (687 lines)
-  - `codex_ids.rs` (149 lines)
-  - `codex_tools.rs` (249 lines)
-  - `compact.rs` (128 lines)
-  - `coordination.rs` (102 lines)
-  - `dependencies.rs` (203 lines)
-  - `droid.rs` (374 lines)
-  - `environment.rs` (455 lines)
-  - `files.rs` (1064 lines)
-  - `frozen.rs` (70 lines)
-  - `grok_tools.rs` (167 lines)
-  - `group.rs` (550 lines)
-    - mods: `claude_tools`, `grok_tools`
-  - `journal.rs` (289 lines)
-  - `json_bytes.rs` (269 lines)
-  - `mod.rs` (60 lines)
-    - mods: `bundle`, `cleanup`, `code_mode`, `codex`, `codex_ids`, `codex_tools`, `coordination`, `droid`, `environment`, `files`, `group`, `json_bytes`, `moving`, `native`, `progress`, `selection`, `service`, `transport`, `references`
-  - `moving.rs` (698 lines)
-  - `names.rs` (176 lines)
-  - `native.rs` (1313 lines)
-  - `prefix.rs` (257 lines)
-  - `progress.rs` (126 lines)
-  - `references.rs` (422 lines)
-  - `selection.rs` (212 lines)
-  - `service.rs` (1401 lines)
-    - mods: `compact`, `frozen`, `journal`, `names`, `prefix`, `tool_requirements`
-  - `tool_requirements.rs` (72 lines)
-  - `transport.rs` (291 lines)
-- `trash.rs` (898 lines)
-  - mods: `cache`, `deferred`, `manifest`, `plan`, `tree`
-- `trash/`
-  - `cache.rs` (56 lines)
-  - `deferred.rs` (412 lines)
-  - `manifest.rs` (341 lines)
-  - `plan.rs` (172 lines)
-  - `tree.rs` (265 lines)
-- `ui_events.rs` (319 lines)
-- `voice.rs` (3414 lines)
+| Directory | Rust sources |
+| --- | --- |
+| [`./`](../crates/sessiondock/src) | [`agent_usage.rs`](../crates/sessiondock/src/agent_usage.rs) · [`assets.rs`](../crates/sessiondock/src/assets.rs) · [`audit.rs`](../crates/sessiondock/src/audit.rs) · [`cleanup.rs`](../crates/sessiondock/src/cleanup.rs) · [`config.rs`](../crates/sessiondock/src/config.rs) · [`error.rs`](../crates/sessiondock/src/error.rs) · [`exec_jobs.rs`](../crates/sessiondock/src/exec_jobs.rs) · [`file_version.rs`](../crates/sessiondock/src/file_version.rs) · [`fingerprint.rs`](../crates/sessiondock/src/fingerprint.rs) · [`hub_config.rs`](../crates/sessiondock/src/hub_config.rs) · [`ime.rs`](../crates/sessiondock/src/ime.rs) · [`integrations.rs`](../crates/sessiondock/src/integrations.rs) · [`json_compat.rs`](../crates/sessiondock/src/json_compat.rs) · [`lib.rs`](../crates/sessiondock/src/lib.rs) · [`list_sync.rs`](../crates/sessiondock/src/list_sync.rs) · [`log.rs`](../crates/sessiondock/src/log.rs) · [`main.rs`](../crates/sessiondock/src/main.rs) · [`media.rs`](../crates/sessiondock/src/media.rs) · [`model_cache.rs`](../crates/sessiondock/src/model_cache.rs) · [`native_replay.rs`](../crates/sessiondock/src/native_replay.rs) · [`native_sdk.rs`](../crates/sessiondock/src/native_sdk.rs) · [`native_sdk_queue.rs`](../crates/sessiondock/src/native_sdk_queue.rs) · [`native_sdk_resources.rs`](../crates/sessiondock/src/native_sdk_resources.rs) · [`native_sdk_rewinds.rs`](../crates/sessiondock/src/native_sdk_rewinds.rs) · [`observe.rs`](../crates/sessiondock/src/observe.rs) · [`polls.rs`](../crates/sessiondock/src/polls.rs) · [`presentation.rs`](../crates/sessiondock/src/presentation.rs) · [`project_scope.rs`](../crates/sessiondock/src/project_scope.rs) · [`quota_statusline.rs`](../crates/sessiondock/src/quota_statusline.rs) · [`quotas.rs`](../crates/sessiondock/src/quotas.rs) · [`sdk_frames.rs`](../crates/sessiondock/src/sdk_frames.rs) · [`sdk_message_time.rs`](../crates/sessiondock/src/sdk_message_time.rs) · [`search.rs`](../crates/sessiondock/src/search.rs) · [`security.rs`](../crates/sessiondock/src/security.rs) · [`session_links.rs`](../crates/sessiondock/src/session_links.rs) · [`shell_env.rs`](../crates/sessiondock/src/shell_env.rs) · [`state.rs`](../crates/sessiondock/src/state.rs) · [`storage_maintenance.rs`](../crates/sessiondock/src/storage_maintenance.rs) · [`trash.rs`](../crates/sessiondock/src/trash.rs) · [`ui_events.rs`](../crates/sessiondock/src/ui_events.rs) |
+| [`agy_sdk/`](../crates/sessiondock/src/agy_sdk) | [`actions.rs`](../crates/sessiondock/src/agy_sdk/actions.rs) · [`actor.rs`](../crates/sessiondock/src/agy_sdk/actor.rs) · [`context.rs`](../crates/sessiondock/src/agy_sdk/context.rs) · [`control.rs`](../crates/sessiondock/src/agy_sdk/control.rs) · [`control_log.rs`](../crates/sessiondock/src/agy_sdk/control_log.rs) · [`echo.rs`](../crates/sessiondock/src/agy_sdk/echo.rs) · [`mod.rs`](../crates/sessiondock/src/agy_sdk/mod.rs) · [`project.rs`](../crates/sessiondock/src/agy_sdk/project.rs) · [`swarm.rs`](../crates/sessiondock/src/agy_sdk/swarm.rs) · [`transcript.rs`](../crates/sessiondock/src/agy_sdk/transcript.rs) · [`transport.rs`](../crates/sessiondock/src/agy_sdk/transport.rs) |
+| [`api/`](../crates/sessiondock/src/api) | [`agent_usage.rs`](../crates/sessiondock/src/api/agent_usage.rs) · [`audit.rs`](../crates/sessiondock/src/api/audit.rs) · [`bug_report.rs`](../crates/sessiondock/src/api/bug_report.rs) · [`bug_report_sdk.rs`](../crates/sessiondock/src/api/bug_report_sdk.rs) · [`cleanup.rs`](../crates/sessiondock/src/api/cleanup.rs) · [`codex_sdk.rs`](../crates/sessiondock/src/api/codex_sdk.rs) · [`codex_sdk_actions.rs`](../crates/sessiondock/src/api/codex_sdk_actions.rs) · [`codex_sdk_controls.rs`](../crates/sessiondock/src/api/codex_sdk_controls.rs) · [`conversation.rs`](../crates/sessiondock/src/api/conversation.rs) · [`events.rs`](../crates/sessiondock/src/api/events.rs) · [`exec.rs`](../crates/sessiondock/src/api/exec.rs) · [`files.rs`](../crates/sessiondock/src/api/files.rs) · [`final_screen.rs`](../crates/sessiondock/src/api/final_screen.rs) · [`health.rs`](../crates/sessiondock/src/api/health.rs) · [`hub.rs`](../crates/sessiondock/src/api/hub.rs) · [`ime.rs`](../crates/sessiondock/src/api/ime.rs) · [`launch_parent.rs`](../crates/sessiondock/src/api/launch_parent.rs) · [`lifecycle.rs`](../crates/sessiondock/src/api/lifecycle.rs) · [`media.rs`](../crates/sessiondock/src/api/media.rs) · [`metadata.rs`](../crates/sessiondock/src/api/metadata.rs) · [`mod.rs`](../crates/sessiondock/src/api/mod.rs) · [`native_sdk.rs`](../crates/sessiondock/src/api/native_sdk.rs) · [`node_auth.rs`](../crates/sessiondock/src/api/node_auth.rs) · [`process_links.rs`](../crates/sessiondock/src/api/process_links.rs) · [`quotas.rs`](../crates/sessiondock/src/api/quotas.rs) · [`read.rs`](../crates/sessiondock/src/api/read.rs) · [`relations.rs`](../crates/sessiondock/src/api/relations.rs) · [`runtime.rs`](../crates/sessiondock/src/api/runtime.rs) · [`sdk_resume.rs`](../crates/sessiondock/src/api/sdk_resume.rs) · [`search.rs`](../crates/sessiondock/src/api/search.rs) · [`session_address.rs`](../crates/sessiondock/src/api/session_address.rs) · [`shell_env.rs`](../crates/sessiondock/src/api/shell_env.rs) · [`submission.rs`](../crates/sessiondock/src/api/submission.rs) · [`syntax.rs`](../crates/sessiondock/src/api/syntax.rs) · [`terminal.rs`](../crates/sessiondock/src/api/terminal.rs) · [`transfer.rs`](../crates/sessiondock/src/api/transfer.rs) · [`trash.rs`](../crates/sessiondock/src/api/trash.rs) · [`trash_tree.rs`](../crates/sessiondock/src/api/trash_tree.rs) · [`voice.rs`](../crates/sessiondock/src/api/voice.rs) |
+| [`api/hub/`](../crates/sessiondock/src/api/hub) | [`local.rs`](../crates/sessiondock/src/api/hub/local.rs) · [`mutations.rs`](../crates/sessiondock/src/api/hub/mutations.rs) · [`proxy_dispatch.rs`](../crates/sessiondock/src/api/hub/proxy_dispatch.rs) · [`voice_ime.rs`](../crates/sessiondock/src/api/hub/voice_ime.rs) |
+| [`api/transfer/`](../crates/sessiondock/src/api/transfer) | [`fence.rs`](../crates/sessiondock/src/api/transfer/fence.rs) · [`scp.rs`](../crates/sessiondock/src/api/transfer/scp.rs) |
+| [`audit/`](../crates/sessiondock/src/audit) | [`intake.rs`](../crates/sessiondock/src/audit/intake.rs) · [`query.rs`](../crates/sessiondock/src/audit/query.rs) · [`writer.rs`](../crates/sessiondock/src/audit/writer.rs) |
+| [`bin/`](../crates/sessiondock/src/bin) | [`sessiondock-hub.rs`](../crates/sessiondock/src/bin/sessiondock-hub.rs) · [`sessiondock-transfer.rs`](../crates/sessiondock/src/bin/sessiondock-transfer.rs) |
+| [`bridge/`](../crates/sessiondock/src/bridge) | [`claude.rs`](../crates/sessiondock/src/bridge/claude.rs) · [`codex.rs`](../crates/sessiondock/src/bridge/codex.rs) · [`live.rs`](../crates/sessiondock/src/bridge/live.rs) · [`mod.rs`](../crates/sessiondock/src/bridge/mod.rs) |
+| [`bridge/menus/`](../crates/sessiondock/src/bridge/menus) | [`agy.rs`](../crates/sessiondock/src/bridge/menus/agy.rs) · [`claude.rs`](../crates/sessiondock/src/bridge/menus/claude.rs) · [`codex.rs`](../crates/sessiondock/src/bridge/menus/codex.rs) · [`grok.rs`](../crates/sessiondock/src/bridge/menus/grok.rs) · [`mod.rs`](../crates/sessiondock/src/bridge/menus/mod.rs) · [`opencode.rs`](../crates/sessiondock/src/bridge/menus/opencode.rs) |
+| [`bug_report/`](../crates/sessiondock/src/bug_report) | [`mod.rs`](../crates/sessiondock/src/bug_report/mod.rs) · [`worker.rs`](../crates/sessiondock/src/bug_report/worker.rs) |
+| [`claude_sdk/`](../crates/sessiondock/src/claude_sdk) | [`actions.rs`](../crates/sessiondock/src/claude_sdk/actions.rs) · [`background.rs`](../crates/sessiondock/src/claude_sdk/background.rs) · [`hosted.rs`](../crates/sessiondock/src/claude_sdk/hosted.rs) · [`mod.rs`](../crates/sessiondock/src/claude_sdk/mod.rs) · [`protocol.rs`](../crates/sessiondock/src/claude_sdk/protocol.rs) · [`transport.rs`](../crates/sessiondock/src/claude_sdk/transport.rs) · [`usage.rs`](../crates/sessiondock/src/claude_sdk/usage.rs) |
+| [`codebuddy_sdk/`](../crates/sessiondock/src/codebuddy_sdk) | [`actions.rs`](../crates/sessiondock/src/codebuddy_sdk/actions.rs) · [`background.rs`](../crates/sessiondock/src/codebuddy_sdk/background.rs) · [`hosted.rs`](../crates/sessiondock/src/codebuddy_sdk/hosted.rs) · [`mod.rs`](../crates/sessiondock/src/codebuddy_sdk/mod.rs) · [`protocol.rs`](../crates/sessiondock/src/codebuddy_sdk/protocol.rs) · [`transport.rs`](../crates/sessiondock/src/codebuddy_sdk/transport.rs) · [`usage.rs`](../crates/sessiondock/src/codebuddy_sdk/usage.rs) |
+| [`codex_sdk/`](../crates/sessiondock/src/codex_sdk) | [`actions.rs`](../crates/sessiondock/src/codex_sdk/actions.rs) · [`background.rs`](../crates/sessiondock/src/codex_sdk/background.rs) · [`capacity.rs`](../crates/sessiondock/src/codex_sdk/capacity.rs) · [`channel.rs`](../crates/sessiondock/src/codex_sdk/channel.rs) · [`connection.rs`](../crates/sessiondock/src/codex_sdk/connection.rs) · [`controls.rs`](../crates/sessiondock/src/codex_sdk/controls.rs) · [`creation.rs`](../crates/sessiondock/src/codex_sdk/creation.rs) · [`ledger.rs`](../crates/sessiondock/src/codex_sdk/ledger.rs) · [`live.rs`](../crates/sessiondock/src/codex_sdk/live.rs) · [`managed.rs`](../crates/sessiondock/src/codex_sdk/managed.rs) · [`mod.rs`](../crates/sessiondock/src/codex_sdk/mod.rs) · [`observation.rs`](../crates/sessiondock/src/codex_sdk/observation.rs) · [`providers.rs`](../crates/sessiondock/src/codex_sdk/providers.rs) · [`query.rs`](../crates/sessiondock/src/codex_sdk/query.rs) · [`queue.rs`](../crates/sessiondock/src/codex_sdk/queue.rs) · [`receipts.rs`](../crates/sessiondock/src/codex_sdk/receipts.rs) · [`retention.rs`](../crates/sessiondock/src/codex_sdk/retention.rs) · [`stopping.rs`](../crates/sessiondock/src/codex_sdk/stopping.rs) · [`usage.rs`](../crates/sessiondock/src/codex_sdk/usage.rs) · [`websocket.rs`](../crates/sessiondock/src/codex_sdk/websocket.rs) |
+| [`conversation/`](../crates/sessiondock/src/conversation) | [`cli_state.rs`](../crates/sessiondock/src/conversation/cli_state.rs) · [`input.rs`](../crates/sessiondock/src/conversation/input.rs) · [`mod.rs`](../crates/sessiondock/src/conversation/mod.rs) · [`paths.rs`](../crates/sessiondock/src/conversation/paths.rs) · [`report_name.rs`](../crates/sessiondock/src/conversation/report_name.rs) · [`rewind.rs`](../crates/sessiondock/src/conversation/rewind.rs) · [`store.rs`](../crates/sessiondock/src/conversation/store.rs) · [`uploads.rs`](../crates/sessiondock/src/conversation/uploads.rs) |
+| [`conversation/input/`](../crates/sessiondock/src/conversation/input) | [`harness.rs`](../crates/sessiondock/src/conversation/input/harness.rs) |
+| [`conversation/store/`](../crates/sessiondock/src/conversation/store) | [`disk.rs`](../crates/sessiondock/src/conversation/store/disk.rs) |
+| [`delivery/`](../crates/sessiondock/src/delivery) | [`driver.rs`](../crates/sessiondock/src/delivery/driver.rs) · [`mod.rs`](../crates/sessiondock/src/delivery/mod.rs) · [`target.rs`](../crates/sessiondock/src/delivery/target.rs) |
+| [`droid_sdk/`](../crates/sessiondock/src/droid_sdk) | [`actions.rs`](../crates/sessiondock/src/droid_sdk/actions.rs) · [`activity.rs`](../crates/sessiondock/src/droid_sdk/activity.rs) · [`hosted.rs`](../crates/sessiondock/src/droid_sdk/hosted.rs) · [`mod.rs`](../crates/sessiondock/src/droid_sdk/mod.rs) · [`protocol.rs`](../crates/sessiondock/src/droid_sdk/protocol.rs) · [`transport.rs`](../crates/sessiondock/src/droid_sdk/transport.rs) · [`writers.rs`](../crates/sessiondock/src/droid_sdk/writers.rs) |
+| [`files/`](../crates/sessiondock/src/files) | [`boundary.rs`](../crates/sessiondock/src/files/boundary.rs) · [`media.rs`](../crates/sessiondock/src/files/media.rs) · [`mod.rs`](../crates/sessiondock/src/files/mod.rs) · [`references.rs`](../crates/sessiondock/src/files/references.rs) · [`response.rs`](../crates/sessiondock/src/files/response.rs) · [`write.rs`](../crates/sessiondock/src/files/write.rs) |
+| [`grok_sdk/`](../crates/sessiondock/src/grok_sdk) | [`actions.rs`](../crates/sessiondock/src/grok_sdk/actions.rs) · [`background.rs`](../crates/sessiondock/src/grok_sdk/background.rs) · [`live.rs`](../crates/sessiondock/src/grok_sdk/live.rs) · [`mod.rs`](../crates/sessiondock/src/grok_sdk/mod.rs) · [`steering.rs`](../crates/sessiondock/src/grok_sdk/steering.rs) · [`transport.rs`](../crates/sessiondock/src/grok_sdk/transport.rs) |
+| [`hub/`](../crates/sessiondock/src/hub) | [`aggregate.rs`](../crates/sessiondock/src/hub/aggregate.rs) · [`client.rs`](../crates/sessiondock/src/hub/client.rs) · [`groups.rs`](../crates/sessiondock/src/hub/groups.rs) · [`identity.rs`](../crates/sessiondock/src/hub/identity.rs) · [`mod.rs`](../crates/sessiondock/src/hub/mod.rs) · [`namespace.rs`](../crates/sessiondock/src/hub/namespace.rs) · [`nest.rs`](../crates/sessiondock/src/hub/nest.rs) · [`process_links.rs`](../crates/sessiondock/src/hub/process_links.rs) · [`proxy.rs`](../crates/sessiondock/src/hub/proxy.rs) · [`registry.rs`](../crates/sessiondock/src/hub/registry.rs) · [`relations.rs`](../crates/sessiondock/src/hub/relations.rs) · [`resources.rs`](../crates/sessiondock/src/hub/resources.rs) · [`session_links.rs`](../crates/sessiondock/src/hub/session_links.rs) · [`snapshots.rs`](../crates/sessiondock/src/hub/snapshots.rs) · [`terminal_transport.rs`](../crates/sessiondock/src/hub/terminal_transport.rs) · [`transfer.rs`](../crates/sessiondock/src/hub/transfer.rs) |
+| [`hub/aggregate/`](../crates/sessiondock/src/hub/aggregate) | [`search.rs`](../crates/sessiondock/src/hub/aggregate/search.rs) · [`sessions.rs`](../crates/sessiondock/src/hub/aggregate/sessions.rs) · [`term_live.rs`](../crates/sessiondock/src/hub/aggregate/term_live.rs) · [`writes.rs`](../crates/sessiondock/src/hub/aggregate/writes.rs) |
+| [`hub/registry/`](../crates/sessiondock/src/hub/registry) | [`agg_cache.rs`](../crates/sessiondock/src/hub/registry/agg_cache.rs) · [`config.rs`](../crates/sessiondock/src/hub/registry/config.rs) · [`monitor.rs`](../crates/sessiondock/src/hub/registry/monitor.rs) · [`query.rs`](../crates/sessiondock/src/hub/registry/query.rs) |
+| [`hub/transfer/`](../crates/sessiondock/src/hub/transfer) | [`manifest.rs`](../crates/sessiondock/src/hub/transfer/manifest.rs) · [`transport.rs`](../crates/sessiondock/src/hub/transfer/transport.rs) |
+| [`kiro_sdk/`](../crates/sessiondock/src/kiro_sdk) | [`actions.rs`](../crates/sessiondock/src/kiro_sdk/actions.rs) · [`checkpoint.rs`](../crates/sessiondock/src/kiro_sdk/checkpoint.rs) · [`effort.rs`](../crates/sessiondock/src/kiro_sdk/effort.rs) · [`live.rs`](../crates/sessiondock/src/kiro_sdk/live.rs) · [`mod.rs`](../crates/sessiondock/src/kiro_sdk/mod.rs) · [`retry.rs`](../crates/sessiondock/src/kiro_sdk/retry.rs) · [`transport.rs`](../crates/sessiondock/src/kiro_sdk/transport.rs) |
+| [`kiro_sdk/live/`](../crates/sessiondock/src/kiro_sdk/live) | [`config.rs`](../crates/sessiondock/src/kiro_sdk/live/config.rs) · [`events.rs`](../crates/sessiondock/src/kiro_sdk/live/events.rs) · [`items.rs`](../crates/sessiondock/src/kiro_sdk/live/items.rs) |
+| [`lifecycle/`](../crates/sessiondock/src/lifecycle) | [`agy_delete.rs`](../crates/sessiondock/src/lifecycle/agy_delete.rs) · [`autobind.rs`](../crates/sessiondock/src/lifecycle/autobind.rs) · [`clients.rs`](../crates/sessiondock/src/lifecycle/clients.rs) · [`launcher.rs`](../crates/sessiondock/src/lifecycle/launcher.rs) · [`mod.rs`](../crates/sessiondock/src/lifecycle/mod.rs) · [`model.rs`](../crates/sessiondock/src/lifecycle/model.rs) · [`models.rs`](../crates/sessiondock/src/lifecycle/models.rs) · [`service.rs`](../crates/sessiondock/src/lifecycle/service.rs) |
+| [`lifecycle/service/`](../crates/sessiondock/src/lifecycle/service) | [`core.rs`](../crates/sessiondock/src/lifecycle/service/core.rs) · [`reaper.rs`](../crates/sessiondock/src/lifecycle/service/reaper.rs) · [`types.rs`](../crates/sessiondock/src/lifecycle/service/types.rs) |
+| [`lifecycle/store/`](../crates/sessiondock/src/lifecycle/store) | [`disk.rs`](../crates/sessiondock/src/lifecycle/store/disk.rs) · [`json.rs`](../crates/sessiondock/src/lifecycle/store/json.rs) · [`mod.rs`](../crates/sessiondock/src/lifecycle/store/mod.rs) |
+| [`log/`](../crates/sessiondock/src/log) | [`progress.rs`](../crates/sessiondock/src/log/progress.rs) |
+| [`media/`](../crates/sessiondock/src/media) | [`descriptors.rs`](../crates/sessiondock/src/media/descriptors.rs) · [`discovery.rs`](../crates/sessiondock/src/media/discovery.rs) · [`file_media.rs`](../crates/sessiondock/src/media/file_media.rs) · [`native_media.rs`](../crates/sessiondock/src/media/native_media.rs) |
+| [`metadata/`](../crates/sessiondock/src/metadata) | [`continued.rs`](../crates/sessiondock/src/metadata/continued.rs) · [`disk.rs`](../crates/sessiondock/src/metadata/disk.rs) · [`launches.rs`](../crates/sessiondock/src/metadata/launches.rs) · [`mod.rs`](../crates/sessiondock/src/metadata/mod.rs) · [`model.rs`](../crates/sessiondock/src/metadata/model.rs) · [`relations.rs`](../crates/sessiondock/src/metadata/relations.rs) · [`transfer.rs`](../crates/sessiondock/src/metadata/transfer.rs) |
+| [`native_sdk/`](../crates/sessiondock/src/native_sdk) | [`models.rs`](../crates/sessiondock/src/native_sdk/models.rs) · [`worker.rs`](../crates/sessiondock/src/native_sdk/worker.rs) |
+| [`omp_sdk/`](../crates/sessiondock/src/omp_sdk) | [`actions.rs`](../crates/sessiondock/src/omp_sdk/actions.rs) · [`hosted.rs`](../crates/sessiondock/src/omp_sdk/hosted.rs) · [`mod.rs`](../crates/sessiondock/src/omp_sdk/mod.rs) · [`protocol.rs`](../crates/sessiondock/src/omp_sdk/protocol.rs) · [`transport.rs`](../crates/sessiondock/src/omp_sdk/transport.rs) |
+| [`opencode_sdk/`](../crates/sessiondock/src/opencode_sdk) | [`actions.rs`](../crates/sessiondock/src/opencode_sdk/actions.rs) · [`background.rs`](../crates/sessiondock/src/opencode_sdk/background.rs) · [`mod.rs`](../crates/sessiondock/src/opencode_sdk/mod.rs) · [`project.rs`](../crates/sessiondock/src/opencode_sdk/project.rs) · [`transport.rs`](../crates/sessiondock/src/opencode_sdk/transport.rs) |
+| [`operator_cli/`](../crates/sessiondock/src/operator_cli) | [`args.rs`](../crates/sessiondock/src/operator_cli/args.rs) · [`client.rs`](../crates/sessiondock/src/operator_cli/client.rs) · [`help.rs`](../crates/sessiondock/src/operator_cli/help.rs) · [`manage.rs`](../crates/sessiondock/src/operator_cli/manage.rs) · [`mod.rs`](../crates/sessiondock/src/operator_cli/mod.rs) · [`origin.rs`](../crates/sessiondock/src/operator_cli/origin.rs) · [`public.rs`](../crates/sessiondock/src/operator_cli/public.rs) · [`session.rs`](../crates/sessiondock/src/operator_cli/session.rs) · [`source_support.rs`](../crates/sessiondock/src/operator_cli/source_support.rs) · [`terminal.rs`](../crates/sessiondock/src/operator_cli/terminal.rs) · [`wait.rs`](../crates/sessiondock/src/operator_cli/wait.rs) · [`watch.rs`](../crates/sessiondock/src/operator_cli/watch.rs) |
+| [`quotas/`](../crates/sessiondock/src/quotas) | [`auto_start.rs`](../crates/sessiondock/src/quotas/auto_start.rs) · [`droid.rs`](../crates/sessiondock/src/quotas/droid.rs) |
+| [`runtime/`](../crates/sessiondock/src/runtime) | [`freeze.rs`](../crates/sessiondock/src/runtime/freeze.rs) · [`mod.rs`](../crates/sessiondock/src/runtime/mod.rs) · [`process.rs`](../crates/sessiondock/src/runtime/process.rs) · [`process_links.rs`](../crates/sessiondock/src/runtime/process_links.rs) · [`procscan.rs`](../crates/sessiondock/src/runtime/procscan.rs) · [`sdk_spawn.rs`](../crates/sessiondock/src/runtime/sdk_spawn.rs) · [`spawn.rs`](../crates/sessiondock/src/runtime/spawn.rs) |
+| [`runtime/process_links/`](../crates/sessiondock/src/runtime/process_links) | [`sync.rs`](../crates/sessiondock/src/runtime/process_links/sync.rs) |
+| [`runtime/procscan/`](../crates/sessiondock/src/runtime/procscan) | [`activity.rs`](../crates/sessiondock/src/runtime/procscan/activity.rs) · [`claude.rs`](../crates/sessiondock/src/runtime/procscan/claude.rs) · [`droid.rs`](../crates/sessiondock/src/runtime/procscan/droid.rs) · [`kill.rs`](../crates/sessiondock/src/runtime/procscan/kill.rs) · [`kiro.rs`](../crates/sessiondock/src/runtime/procscan/kiro.rs) · [`matchers.rs`](../crates/sessiondock/src/runtime/procscan/matchers.rs) · [`scan.rs`](../crates/sessiondock/src/runtime/procscan/scan.rs) · [`tree.rs`](../crates/sessiondock/src/runtime/procscan/tree.rs) |
+| [`sdk_common/`](../crates/sessiondock/src/sdk_common) | [`commands.rs`](../crates/sessiondock/src/sdk_common/commands.rs) · [`host.rs`](../crates/sessiondock/src/sdk_common/host.rs) · [`hosted.rs`](../crates/sessiondock/src/sdk_common/hosted.rs) · [`mod.rs`](../crates/sessiondock/src/sdk_common/mod.rs) · [`outbox.rs`](../crates/sessiondock/src/sdk_common/outbox.rs) · [`projection.rs`](../crates/sessiondock/src/sdk_common/projection.rs) · [`stream_json.rs`](../crates/sessiondock/src/sdk_common/stream_json.rs) · [`usage.rs`](../crates/sessiondock/src/sdk_common/usage.rs) · [`writers.rs`](../crates/sessiondock/src/sdk_common/writers.rs) |
+| [`sdk_frames/`](../crates/sessiondock/src/sdk_frames) | [`rows.rs`](../crates/sessiondock/src/sdk_frames/rows.rs) |
+| [`search/`](../crates/sessiondock/src/search) | [`cache.rs`](../crates/sessiondock/src/search/cache.rs) · [`fold.rs`](../crates/sessiondock/src/search/fold.rs) · [`prefilter.rs`](../crates/sessiondock/src/search/prefilter.rs) · [`service.rs`](../crates/sessiondock/src/search/service.rs) |
+| [`session_links/`](../crates/sessiondock/src/session_links) | [`public.rs`](../crates/sessiondock/src/session_links/public.rs) · [`receipt.rs`](../crates/sessiondock/src/session_links/receipt.rs) |
+| [`sessions/`](../crates/sessiondock/src/sessions) | [`agy.rs`](../crates/sessiondock/src/sessions/agy.rs) · [`history.rs`](../crates/sessiondock/src/sessions/history.rs) · [`kiro.rs`](../crates/sessiondock/src/sessions/kiro.rs) · [`media_projection.rs`](../crates/sessiondock/src/sessions/media_projection.rs) · [`mod.rs`](../crates/sessiondock/src/sessions/mod.rs) · [`native_input.rs`](../crates/sessiondock/src/sessions/native_input.rs) · [`native_media.rs`](../crates/sessiondock/src/sessions/native_media.rs) · [`opencode.rs`](../crates/sessiondock/src/sessions/opencode.rs) · [`pages.rs`](../crates/sessiondock/src/sessions/pages.rs) · [`providers.rs`](../crates/sessiondock/src/sessions/providers.rs) · [`publish.rs`](../crates/sessiondock/src/sessions/publish.rs) · [`records.rs`](../crates/sessiondock/src/sessions/records.rs) · [`scope.rs`](../crates/sessiondock/src/sessions/scope.rs) · [`search_support.rs`](../crates/sessiondock/src/sessions/search_support.rs) · [`sidebar.rs`](../crates/sessiondock/src/sessions/sidebar.rs) · [`stamps.rs`](../crates/sessiondock/src/sessions/stamps.rs) · [`text.rs`](../crates/sessiondock/src/sessions/text.rs) |
+| [`sessions/agy/`](../crates/sessiondock/src/sessions/agy) | [`projection.rs`](../crates/sessiondock/src/sessions/agy/projection.rs) · [`steps.rs`](../crates/sessiondock/src/sessions/agy/steps.rs) |
+| [`sessions/grok_unified/`](../crates/sessiondock/src/sessions/grok_unified) | [`mod.rs`](../crates/sessiondock/src/sessions/grok_unified/mod.rs) · [`transcript.rs`](../crates/sessiondock/src/sessions/grok_unified/transcript.rs) |
+| [`sessions/index/`](../crates/sessiondock/src/sessions/index) | [`agent_stops.rs`](../crates/sessiondock/src/sessions/index/agent_stops.rs) · [`graph.rs`](../crates/sessiondock/src/sessions/index/graph.rs) · [`mod.rs`](../crates/sessiondock/src/sessions/index/mod.rs) · [`names.rs`](../crates/sessiondock/src/sessions/index/names.rs) · [`native_state.rs`](../crates/sessiondock/src/sessions/index/native_state.rs) · [`reader.rs`](../crates/sessiondock/src/sessions/index/reader.rs) · [`snapshot.rs`](../crates/sessiondock/src/sessions/index/snapshot.rs) · [`titles.rs`](../crates/sessiondock/src/sessions/index/titles.rs) · [`walk.rs`](../crates/sessiondock/src/sessions/index/walk.rs) · [`watch.rs`](../crates/sessiondock/src/sessions/index/watch.rs) |
+| [`sessions/index/summary/`](../crates/sessiondock/src/sessions/index/summary) | [`agy.rs`](../crates/sessiondock/src/sessions/index/summary/agy.rs) · [`claude.rs`](../crates/sessiondock/src/sessions/index/summary/claude.rs) · [`codebuddy.rs`](../crates/sessiondock/src/sessions/index/summary/codebuddy.rs) · [`codex.rs`](../crates/sessiondock/src/sessions/index/summary/codex.rs) · [`droid.rs`](../crates/sessiondock/src/sessions/index/summary/droid.rs) · [`grok.rs`](../crates/sessiondock/src/sessions/index/summary/grok.rs) · [`kiro.rs`](../crates/sessiondock/src/sessions/index/summary/kiro.rs) · [`mod.rs`](../crates/sessiondock/src/sessions/index/summary/mod.rs) · [`omp.rs`](../crates/sessiondock/src/sessions/index/summary/omp.rs) · [`opencode.rs`](../crates/sessiondock/src/sessions/index/summary/opencode.rs) |
+| [`sessions/kiro/`](../crates/sessiondock/src/sessions/kiro) | [`native.rs`](../crates/sessiondock/src/sessions/kiro/native.rs) |
+| [`sessions/providers/`](../crates/sessiondock/src/sessions/providers) | [`agy.rs`](../crates/sessiondock/src/sessions/providers/agy.rs) · [`claude.rs`](../crates/sessiondock/src/sessions/providers/claude.rs) · [`codebuddy.rs`](../crates/sessiondock/src/sessions/providers/codebuddy.rs) · [`droid.rs`](../crates/sessiondock/src/sessions/providers/droid.rs) · [`envelopes.rs`](../crates/sessiondock/src/sessions/providers/envelopes.rs) · [`grok.rs`](../crates/sessiondock/src/sessions/providers/grok.rs) · [`image_content.rs`](../crates/sessiondock/src/sessions/providers/image_content.rs) · [`kiro.rs`](../crates/sessiondock/src/sessions/providers/kiro.rs) · [`omp.rs`](../crates/sessiondock/src/sessions/providers/omp.rs) · [`opencode.rs`](../crates/sessiondock/src/sessions/providers/opencode.rs) · [`tools.rs`](../crates/sessiondock/src/sessions/providers/tools.rs) |
+| [`sessions/providers/claude/`](../crates/sessiondock/src/sessions/providers/claude) | [`background.rs`](../crates/sessiondock/src/sessions/providers/claude/background.rs) |
+| [`sessions/records/`](../crates/sessiondock/src/sessions/records) | [`native_images.rs`](../crates/sessiondock/src/sessions/records/native_images.rs) · [`native_records.rs`](../crates/sessiondock/src/sessions/records/native_records.rs) · [`scanner.rs`](../crates/sessiondock/src/sessions/records/scanner.rs) · [`string_reader.rs`](../crates/sessiondock/src/sessions/records/string_reader.rs) · [`summary_projection.rs`](../crates/sessiondock/src/sessions/records/summary_projection.rs) · [`tool_envelopes.rs`](../crates/sessiondock/src/sessions/records/tool_envelopes.rs) |
+| [`sessions/records/native_records/`](../crates/sessiondock/src/sessions/records/native_records) | [`replay_source.rs`](../crates/sessiondock/src/sessions/records/native_records/replay_source.rs) |
+| [`sessions/views/`](../crates/sessiondock/src/sessions/views) | [`body.rs`](../crates/sessiondock/src/sessions/views/body.rs) · [`cache.rs`](../crates/sessiondock/src/sessions/views/cache.rs) · [`encoded.rs`](../crates/sessiondock/src/sessions/views/encoded.rs) · [`mod.rs`](../crates/sessiondock/src/sessions/views/mod.rs) · [`parse.rs`](../crates/sessiondock/src/sessions/views/parse.rs) · [`select.rs`](../crates/sessiondock/src/sessions/views/select.rs) · [`snapshot.rs`](../crates/sessiondock/src/sessions/views/snapshot.rs) |
+| [`syntax/`](../crates/sessiondock/src/syntax) | [`chunks.rs`](../crates/sessiondock/src/syntax/chunks.rs) · [`mod.rs`](../crates/sessiondock/src/syntax/mod.rs) |
+| [`terminal/`](../crates/sessiondock/src/terminal) | [`device.rs`](../crates/sessiondock/src/terminal/device.rs) · [`final_screen.rs`](../crates/sessiondock/src/terminal/final_screen.rs) · [`input.rs`](../crates/sessiondock/src/terminal/input.rs) · [`mod.rs`](../crates/sessiondock/src/terminal/mod.rs) · [`ownership.rs`](../crates/sessiondock/src/terminal/ownership.rs) · [`receipts.rs`](../crates/sessiondock/src/terminal/receipts.rs) · [`service.rs`](../crates/sessiondock/src/terminal/service.rs) |
+| [`transfer/`](../crates/sessiondock/src/transfer) | [`agy.rs`](../crates/sessiondock/src/transfer/agy.rs) · [`bundle.rs`](../crates/sessiondock/src/transfer/bundle.rs) · [`claude_tools.rs`](../crates/sessiondock/src/transfer/claude_tools.rs) · [`cleanup.rs`](../crates/sessiondock/src/transfer/cleanup.rs) · [`code_mode.rs`](../crates/sessiondock/src/transfer/code_mode.rs) · [`codex.rs`](../crates/sessiondock/src/transfer/codex.rs) · [`codex_ids.rs`](../crates/sessiondock/src/transfer/codex_ids.rs) · [`codex_tools.rs`](../crates/sessiondock/src/transfer/codex_tools.rs) · [`compact.rs`](../crates/sessiondock/src/transfer/compact.rs) · [`coordination.rs`](../crates/sessiondock/src/transfer/coordination.rs) · [`dependencies.rs`](../crates/sessiondock/src/transfer/dependencies.rs) · [`droid.rs`](../crates/sessiondock/src/transfer/droid.rs) · [`environment.rs`](../crates/sessiondock/src/transfer/environment.rs) · [`files.rs`](../crates/sessiondock/src/transfer/files.rs) · [`frozen.rs`](../crates/sessiondock/src/transfer/frozen.rs) · [`grok_tools.rs`](../crates/sessiondock/src/transfer/grok_tools.rs) · [`group.rs`](../crates/sessiondock/src/transfer/group.rs) · [`journal.rs`](../crates/sessiondock/src/transfer/journal.rs) · [`json_bytes.rs`](../crates/sessiondock/src/transfer/json_bytes.rs) · [`mod.rs`](../crates/sessiondock/src/transfer/mod.rs) · [`moving.rs`](../crates/sessiondock/src/transfer/moving.rs) · [`names.rs`](../crates/sessiondock/src/transfer/names.rs) · [`native.rs`](../crates/sessiondock/src/transfer/native.rs) · [`phase_journal.rs`](../crates/sessiondock/src/transfer/phase_journal.rs) · [`prefix.rs`](../crates/sessiondock/src/transfer/prefix.rs) · [`progress.rs`](../crates/sessiondock/src/transfer/progress.rs) · [`references.rs`](../crates/sessiondock/src/transfer/references.rs) · [`selection.rs`](../crates/sessiondock/src/transfer/selection.rs) · [`service.rs`](../crates/sessiondock/src/transfer/service.rs) · [`tool_requirements.rs`](../crates/sessiondock/src/transfer/tool_requirements.rs) · [`transport.rs`](../crates/sessiondock/src/transfer/transport.rs) |
+| [`transfer/agy/`](../crates/sessiondock/src/transfer/agy) | [`catalog.rs`](../crates/sessiondock/src/transfer/agy/catalog.rs) |
+| [`trash/`](../crates/sessiondock/src/trash) | [`cache.rs`](../crates/sessiondock/src/trash/cache.rs) · [`deferred.rs`](../crates/sessiondock/src/trash/deferred.rs) · [`manifest.rs`](../crates/sessiondock/src/trash/manifest.rs) · [`plan.rs`](../crates/sessiondock/src/trash/plan.rs) · [`tree.rs`](../crates/sessiondock/src/trash/tree.rs) |
+| [`voice/`](../crates/sessiondock/src/voice) | [`catalog.rs`](../crates/sessiondock/src/voice/catalog.rs) · [`http.rs`](../crates/sessiondock/src/voice/http.rs) · [`mod.rs`](../crates/sessiondock/src/voice/mod.rs) · [`pcm.rs`](../crates/sessiondock/src/voice/pcm.rs) · [`prompt.rs`](../crates/sessiondock/src/voice/prompt.rs) · [`realtime.rs`](../crates/sessiondock/src/voice/realtime.rs) · [`transport.rs`](../crates/sessiondock/src/voice/transport.rs) |
 
 ## process-links
 
-`crates/process-links/src`: 6 files, 2469 lines.
-
-- `agent.rs` (244 lines)
-- `connections.rs` (817 lines)
-- `engine.rs` (431 lines)
-- `lib.rs` (310 lines)
-  - mods: `agent`, `connections`, `engine`, `linux`, `resource_summary`
-- `linux.rs` (353 lines)
-- `resource_summary.rs` (314 lines)
+| Directory | Rust sources |
+| --- | --- |
+| [`./`](../crates/process-links/src) | [`agent.rs`](../crates/process-links/src/agent.rs) · [`connections.rs`](../crates/process-links/src/connections.rs) · [`engine.rs`](../crates/process-links/src/engine.rs) · [`lib.rs`](../crates/process-links/src/lib.rs) · [`linux.rs`](../crates/process-links/src/linux.rs) · [`resource_summary.rs`](../crates/process-links/src/resource_summary.rs) |
 
 ## resource-agent
 
-`crates/resource-agent/src`: 11 files, 4577 lines.
-
-- `bandwidth.rs` (251 lines)
-- `events.rs` (100 lines)
-- `gpu.rs` (181 lines)
-- `io_bpf.rs` (334 lines)
-- `io_events.rs` (206 lines)
-  - mods: `bpf`
-- `main.rs` (42 lines)
-  - mods: `bandwidth`, `events`, `gpu`, `io_events`, `memory`, `persistence`, `runtime_log`, `server`, `thread_writes`, `usage`
-- `memory.rs` (241 lines)
-- `persistence.rs` (453 lines)
-- `server.rs` (2147 lines)
-- `thread_writes.rs` (130 lines)
-- `usage.rs` (492 lines)
+| Directory | Rust sources |
+| --- | --- |
+| [`./`](../crates/resource-agent/src) | [`bandwidth.rs`](../crates/resource-agent/src/bandwidth.rs) · [`events.rs`](../crates/resource-agent/src/events.rs) · [`gpu.rs`](../crates/resource-agent/src/gpu.rs) · [`io_bpf.rs`](../crates/resource-agent/src/io_bpf.rs) · [`io_events.rs`](../crates/resource-agent/src/io_events.rs) · [`main.rs`](../crates/resource-agent/src/main.rs) · [`memory.rs`](../crates/resource-agent/src/memory.rs) · [`persistence.rs`](../crates/resource-agent/src/persistence.rs) · [`server.rs`](../crates/resource-agent/src/server.rs) · [`thread_writes.rs`](../crates/resource-agent/src/thread_writes.rs) · [`usage.rs`](../crates/resource-agent/src/usage.rs) |
+| [`server/`](../crates/resource-agent/src/server) | [`config.rs`](../crates/resource-agent/src/server/config.rs) · [`io_window.rs`](../crates/resource-agent/src/server/io_window.rs) · [`sampler.rs`](../crates/resource-agent/src/server/sampler.rs) · [`wire.rs`](../crates/resource-agent/src/server/wire.rs) · [`workers.rs`](../crates/resource-agent/src/server/workers.rs) |
 
 ## ptyhost
 
-`crates/ptyhost/src`: 10 files, 3350 lines.
-
-- `client.rs` (312 lines)
-- `dsr.rs` (146 lines)
-- `final_screen.rs` (98 lines)
-- `guard.rs` (296 lines)
-  - mods: `binding`
-- `main.rs` (451 lines)
-  - mods: `client`, `dsr`, `final_screen`, `guard`, `output`, `protocol`, `runtime_log`, `session`, `transport`
-- `native_binding.rs` (153 lines)
-- `output.rs` (213 lines)
-- `protocol.rs` (168 lines)
-- `session.rs` (1391 lines)
-- `transport.rs` (122 lines)
+| Directory | Rust sources |
+| --- | --- |
+| [`./`](../crates/ptyhost/src) | [`client.rs`](../crates/ptyhost/src/client.rs) · [`dsr.rs`](../crates/ptyhost/src/dsr.rs) · [`final_screen.rs`](../crates/ptyhost/src/final_screen.rs) · [`guard.rs`](../crates/ptyhost/src/guard.rs) · [`main.rs`](../crates/ptyhost/src/main.rs) · [`native_binding.rs`](../crates/ptyhost/src/native_binding.rs) · [`output.rs`](../crates/ptyhost/src/output.rs) · [`protocol.rs`](../crates/ptyhost/src/protocol.rs) · [`session.rs`](../crates/ptyhost/src/session.rs) · [`transport.rs`](../crates/ptyhost/src/transport.rs) |
 
 ## ptyhost-client
 
-`crates/ptyhost-client/src`: 8 files, 2164 lines.
-
-- `association.rs` (225 lines)
-- `bound.rs` (244 lines)
-- `dto.rs` (263 lines)
-- `launch.rs` (259 lines)
-- `lib.rs` (694 lines)
-  - mods: `association`, `bound`, `dto`, `launch`, `native_binding`, `transport`, `wire`
-- `native_binding.rs` (145 lines)
-- `transport.rs` (98 lines)
-- `wire.rs` (236 lines)
+| Directory | Rust sources |
+| --- | --- |
+| [`./`](../crates/ptyhost-client/src) | [`association.rs`](../crates/ptyhost-client/src/association.rs) · [`bound.rs`](../crates/ptyhost-client/src/bound.rs) · [`dto.rs`](../crates/ptyhost-client/src/dto.rs) · [`launch.rs`](../crates/ptyhost-client/src/launch.rs) · [`lib.rs`](../crates/ptyhost-client/src/lib.rs) · [`native_binding.rs`](../crates/ptyhost-client/src/native_binding.rs) · [`transport.rs`](../crates/ptyhost-client/src/transport.rs) · [`wire.rs`](../crates/ptyhost-client/src/wire.rs) |
 
 ## ptyhost-screen
 
-`crates/ptyhost-screen/src`: 3 files, 1058 lines.
-
-- `grid.rs` (396 lines)
-- `lib.rs` (8 lines)
-  - mods: `grid`, `screen`
-- `screen.rs` (654 lines)
+| Directory | Rust sources |
+| --- | --- |
+| [`./`](../crates/ptyhost-screen/src) | [`grid.rs`](../crates/ptyhost-screen/src/grid.rs) · [`lib.rs`](../crates/ptyhost-screen/src/lib.rs) · [`screen.rs`](../crates/ptyhost-screen/src/screen.rs) |
 
 ## sdkhost
 
-`crates/sdkhost/src`: 5 files, 957 lines.
-
-- `channel.rs` (78 lines)
-- `commands.rs` (116 lines)
-- `main.rs` (606 lines)
-  - mods: `channel`, `commands`, `receipts`, `windows`
-- `receipts.rs` (74 lines)
-- `windows.rs` (83 lines)
+| Directory | Rust sources |
+| --- | --- |
+| [`./`](../crates/sdkhost/src) | [`channel.rs`](../crates/sdkhost/src/channel.rs) · [`commands.rs`](../crates/sdkhost/src/commands.rs) · [`main.rs`](../crates/sdkhost/src/main.rs) · [`receipts.rs`](../crates/sdkhost/src/receipts.rs) · [`windows.rs`](../crates/sdkhost/src/windows.rs) |
 
 ## sdkhost-client
 
-`crates/sdkhost-client/src`: 7 files, 1538 lines.
-
-- `client.rs` (485 lines)
-- `cold.rs` (66 lines)
-- `lib.rs` (24 lines)
-  - mods: `client`, `platform`, `platform`, `unsupported`, `cold`, `segments`
-- `segments.rs` (231 lines)
-- `unix.rs` (163 lines)
-- `unsupported.rs` (96 lines)
-- `windows.rs` (473 lines)
+| Directory | Rust sources |
+| --- | --- |
+| [`./`](../crates/sdkhost-client/src) | [`client.rs`](../crates/sdkhost-client/src/client.rs) · [`cold.rs`](../crates/sdkhost-client/src/cold.rs) · [`lib.rs`](../crates/sdkhost-client/src/lib.rs) · [`segments.rs`](../crates/sdkhost-client/src/segments.rs) · [`unix.rs`](../crates/sdkhost-client/src/unix.rs) · [`unsupported.rs`](../crates/sdkhost-client/src/unsupported.rs) · [`windows.rs`](../crates/sdkhost-client/src/windows.rs) |

@@ -40,43 +40,20 @@ Fleet deployment does not use this package; it keeps using
 
 ## Release acceptance
 
-This section applies to an explicitly requested versioned release, not ordinary
-fixes or documentation changes; those follow the scoped workflow in
-[AGENTS.md](../AGENTS.md#scope-and-boundaries).
+Use this procedure for an explicitly requested versioned release. For ordinary changes
+follow [scoped validation and delivery](../AGENTS.md#delivery-and-deployment).
 
-Before tagging `v*`, on a development node with Playwright and the CLIs logged
-in (cygnus has Claude and Codex; lyra has Grok and Agy, with Playwright in its
-`p311` Conda environment):
-
-1. Commit only the release's reviewed changes, preserving concurrent edits,
-   and run the full sweep: `python3 tests/run_validation.py`
-   (the Cargo lanes on lyra).
-2. Run the paid real-CLI suites once:
-   `python3 tests/run_validation.py --real-only --browser-jobs 1`. They use the
-   cheap models from `AGENTS.md` at low effort with temporary homes, choose
-   low effort in the page as a user would, and assert the model and effort the
-   CLI actually recorded.
-3. Record each suite as passed, failed, or not run with the reason (for
-   example a provider usage limit) in the tag message. A suite that could not
-   run is not a pass.
-4. Push the tag; CI builds the package ([CI](#ci)).
-
-The suites are kept out of the routine sweep and out of CI: they spend real
-credits and need the operator's CLI logins.
-
-| Suite | CLI | Covers |
-| --- | --- | --- |
-| `prompt_claude_real` | Claude (`claude-haiku-5-5`) | AskUserQuestion card pushed to the page, answered in the browser, answer in the native record, card cleared |
-| `send_codex_startup_browser_real` | Codex (`gpt-6-luna`) | cold-start SEND from a new session: one exact native user message and a reply |
-| `bug_report_codex_browser_real` | Codex (`gpt-6-luna`) | report dialog, native rename and the worker's first task |
-| `send_grok_browser_real` | Grok Unified (`grok-4.7`, low) | catalog listed without a native model cache, model and effort chosen in the picker, one composer SEND, one native user query and a reply |
-| `agy_real_browser` | Agy, loopback synthetic gateway | models/argv, composer, native binding and history, menu guards, stopped-session continuation |
-| `agy_interactions_real_browser` | Agy, loopback synthetic gateway | native approvals, questions, write-in answers and menu commands |
-| `agy_tools_real_browser` | Agy, loopback synthetic gateway | native `view_file` text and PNG results opened in Chromium |
-
-The Agy suites run the installed real CLI against a local synthetic model, so
-they need no login and spend no credits; they still need the CLI installed.
-A suite on a machine without its CLI fails rather than skipping.
+1. Select the reviewed commit and run the full synthetic sweep with `python3 tests/run_validation.py`.
+   Follow the [shared checkout rules](../AGENTS.md#shared-development-checkout) for Cargo and Chromium.
+2. List the real-CLI suites for that checkout with `python3 tests/run_validation.py --real-only --list`.
+   Check each suite's platform, CLI, authentication and model requirements. Some use a synthetic
+   gateway, others can spend credits. Follow the [isolation rules](validation.md#prerequisites).
+3. Run `python3 tests/run_validation.py --real-only --skip kiro_sdk_real_browser --browser-jobs 1`.
+   Use `--only NAME[,NAME…]` to split work across machines. Run the
+   [Kiro suite separately](validation.md#real-cli) with its required arguments.
+   Record passed, failed and unrun suites separately, with reasons for missing coverage.
+4. For an authorized release, include the results in the tag message. Pushing the `v*` tag
+   triggers [CI](#ci).
 
 ## CI
 

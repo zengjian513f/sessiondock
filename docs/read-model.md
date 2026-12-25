@@ -72,10 +72,27 @@ Agy 的原生 `SYSTEM_MESSAGE` 独立显示为带类型标注的系统气泡，�
 分别投影为 metadata 与系统气泡；用户正文里的同名 tag 保持原样。每条投影携带
 `native_type`，未知类型/不完整包裹保留可见内容，规则详见 [Agy 历史投影](agy.md#历史投影与证据)。
 
+## 读取目录与默认值
+
+[节点配置](../crates/sessiondock/src/config.rs)先读取 Claude、Codex、Grok、OpenCode 和 Agy 的显式根。
+这些变量未设置时对应根为空，设为空字符串会报错。OpenCode 和 Agy 还需配对配置数据库或原生目录。
+Grok 的旧目录与 [Unified 投影](grok-sdk.md#grok-unified-本地会话)共用配置入口。
+
+以下来源有条件地使用 `HOME`。只有 `HOME` 已设置，并且上述五个根全部未配置或其中至少一个在
+`HOME` 下，未设置的变量才采用表中路径。显式非空路径优先，**显式空字符串关闭该来源**。
+推导出路径不代表已有记录。已配置但暂缺的会话目录允许稍后出现。
+
+| 变量 | 条件满足时的默认路径 | 读取方式 |
+| --- | --- | --- |
+| `SESSIONDOCK_KIRO_ROOT` | `$HOME/.kiro/sessions` | [Kiro](kiro.md) 使用原生账号作用域，另需私有投影目录 |
+| `SESSIONDOCK_CODEBUDDY_ROOT` | `$HOME/.codebuddy/projects` | [CodeBuddy](codebuddy.md) |
+| `SESSIONDOCK_DROID_ROOT` | `$HOME/.factory/sessions` | [Droid](droid-sdk.md) |
+| `SESSIONDOCK_OMP_ROOT` | `$HOME/.omp/agent/sessions` | [OMP](omp.md) |
+
 ## 列表：索引与摘要
 
 - **候选发现**：Claude `<root>/<project>/<sid>.jsonl` 主会话与 `agent-*.jsonl`
-  sidecar；Codex 根下递归的 JSONL；Grok `<root>/<dir>/summary.json`
+  sidecar；Codex 根下递归的 JSONL；旧版 Grok `<root>/<project>/<sid>/summary.json`
   （+ `chat_history.jsonl`）。目录递归和普通文件链接跟随 `glob`/`rglob`
   语义，不另设目录层数、canonical root 或硬链接数量门槛。
   DELTA：Codex 根的直属 `tmp/` 是临时区，恢复副本不进入候选索引。活动、归档和其他

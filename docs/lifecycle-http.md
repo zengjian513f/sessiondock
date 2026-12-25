@@ -12,8 +12,8 @@ CLI conversation DB fd evidence under the host child process, never cwd alone.
 Composer and selected native menus use the same CHECK/SEND path; stopped-session
 `--conversation <sid>` continuation is covered by the real CLI browser test.
 
-New sessions open the conversation page. The configured CLI and ptyhost still
-start on the backend; the browser does not claim or attach a console until the
+New interactive AI CLI sessions open the conversation page. For SDK sessions,
+see [SDK views](sdk-ui.md). The configured CLI and ptyhost start on the backend; the browser does not claim or attach a console until the
 user switches to it. Reopening a session may restore the user’s saved terminal
 choice. Saved pending input remains editable even when its CLI has exited.
 Reload restores a selected pending session from `term/list` after the native
@@ -215,10 +215,10 @@ The CLI may independently use
 a different synthetic catalog model for its background title generator; that
 request is separate from the interactive model selected by `--model`.
 
-Source selects exactly one interactive configured CLI or the `shell` terminal.
-The legacy source picker advertises only this unambiguous subset and labels
-`shell` as SSH. `term/list.sources.shell` advertises shell creation; resume
-sources are the AI CLIs (Claude, Codex, Grok, OpenCode, Agy). Shell receipts use fixed argv, stay in the
+Use `term/list.sources` for creation and `term/list.resume_sources` for
+resume or takeover. Each requires an installed CLI with a unique matching
+configuration for that operation. The picker labels `shell` as SSH.
+`shell` appears only in the creation map. Shell receipts use fixed argv, stay in the
 terminal list while running, and support the same guarded attach, reconnect,
 kill and discard as other launch receipts without native binding.
 Shell receipts stay in the sidebar after exit or launch failure until explicitly
@@ -347,15 +347,21 @@ responses are serialized and streamed without an additional size rejection.
 
 `POST /api/term/create` accepts `resume_uid` and the receipt reports
 `launch_kind` (`fixed`, `new_pending`, `new_assigned`, `resume`) with
-`declared_sid`/`declared_uid`. A Claude new session is `new_assigned`: the
-server mints one UUID v4 before the Prepared receipt is persisted (replays and
-restarts reuse the same `--session-id`) and passes `--meta {source, launch_id,
-instance_id, sid}` so the runtime catalog can match the native record as soon
-as it appears. Grok new sessions are also `new_assigned`; Codex new sessions
-are `new_pending` (`--meta` without an identity) and still use native binding;
-Agy new sessions are also `new_pending`, with resume argv `--conversation <sid>`.
-Its native binding and stopped-session continuation are covered by the real CLI
-browser test ([Agy](agy.md));
+`declared_sid`/`declared_uid`. See [launch selection](../crates/sessiondock/src/api/lifecycle.rs).
+
+| Receipt | When issued |
+| --- | --- |
+| `fixed` | Fixed-argv adapter or shell. |
+| `new_assigned` | New Claude, Grok, OpenCode, CodeBuddy and OMP profiles. The assigned identity survives replay. |
+| `new_pending` | New Codex, Agy and Droid profiles await native association. |
+| `resume` | Existing native session, takeover or the Kiro handoff below. |
+
+Claude receives the generated UUID via `--session-id`. [Agy](agy.md) resumes
+with `--conversation <sid>`. A new [Kiro](kiro.md) profile defaults to pending
+in the library. For `term/create` the server first creates the native session
+through the SDK, releases that instance and starts the CLI with its verified
+identity. Replaying the request reuses the identity.
+
 `POST /api/term/bind` on a
 launch with a declared identity is 409 `launch_identity_declared`. Resume
 (`resume_uid` or takeover) resolves the full native SID from the frozen
@@ -517,9 +523,9 @@ as exit; uncertainty survives restart.
 
 The legacy `tmux:<name>` value is only its existing pending-view key, never a
 native UID sent to Rust's native APIs. Pending identity comes from the full
-receipt/launch/instance tuple. Rust mode does not run the pending-to-native
-resolution/automatic discard loop, and directory completion does not scan the
-filesystem. Native binding uses the separate [one-time host protocol](host-native-binding.md)
+receipt/launch/instance tuple. Directory completion checks the typed
+path on the selected machine. See [new session directories](frontend-migration-surfaces.md#新建机器与目录).
+Native binding uses the separate [one-time host protocol](host-native-binding.md)
 and [durable service](lifecycle-binding.md). `POST /api/term/bind` names a
 native UID; the server resolves its actual SID from one verified snapshot. It
 rejects browser SID/source overrides, missing confirmation, conflicts and
@@ -545,8 +551,6 @@ discard of an unpersisted launch. It checks same-request replay creates only one
 are rejected, pending status is explicit, no reliable-send composer is enabled,
 cancellation does not reclaim ownership, an unpersisted pending header offers
 delete (discard) rather than stop, and native fixture bytes are unchanged.
-Host/client, store and coordinator tests cover the deeper identity, persistence,
-lost response, shutdown, capacity and crash-recovery boundaries separately.
 
 The `--native-binding` browser variant additionally binds through
 `POST /api/term/bind`, checks that the page follows the binding by itself

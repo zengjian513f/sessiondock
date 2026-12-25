@@ -18,23 +18,49 @@ OUT = DOCS / "README.md"
 FENCE_RE = re.compile(r"^(\s{0,3})(`{3,}|~{3,})")
 H1_RE = re.compile(r"^#\s+(.+?)\s*$")
 LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+# Entries follow a reader's path within a topic. Keep published filenames stable.
 GROUPS = {
-    "开发与交付": {"onboarding.md", "runbook-dev.md", "validation.md", "delegation.md", "adding-a-cli.md", "deployment.md", "release.md", "public-release.md", "deploy-hub.md", "deploy-macos.md", "deploy-windows.md", "replacement-checklist.md", "network-topology.md"},
-    "SDK、对话与界面": {"sdk-ui.md", "native-sdk.md", "sdk-feature-audit.md", "codex-sdk.md", "grok-sdk.md", "agy-sdk.md", "claude-sdk.md", "opencode-sdk.md", "kiro-sdk.md", "conversation.md", "composer-input.md", "cli-state.md", "codex-commands.md", "quotas.md", "frontend-migration-surfaces.md", "question-card-regression-audit.md"},
-    "会话、历史与文件": {"read-model.md", "history-pages.md", "native-input.md", "append-cache.md", "native-tags.md", "session-clone.md", "session-move.md", "trash.md", "metadata.md", "media.md", "media-pagination-design.md", "files.md", "external-links.md", "delivery-scope.md", "agy.md", "opencode.md", "kiro.md", "codex-names.md", "grok-metadata.md", "nesting-regression-audit.md"},
-    "终端与生命周期": set(),
-    "架构、接口与运行服务": {"architecture.md", "module-map.md", "environment.md", "error-codes.md", "route-ledger.md", "glossary.md", "capabilities.md", "hub.md", "diagnostics.md", "logging.md", "bug-report.md", "security-model.md", "processes.md", "process-links.md", "liveness.md"},
-    "历史资料（按需查阅）": {"perf-methodology.md", "performance.md", "process-launch-audit.md", "history-incidents.md"},
+    "入门与开发": "onboarding runbook-dev architecture glossary adding-a-cli delegation validation validation-suites",
+    "操作会话与派发任务": "session-cli metadata cli-state conversation composer-input delivery-scope",
+    "SDK 接入与交互": "native-sdk sdk-feature-audit sdk-ui sdkhost codex-commands quotas",
+    "各来源的记录与协议": (
+        "agy agy-sdk claude-sdk codebuddy codebuddy-sdk codex-names codex-sdk "
+        "droid-sdk grok-metadata grok-sdk kiro kiro-sdk omp omp-sdk opencode opencode-sdk"
+    ),
+    "会话树与迁移": "session-move session-clone session-transport session-transfer-tool trash",
+    "历史、文件与媒体": (
+        "read-model native-input native-tags append-cache history-pages media "
+        "media-pagination-design files external-links"
+    ),
+    "启动与绑定": (
+        "lifecycle-integration lifecycle-http lifecycle-launcher lifecycle-service "
+        "lifecycle-store lifecycle-binding host-launch-identity host-native-binding"
+    ),
+    "终端与进程": (
+        "session-host terminal-identity terminal-ownership terminal-input host-output "
+        "terminal-grid terminal-final-screen shell-env processes liveness process-links resource-agent"
+    ),
+    "服务与排障": "hub capabilities security-model bug-report diagnostics logging",
+    "界面验收": "frontend-migration-surfaces nesting-regression-audit question-card-regression-audit",
+    "构建与部署": (
+        "release deployment network-topology deploy-hub deploy-macos deploy-windows "
+        "replacement-checklist public-release"
+    ),
+    "接口与源码速查": "route-ledger environment error-codes module-map",
+    "历史资料（按需查阅）": "history-incidents sdk-feature-history perf-methodology performance process-launch-audit",
 }
-ORDER = tuple(GROUPS)
 INTRO = """# 文档索引
 
-开发从 [AGENTS.md](../AGENTS.md)、[开发手册](runbook-dev.md) 与受影响合同开始。
-当前行为写在专题合同，未完成工作只在 [TODO](../TODO.md)；交付结果、事故时间线和
-完整提交目录由 Git 历史保存，不作为当前规范。历史资料仅在相关任务时查阅。
+| 要做的事 | 从这里开始 | 需要核对时 |
+| --- | --- | --- |
+| 新建或接续会话 | [CLI 用法](session-cli.md) | [跨节点父子关系](session-cli.md#父子关系) · [HTTP 身份字段](metadata.md#创建时指定父会话) |
+| 接入 SDK | [来源与协议](native-sdk.md) | [能力差异](sdk-feature-audit.md) · [公共界面](sdk-ui.md) |
+| 查消息、历史或文件 | [读模型](read-model.md) | [分页](history-pages.md) · [附件与路径](files.md) |
+| 定位故障 | [缺陷报告](bug-report.md) | [日志](logging.md) · [HTTP 接口](route-ledger.md) |
+| 开发与交付 | [仓库规则](../AGENTS.md) · [开发手册](runbook-dev.md) | [选择验证](validation.md) · [部署](deployment.md) |
 
-本索引只生成分类和标题，避免复制易过期的摘要、行数或功能状态。
-重新生成：`python3 tests/docs_index.py --write`。
+专题合同记录当前行为，[TODO](../TODO.md) 跟踪未完成工作。历史资料只供追溯。
+新增或改名后更新 `tests/docs_index.py` 中的分组，运行 `python3 tests/docs_index.py --write`。
 """
 
 
@@ -58,16 +84,7 @@ def plain(text: str) -> str:
     return LINK_RE.sub(r"\1", text)
 
 
-def classify(name: str) -> str:
-    for group, names in GROUPS.items():
-        if name in names:
-            return group
-    if name.startswith(("terminal-", "lifecycle-", "host-")) or name == "session-host.md":
-        return "终端与生命周期"
-    return "架构、接口与运行服务"
-
-
-def title_of(lines: list[str], fallback: str) -> str:
+def title_of(lines, fallback: str) -> str:
     for line in lines:
         match = H1_RE.match(line)
         if match:
@@ -75,43 +92,18 @@ def title_of(lines: list[str], fallback: str) -> str:
     return fallback
 
 
-
-
-def cell(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ")
-
-
-def collect() -> list[dict]:
-    rows = []
-    for path in sorted(DOCS.glob("*.md")):
-        if path.name == OUT.name:
-            continue
-        text = path.read_text(encoding="utf-8")
-        vis = list(visible_lines(text))
-        rows.append({
-            "name": path.name,
-            "title": title_of(vis, path.stem),
-            "section": classify(path.name),
-        })
-    return rows
-
-
-def render(rows: list[dict]) -> str:
+def render() -> str:
+    docs = {path.stem: path for path in DOCS.glob("*.md") if path != OUT}
     parts = [INTRO.rstrip(), ""]
-    for section in ORDER:
-        items = [row for row in rows if row["section"] == section]
-        if not items:
-            continue
-        parts.append(f"## {section}")
+    for section, stems in GROUPS.items():
+        parts.extend([f"## {section}", ""])
+        for stem in stems.split():
+            path = docs.pop(stem)
+            title = title_of(visible_lines(path.read_text(encoding="utf-8")), stem)
+            parts.append(f"- [{title}]({path.name})")
         parts.append("")
-        parts.append("| 文档 | 内容 |")
-        parts.append("| --- | --- |")
-        for row in items:
-            doc = f"[{row['name']}]({row['name']})"
-            parts.append("| " + " | ".join(cell(value) for value in (
-                doc, row["title"],
-            )) + " |")
-        parts.append("")
+    if docs:
+        raise ValueError("Add documents to GROUPS: " + ", ".join(sorted(docs)))
     return "\n".join(parts).rstrip() + "\n"
 
 
@@ -119,7 +111,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true", help="write docs/README.md")
     args = parser.parse_args(argv)
-    markdown = render(collect())
+    markdown = render()
     try:
         sys.stdout.write(markdown)
     except BrokenPipeError:

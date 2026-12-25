@@ -1,14 +1,15 @@
-# Development metadata store
+# Session metadata and relationships
 
-This module persists SessionDock-owned preferences only. It never discovers CLI
-homes, migrates predecessor state, writes native transcripts, sends terminal input,
-or starts a CLI. Enabling metadata does not enable general session mutations.
+SessionDock stores preferences, display relationships, timeline pins and attachment
+records separately from native history. For new child sessions see
+[explicit parent fields](#创建时指定父会话).
 
 ## Directory and schema
 
-The configured state directory is created when needed. Existing permissions and
-symlink ancestors use ordinary OS access rules. The store updates its own files
-and leaves unrelated directory entries untouched.
+Create `SESSIONDOCK_STATE_DIR` before starting the [node](../crates/sessiondock/src/config.rs).
+The lower-level [store](../crates/sessiondock/src/metadata/disk.rs) can create a directory
+when called directly. Permissions and path aliases follow OS rules. Writes replace the
+metadata entry atomically and leave unrelated files untouched.
 
 Files:
 
@@ -38,10 +39,6 @@ and that a visibility target is a valid fork parent. Metadata stores all retaine
 rows and attachment records. Missing, damaged or unsupported documents are read
 as empty state; a later update can replace them. There is no lifetime file lock.
 An in-process mutex serializes updates, which reload the current document first.
-
-The state directory is created when needed. Existing directory permissions and
-symlink/hardlink aliases follow OS access rules. Writes replace the named metadata
-entry atomically and preserve unrelated files in the directory.
 
 ## Snapshot and preference semantics
 
@@ -231,8 +228,9 @@ otherwise move a previously displayed `spawned_by` into `nest_parent`. A legacy
 are absent from API responses and from the next metadata write. Legacy inferred
 parents carry `nest_initialized: false` for native validation: a parent newer than the child
 or the child’s own continuation is removed during sampling. Explicit parents are
-never rejected on creation time. Import, clone and move preserve a decided empty
-parent, including the private marker. Clearing the parent
+never rejected on creation time. Imports, [moves](session-move.md) and
+[legacy clone recovery](session-clone.md) preserve an explicitly empty parent,
+including the private marker. Clearing the parent
 cannot be undone by process scans, polling or restart.
 
 The handler rejects attaching to self (`400 nest_parent_self`), a missing target

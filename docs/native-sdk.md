@@ -1,8 +1,7 @@
 # 多来源 SDK 模式
 
-Grok、Agy、OpenCode、Claude 和 CodeBuddy 使用各自的原生机器接口，复用 Codex SDK
-视图的消息样式、历史分页、草稿、附件暂存和会话导航，不通过 PTY 输入。
-各来源的协议、版本证据与能力边界分别见：
+SDK 通过原生机器接口工作，页面共用历史分页、草稿、附件暂存和会话导航。
+选操作先看[能力对照](sdk-feature-audit.md)，写调用方看[HTTP 与事件](#http-与事件)。
 
 | 来源 | 原生接口 | 合同 |
 | --- | --- | --- |
@@ -10,6 +9,7 @@ Grok、Agy、OpenCode、Claude 和 CodeBuddy 使用各自的原生机器接口�
 | Agy | headless stream-json | [Agy SDK](agy-sdk.md) |
 | OpenCode 2 | 原生服务 API，经 CLI `api` 调用 | [OpenCode SDK](opencode-sdk.md) |
 | Claude | 双向 stream-json | [Claude SDK](claude-sdk.md) |
+| Kiro | ACP V3，经 sdkhost | [Kiro SDK](kiro-sdk.md) |
 | CodeBuddy | 双向 stream-json | [CodeBuddy SDK](codebuddy-sdk.md) |
 | Droid | 原生 JSON-RPC stdio | [Droid SDK](droid-sdk.md) |
 | OMP | 原生 RPC JSON stdio（`--mode rpc`） | [OMP SDK](omp-sdk.md) |
@@ -21,41 +21,26 @@ Grok、Agy、OpenCode、Claude 和 CodeBuddy 使用各自的原生机器接口�
 显式启动 SDK 会话才连接或启动原生客户端；只读打开与停止见[SDK 界面合同](sdk-ui.md#查看启动与停止)。`capabilities.native_sdks` 按来源声明
 可用性，Hub 根据所属节点的能力显示入口。SDK 配置不兼容时记录在
 `native_sdk_unavailable`，不阻止原有读模型和终端模式启动。
-`SESSIONDOCK_NATIVE_SDKS=off` 关闭这四种 SDK 桥接；Codex 保留自己的配置。
+`SESSIONDOCK_NATIVE_SDKS=off` 关闭 `/api/native-sdk/` 下的桥接。Codex 使用独立配置。
 SDK 能力同时遵守 launcher 的 CLI 安装探测；缺失文件、不可执行文件及返回
 126/127 的包装器均不能启用 SDK 或绕过新建限制。首次探测在节点开始服务前完成。
 本机和 Hub 的新建弹窗使用
 所属节点当前 `term/list.native_sdks`，修复 CLI 后随周期探测恢复，无须重启。
 普通 PTY 浏览器夹具显式关闭 SDK，SDK 夹具显式启用，避免假 CLI 被当成 SDK。
 
-DELTA：SDK 可用的来源默认打开 SDK；新建直接调用原生接口取得 SID，不创建
-PTY。原生 CLI 是否立即落盘由各协议决定。已配置的普通对话和终端入口仍可手动
-选择。恢复只使用 inventory 或创建回执中的原生 SID/cwd，不按标题或目录猜配。
-Claude、Kiro、CodeBuddy 和 Agy 的子代理由主会话管理。子代理可以查看自己的
-记录与状态，独立启动、发送与停止入口按原生能力开放。
-DELTA（视图与后端运行状态）：Codex、Claude、Grok、Agy、OpenCode 每次选择会话时，
-先读取服务器的 SDK 归属和终端状态，再检查本页上次视图是否仍可用。
-CLI 终端存活时保留对话／终端；只有 SDK 存活时切换到 SDK；只有 CLI 存活时不连接 SDK。
-独立 CLI 没有可接入的终端时显示普通对话；没有运行实例时沿用可用 SDK 的默认入口。
-CLI 与 SDK 均可用时保留候选视图。浏览器旧的 Claude 模式记忆不再读取或写入，
-新客户端也按服务器现状选择。读取状态失败时不自动连接 SDK；切换不接管或结束任何进程。
+DELTA：可用时默认选择 SDK，用户可按来源设置启动方式。选择视图、只读打开、接管和停止遵循
+[界面合同](sdk-ui.md#查看启动与停止)。SDK 新建直接向原生接口取得 SID，不创建 PTY。
+原生记录的落盘时机因来源而异。恢复使用 inventory 或创建回执里的 SID 和 cwd。
+子代理能否单独启动、发送和停止由其来源决定。
 
-输入共用服务端草稿。失败保留输入，成功只清本次提交，发送期间的新编辑保留。
-DELTA：五种 SDK 的文件与图片统一沿用原版 SessionDock 附件逻辑：发送时发布到
-会话 cwd 的 `sessiondock_attachments/<批次>/<文件>`，正文追加带编号的相对路径。
-不再追加原生图片块、base64 或 data URI，不读取图片字节来构造 SDK 输入，也不提供
-原生图片能力开关或常驻协议提示。旧准备队列中的图片字段在原生投递时不再使用。
-草稿、上传暂存、发布去重及普通附件卡片沿用既有合同。
-客户端自报 images/files/path 不授予读取权限。
+DELTA：发送使用[共享草稿和附件](conversation.md#附件暂存与发送)。SDK 只在正文中传递已发布的编号路径和引用。
+不追加图片块、base64 或 data URI，忽略旧队列的原生图片字段。客户端自报 images/files/path 不授予读取权限。
 已加载的原生 SDK 会话通过 `/api/live.sdk_uids` 标记为受管 SDK，沿用蓝色状态点。
 创建回执只保留会话身份；缺少明确 `running: true` 的回执不证明 SDK 仍运行，
 也不触发启动 CLI 时的 SDK 停止确认。停止后仍保留回执、历史与草稿。
 Claude 空 SDK 会话停止后可从同一行启动 CLI，沿用创建回执中的 UID、SID 和工作目录。
 首条 CLI 输入由 Claude 自己写入原生历史，网页草稿继续保留。
-模型目录来自原生接口，目录失败不妨碍沿用会话当前模型。现已接底栏用量、
-各来源可用设置、OpenCode inbox、Grok/OpenCode 会话动作和 Claude 压缩。
-持久队列、失败恢复与原生消费证据分开显示。已实现范围、可补齐遗漏与
-协议限制见[五种 SDK 功能审计](sdk-feature-audit.md)。
+模型目录来自原生接口。目录读取失败仍可沿用会话当前模型。
 
 ## 共用界面与读取
 
@@ -84,7 +69,7 @@ created_at）；缺字段的新消息记录后台 `received_at`。stdio 优先�
 其他调用在展开时分批构建，尾调用交接保留参数等手动展开状态。
 [实时工具组回归](../tests/sdk_progress_browser.py)覆盖长工具组追加、拆分、合并和草稿编辑。
 
-DELTA（BUG-20261121-111133-589aa4）：八种 SDK 共用回合进度底栏。Claude、CodeBuddy
+DELTA（BUG-20261121-111133-589aa4）：SDK 共用回合进度底栏。Claude、CodeBuddy
 使用原生流式内容块，Grok 和 Kiro 使用 ACP 的思考／回复增量，Droid 使用正文／思考
 增量及工具回执，OpenCode 使用原生未结束的消息片段，Agy 使用当前回合的 ACTIVE 步骤。
 有对应事件时显示「思考中」「执行工具」或「生成回复」，审批、问答、压缩、重试和停止
@@ -93,9 +78,9 @@ DELTA（BUG-20261121-111133-589aa4）：八种 SDK 共用回合进度底栏。Cl
 宽屏直接显示一项数字，窄屏点开状态查看。字符数按合并后的文本计，排队输入、工具输出及
 过往回合不计。刷新从快照恢复。对话区沿用无边框的「思考记录」和展开入口，Codex 的
 原生摘要叫「思考摘要」，工具与计划仍按各自类型展示。验收见
-[七来源回合进度](../tests/sdk_progress_browser.py) 和 [Codex](../tests/codex_sdk_bubbles_browser.py)。
+[原生回合进度](../tests/sdk_progress_browser.py) 和 [Codex](../tests/codex_sdk_bubbles_browser.py)。
 
-DELTA：四来源的 `last_turn` 与运行实例状态独立；原生中断、失败和未完成结果在
+DELTA：`last_turn` 与运行实例状态独立；原生中断、失败和未完成结果在
 重开时继续显示，不能因实例闲置而改成成功。Grok/Claude 的 `runtime_error`
 只补充实例退出原因，不覆盖已收到的回合结果；无结果时标记未完成。
 Grok `retry_state` 与 OpenCode 最新 assistant 的 `retry` 进入状态栏，输出恢复或
@@ -105,12 +90,9 @@ Grok prompt index。缺少可关联身份时保留历史，不使用相同文本
 Grok 普通 ACP prompt 尚未提供与 chat_history prompt index 的可靠关联，不能把
 网页 request ID 或同文匹配冒充该身份，也不据此宣称已验证原生消费。
 
-历史和 live 的用户消息共用按能力开放的顶部操作栏；Grok/OpenCode 还提供对话回退。
-操作使用该消息的原生身份，成功后追加原输入并保留已有草稿，不自动发送。
-分支和回退先弹窗确认；取消保留当前会话及草稿，不发起原生变更请求。
-Claude 仅分支，Agy 不显示未经原生支持的会话动作。`/new` 打开共用新建弹窗；
-`/rename 名称` 走原生改名；无参数时复用改名弹窗，取消、缺能力或失败保留输入。新建 SDK 模型目录与已打开
-会话使用同一原生来源；无 UID 查询不创建会话或模型回合。
+[消息操作](sdk-ui.md#消息顶部信息与操作)使用原生消息身份，分支、回退及工作区影响见[按来源选择操作](sdk-feature-audit.md#按来源选择操作)。
+`/new` 打开新建弹窗。支持改名时，`/rename` 使用[改名弹窗](sdk-ui.md#会话改名)或接受名称参数。
+新建 SDK 模型目录与已打开会话使用同一原生来源，无 UID 查询不创建会话或模型回合。
 
 Grok `model_changed.model_id/reasoning_effort` 和 configOptions 更新有效选择；
 OpenCode 读取原生 session model/variant，Claude 使用 init/assistant 与控制回执。
@@ -121,21 +103,19 @@ SDK 实时流占用连接时，落盘历史由增量轮询同步。只有原生�
 切回普通对话时，当前会话通过历史 watch 接收新增记录。
 [双标签页回归](../tests/sdk_multitab_browser.py)覆盖发送与撤销。
 
-五种 SDK 的模型、强度、模式、权限、Fast、服务档位和原生代理选中后立即调用本来源设置接口，
-不等待发送正文。HTTP 回执早于原生通知时保留所选值，禁用设置与 SEND，确认后恢复；
-失败回到已确认值并保留草稿。普通发送、排队及 Codex 立即引导不携带选择器的旧模型/强度覆盖。
+设置提交和等待状态见[界面合同](sdk-ui.md#缓存与异步更新)。
 已经执行的原生步骤不回溯更换。Agy 立即保存会话设置，前台就绪后的下一条输入
 通过原生 Connect 接口切换目录中的模型/强度档位，保留原进程和后台任务；前台仍在
 执行时先排队，权限模式等不能在线应用的设置仍等待完整回合结束。覆盖：
 [Codex 排队与设置](../tests/codex_sdk_model_queue_browser.py)、
-[四来源选择与设置](../tests/native_sdk_selection_browser.py)。
+[原生选择与设置](../tests/native_sdk_selection_browser.py)。
 
 同一会话再次打开时，SDK 历史跟随新的读取请求；已被替代的旧请求取消不显示
 历史错误，也不覆盖新请求成功得到的内容。
 提交 ID 和明确的重试/撤销操作 ID 保存在私有输入账本，完整节点重启后的
 原生任务恢复边界仍见各来源合同。
 新建回执保存在私有 `native-sdk-sessions.json`，同一创建请求可恢复其 UID/SID。
-DELTA（BUG-20261020-155723-71869d）：四种原生 SDK 的新建回执缺少时间字段时，
+DELTA（BUG-20261020-155723-71869d）：原生 SDK 的新建回执缺少时间字段时，
 在创建成功时补齐并持久保存创建／排序时间，刷新及重试不重新计时；原生记录出现后
 沿用各来源读模型的活动时间。[新建列表回归](../tests/sdk_create_list_browser.py)
 覆盖节点与 Hub 上新建空会话、刷新及首次发送。尚未进入原生列表的 CodeBuddy、
@@ -149,8 +129,9 @@ DELTA（BUG-20261125-154646-6c656a）：单个会话、批量和会话树删除�
 
 ## HTTP 与事件
 
-所有请求均由节点校验所选 UID/agent 对应的 inventory 身份。Hub 沿用 UID
-命名空间和单节点代理；新建使用 `_node` 指定节点。
+以下接口用于 Codex 以外的来源。支持的方法见[节点分派器](../crates/sessiondock/src/api/native_sdk.rs)，
+Codex 走[独立路由](codex-sdk.md)。访问已有会话时节点按 inventory 或创建回执校验身份。
+Hub 转换命名空间，新建用 `_node` 指定目标节点。
 
 创建子会话时，已有父会话 UID 的脚本在 `POST /api/native-sdk/create` 正文中传
 `launch_parent_uid`，继续用回执的 `uid` 投递。使用原生 SID 时，改用
@@ -168,17 +149,21 @@ DELTA（BUG-20261125-154646-6c656a）：单个会话、批量和会话树删除�
 | POST `/api/native-sdk/interrupt` | `{uid, agent?}`；原生中断，只针对桥接所属任务 |
 | POST `/api/native-sdk/respond` | `{uid, agent?, key, result}`；回答该会话仍未解决的原生审批或问题 |
 | POST `/api/native-sdk/models` | `{uid, agent?}` 或新建前的 `{source, cwd?}`；原生模型目录，Hub 加 `_node` |
-| POST `/api/native-sdk/rename` | `{uid, title, request_id}`；Grok/Claude/OpenCode/Kiro/Agy 原生改名 |
+| POST `/api/native-sdk/rename` | `{uid, title, request_id}`；支持改名的来源按原生协议更新 |
 | POST `/api/native-sdk/usage` | 原生 Token/上下文；Agy/Claude/Kiro/Droid 合并已有 quota；`refresh:true` 仅查询本来源 |
 | POST `/api/native-sdk/settings` | 来源自己的模型/effort/模式/权限/Fast；OpenCode `native_agent` 与身份字段 `agent` 分开 |
-| POST `/api/native-sdk/fork` | Grok/OpenCode/Claude 原生分支，返回稳定身份；成功网页回执持久化、Hub 命名空间处理 |
+| POST `/api/native-sdk/fork` | 原生分支，返回稳定身份。Kiro 回退也走此方法。成功回执持久化，Hub 转换命名空间 |
 | POST `/api/native-sdk/compact`、`shell` | 按 capability 走原生操作；mutation 带 request_id |
 | POST `/api/native-sdk/queue_cancel`、`queue_retry` | 本地队列撤销/重试，`id` 以 bridge: 开头；未知结果须 confirmed:true；操作带 request_id |
-| POST `/api/native-sdk/queue_steer` | Kiro/Droid/Agy `{uid,id}`；将未投递的桥接队列项原子转为引导（Kiro 仅纯文字，Droid/Agy 保留已发布附件引用），复用投递身份，重复操作返回原记录 |
+| POST `/api/native-sdk/queue_steer` | Kiro/Droid/Agy/OMP `{uid,id}`；将未投递的桥接队列项原子转为引导（Kiro 仅纯文字，Droid/Agy/OMP 保留已发布附件引用），复用投递身份，重复操作返回原记录 |
 | POST `/api/native-sdk/queue_update` | OpenCode 未投递 inbox 显式 steer；其 queue_cancel 仍只撤销原生未投递项 |
-| POST `/api/native-sdk/steer` | Grok/Kiro/Droid/Agy 显式原生引导，独立 request_id；不进入普通 FIFO，不把接收回执当消费 |
-| POST `/api/native-sdk/revert`、`unrevert`、`revert_commit` | OpenCode 对话-only stage/撤销/永久提交，固定 files:false |
-| POST `/api/native-sdk/rewind_points`、`rewind`、`billing` | Grok 原生选择点、conversation_only 回退和额度 |
+| POST `/api/native-sdk/steer` | Grok/Kiro/Droid/Agy/OMP 显式原生引导，独立 request_id；不进入普通 FIFO，不把接收回执当消费 |
+| POST `/api/native-sdk/revert` | Agy、Claude、CodeBuddy 按原生边界回退对话。OpenCode 暂存回退，固定 `files:false` |
+| POST `/api/native-sdk/unrevert`、`revert_commit` | OpenCode 撤销或永久提交已暂存的回退 |
+| POST `/api/native-sdk/rewind_points`、`rewind` | Grok 仅回退对话，Droid 查询指定消息的恢复信息并新建会话 |
+| POST `/api/native-sdk/billing` | Grok 额度 |
+| POST `/api/native-sdk/background_tasks`、`background_output` | 按来源能力读取后台任务或输出 |
+| POST `/api/native-sdk/swarm_board` | 只读 Agy Swarm 看板 |
 | POST `/api/native-sdk/agents`、`commands`、`command` | OpenCode 原生目录与命令；不把命令伪装成普通提示词 |
 | POST `/api/native-sdk/discard` | `{uid}`；释放未落盘创建回执，保留原生历史；能力与拒绝条件由来源声明 |
 

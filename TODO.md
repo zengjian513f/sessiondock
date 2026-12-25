@@ -5,29 +5,10 @@
 
 ## 部署待办
 
-2026-12-07 会话 SID 与回退接续修复发布后。前端按运行中的 `/api/meta.build` 核对，
-节点与 Hub 服务按二进制版本标记核对。宿主与资源代理列记录最近一次已知状态。
-
-| 目标 | 探测 | 前端 | 节点或 Hub 服务 | ptyhost | sdkhost | 资源代理 |
-| --- | --- | --- | --- | --- | --- | --- |
-| lyra | active | 已同步 | 已同步 | 已交付 | 已交付 | — |
-| cygnus | active | 已同步 | 已同步 | 已交付 | 已交付 | — |
-| pavo | active | 已同步 | 已同步 | 已交付 | 已交付 | — |
-| orion | SSH 超时 | 待补发 | 待补发 | 版本待核对 | 版本待核对 | — |
-| hub | active | 已同步 | 已同步 | — | — | — |
-| vela | running | 已同步 | 已同步 | 已交付 | 已交付 | — |
-| cetus | running | 已同步 | 已同步 | 已交付 | 版本待核对 | — |
-| lyra-resources | active | — | — | — | — | 已同步 |
-| cygnus-resources | active | — | — | — | — | 已同步 |
-| pavo-resources | active | — | — | — | — | 已同步 |
-
-- Lyra、Cygnus、Pavo、Vela、Cetus 和 Hub 已通过部署后的健康检查。六处的服务版本均为
-  `20261207T030106417761Z`（`6b5466c1`），前端均为 `20261207T032026217201Z`（`a3eba54c`）。
-  三个资源代理最近确认的版本均为 `20261128T160555742626Z`（`c2b89f4`）。
-- Orion 已尝试部署，SSH 连接超时，待补发上述服务与前端。
-  Orion 和 Cetus 的 ptyhost 是否包含 Droid 接入 `b9159b17` 仍待核对。
-  两台的 sdkhost 版本也待核对，`39616151` 的发布记录显示两台曾连接超时。
-  见[宿主发布记录](docs/history-incidents.md#2026-11-15清理遗留测试宿主并按组件降低常驻开销)和[部署合同](docs/deployment.md)。
+- [ ] 按[部署合同](docs/deployment.md)用 `python3 deploy/fleet_status.py` 复核 Orion 的节点服务、前端，以及 Orion 和 Cetus 的 ptyhost、sdkhost。
+  2026-12-07 记录中 Orion 连接超时，两台宿主版本仍待确认。核对 ptyhost 是否包含 Droid 接入 `b9159b17`。
+  上次记录见[宿主发布记录](docs/history-incidents.md#2026-11-15清理遗留测试宿主并按组件降低常驻开销)及本文件的 Git 历史。
+  当前版本以实际探测为准，后续补发按当次授权和范围执行。
 - [ ] 清理全包格式与 Clippy 的既有失败，恢复部署测试门；涉及审计、Codex、会话及存储等模块。
 - [ ] 部署测试门为 SDK／额度浏览器套件提供已构建的私有测试宿主，不依赖发布包携带未变化的 ptyhost。
 

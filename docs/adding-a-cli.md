@@ -1,6 +1,10 @@
 # 接入新的 AI CLI
 
-本文列出新增来源和版本升级的检查范围，包括 Claude、Codex、Grok、OpenCode、Agy 的 tag、输入状态与选择题识别方法。每项都要明确实现或记录不适用原因，不能把能启动、能发送当作交互接入完成。现行合同以各专题文档为准：[原生 tag](native-tags.md)、[OpenCode](opencode.md)、[Agy](agy.md)、[启动器](lifecycle-launcher.md)、[生命周期 HTTP](lifecycle-http.md)、[对话输入就绪](composer-input.md)、[CLI 状态对象](cli-state.md)、[读模型](read-model.md)、[liveness](liveness.md)、[移动](session-move.md)、[克隆](session-clone.md)。
+新增来源和升级版本时，逐项核对能力，注明不适用项。按任务查合同。
+
+- 识别记录与交互时看[原生 tag](native-tags.md)、[读模型](read-model.md)、[输入就绪](composer-input.md)、[CLI 状态](cli-state.md)。
+- 启动与续作时看[启动器](lifecycle-launcher.md)、[启动身份](lifecycle-http.md#launch-identity-kinds)、[运行态](liveness.md)和 [SDK 接口](native-sdk.md)。
+- 跨机移动看[会话选择](session-move.md)和[事务恢复](session-clone.md)。来源差异见[文档索引](README.md#各来源的记录与协议)。
 
 ## 先调研，再定路线
 
@@ -10,7 +14,7 @@
 | --- | --- | --- |
 | 目标版本怎么装 | 安装脚本与版本 | 区分稳定版、预览版及版本专属入口；核对实际安装版本与目标协议 |
 | 怎么读取版本、查询最新版本、无交互更新 | 机器设置中的客户端矩阵 | 按各 CLI 的实际命令、退出码与发布渠道核对；Agy 使用 `--version`、`update` 和官方平台 manifest，不据此推断其他 CLI |
-| 会话存在哪里、什么格式 | 读模型路线 | Claude/Codex 是 JSONL 文件，Grok 是目录加 `summary.json`，OpenCode 2 是 SQLite；Agy 的目录库、原生会话库与完整 transcript 分开存储 |
+| 会话存在哪里、什么格式 | 读模型路线 | Claude/Codex 是 JSONL 文件，旧版 Grok 用 `summary.json`，[Unified](grok-sdk.md#grok-unified-本地会话) 使用 SQLite，OpenCode 2 是 SQLite；Agy 的目录库、原生会话库与完整 transcript 分开存储 |
 | 原生记录类型和文本 tag 有哪些，各自表示什么 | 历史分类、气泡与元数据 | 建立目标版本的类型/tag 清单；系统通知、设置变更、附加元数据不能一律当成工具结果或混入用户正文，见下文“原生记录类型与 tag 识别” |
 | 会话 ID 何时确定 | 启动类型（`Launch`） | Claude 启动参数指定 UUID（`new_assigned`）；OpenCode 先 `api session.create` 再 `--session`（`new_assigned`）；Codex、Agy 启动后才知道（`new_pending`） |
 | 怎么恢复 | `resume_args` | Codex `resume {sid}`，OpenCode `--session {sid}`，Agy `--conversation {sid}` |
@@ -18,7 +22,7 @@
 | TUI 画面：编辑区、忙碌、菜单、提问/权限弹层、中断键 | 输入就绪识别与网页题卡 | 见下文“发送与输入就绪”和“原生菜单与网页回答” |
 | 斜杠命令是否写入同文 user 记录 | 发送回显队列 | Agy 的五个已核实裸菜单命令不写入原命令；不能一律等待回显，也不能把所有 `/` 开头输入都排除 |
 | 删除语义 | 删除/回收站 | 文件型走回收站；OpenCode 只能调 `api session.remove`，不可恢复 |
-| 原生数据能否移动或克隆，身份与依赖如何重写 | 整组操作能力 | OpenCode 的镜像不是可恢复的原生文件，当前不支持移动或克隆 |
+| 能否保留原生 ID 跨机移动，有哪些物理依赖 | 迁移能力 | OpenCode 的镜像不是可恢复的原生文件，当前不可迁移 |
 | 子代理/子会话怎么表示 | 列表挂靠 | Claude 子目录，Codex `parent_thread_id`，OpenCode `parent_id` 和进程关系 |
 | 会话进程与常驻服务怎么区分 | 运行态、挂靠 | argv0、环境变量（`*_SESSION_ID`）、打开的会话文件；OpenCode 外部 `run` 按进程、cwd 和出生时间配对，`serve` 不算会话命令活动 |
 
@@ -26,7 +30,7 @@
 
 - **会话是文件**：直接写 summary 和 provider，索引按文件增量读取。
 - **会话在数据库或服务里**：仿照 `sessions/opencode.rs`，只读打开并镜像成文件（`summary.json` 加 `messages.jsonl`），下游的列表、历史分页、搜索、媒体全部复用文件管线，不另开一套读路径。
-- **ID 能在启动前确定**：一律用 `new_assigned`，页面在启动时就能跳到原生行。只有做不到时才用 `new_pending`。
+- **启动身份**　能预分配原生 ID 的新会话用 `new_assigned`，等待原生关联的用 `new_pending`。如需预建后交接，参照 [Kiro 的 resume 流程](lifecycle-http.md#launch-identity-kinds)。
 
 ## 识别方法与证据边界
 
@@ -54,11 +58,10 @@
 
 - **一期**：能启动、能恢复、控制台可用、输入框能发。侧栏图标、颜色、选择器都要到位；页面可以先以终端为主（`sessionTerminalFirst`）。
 - **二期**：历史、列表、搜索、媒体，系统性识别原生记录类型与 tag，启动即知身份，删除。
-- **后续**：按 CLI 补模型目录、问题报告、菜单题卡、客户端版本与更新、CLI 状态（忙碌、编辑区文字）、回合三态、子会话挂靠；明确移动和克隆是否支持。
+- **后续**：按 CLI 补模型目录、问题报告、菜单题卡、客户端版本与更新、CLI 状态（忙碌、编辑区文字）、回合三态、子会话挂靠；明确跨机移动能力与物理依赖。
 
-每一期完成浏览器验证后单独提交、推送，并立即部署、重启及健康检查。至少一台
-SessionDock 节点和 Hub 成功即满足部署要求；其余节点记录待补发，不阻塞接入工程
-或 goal，也不反复轮询。不要攒成一个大提交。
+每期按[仓库交付流程](../AGENTS.md#delivery-and-deployment)验证、提交和推送。
+运行时改动按[部署范围](deployment.md)覆盖受影响组件的所有实例，逐目标记录结果。
 
 ## 接入清单
 
@@ -245,11 +248,11 @@ Agy 的系统消息与设置变更独立展示，`ADDITIONAL_METADATA` 独立保
   - 正在运行的会话拒绝删除。
 - 删除 API 是否连同原生子会话一起删除必须写清，并同步清理投影。逐条 CLI 删除可能很慢，要实际从 Hub 多选删除，验证节点操作、页面结果和超时一致；批量操作超时覆盖整批处理，复用现有 bulk 写入路径（见 [Hub](hub.md)）。
 
-### 移动与克隆
+### 跨机移动
 
-- 明确新 CLI 原生格式、依赖关系、身份重写和恢复语义是否支持整组移动/克隆；镜像可读不等于原生可恢复。OpenCode 当前不支持，不能复制其投影冒充原生会话迁移。
-- 组内包含尚不支持的来源时，预览必须列出阻碍项并阻止整组操作，不能忽略成员、解除关系或执行部分组。检查来源能力、关系图、目标环境提示，以及 `bin/sessiondock-transfer.rs` 的 roots 投影。
-- 若实现支持，遵守 [移动](session-move.md)、[克隆](session-clone.md) 和 [离线工具](session-transfer-tool.md) 合同：完整依赖组、保留克隆源、失败恢复与最小字节修改；支持与不支持路径都用浏览器验证（`cda5ed0`）。
+- 先确认原生文件、数据库、附件和物理依赖能否在目标机恢复。OpenCode 的只读投影不足以恢复原生会话。
+- 按[迁移合同](session-move.md)区分关系树、勾选集合和物理依赖。不可选的成员显示原因，允许迁移独立的可选成员。预检仍须核实整份选择及其依赖。
+- 保留原生 ID，核对目标环境、交接失败后的[事务恢复](session-clone.md)以及[离线工具](session-transfer-tool.md)能读取的根目录。用浏览器覆盖允许与拒绝路径。
 
 ### 问题报告
 
@@ -273,9 +276,9 @@ Agy 的系统消息与设置变更独立展示，`ADDITIONAL_METADATA` 独立保
 
 - 文档：
   - 新建 `docs/<cli>.md` 写合同；
-  - 同步 `lifecycle-launcher.md`（启动与更新）、`lifecycle-http.md`（模型）、`composer-input.md`（识别与菜单）、`cli-state.md`、`liveness.md`、`environment.md`（由 `tests/env_reference.py --write` 生成）、`validation.md`；
-  - 核对 `host-launch-identity.md`、`host-native-binding.md`、`processes.md`、`bug-report.md` 的来源集合，以及移动/克隆能力说明；
-  - 使用 `python3 tests/docs_index.py --write` 更新 `docs/README.md`；模块或错误码变化时重新生成 `module-map.md`、`error-codes.md`。
+  - 同步 `lifecycle-launcher.md`（启动与更新）、`lifecycle-http.md`（模型）、`composer-input.md`（识别与菜单）、`cli-state.md`、`liveness.md`、[环境变量](environment.md)（`python3 tests/env_reference.py --write`）、[套件目录](validation-suites.md)；
+  - 核对 `host-launch-identity.md`、`host-native-binding.md`、`processes.md`、`bug-report.md` 的来源集合，以及跨机移动能力说明；
+  - 在 `tests/docs_index.py` 登记专题分组，用 `python3 tests/docs_index.py --write` 更新 `docs/README.md`；模块或错误码变化时重新生成 `module-map.md`、`error-codes.md`。
 - 假 CLI：仿照 `tests/fake_opencode_composer.py`。
   - 照抄真实版本的画面：编辑区、命令面板、提问表单、权限确认；
   - 提供 `api` 子命令，用临时数据库模拟预建和删除；
@@ -304,7 +307,7 @@ Agy 的系统消息与设置变更独立展示，`ADDITIONAL_METADATA` 独立保
 | 外部启动与持久挂靠 | [opencode_spawn_browser.py](../tests/opencode_spawn_browser.py)：Claude/Codex 发起、歧义目录、原生子代理、旧会话及用户解除后的扫描/重启 |
 | 命令活动 | [process_activity_browser.py](../tests/process_activity_browser.py)：常驻服务不显示假忙碌，真正命令仍计入并在退出后撤销 |
 | Hub 批量删除 | [hub_bulk_browser.py](../tests/hub_bulk_browser.py)：慢 CLI 删除超过 5 秒，逐项结果和页面一致 |
-| 整组能力 | [session_mixed_clone_browser.py](../tests/session_mixed_clone_browser.py)、[session_transfer_environment_browser.py](../tests/session_transfer_environment_browser.py)：支持路径、混合组阻碍项及目标 CLI 能力 |
+| 跨机移动 | [选择与交接](../tests/session_selected_move_browser.py)、[目标环境](../tests/session_transfer_environment_browser.py)，使用独立的测试节点，见[验证清单](validation.md) |
 
 每条识别规则都配正例、相似反例及状态转换：tag 覆盖完整/混合/嵌套/截断/未知/正文同名；编辑区覆盖空白→草稿→发送、忙碌与任务栏、菜单打开→关闭；题卡覆盖非首项焦点、多选、返回、自填、语义变化和实例替换。Chromium 实际点击、输入、提交后，核对 API 状态、实际 PTY 字节及相应原生结果，不能只截一张图。假 CLI 证明适配链路，真实隔离 CLI 证明原生形状与按键；二者的结果分别记录。
 
