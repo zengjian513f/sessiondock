@@ -136,7 +136,10 @@ The web view may read up to three additional ranges within one second
 when the tail has fewer than six messages and no user text, or to skip
 empty ranges during backward paging. A failed extra read keeps the text
 already obtained. A preview never establishes an append checkpoint, media capability, SSE
-subscription or ordinary page cursor. The visible tail refreshes on list
+subscription or ordinary page cursor. Each message carries its page's
+`preview_end` for [file link resolution](files.md). Draft identity and
+read-only background task discovery use the indexed main rollout's declared
+ID for large Codex files. The visible tail refreshes on list
 changes while following the bottom. “读取完整历史” requests the regular
 indexed opening window and its normal gap controls. Only this explicit
 transition (`window=1&from_preview=1`) has a 120 second Hub idle deadline.

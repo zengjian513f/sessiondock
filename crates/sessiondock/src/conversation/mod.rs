@@ -501,6 +501,18 @@ impl Conversations {
         } else {
             self.reader
                 .run(move |s| {
+                    if !needs_terminal
+                        && let Some((native, row)) = s.large_codex_main(&requested)?
+                    {
+                        let independent = (row["forked_from_id"].is_null()
+                            || row["forked_from_id"] == "")
+                            && row["history_base"].is_null();
+                        return Ok((
+                            native,
+                            PathBuf::from(row["cwd"].as_str().unwrap_or("")),
+                            independent,
+                        ));
+                    }
                     let view = s.snapshot(&requested, "")?;
                     let native = view.native_scope()?;
                     let meta = view.metadata();

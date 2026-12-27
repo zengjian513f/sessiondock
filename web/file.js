@@ -44,6 +44,8 @@
   }
   try {
     const uid = context.get('uid'), ref = context.get('ref');
+    const previewEnd = Number(context.get('preview_end')) || undefined;
+    const fragment = location.hash || ref?.match(/\.html?(#.*)$/i)?.[1] || '';
     const task = context.get('task');
     if (uid && ref && /^task-\d+$/.test(task)) { watchTaskOutput(uid, ref, task); return; }
     if (!integration) {
@@ -51,6 +53,7 @@
       if (!uid || !ref) { unavailable(); return; }
       const target = new URL('api/session/file', base);
       target.search = new URLSearchParams({uid, ref, agent: context.get('agent') || '', mode: 'info'});
+      if (previewEnd) target.searchParams.set('preview_end', previewEnd);
       const info = await json(await fetch(target));
       path = info.path || path;
       if (info.kind === 'directory') { unavailable(); return; }
@@ -85,12 +88,12 @@
       if (!ref) throw new Error('缺少文件路径');
       const result = await json(await fetch(new URL('api/session/resolve-files', base), {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({uid, agent: context.get('agent') || '', refs: [ref]}),
+        body: JSON.stringify({uid, agent: context.get('agent') || '', refs: [ref], preview_end: previewEnd}),
       }));
       path = result.targets?.find(item => item.ref === ref)?.path || result.resolved?.[ref];
       if (!path) throw new Error(result.errors?.find(item => item.ref === ref)?.error || '无法确定文件的完整路径');
     }
-    integration.search = new URLSearchParams({node, path}); integration.hash = location.hash;
+    integration.search = new URLSearchParams({node, path}); integration.hash = fragment;
     location.replace(integration);
   } catch (error) {
     title('无法打开文件 · SessionDock');

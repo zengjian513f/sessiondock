@@ -478,6 +478,7 @@ function referenceLink(ref, label, context, explicit = false) {
     if (!path && !explicit) return '';
     const query = new URLSearchParams({uid: context.uid, ref});
     if (context.agent) query.set('agent', context.agent);
+    if (context.previewEnd) query.set('preview_end', context.previewEnd);
     href = appUrl('/api/session/file') + '?' + query;
     const open = appUrl('file.html') + '?' + query + '&open=1';
     return `<a href="${esc(open)}" data-file-ref="${esc(ref)}" data-file-href="${esc(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
@@ -533,7 +534,8 @@ document.addEventListener('contextmenu', async event => {
       if (!SessionDockCapabilities.allows('files')) throw new Error('Rust 后端尚未实现文件解析与文件操作。');
       const query = new URL(target.href).searchParams, ref = query.get('ref');
       const data = await postJson('/api/session/resolve-files',
-        {uid:query.get('uid'), agent:query.get('agent') || '', refs:[ref]}, {fallback: '无法读取文件信息'});
+        {uid:query.get('uid'), agent:query.get('agent') || '', refs:[ref],
+          preview_end: Number(query.get('preview_end')) || undefined}, {fallback: '无法读取文件信息'});
       const detail = data.targets?.find(item => item.ref === ref);
       const path = detail?.path || data.resolved?.[ref];
       if (typeof path !== 'string' || !(path.startsWith('/') || path.startsWith('\\\\') || isWindowsDrivePath(path))) {

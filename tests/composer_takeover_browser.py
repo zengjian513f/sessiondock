@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 import uuid
 
 from playwright.sync_api import sync_playwright, expect
@@ -224,6 +224,9 @@ def preview_desktop(browser, base, label, shots):
                 uid = card.get_attribute('data-uid')
                 page.evaluate('refreshLive(true)')
                 card.click()
+            if label == 'hub':
+                context.route('**/file-manager/?*', lambda r:
+                              r.fulfill(content_type='text/html', body='<h1>FileDock destination</h1>'))
             for mode, selector, box, bar in [('cli','#a-chat','#msgs','#conversation-status'),
                                               ('sdk','#a-sdk','.sdk-history','#sdk-composer')]:
                 page.locator(selector).click()
@@ -237,6 +240,37 @@ def preview_desktop(browser, base, label, shots):
                 expect(footer.locator('.composer-run-action')).to_be_hidden()
                 if mode == 'sdk':
                     expect(page.locator('#sdk-input')).to_be_disabled()
+                if (width, theme) in ((1280, 'light'), (390, 'dark')):
+                    link = messages.get_by_role('link', name='Album', exact=True)
+                    params = parse_qs(urlsplit(link.get_attribute('href')).query)
+                    assert int(params['preview_end'][0]) > 256*1024*1024
+                    with context.expect_page() as opened:
+                        link.click()
+                    target = opened.value
+                    if label == 'hub':
+                        expect(target.locator('h1')).to_have_text('FileDock destination')
+                        url = urlsplit(target.url)
+                        assert url.fragment == 'section/twin'
+                        args = parse_qs(url.query)
+                        assert set(args) == {'node','path'} and args['path'][0].endswith('/work/album.html')
+                        # An existing tab may still have the older reference-only link.
+                        legacy = urlencode({'uid':uid, 'ref':params['ref'][0], 'open':1})
+                        target.goto(base+'/file.html?'+legacy)
+                        expect(target.locator('h1')).to_have_text('FileDock destination')
+                        assert urlsplit(target.url).fragment == 'section/twin'
+                    else:
+                        expect(target.locator('#file-title')).to_have_text('album.html')
+                    target.close()
+                    link.click(button='right')
+                    expect(page.locator('#file-menu-target')).to_have_text(re.compile(r'/work/album\.html$'))
+                    page.screenshot(path=str(shots/f'{case}-{mode}-files.png'))
+                    with page.expect_download() as saved:
+                        page.locator('#file-menu [data-action="download"]').click()
+                    assert Path(saved.value.path()).read_text() == '<h1>Preview album</h1>'
+                    # A byte offset cannot authorize another file in the same directory.
+                    denied = page.request.get(base+'/api/session/file', params={
+                        'uid': uid, 'ref':'./other.html', 'preview_end':params['preview_end'][0]})
+                    assert denied.status == 404, denied.status
                 page.screenshot(path=str(shots/f'{case}-{mode}-desktop.png'))
                 external = 'failed'
                 page.evaluate('refreshLive(true)')
@@ -297,7 +331,7 @@ def grow_preview(native):
         # Tool-heavy tails can have an answer, an empty range, then its prompt.
         for _ in range((18*1024*1024)//len(padding)):
             stream.write(padding)
-        stream.write(encoded(codex_message('assistant','Latest preview answer')))
+        stream.write(encoded(codex_message('assistant','Latest preview answer [Album](./album.html#section/twin)')))
         stream.write(encoded(codex_row('event_msg',{'type':'task_complete','turn_id':'t'})))
         stream.write(encoded(codex_message('assistant','unfinished tail'))[:-3])
 
@@ -308,6 +342,8 @@ def main():
     args=parser.parse_args(); args.screenshots.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='sd-footer-takeover-') as tmp, sync_playwright() as pw:
         root=Path(tmp); (root/'work').mkdir()
+        (root/'work/album.html').write_text('<h1>Preview album</h1>')
+        (root/'work/other.html').write_text('<h1>Unreferenced</h1>')
         corpus=build(root); sid=str(uuid.uuid4())
         native=corpus.paths['sdk']
         native.write_text(native.read_text().replace(THREAD,sid).replace('/synthetic/sdk',str(root/'work')))
@@ -323,6 +359,7 @@ def main():
                 hub_root=root/'hub';hub_root.mkdir()
                 hub=Hub(args.binary.resolve().with_name('sessiondock-hub'),hub_root,
                     [SimpleNamespace(name='FooterNode',token=TOKEN,port=int(extra['SESSIONDOCK_NODE_BIND'].rsplit(':',1)[1]))])
+                hub.env['SESSIONDOCK_FILEDOCK_URL']='/file-manager/'
                 hub.start();browser=pw.chromium.launch(headless=True)
                 try:
                     for unknown in (True, False):

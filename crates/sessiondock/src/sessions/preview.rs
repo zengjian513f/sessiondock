@@ -11,6 +11,42 @@ use super::{
 const BLOCK: u64 = 8 * 1024 * 1024;
 
 impl SessionStore {
+    /// Draft storage and background observation need the physical main
+    /// rollout's declared identity, not its message history. Never use a
+    /// display SID, ambiguous thread lookup, or a child for this shortcut.
+    pub(crate) fn large_codex_main(
+        &self,
+        uid: &str,
+    ) -> Result<Option<(super::NativeScope, Value)>, SessionError> {
+        if !uid.starts_with("codex:") {
+            return Ok(None);
+        }
+        let prepared = self.prepare_within(uid, "", false, OPEN_TTL)?;
+        let request = prepared.request;
+        if request.owner.source != "codex"
+            || request.row["size"].as_u64().unwrap_or(0) < 256 * 1024 * 1024
+        {
+            return Ok(None);
+        }
+        let Some(entry) = prepared.published.index.candidate(&request.uid) else {
+            return Ok(None);
+        };
+        let candidate = restamp(&request.owner)?;
+        if entry.stamp.is_none() || candidate.data_stamp().is_none() {
+            return Ok(None);
+        }
+        let session_id = entry.summary.native_id.clone()?;
+        Ok(Some((
+            super::NativeScope {
+                source: "codex".into(),
+                uid: request.uid,
+                session_id,
+                agent_id: None,
+            },
+            request.row,
+        )))
+    }
+
     pub(crate) fn codex_preview(&self, uid: &str, before: u64) -> Result<Value, SessionError> {
         let request = self.prepare_within(uid, "", false, OPEN_TTL)?.request;
         if request.owner.source != "codex" {
@@ -96,6 +132,8 @@ impl SessionStore {
                     matches!(key.as_str(), "role" | "text" | "ts" | "phase" | "turn_id")
                 });
             }
+            // A hint for finding the evidence again, never a file grant.
+            msg["preview_end"] = json!(end);
             messages.push(msg);
         }
         messages.reverse();

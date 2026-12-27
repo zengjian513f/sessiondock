@@ -102,9 +102,19 @@ pub fn clean_ref(value: &str) -> Result<String, FileError> {
     } else {
         value
     };
-    let clean = LINE
-        .replace(value.trim().trim_matches(['<', '>']), "")
-        .into_owned();
+    let value = value.trim().trim_matches(['<', '>']);
+    // A local HTML link can select a view inside the document. Its fragment
+    // is not a path component. Keep literal '#' in other filenames.
+    let value = value.split_once('#').map_or(value, |(path, _)| {
+        if path.rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
+        }) {
+            path
+        } else {
+            value
+        }
+    });
+    let clean = LINE.replace(value, "").into_owned();
     if clean.is_empty() {
         return Err(FileError::new(
             400,

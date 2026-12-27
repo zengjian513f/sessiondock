@@ -230,7 +230,28 @@ async fn execute(
     } else {
         let uid = body["uid"].as_str().unwrap_or_default();
         let agent = body["agent"].as_str().unwrap_or_default();
-        match target(&state, uid, agent).await {
+        let preview =
+            if method == "background_tasks" && agent.is_empty() && uid.starts_with("codex:") {
+                let uid = uid.to_owned();
+                state
+                    .reader
+                    .run(move |store| {
+                        let row = store.large_codex_main(&uid)?;
+                        Ok(row.map(|(scope, _)| {
+                            json!({
+                                "uid": scope.uid, "source": "codex", "session_id": scope.session_id
+                            })
+                        }))
+                    })
+                    .await?
+            } else {
+                None
+            };
+        match if let Some(row) = preview {
+            Ok(row)
+        } else {
+            target(&state, uid, agent).await
+        } {
             Ok(target) => target,
             Err(_error) if matches!(method.as_str(), "stop" | "discard") && !uid.is_empty() => {
                 let source = body["source"]

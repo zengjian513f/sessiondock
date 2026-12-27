@@ -123,12 +123,84 @@ fn published_references(
     ReferenceIndex::new(&messages)
 }
 
+// A preview position only selects bytes to re-read from the indexed owner.
+// Reference evidence always comes from the node's own projected messages.
+enum FileView {
+    Full(Arc<ViewSnapshot>),
+    Preview {
+        cwd: String,
+        references: ReferenceIndex,
+    },
+}
+impl FileView {
+    fn open(
+        store: &SessionStore,
+        uid: &str,
+        agent: &str,
+        preview_end: Option<u64>,
+        requested: &[String],
+    ) -> Result<Self, ApiError> {
+        if agent.is_empty() && uid.starts_with("codex:") {
+            if let Some(end) = preview_end {
+                let page = store.codex_preview(uid, end)?;
+                return Ok(Self::preview(&page));
+            }
+            // Already open tabs and copied links have no range hint. Try the
+            // recent text before asking the ordinary view for older evidence.
+            if requested.len() == 1 && store.large_codex_main(uid)?.is_some() {
+                let reference = crate::files::clean_ref(&requested[0])?;
+                if reference.contains(['/', '\\']) {
+                    let mut end = 0;
+                    // Legacy tabs can be several preview pages behind an
+                    // actively growing rollout. Bound the search to 128 MiB.
+                    for _ in 0..16 {
+                        let page = store.codex_preview(uid, end)?;
+                        let result = Self::preview(&page);
+                        if let Self::Preview { references, .. } = &result
+                            && references.refs.contains(&reference)
+                        {
+                            return Ok(result);
+                        }
+                        end = page["partial"]["before"].as_u64().unwrap_or(0);
+                        if end == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self::Full(store.snapshot(uid, agent)?))
+    }
+
+    fn preview(page: &serde_json::Value) -> Self {
+        Self::Preview {
+            cwd: page["meta"]["cwd"].as_str().unwrap_or_default().to_owned(),
+            references: ReferenceIndex::new(page["messages"].as_array().into_iter().flatten()),
+        }
+    }
+
+    fn parts<'a>(&'a self, uid: &'a str, agent: &'a str) -> (FileScope<'a>, &'a ReferenceIndex) {
+        match self {
+            Self::Full(view) => (scope(view, uid, agent), view.file_references()),
+            Self::Preview { cwd, references } => (
+                FileScope {
+                    uid,
+                    agent: None,
+                    cwd,
+                },
+                references,
+            ),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ResolveRequest {
     uid: String,
     #[serde(default)]
     agent: String,
     refs: Vec<String>,
+    preview_end: Option<u64>,
 }
 
 pub async fn resolve(
@@ -151,12 +223,12 @@ pub async fn resolve(
     let lease = admission(&state).await?;
     let conversations = state.conversations.clone();
     work(&state, lease, move |store| {
-        let view = store.snapshot(&body.uid, &body.agent)?;
-        let scope = scope(&view, &body.uid, &body.agent);
+        let view = FileView::open(store, &body.uid, &body.agent, body.preview_end, &body.refs)?;
+        let (scope, references) = view.parts(&body.uid, &body.agent);
         let published = published_references(&scope, conversations.as_deref());
         Ok(JsonBytes::new(&files.resolve_many(
             &scope,
-            &[view.file_references(), &published],
+            &[references, &published],
             &body.refs,
         )?))
     })
@@ -169,6 +241,7 @@ pub struct FileQuery {
     uid: String,
     agent: String,
     r#ref: String,
+    preview_end: Option<u64>,
     path: Option<String>,
     mode: String,
     download: String,
@@ -223,12 +296,18 @@ async fn get(
     let lease = admission(&state).await?;
     let conversations = state.conversations.clone();
     let prepared = work(&state, lease.clone(), move |store| {
-        let view = store.snapshot(&query.uid, &query.agent)?;
-        let scope = scope(&view, &query.uid, &query.agent);
+        let view = FileView::open(
+            store,
+            &query.uid,
+            &query.agent,
+            query.preview_end,
+            std::slice::from_ref(&query.r#ref),
+        )?;
+        let (scope, references) = view.parts(&query.uid, &query.agent);
         let published = published_references(&scope, conversations.as_deref());
         let target = files.target(
             &scope,
-            &[view.file_references(), &published],
+            &[references, &published],
             &query.r#ref,
             query.path.as_deref(),
         )?;

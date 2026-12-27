@@ -15,6 +15,15 @@ navigate to FileDock. An explicit `node` and absolute `path` need no conversatio
 lookup. Failed resolution stays on the adapter page with the actual error and a
 refresh action. The destination contains only `node` and `path`.
 
+For a local HTML link such as `./album.html#section/twin`, the file reference
+names the HTML document. Its fragment selects the initial view in FileDock.
+For Codex text previews, `preview_end` on a file or resolution request identifies
+the end of the original preview range. The node re-reads that range on the
+selected main rollout and derives references from its projected text. A position
+does not grant access. Links without a hint can reuse up to 16 recent preview ranges for
+explicit paths before normal resolution. Ordinary history and subagent references
+still use the selected view.
+
 A referenced bare filename resolves against the selected session's cwd first,
 even when history mentions a same-named file in another project. If that path
 does not exist (or cwd is unavailable), resolution falls back to recorded paths

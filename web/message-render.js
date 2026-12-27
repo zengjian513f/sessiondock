@@ -2113,7 +2113,7 @@ function messageBodyNode(m) {
   if (m.native_type) n.dataset.nativeType = m.native_type;
   if (m.counted === false) n.dataset.counted = 'false';
   const body = el('div', collapsible ? 'mb content-preview' : 'mb');
-  const linkContext = {uid: S.sel, agent: S.agent, attachments: m.role === 'user',
+  const linkContext = {uid: S.sel, agent: S.agent, previewEnd: m.preview_end, attachments: m.role === 'user',
     cwd: labdeskBase ? labdeskSessionCwd() : ''};
   const mdCache = {prefix: '', html: ''};
   const stableBoundary = document.createComment('');
@@ -2416,7 +2416,7 @@ function systemCardNode(m) {
   body.hidden = true;
   body.textContent = displayBody;
   let expanded = false, painted = false;
-  const linkContext = {uid: S.sel, agent: S.agent, attachments: false, cwd: labdeskBase ? labdeskSessionCwd() : ''};
+  const linkContext = {uid: S.sel, agent: S.agent, previewEnd: m.preview_end, attachments: false, cwd: labdeskBase ? labdeskSessionCwd() : ''};
   const setOpen = (open, mark = true) => {
     expanded = Boolean(open);
     toggle.setAttribute('aria-expanded', String(expanded));
