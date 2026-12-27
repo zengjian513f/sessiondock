@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import statistics
 import socket
+import sqlite3
 import threading
 import subprocess
 import sys
@@ -139,9 +140,53 @@ def layers(browser,args):
                 until(page,lambda:any(r.get('event')=='pty.started' for r in rows(hostlog)))
                 started=next(r for r in rows(hostlog) if r.get('event')=='pty.started')
                 assert started['identity']['name']==receipt['name'] and started['identity']['instance_id']
+                page.locator('#a-resources').click() if page.locator('#a-resources').count() else page.get_by_role('button',name='资源',exact=True).click()
+                expect(page.locator('.session-resources')).to_be_visible()
+                expect(page.locator('.sr-node')).to_contain_text('在线')
+                expect(page.locator('.sr-node')).to_contain_text('不支持探测')
+                for directory in (hostlog,nodelog,agentlog):retained(directory)
+                # Delay the real Unix-socket exchange, not the browser response.
+                delayed.set()
+                page.get_by_role('button',name='刷新资源',exact=True).click()
+                until(page,lambda:any(r.get('event')=='resource.request' and r.get('duration_ms',0)>=2000 for r in rows(agentlog)),seconds=15)
+                # Resource refresh can serve a cached snapshot: do not invent a slow HTTP receipt.
+                expect(page.locator('.session-resources')).to_be_visible()
+                delayed.clear();page.get_by_role('button',name='刷新资源',exact=True).click()
+                expect(page.locator('.sr-node')).to_contain_text('在线',timeout=15000)
+                # The collector now persists to SQLite. Each save retires older
+                # scopes, even when the process table stays idle. Fail only that
+                # write in the private fixture while Chromium exercises refresh.
+                state=root/'agent-state.sqlite3'
+                with sqlite3.connect(state.as_uri()+'?mode=rw',uri=True) as db:
+                    db.executescript("""
+                        BEGIN;
+                        INSERT INTO snapshots(scope,data) VALUES('synthetic-old-scope','{}');
+                        CREATE TRIGGER reject_test_save BEFORE DELETE ON snapshots
+                        WHEN OLD.scope='synthetic-old-scope'
+                        BEGIN SELECT RAISE(ABORT,'fixture write failed'); END;
+                        COMMIT;
+                    """)
+                db.close()
+                agent_saved=root/'agent-log-saved';agentlog.rename(agent_saved);agentlog.write_text('injected sink failure')
+                # Replace the active node segment before the next periodic reopen.
+                active=next(p for p in nodelog.glob('runtime-*.jsonl') if '90000' not in p.name)
+                active.rename(nodelog/'external-rotation.jsonl')
+                page.screenshot(path=str(args.output/'resources.png'))
+                # Replace the owned coordination file with a directory to fail cleanup.
+                blocker=nodelog/'.runtime-maintenance.lock';lock_saved=nodelog/'saved-maintenance-lock'
+                blocker.rename(lock_saved);blocker.mkdir()
                 # Replace only the owned diagnostic directory. Closing/reopening the real
                 # console generates host lifecycle logs while its sink is unavailable.
                 host_saved=root/'host-log-saved';hostlog.rename(host_saved);hostlog.write_text('injected sink failure')
+                # Each writer keeps the active segment open until the minute
+                # changes. Hold both directory faults through that rotation so
+                # subsequent writes must open a file and actually fail.
+                minute=int(time.time()//60)
+                until(page,lambda:int(time.time()//60)>minute,seconds=65)
+                delayed.set()
+                page.get_by_role('button',name='刷新资源',exact=True).click()
+                page.wait_for_timeout(3000)  # Produce a slow resource request during the sink fault.
+                delayed.clear()
                 page.reload(wait_until='networkidle')
                 page.locator(f'#side .item[data-uid="{uid}"]').click()
                 if not page.locator('#termpane').is_visible():page.locator('#a-term').click()
@@ -163,20 +208,6 @@ def layers(browser,args):
                 expect(page.locator('.session-resources')).to_be_visible()
                 expect(page.locator('.sr-node')).to_contain_text('在线')
                 expect(page.locator('.sr-node')).to_contain_text('不支持探测')
-                for directory in (hostlog,nodelog,agentlog):retained(directory)
-                # Delay the real Unix-socket exchange, not the browser response.
-                delayed.set()
-                page.get_by_role('button',name='刷新资源',exact=True).click()
-                until(page,lambda:any(r.get('event')=='resource.request' and r.get('duration_ms',0)>=2000 for r in rows(agentlog)),seconds=15)
-                # Resource refresh can serve a cached snapshot: do not invent a slow HTTP receipt.
-                expect(page.locator('.session-resources')).to_be_visible()
-                delayed.clear();page.get_by_role('button',name='刷新资源',exact=True).click()
-                expect(page.locator('.sr-node')).to_contain_text('在线',timeout=15000)
-                # The real sampler cannot replace a directory as its state file.
-                state=root/'agent-state.json'
-                if state.exists():state.unlink()
-                state.mkdir()
-                agent_saved=root/'agent-log-saved';agentlog.rename(agent_saved);agentlog.write_text('injected sink failure')
                 for i in range(12):
                     tick=time.perf_counter()
                     with page.expect_response(lambda r:urlsplit(r.url).path=='/api/session/resources') as response:
@@ -188,14 +219,9 @@ def layers(browser,args):
                     page.wait_for_timeout(500)
                     if i==6:
                         agentlog.unlink();agent_saved.rename(agentlog)
-                until(page,lambda:any(r.get('event')=='resource.attribution_save_failed' for r in rows(agentlog)))
-                # Rotation then sink failure: each subsequent write must reopen, and failures must not block the page.
-                active=next(p for p in nodelog.glob('runtime-*.jsonl') if '90000' not in p.name)
-                active.rename(nodelog/'external-rotation.jsonl')
-                page.screenshot(path=str(args.output/'resources.png'))
-                # Replace the owned coordination file with a directory to fail cleanup.
-                blocker=nodelog/'.runtime-maintenance.lock';lock_saved=nodelog/'saved-maintenance-lock'
-                blocker.rename(lock_saved);blocker.mkdir()
+                # The collector saves every 30 seconds, outside the five-second
+                # repeat bucket. Require two distinct failed saves after recovery.
+                until(page,lambda:any(r.get('event')=='resource.attribution_save_failed' for r in rows(agentlog)),seconds=40)
                 # Wait across actual low-frequency idle cleanup, while using the resource page normally.
                 for i in range(7):
                     page.wait_for_timeout(9000)
@@ -205,7 +231,10 @@ def layers(browser,args):
                 assert not (agentlog/'runtime-900004-1.jsonl').exists()
                 assert (nodelog/'runtime-900004-1.jsonl').exists()
                 health=get_json(opener,base,'/api/health')['runtime_log'];assert health['cleanup_errors']>0,health
-                blocker.rmdir();lock_saved.rename(blocker);state.rmdir()
+                blocker.rmdir();lock_saved.rename(blocker)
+                with sqlite3.connect(state.as_uri()+'?mode=rw',uri=True) as db:
+                    db.execute('DROP TRIGGER reject_test_save')
+                db.close()
                 for directory in (hostlog,agentlog):
                     summaries=[r for r in rows(directory) if r.get('event')=='log.delivery']
                     assert summaries and summaries[-1]['write_errors']>0,(directory,summaries)
@@ -227,8 +256,8 @@ def layers(browser,args):
         allrows=rows(hostlog)+rows(nodelog)+rows(agentlog)
         assert any(r.get('event')=='pty.stopped' for r in allrows)
         assert any(r.get('event')=='resource.stopped' for r in allrows)
-        repeats=[r for r in allrows if r.get('event')=='resource.attribution_save_failed' and r.get('repeat_count')]
-        assert repeats,repeats
+        failures=[r for r in allrows if r.get('event')=='resource.attribution_save_failed']
+        assert len(failures)>=2,failures
         assert 'PRIVATE_COLLECTOR_TEXT_' not in json.dumps(allrows)
         assert any(r.get('event')=='resource.collector_failed' for r in allrows)
         assert any(r.get('event')=='resource.collector_stderr' and r.get('lost',0)>0 for r in allrows)
@@ -237,7 +266,7 @@ def layers(browser,args):
         (args.output/'process-events.json').write_text(json.dumps(generated,indent=2))
         evidence.update(p50_ms=statistics.median(timings),p95_ms=sorted(timings)[-1],events=len(generated),
             bytes=sum(p.stat().st_size for d in (hostlog,nodelog,agentlog) for p in d.glob('runtime-*.jsonl') if not p.name.startswith('runtime-9000')),
-            repeated_failures=sum(r['repeat_count'] for r in repeats),retention_idle_restart=True)
+            repeated_failures=len(failures)-1,retention_idle_restart=True)
         (args.output/'layers.json').write_text(json.dumps(evidence,indent=2))
         print('PASS runtime layers, independent host survives service restart, resource failures, idle/restart retention',flush=True)
 
