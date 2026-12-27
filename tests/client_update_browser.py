@@ -16,8 +16,11 @@ release must report the version still visible to SessionDock.
 The matrix is exercised twice through the real UI: on the node's own page, and
 on a real `sessiondock-hub` page whose requests reach the node through the
 explicit `/api/nodes/<id>/api/…` proxy, next to a fake node that has Codex only
-(its Claude cell reads 无, and its Codex, with no newest version of its own, is
-judged against NodeA's). The update receives the profile's fixed arguments
+(its Claude cell reads 无, and its Codex, with no newest version of its own,
+stays unknown). Mocked replies on that Hub exercise different Grok release
+channels and distinguish rejected submissions from interrupted polling.
+Restarting the private node checks saved results and interrupted updates.
+The update receives the profile's fixed arguments
 and a closed stdin; a second request while one is running is refused, and an
 unknown profile ID is 404. No real CLI, native CLI home or production directory
 is touched.
@@ -74,7 +77,8 @@ case "$last" in
     echo probe >> "$SESSIONDOCK_TEST_CLI_STATE/claude.probes"
     sleep 0.3
     printf '2.1.1 (Claude Code)\\n' ;;
-  update) printf 'Checking for updates\\n'; printf 'Error: network unreachable\\n' >&2; exit 3 ;;
+  update) printf 'Checking for updates\\nAuthorization: Bearer fake-secret-value\\n'
+          printf 'Error: network unreachable\\n' >&2; exit 3 ;;
   *) exit 2 ;;
 esac
 """
@@ -232,6 +236,10 @@ def check_machine(page, base, state, machine, initial=OLD, screenshots=None):
     expect(page.locator("#machine-note")).to_have_attribute("data-state", "error")
     expect(claude.locator(".client-version")).to_have_text("2.1.1")
     expect(claude.locator(".client-update")).to_be_enabled()
+    results = page.locator("#client-results")
+    expect(results).to_contain_text(note)
+    expect(results).to_contain_text("Error: network unreachable")
+    expect(results).not_to_contain_text("fake-secret-value")
     after = {**before, "codex": before["codex"] + 2, "claude": before["claude"] + 2}
     assert probe_counts(state) == after, probe_counts(state)
     # Reopening and reloading the actual settings page must keep those answers.
@@ -269,6 +277,85 @@ def api_contract(page, base, state):
         pause.unlink()
     expect(note).to_have_text(f"本机：Codex 已是最新版本 {NEW}。", timeout=20000)
     expect(button).to_be_enabled()
+
+
+def check_grok_channels(page, base, screenshots):
+    """A Windows stable release can be current next to a higher Linux unified number."""
+    linux, windows = (matrix_row(page, name) for name in ("NodeA", "NodeB"))
+    linux_url, windows_url = (f"{base}/api/nodes/{row.get_attribute('data-machine')}/api/clients"
+                              for row in (linux, windows))
+    stable = {"id": "grok-cli-v1", "source": "grok", "installed": True,
+              "version": "1.0.116", "latest": "1.0.116", "detail": "grok 1.0.116 [stable]"}
+    unified = {**stable, "version": "2.0.25", "latest": "2.0.25",
+               "detail": "grok 2.0.25 (synthetic, public 1.0.116) [unified]"}
+    stale = {"id": "codex-cli-v1", "source": "codex", "installed": True, "version": OLD,
+             "detail": f"codex-cli {OLD}", "latest": NEW, "latest_state": "failed"}
+    attempts = []
+    phase = "idle"
+
+    def submit(route):
+        attempts.append(route.request.post_data_json)
+        if phase == "offline":
+            return route.fulfill(status=503, json={"node_offline": True, "error": "节点连接超时"})
+        route.fulfill(json={"started": True})
+
+    def poll(route):
+        if phase == "disconnected":
+            return route.fulfill(status=503, json={"node_offline": True, "error": "节点连接超时"})
+        client = stable.copy()
+        if phase == "recovered":
+            client["update"] = {"running": False, "ok": True, "code": 0, "started_at": 101,
+                                "finished_at": 102, "before": "1.0.116", "after": "1.0.116",
+                                "output": "Already up to date (1.0.116)."}
+        route.fulfill(json={"clients": [client, stale]})
+
+    page.route(linux_url, lambda route: route.fulfill(json={"clients": [unified]}))
+    page.route(windows_url, poll)
+    page.route(windows_url + "/update", submit)
+    try:
+        page.locator("#settings-tab-machines").click()
+        cell = windows.locator('td[data-client-source="grok"]')
+        button = cell.locator(".client-update")
+        note = page.locator("#machine-note")
+        expect(linux.locator('td[data-client-source="grok"] .client-version')).to_have_text("2.0.25")
+        expect(cell.locator(".client-version")).to_have_text("1.0.116")
+        expect(cell).to_have_attribute("data-state", "current")
+        expect(cell).not_to_have_attribute("title", re.compile("可更新到"))
+        cached = windows.locator('td[data-client-source="codex"]')
+        expect(cached).to_have_attribute("data-state", "unknown")
+        expect(cached).not_to_have_attribute("title", re.compile("可更新到"))
+
+        phase = "offline"
+        button.click()
+        expect(note).to_contain_text("未提交")
+        expect(button).to_be_enabled()
+
+        phase = "disconnected"
+        button.click()
+        expect(note).to_contain_text("暂时无法读取更新结果", timeout=12000)
+        expect(note).to_contain_text("已受理")
+        expect(cell).to_have_attribute("data-state", "unknown")
+        expect(button).to_have_text("?")
+        expect(button).to_be_disabled()
+        if screenshots:
+            page.screenshot(path=screenshots / "hub-desktop-disconnected.png")
+        phase = "recovered"
+        expect(note).to_have_text("NodeB：Grok 已是最新版本 1.0.116。", timeout=12000)
+        expect(cell).to_have_attribute("data-state", "current")
+        expect(cell).not_to_have_attribute("title", re.compile("可更新到"))
+        expect(button).to_be_enabled()
+        if screenshots:
+            page.screenshot(path=screenshots / "hub-desktop-channels.png")
+
+        # An older node may lose the accepted task entirely when it restarts.
+        phase = "lost"
+        button.click()
+        expect(note).to_contain_text("结果未知", timeout=12000)
+        expect(button).to_be_enabled()
+        assert attempts == [{"id": stable["id"]}] * 3, attempts
+    finally:
+        for url in (linux_url, windows_url, windows_url + "/update"):
+            page.unroute(url)
 
 
 def check_phone(page, base):
@@ -318,7 +405,7 @@ def main():
         raise SystemExit("Fake CLI scripts need POSIX sh.")
     with tempfile.TemporaryDirectory(prefix="sessiondock-client-update-") as temporary, private_hosts(Path(temporary)):
         root = Path(temporary).resolve()
-        for name in ["host", "ledger", "bin", "state", "hub", "home"]:
+        for name in ["host", "ledger", "bin", "state", "hub", "home", "node-state"]:
             (root / name).mkdir(mode=0o700)
         state = root / "state"
         for name, body in [("fake-codex", FAKE_CODEX), ("fake-claude", FAKE_CLAUDE), ("missing-grok", MISSING),
@@ -356,8 +443,9 @@ def main():
                 options["executable_path"] = os.environ["PLAYWRIGHT_CHROMIUM_EXECUTABLE"]
             browser = playwright.chromium.launch(**options)
             try:
-                with isolated_server(corpus, args.binary, host_dir=root / "host", lifecycle_dir=root / "ledger",
-                                     launcher_config=configuration, extra_env=node_env) as (base, _):
+                server = dict(host_dir=root / "host", lifecycle_dir=root / "ledger",
+                              launcher_config=configuration, state_dir=root / "node-state")
+                with isolated_server(corpus, args.binary, **server, extra_env=node_env) as (base, _):
                     errors = []
                     page = browser.new_page(viewport={"width": 1280, "height": 900}, color_scheme="dark")
                     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -376,10 +464,13 @@ def main():
                         node_b = matrix_row(page, "NodeB")
                         expect(node_b.locator('td[data-client-source="claude"]')).to_have_text("无")
                         expect(node_b.locator('td[data-client-source="codex"] .client-version')).to_have_text("0.1.0")
-                        # NodeB found no newest Codex itself; NodeA's newer install and lookup still mark it upgradable.
-                        expect(node_b.locator('td[data-client-source="codex"]')).to_have_attribute("data-state", "outdated")
-                        expect(node_b.locator('td[data-client-source="codex"]')).to_have_attribute("title", re.compile(f"可更新到 {NEW}"))
+                        # NodeB cannot infer its own channel's release from NodeA.
+                        missing = node_b.locator('td[data-client-source="codex"]')
+                        expect(missing).to_have_attribute("data-state", "unknown")
+                        expect(missing).not_to_have_attribute("title", re.compile("可更新到"))
                         print("PASS hub matrix through the explicit node proxy, with an empty cell")
+                        check_grok_channels(page, hub_base, args.screenshots)
+                        print("PASS per-machine Grok channels, failed submission, polling recovery and lost receipt")
 
                         phone = browser.new_page(viewport={"width": 390, "height": 844}, color_scheme="light")
                         phone.on("pageerror", lambda error: errors.append(str(error)))
@@ -410,6 +501,35 @@ def main():
                         hub.stop()
                         other.stop()
                     check_cache_expiry(page, base, state)
+                # Reuse an actual completion and simulate a crash during another update.
+                records = root / "node-state" / "client-updates.json"
+                saved = json.loads(records.read_text())
+                assert saved["codex-cli-v1"]["ok"] and saved["claude-cli-v1"]["code"] == 3
+                assert "fake-secret-value" not in records.read_text()
+                saved["codex-cli-v1"] = {"running": True, "started_at": 123456, "output": ""}
+                records.write_text(json.dumps(saved))
+                # A failing --version can still print version-like text.
+                (root / "bin" / "missing-grok").write_text("#!/bin/sh\necho grok 1.0.116 >&2\nexit 5\n")
+                with isolated_server(corpus, args.binary, **server) as (base, _):
+                    page.goto(base + "/")
+                    open_machines(page)
+                    results = page.locator("#client-results")
+                    results.locator(":scope > summary").click()
+                    expect(results.locator("details summary", has_text="结果未知")).to_be_visible()
+                    failed = results.locator("details", has_text="Claude")
+                    failed.locator("summary").click()
+                    expect(failed.locator("pre")).to_contain_text("Error: network unreachable")
+                    row = matrix_row(page, "本机")
+                    expect(row.locator('td[data-client-source="codex"] button')).to_be_enabled()
+                    expect(row.locator('td[data-client-source="grok"] button')).to_have_count(0)
+                    data = page.request.get(base + "/api/clients").json()
+                    clients = {c["source"]: c for c in data["clients"]}
+                    assert not clients["grok"]["installed"] and not clients["grok"].get("version"), clients["grok"]
+                    task = clients["codex"]["update"]
+                    assert task["interrupted"] and not task["running"] and task.get("ok") is None, task
+                    if args.screenshots:
+                        page.screenshot(path=args.screenshots / "node-desktop-restart.png")
+                    print("PASS private node restart preserves errors and marks interrupted updates unknown")
                     assert not errors, errors
             finally:
                 browser.close()

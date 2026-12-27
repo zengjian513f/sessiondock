@@ -338,6 +338,7 @@ async function deleteSessions(uids) {
   if (recorded.length && !await appConfirm((uids.length === 1
       ? `${action}会话「${only}」?\n\n` : `${action}选中的 ${uids.length} 个会话?\n\n`)
     + (pending.length ? `${pending.length} 个新建会话将停止并丢弃，未发送的草稿也会清除；若已生成会话记录，记录会保留。\n` : '')
+    + externalDeleteNote(recorded.map(uid => sessionsByUid.get(uid)))
     + (opencode.length + agy.length + kiro.length < recorded.length ? trashLocationNote() : '')
     + (agy.length ? `\n其中 ${agy.length} 个 ${agyDeleteNote()}` : '')
     + (kiro.length ? (kiro.length === recorded.length ? '' : '\n')

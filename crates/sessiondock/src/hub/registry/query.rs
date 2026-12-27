@@ -191,13 +191,70 @@ impl Registry {
             .await;
     }
 
+    /// Unlike live and list reads, metadata never enters the node's catalog
+    /// queue. Only a missing route permits the legacy live check.
+    async fn probe_identity(&self, client: &Client, node: &Node) -> Option<bool> {
+        match self
+            .request(client, node, "/api/meta", "GET", None, client.recheck)
+            .await
+        {
+            Ok((200, meta)) => Some(
+                meta["mode"] == "local"
+                    && meta["protocol"] == super::super::identity::PROTOCOL
+                    && meta["node_id"].as_str() == Some(node.id.as_str()),
+            ),
+            Ok((404 | 405, _)) => None,
+            _ => Some(false),
+        }
+    }
+
+    /// Give a slow catalog read an independent proof of reachability without
+    /// making healthy nodes do extra work or adding a second timeout when down.
+    async fn catalog_read<T>(
+        &self,
+        client: &Client,
+        node: &Node,
+        timeout: Duration,
+        read: impl Future<Output = T>,
+    ) -> (T, Option<f64>) {
+        let probe = async {
+            tokio::time::sleep(timeout / 2).await;
+            (self.probe_identity(client, node).await == Some(true)).then(now)
+        };
+        tokio::pin!(read);
+        tokio::select! {
+            result = &mut read => (result, None),
+            confirmed = probe => (read.await, confirmed),
+        }
+    }
+
     /// Quick inline re-check before refusing an explicit action on an offline
     /// node, so a machine that just came back is usable at once.
     pub async fn recheck(&self, client: &Client, node: &Node) -> bool {
-        self.query(client, node, "/api/live", &[], client.recheck, None)
-            .await;
+        let reachable = match self.probe_identity(client, node).await {
+            Some(true) => {
+                let mut inner = self.lock();
+                let current = inner.nodes.iter().any(|n| n == node && n.enabled());
+                if current {
+                    let state = inner.health.entry(node.id.clone()).or_default();
+                    *state = Health {
+                        online: Some(true),
+                        checked_at: Some(now()),
+                        last_seen: state.last_seen,
+                        ..Health::default()
+                    };
+                }
+                current
+            }
+            Some(false) => false,
+            None => {
+                self.query(client, node, "/api/live", &[], client.recheck, None)
+                    .await;
+                !self.offline(&node.id)
+            }
+        };
         self.nudge();
-        !self.offline(&node.id)
+        reachable
     }
 
     /// `Registry.request`: one JSON round trip with the node headers.
@@ -490,6 +547,7 @@ impl Registry {
         let stamp = now();
         let mut found: IndexMap<String, Value> = IndexMap::new();
         let search = path == "/api/search";
+        let mut confirmed_at = None;
         let outcome = if search {
             let result = self
                 .search_request(client, node, query, events, &mut found)
@@ -528,7 +586,10 @@ impl Registry {
                 format!("{path}?{encoded}")
             };
             if is_list("GET", &target) {
-                match self.fetch_raw_list(client, node, &target, timeout).await {
+                let read = self.fetch_raw_list(client, node, &target, timeout);
+                let response;
+                (response, confirmed_at) = self.catalog_read(client, node, timeout, read).await;
+                match response {
                     Ok(RawListResponse {
                         scope,
                         baseline,
@@ -661,10 +722,15 @@ impl Registry {
                     Err(error) => Err(error),
                 }
             } else {
-                match self
-                    .request(client, node, &target, "GET", None, timeout)
-                    .await
-                {
+                let read = self.request(client, node, &target, "GET", None, timeout);
+                let response = if path == "/api/live" {
+                    let result;
+                    (result, confirmed_at) = self.catalog_read(client, node, timeout, read).await;
+                    result
+                } else {
+                    read.await
+                };
+                match response {
                     Ok((status, data)) => {
                         let node_owned = node.clone();
                         let path_owned = path.to_owned();
@@ -779,8 +845,27 @@ impl Registry {
             let mut inner = self.lock();
             let prior = inner.health.get(&node.id).cloned().unwrap_or_default();
             let mut went_offline = false;
-            // A failed search says nothing about the node's live/terminal APIs.
-            if !search {
+            // The catalog still failed: keep its timeout and stale payload.
+            // Never let an earlier probe overwrite a later disconnection.
+            if let Some(checked) = confirmed_at.filter(|_| error == ClientError::Timeout) {
+                if prior.checked_at.is_none_or(|at| at <= checked)
+                    && inner.nodes.iter().any(|n| n == node && n.enabled())
+                {
+                    inner.health.insert(
+                        node.id.clone(),
+                        Health {
+                            online: Some(true),
+                            last_seen: prior.last_seen,
+                            checked_at: Some(checked),
+                            error: Some(reason.clone()),
+                            error_code: Some(code.to_string()),
+                            failed_path: Some(path.to_string()),
+                            ..Health::default()
+                        },
+                    );
+                }
+            } else if !search {
+                // A failed search says nothing about the node's live/terminal APIs.
                 let checked = now();
                 let strikes = prior.strikes.unwrap_or(0) + 1;
                 let failed_since = prior.failed_since.unwrap_or(checked);

@@ -62,10 +62,6 @@ fn proc_scanner(state: &AppState) -> Arc<crate::runtime::procscan::ProcScanner> 
     })
 }
 
-async fn external_scan(state: &AppState) -> Result<Option<Arc<Scan>>, ApiError> {
-    external_scan_result(proc_scanner(state).snapshot(true).await)
-}
-
 /// One process-table snapshot over a frozen session-list document. The map is
 /// `is_live(row, force=True)` for every row, including Grok's
 /// active-session evidence when it exposes no PID. Callers can protect a whole
@@ -75,7 +71,7 @@ pub(crate) async fn observe_external_all(
     document: &Value,
 ) -> Result<BTreeMap<String, bool>, ApiError> {
     let sessions = SessionRow::from_list(document);
-    let scan = external_scan(state).await?;
+    let scan = external_scan_result(proc_scanner(state).snapshot_for(true, &sessions).await)?;
     Ok(sessions
         .iter()
         .map(|session| {
@@ -269,13 +265,18 @@ pub(crate) async fn live_document(state: &AppState, force: bool) -> Result<Value
         Some(runtime) => Some(shared(state, runtime, force).await?),
         None => None,
     };
+    #[cfg(not(windows))]
     let scanned = proc_scanner(state).snapshot(force).await;
     // Wait for a reader like the SSE coordinators: the legacy poller must
     // not see a spurious `reader_busy` from liveness. Only the topology
     // fields leave the reader; the document itself is neither cloned nor
     // decorated. SDK ancestry also needs this topology on platforms without
     // process scanning; native observation is independent of /proc support.
-    let rows: Arc<[SessionRow]> = if scanned.is_ok() || state.codex_sdk.is_some() {
+    #[cfg(not(windows))]
+    let needs_rows = scanned.is_ok() || state.codex_sdk.is_some();
+    #[cfg(windows)]
+    let needs_rows = true;
+    let rows: Arc<[SessionRow]> = if needs_rows {
         let polls = state.polls.clone();
         state
             .reader
@@ -287,6 +288,8 @@ pub(crate) async fn live_document(state: &AppState, force: bool) -> Result<Value
     } else {
         Arc::from([])
     };
+    #[cfg(windows)]
+    let scanned = proc_scanner(state).snapshot_for(force, &rows).await;
     let mut sdk_uids = BTreeSet::new();
     let mut sdk_child_uids = BTreeSet::new();
     let mut retained_sdk_uids = BTreeSet::new();
@@ -463,6 +466,10 @@ async fn assemble(
     }
     let scanner = proc_scanner(state);
     let mut scan_report = json!({"enabled": true, "root": scanner.root().to_string_lossy()});
+    #[cfg(windows)]
+    if scanner.root() == std::path::Path::new("/proc") {
+        scan_report = json!({"enabled":true,"provider":"windows","partial":true});
+    }
     match scanned {
         Ok(snapshot) => {
             let scan = snapshot.scan.clone();
@@ -588,20 +595,19 @@ async fn assemble(
                 }
                 let mut working_live = live;
                 working_live.extend(sdk_uids.iter().map(String::as_str));
-                merged.working_uids =
-                    if managed_pids.is_empty() && sdk_process_owners.is_empty() {
-                        scan.tree
-                            .working_uids(&sessions, &active.owned, &working_live)
-                    } else {
-                        let mut owners = active.owned.clone();
-                        for (uid, pids) in managed_pids {
-                            owners.entry(uid).or_default().extend(pids);
-                        }
-                        for (uid, pid) in sdk_process_owners {
-                            owners.entry(uid).or_default().push(i64::from(pid));
-                        }
-                        scan.tree.working_uids(&sessions, &owners, &working_live)
-                    };
+                merged.working_uids = if managed_pids.is_empty() && sdk_process_owners.is_empty() {
+                    scan.tree
+                        .working_uids(&sessions, &active.owned, &working_live)
+                } else {
+                    let mut owners = active.owned.clone();
+                    for (uid, pids) in managed_pids {
+                        owners.entry(uid).or_default().extend(pids);
+                    }
+                    for (uid, pid) in sdk_process_owners {
+                        owners.entry(uid).or_default().push(i64::from(pid));
+                    }
+                    scan.tree.working_uids(&sessions, &owners, &working_live)
+                };
                 merged.remote_working = scan.tree.remote_working(&remote);
                 merged
             })
@@ -615,7 +621,7 @@ async fn assemble(
             })?;
             response["enabled"] = json!(true);
             response["known"] = json!(true);
-            response["partial"] = json!(false);
+            response["partial"] = json!(cfg!(windows));
             response
                 .as_object_mut()
                 .expect("object")

@@ -466,7 +466,11 @@ header.header-fold-nodes #node-chips button { min-width: 28px; padding-inline: 6
 }
 .machine-row input[type="text"]:focus { outline: none; border-color: var(--accent); }
 /* AI 客户端矩阵：行是机器、列是客户端，格子里左版本号右 ↑；窄屏在自己的框里横向滚动 */
-#client-matrix { overflow-x: auto; }
+#client-matrix { overflow-x: auto; scroll-padding-left: min(122px, 30vw); }
+#client-matrix th:first-child {
+  position: sticky; left: 0; background: var(--panel); box-shadow: 1px 0 var(--border);
+  max-width: min(122px, 30vw); overflow: hidden; text-overflow: ellipsis;
+}
 .client-matrix { width: 100%; border-collapse: collapse; font-size: 12px; }
 .client-matrix th, .client-matrix td {
   padding: 5px 8px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap;
@@ -486,6 +490,10 @@ header.header-fold-nodes #node-chips button { min-width: 28px; padding-inline: 6
 .client-matrix .client-update:disabled { cursor: default; }
 .client-matrix td[data-state="unknown"] .client-update { opacity: .4; }
 .client-matrix .client-missing, .client-matrix .client-status { color: var(--muted); }
+#client-results, #machine-note { overflow-wrap: anywhere; }
+#client-results summary { cursor: pointer; }
+#client-results details { margin-left: 12px; }
+#client-results pre { max-height: 14em; overflow: auto; white-space: pre-wrap; color: var(--text); }
 .machine-color { position: relative; display: flex; flex: none; }
 .machine-swatch {
   width: 14px; height: 14px; padding: 0; border: 0; border-radius: 4px; flex: none;

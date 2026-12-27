@@ -18,6 +18,7 @@ if errorlevel 1 ( echo STOP_FAILED & exit /b 1 )
 echo ===SWAP_BINARY===
 for %%N in (@BINS@) do call :swap %%N || exit /b 3
 echo ===SWAP_WEB===
+if not "@SHIP_WEB@"=="1" goto :launch
 if not exist "%SD%\web.staging\index.html" goto :launch
 robocopy "%SD%\web.staging" "%SD%\web" /MIR /NFL /NDL /NJH /NJS /NP >nul
 if errorlevel 8 ( echo WEB_FAILED & exit /b 4 )

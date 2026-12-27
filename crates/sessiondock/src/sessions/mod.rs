@@ -580,7 +580,9 @@ impl SessionStore {
         &self,
         force: bool,
     ) -> Result<crate::runtime::NativeCatalog, SessionError> {
-        Ok(self.publish_within(force, OPEN_TTL)?.index.catalog())
+        // The catalog comes entirely from the immutable index. Decorating
+        // the full list here would also wait on metadata and trash I/O.
+        Ok(self.index.refresh_within(force, OPEN_TTL)?.catalog())
     }
 
     /// Validate an operator-chosen Claude node against the freshly opened

@@ -16,8 +16,11 @@ Test control (never token-checked, unaffected by `offline`):
   POST /__control  {"set": {...}} merges into the state, {"pop": [keys]} removes
   GET  /__state    the state (`gets`, `writes`, `uploads`, `frames`, flags)
 State keys mirror the fixture: offline, deleted, slow (seconds added to every
-/api answer), pad (filler bytes in each session row), token (what the node
-expects), term_delay, search_* (steps/delay/stop/prepare_delay/matches/
+/api answer), catalog_delay (sessions, live and terminal list only), meta_node_id,
+legacy_live (no meta, responsive live even with a slow catalog),
+updated_clients (client list after a manual update), pad (filler bytes in each
+session row), token (what the node expects), term_delay, term_capabilities,
+search_* (steps/delay/stop/prepare_delay/matches/
 incomplete/error/json/pool/scanned/truncated), pause_stream, stopped.
 """
 from __future__ import annotations
@@ -26,6 +29,7 @@ import argparse
 import base64
 import hashlib
 import json
+import select
 import struct
 import sys
 import threading
@@ -109,8 +113,17 @@ class NodeHandler(BaseHTTPRequestHandler):
             if s.get("slow"):
                 time.sleep(float(s["slow"]))
         s["gets"].append((u.path, q))
+        # Only catalog-backed reads stall. Stop waiting when the Hub closes
+        # its timed-out request so the fixture never writes to a broken pipe.
+        reads_catalog = u.path in ("/api/sessions", "/api/term/list") or (
+            u.path == "/api/live" and not s.get("legacy_live"))
+        if s.get("catalog_delay") and reads_catalog:
+            if select.select([self.connection], [], [], s["catalog_delay"])[0]:
+                return
         if u.path == "/api/meta":
-            return self._json({"mode": "local", "protocol": 1, "node_id": s["id"],
+            if s.get("legacy_live"):
+                return self._json({"error": "not found"}, 404)
+            return self._json({"mode": "local", "protocol": 1, "node_id": s.get("meta_node_id", s["id"]),
                                "build": BUILD, "hostname": s["name"]})
         if u.path == "/api/nodes":
             return self._json({"mode": "local", "nodes": []})
@@ -138,14 +151,14 @@ class NodeHandler(BaseHTTPRequestHandler):
                                "unavailable_reason": s.get("term_reason", ""),
                                "sources": s.get("term_sources", {"claude": True, "codex": True}),
                                "home": "/home/" + s["name"], "sessions": s.get("term_sessions", []),
-                               "pending": s["pending"]})
+                               "pending": s["pending"], **s.get("term_capabilities", {})})
         if u.path == "/api/term/models":
             model = s["name"] + "-" + q.get("source", [""])[0]
             return self._json({"models": [{"id": model, "name": model, "efforts": ["low", "high"]}],
                                "efforts": ["low", "high"]})
         if u.path == "/api/clients":
             # One Codex only, whose own newest-version lookup failed: the settings matrix shows 无
-            # for this machine's Claude and judges its Codex against the other machines.
+            # for this machine's Claude and has no local latest version for Codex.
             return self._json({"clients": s.get("clients", [
                 {"id": "codex-cli-v1", "source": "codex", "version": "0.1.0", "detail": "codex-cli 0.1.0",
                  "installed": True, "latest_state": "failed"}])})
@@ -299,6 +312,9 @@ class NodeHandler(BaseHTTPRequestHandler):
             dirs = s.get("dirs", ["/home/" + s["name"] + "/work"])
             return self._json({"directories": [p for p in body["paths"] if p.rstrip("/") in dirs]})
         s["writes"].append((u.path, body))
+        if u.path == "/api/clients/update" and "updated_clients" in s:
+            s["clients"] = s["updated_clients"]
+            return self._json({"started": True})
         if u.path == "/api/session/conversation":
             draft = {"revision": body.get("revision", 0) + 1, "value": body["value"]}
             session = draft["value"].get("session")

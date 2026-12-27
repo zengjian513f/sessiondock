@@ -188,8 +188,8 @@
   的完整关联需要额外证据，不能将部分观测视为完整计费。
   现行接口与后续计量口径见 [process-links.md](docs/process-links.md)。
 
-- [ ] 为 Windows/macOS 的外部（非 ptyhost 管理）CLI 补齐进程发现与强身份验证。
-  Windows 的受管 ptyhost 路径已经过实机验证，不应与此外部进程缺口混为一谈。
+- [ ] 补齐 macOS 外部 CLI 发现和 Windows 上缺少原生可执行文件、明确会话参数或文件占用证据的启动方式。
+  [Windows 已支持部分原生 CLI 发现与接管](docs/liveness.md#windows-native-cli-discovery)，未发现时保持外部状态未知。
 - [ ] 在 macOS 实机验证 sessiondock、ptyhost、文件原子替换、进程身份和终端生命周期；
   Linux 测试或 MSVC 交叉编译不能代替该验证。
 

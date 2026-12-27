@@ -702,13 +702,38 @@ function fmtSpan(start, end) {
   const [fromDay, fromClock] = split(from), [toDay, toClock] = split(to);
   return fromClock && toClock && fromDay === toDay ? `${from} → ${toClock}` : `${from} → ${to}`;
 }
+// Only drive and UNC paths treat backslashes as separators. Keep the original
+// cwd for filesystem actions, and use one spelling per directory for colors.
+function displayCwd(p) {
+  if (isWindowsDrivePath(p) || /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/.test(p)) {
+    const path = p.replaceAll('/', '\\').replace(/^\\\\\?\\UNC\\/i, '\\\\')
+      .replace(/^\\\\\?\\(?=[a-z]:\\)/i, '').replace(/\\+$/, '');
+    return /^[a-z]:$/i.test(path) ? path + '\\' : path;
+  }
+  return (p || '(未知)').replace(/^\/home\/[^/]+/, '~');
+}
+
+function cwdSeparator(path) {
+  return path.startsWith('\\\\') || isWindowsDrivePath(path) ? '\\' : '/';
+}
+
+function cwdParts(path) {
+  if (path === '/' || /^[a-z]:\\$/i.test(path)) return [path];
+  if (path.startsWith('\\\\')) {
+    const parts = path.slice(2).split('\\');
+    parts[0] = '\\\\' + parts[0];
+    return parts;
+  }
+  return path.split(cwdSeparator(path));
+}
+
 /** 家目录缩成 ~; 过长的路径中间省略, 首尾都是有信息量的部分。
  *  不能用 CSS direction:rtl 来截左边 —— bidi 会把开头的 "/" 挪到末尾。 */
 function shortCwd(p, max = 40) {
-  p = (p || '(未知)').replace(/^\/home\/[^/]+/, '~');
+  p = displayCwd(p);
   if (p.length <= max) return p;
-  const seg = p.split('/');
-  return seg.length > 3 ? `${seg[0]}/${seg[1]}/…/${seg.slice(-2).join('/')}` : p;
+  const seg = cwdParts(p);
+  return seg.length > 3 ? [seg[0], seg[1], '…', ...seg.slice(-2)].join(cwdSeparator(p)) : p;
 }
 
 const TIMELINE_PATH_CACHE_LIMIT = 8192;
@@ -717,7 +742,7 @@ function timelinePath(cwd) {
   const key = cwd || '';
   let hit = timelinePathCache.get(key);
   if (hit !== undefined) return hit;
-  hit = (key || '(未知)').replace(/^\/home\/[^/]+/, '~').replace(/\/+$/, '') || '/';
+  hit = displayCwd(key).replace(/\/+$/, '') || '/';
   if (timelinePathCache.size >= TIMELINE_PATH_CACHE_LIMIT) {
     timelinePathCache.delete(timelinePathCache.keys().next().value);
   }
@@ -759,7 +784,7 @@ let timelineScreen = {colors: new Map(), depths: new Map()};
 function timelineTintDepths(paths) {
   const byLeaf = new Map();
   for (const path of paths) {
-    const parts = path === '/' ? ['/'] : path.split('/');
+    const parts = cwdParts(path);
     if (!byLeaf.has(parts.at(-1))) byLeaf.set(parts.at(-1), []);
     byLeaf.get(parts.at(-1)).push([path, parts]);
   }
@@ -909,7 +934,9 @@ function timelinePathPlans(rows) {
   const paths = [...pathSet];
   const frequency = new Map(), peers = new Map();
   for (const path of paths) {
-    const parts = path.split('/'), leaf = parts.at(-1);
+    const parts = cwdParts(path), leaf = parts.at(-1);
+    // Match abbreviations against slash-joined components on both platforms.
+    const matchPath = parts.join('/');
     for (const part of new Set(parts)) frequency.set(part, (frequency.get(part) || 0) + 1);
     // Any matching abbreviation must contain every literal component. Index
     // those components so same-basename temporary directories do not require
@@ -918,11 +945,11 @@ function timelinePathPlans(rows) {
     const components = peers.get(leaf);
     for (const part of new Set(parts)) {
       if (!components.has(part)) components.set(part, new Set());
-      components.get(part).add(path);
+      components.get(part).add(matchPath);
     }
   }
   const plans = new Map(paths.map(path => {
-    const parts = path === '/' ? ['/'] : path.split('/');
+    const parts = cwdParts(path), matchPath = parts.join('/'), sep = cwdSeparator(path);
     const leaf = parts.at(-1), hidden = new Set(), labels = [timelineFullLabel(path)];
     // Repeated ancestors carry less information. Ties favor keeping the deeper
     // context. Never remove the root anchor or any part of the final directory.
@@ -939,7 +966,7 @@ function timelinePathPlans(rows) {
         .map(token => components.get(token)).reduce((a, b) => a.size <= b.size ? a : b);
       const pattern = candidates.size > 1 ? new RegExp('^' + tokens.map(token => token === null
         ? '(?:[^/]+/)*[^/]+' : token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('/') + '$') : null;
-      if (pattern && [...candidates].some(other => other !== path && pattern.test(other))) {
+      if (pattern && [...candidates].some(other => other !== matchPath && pattern.test(other))) {
         hidden.delete(i);
         continue;
       }
@@ -951,7 +978,7 @@ function timelinePathPlans(rows) {
         else if (hidden.has(j - 1)) shown.at(-1).to = j;
         else shown.push({text: '…', to: j});
       });
-      labels.push({text: shown.map(part => part.text).join('/'), parts: shown});
+      labels.push({text: shown.map(part => part.text).join(sep), parts: shown});
     }
     return [path, {leaf, labels}];
   }));
@@ -960,14 +987,15 @@ function timelinePathPlans(rows) {
 }
 
 function timelineFullLabel(path) {
-  const parts = path === '/' ? ['/'] : path.split('/');
+  const parts = cwdParts(path);
   return {text: path, parts: parts.map((text, to) => ({text, to}))};
 }
 
 function timelinePathMarkup(label, depth = 1) {
   const start = label.parts.at(-1).to + 1 - depth;
   const split = label.parts.findIndex(part => part.to >= start);
-  const prefix = label.parts.slice(0, split).map(part => part.text + '/').join('');
+  const sep = cwdSeparator(label.text);
+  const prefix = label.parts.slice(0, split).map(part => part.text + sep).join('');
   return (prefix ? `<span class="cwd-rest">${esc(prefix)}</span>` : '')
     + `<span class="cwd-leaf">${esc(label.text.slice(prefix.length))}</span>`;
 }
@@ -5088,6 +5116,14 @@ function composerExternalCli(uid, agent = null) {
   const live = sessionLiveStatus(uid);
   return !agent && live.live && !live.tmux && !live.sdk && !(typeof takenOver === 'function' && takenOver(uid));
 }
+function externalCliStatusUnknown(row) {
+  if (!row?.uid || row.agent_id || row.pending || row.source === 'shell') return false;
+  // Missing capability fields on older nodes retain their existing behavior.
+  const cap = HUB_MODE ? Nodes.capabilities[nodeOf(row.uid)] : SessionDockCapabilities.config;
+  return (cap?.live === false || cap?.live_partial === true)
+    && !S.liveExternalSdk.has(row.uid) && !SdkView.pending(row.uid)
+    && !sessionModeActive(row, 'cli') && !sessionModeActive(row, 'sdk');
+}
 function composerRunState(uid, agent, mode, view = null) {
   const row = agent ? {...sessionRunRow(uid), agent_id:agent} : sessionRunRow(uid);
   const historyOnly = SdkView.historyOnlyReason(uid, agent);
@@ -5098,13 +5134,15 @@ function composerRunState(uid, agent, mode, view = null) {
   const idle = mode === 'sdk' ? view?.readOnly || view?.openFailed
     : !agent && !sessionModeActive(row, 'cli');
   const discovering = mode === 'sdk' && SdkView.discovering;
+  const unknown = !discovering && idle && externalCliStatusUnknown(row);
   const status = !discovering && idle && !agent && S.lastKnownLive.has(uid)
     ? {text: '状态待确认', kind: 'warning'}
+    : unknown && !view?.openFailed ? {text: '外部状态未知', kind: 'warning'}
     : !discovering && !observingAgent && !externalAcp
     && (external || idle && !busy && !view?.openFailed)
     ? external ? {text: '正在外部CLI运行', kind: 'neutral'} : {text: '未运行', kind: 'idle'}
     : null;
-  return {row, historyOnly, observingAgent, external, externalAcp, busy, idle, discovering, status};
+  return {row, historyOnly, observingAgent, external, externalAcp, unknown, busy, idle, discovering, status};
 }
 function paintComposerRunControl(notice, uid, agent, mode, state) {
   if (!notice || !uid) return;
@@ -5127,7 +5165,8 @@ function paintComposerRunControl(notice, uid, agent, mode, state) {
     : external && mode === 'sdk' && !sessionStopCapable() ? '此节点不支持停止外部 CLI。'
     : sessionStartUnavailable(row, mode);
   button.disabled = busy || !!reason;
-  button.title = reason || `${action}${mode === 'sdk' ? ' SDK' : ' CLI'}会话`;
+  button.title = reason || (state.unknown ? '无法核实外部 CLI 状态，请先确认原窗口里的会话已退出。'
+    : `${action}${mode === 'sdk' ? ' SDK' : ' CLI'}会话`);
   button.onclick = () => runComposerSession(uid, agent, mode, external);
 }
 function paintComposerAgentStatus(notice, uid, agent, {row, historyOnly}) {
@@ -5170,7 +5209,7 @@ async function runComposerSession(uid, agent, mode, takeoverExternal = false) {
         // Use the existing exact native-session stop contract, then confirm
         // liveness before opening SDK. A failed/uncertain stop never launches.
         const result = await requestSessionStop(row);
-        if (result.stage === 'uncertain') throw new Error('停止结果不确定，请核对外部 CLI 后重试。');
+        if (result.stage === 'uncertain' || result.stopped === false) throw new Error('停止结果不确定，请核对外部 CLI 后重试。');
         await refreshLive(true);
         await loadTermList();
         if (sessionLiveStatus(uid).live || takenOver(uid))
@@ -5202,6 +5241,11 @@ async function toggleSessionRun(row, button = null, intent = null, mode = null, 
       if (row.pending) await stopPendingSession(row, button);
       else await stopSession(row, button, mode);
       return;
+    }
+    if (externalCliStatusUnknown(row)) {
+      if (!await appConfirm(`继续启动 ${mode.toUpperCase()} 模式吗？\n\n此会话可能仍在外部 CLI 中运行，当前节点无法核实。请先确认原窗口里的会话已退出，避免重复启动。`)) return;
+      // The confirmation only covers an unobserved launch, never a newly discovered takeover.
+      if ((!fromMenu && (S.sel !== row.uid || S.agent)) || !externalCliStatusUnknown(row)) return;
     }
     const other = mode === 'sdk' ? 'cli' : 'sdk';
     const replacing = sessionModesExclusive(row) && sessionModeActive(row, other);
@@ -5388,6 +5432,8 @@ async function requestSessionDelete(uid) {
 // OpenCode 会话在它自己的数据库里：直接删除（连同子会话），不进回收站。
 const opencodeDeleteNote = () => 'OpenCode 会话会从 OpenCode 直接删除（连同子会话），不进回收站，无法恢复。';
 const agyDeleteNote = () => 'Agy 会话会永久删除，不进回收站，无法恢复。';
+const externalDeleteNote = rows => rows.some(row => externalCliStatusUnknown(row))
+  ? '部分会话无法确认外部运行状态。请先确认对应的外部 CLI 已退出，再删除记录。\n\n' : '';
 const kiroDeleteNote = () => 'Kiro 会话会通过原生接口永久删除，不进回收站，无法恢复。';
 
 async function del(m) {
@@ -5395,7 +5441,7 @@ async function del(m) {
   const opencode = m.source === 'opencode';
   const agy = m.source === 'agy';
   const kiro = m.source === 'kiro';
-  if (!await appConfirm(`删除会话「${m.title}」?\n\n${opencode ? opencodeDeleteNote() : agy ? agyDeleteNote() : kiro ? kiroDeleteNote() : (m.fork_parent || forkChildren(m).length) ? '父会话将标记待删除并隐藏，可从回收站恢复。子会话仍可使用；最后一个子会话彻底删除后，父会话也会彻底删除。' : trashLocationNote()}`)) return;
+  if (!await appConfirm(`删除会话「${m.title}」?\n\n${externalDeleteNote([m])}${opencode ? opencodeDeleteNote() : agy ? agyDeleteNote() : kiro ? kiroDeleteNote() : (m.fork_parent || forkChildren(m).length) ? '父会话将标记待删除并隐藏，可从回收站恢复。子会话仍可使用；最后一个子会话彻底删除后，父会话也会彻底删除。' : trashLocationNote()}`)) return;
   closeWatch();                         // 先停 SSE，避免文件移走后 EventSource 自动重连 404
   const { response, data } = await requestSessionDelete(m.uid);
   if (!response.ok) {

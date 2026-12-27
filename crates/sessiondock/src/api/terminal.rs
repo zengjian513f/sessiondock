@@ -874,7 +874,9 @@ pub(super) fn collect_sdk_sessions(state: &AppState) -> Result<Vec<Value>, ApiEr
         .map_err(super::codex_sdk::rpc)?
         .unwrap_or_default();
     sdk_sessions.extend(state.native_sdks.pending());
-    if let Some(metadata) = &state.metadata {
+    if !sdk_sessions.is_empty()
+        && let Some(metadata) = &state.metadata
+    {
         metadata.snapshot().enrich(&mut sdk_sessions);
     }
     Ok(sdk_sessions)
@@ -919,6 +921,12 @@ async fn build_list_value(
         "codex_sdk": state.codex_sdk_available(),
         "native_sdks": state.native_sdks.capabilities(),
         "cli_chat_sources": state.capabilities["cli_chat_sources"],
+        "live": state.capabilities["live"],
+        "live_partial": state.capabilities["live_partial"],
+        "session_delete_tree": state.capabilities["session_delete_tree"],
+        "session_delete_tree_sources": state.capabilities["session_delete_tree_sources"],
+        "session_clone_local_codex": state.capabilities["session_clone_local_codex"],
+        "session_transfer": state.transfer.is_some(),
         "conversation_send": state.conversations.is_some(),
         "conversation_path_completion": state.conversations.is_some(),
         "sdk_sessions": sdk_sessions,

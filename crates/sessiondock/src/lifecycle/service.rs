@@ -303,7 +303,9 @@ impl LifecycleService {
                 .filter(|text| {
                     let path = text.trim();
                     if path.is_empty()
-                        || (path.starts_with('~') && path != "~" && !path.starts_with("~/"))
+                        || (path.starts_with('~')
+                            && path != "~"
+                            && !path[1..].starts_with(std::path::is_separator))
                     {
                         return false;
                     }

@@ -622,7 +622,7 @@ pub(super) fn build_identity_key(source: &str, sid: &str) -> Box<str> {
         return Box::from("");
     }
     let sid_lower = sid.to_ascii_lowercase();
-    if matches!(source, "agy" | "kiro" | "opencode") {
+    if cfg!(windows) || matches!(source, "agy" | "kiro" | "opencode") {
         let mut out = String::with_capacity(source.len() + 1 + sid_lower.len());
         out.push_str(source);
         out.push(':');

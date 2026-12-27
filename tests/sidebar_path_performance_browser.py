@@ -23,9 +23,10 @@ def main():
             page = browser.new_page(viewport={'width': 1400, 'height': 900})
             errors = []
             page.on('pageerror', lambda error: errors.append(str(error)))
-            page.route('**/api/sessions?*', lambda r: r.fulfill(json={'unchanged': True}))
+            page.add_init_script("localStorage.setItem('sessiondock.childMode', JSON.stringify('nested'))")
             page.goto(base, wait_until='networkidle')
             page.wait_for_function('S.sessions.length > 0 && T.listLoaded')
+            page.route('**/api/sessions?*', lambda r: r.fulfill(json={'unchanged': True}))
             page.evaluate('''() => {
               window.__regexCalls=0; const test=RegExp.prototype.test;
               RegExp.prototype.test=function(...args){__regexCalls++;return test.apply(this,args)};
@@ -33,13 +34,14 @@ def main():
               fitTimelineDirectories=function(...args){__fits++;return fit(...args)};
             }''')
             seed(page, rows, 'date')
+            page.wait_for_function('length => timelinePlanCache.plans.size === length', arg=len(rows))
             assert page.evaluate('__regexCalls') < 50000, page.evaluate('__regexCalls')
             # Verify abbreviation semantics against all peers, independently of
             # the candidate index. Every label must match only its source path.
             assert page.evaluate(r'''() => {
               const plans=timelinePlanCache.plans;
               for(const [path,plan] of plans) for(const label of plan.labels){
-                const pattern=new RegExp('^'+label.split('/').map(p=>p==='…'
+                const pattern=new RegExp('^'+label.text.split('/').map(p=>p==='…'
                   ? '(?:[^/]+/)*[^/]+' : p.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('/')+'$');
                 if(!pattern.test(path)) return false;
                 for(const peer of plans.keys()) if(peer!==path && pattern.test(peer)) return false;

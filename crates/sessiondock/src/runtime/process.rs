@@ -391,7 +391,7 @@ mod macos {
 }
 
 #[cfg(windows)]
-mod windows {
+pub(crate) mod windows {
     use super::{IdentityFailure, ProcessIdentity, StartTime};
     use std::ptr;
     use windows_sys::Win32::{
@@ -491,9 +491,19 @@ mod windows {
             });
         }
         let process = Handle(process);
+        identity(process.0, pid, check_owner)
+    }
+
+    // The caller holds the same open process object across the identity
+    // check and any subsequent operation. A PID alone is never authority.
+    pub(crate) fn identity(
+        process: HANDLE,
+        pid: u32,
+        check_owner: bool,
+    ) -> Result<ProcessIdentity, IdentityFailure> {
         let mut code = 0u32;
         // SAFETY: open handle with query rights; `code` receives the status.
-        if unsafe { GetExitCodeProcess(process.0, &mut code) } == 0 {
+        if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
             return Err(IdentityFailure::Unreadable);
         }
         if code != STILL_ACTIVE as u32 {
@@ -502,7 +512,7 @@ mod windows {
             return Err(IdentityFailure::NotVisible);
         }
         if check_owner {
-            let theirs = token_user(process.0, IdentityFailure::NotOwned)?;
+            let theirs = token_user(process, IdentityFailure::NotOwned)?;
             // SAFETY: the pseudo-handle needs no closing; token_user only
             // opens a token from it.
             let ours = token_user(unsafe { GetCurrentProcess() }, IdentityFailure::Unreadable)?;
@@ -517,7 +527,7 @@ mod windows {
         };
         let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
         // SAFETY: open handle with query rights; all four out-params are valid.
-        if unsafe { GetProcessTimes(process.0, &mut creation, &mut exit, &mut kernel, &mut user) }
+        if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) }
             == 0
         {
             return Err(IdentityFailure::Unreadable);

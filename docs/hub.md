@@ -70,6 +70,13 @@ WebSocket 后仍在同一 TLS 流上双向转发。HTTP 与 HTTPS 都继续受�
 否则 `online:false` 且 `offline_since = 首次失败时刻`；从未在线的节点第一次失败即离线。
 `state(nid)`、`offline(nid)`。搜索失败不改健康状态。
 
+DELTA（2026-12-27） 会话目录读取慢时，Hub 分开判断接口超时和机器离线。
+`/api/sessions`、`/api/live`、`/api/term/list` 等待超过单次超时的一半后，
+Hub 在原请求的等待时间内并行检查同一节点的 `/api/meta`，原请求完成时取消未完成的检查。
+若元数据已通过身份核对而原接口超时，节点仍在线，不累计离线次数。
+原接口仍记录超时，聚合答复保留 `errors` 和可用的 `stale` 行，元数据不会刷新会话快照及
+`last_seen`。原接口返回 HTTP 错误、响应无效或连接失败时仍按原规则处理。
+
 **缓存与快照**：`cache` 键 `(nid, path, urlencode(query))`，只存 200 且经
 `public_payload` 改写后的载荷，上限 128 条（先进先出，`/api/search` 不缓存）。
 内存载荷通过不可变 `Arc<Value>` 在注册表、聚合请求和磁盘快照写入任务之间共享；
@@ -111,7 +118,9 @@ DELTA：冻结 Python 基线 `Registry.save_snapshot` 在 `sig` 每次变化时�
 DELTA（2026-10-08）：清扫读取传 `online_only=1` 时，在选择阶段排除已知离线节点，
 不调用它们的聚合读取，也不返回离线快照；参数仅供 Hub 使用，不转发给节点。
 普通列表仍保留离线快照，当前在线但请求失败的机器仍报告读取错误。
-`recheck(node)` 用 `client.recheck`（5 s）探 `/api/live` 后 `nudge()`，返回是否在线。
+`recheck(node)` 用 `client.recheck`（5 s）请求受节点认证保护的 `/api/meta` 后
+`nudge()`。HTTP 200、`mode=local`、协议版本匹配且 `node_id` 与注册表一致时恢复在线。
+只有旧节点对该接口返回 404 或 405 才回退到原有的 `/api/live` 复查。
 
 **搜索** `/api/search`：始终以 `progress=1` 请求；`Content-Type` 非 NDJSON 时按 JSON 整读
 （旧节点）。逐行读（行间空闲上限 `client.search_idle` = 60 s，总量 64 MiB），

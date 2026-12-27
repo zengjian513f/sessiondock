@@ -331,23 +331,39 @@ fn build_merged_term_list(answers: &[Answer]) -> MergedTermList {
             Some(failure) => failure["error"].clone(),
             None => get("unavailable_reason", json!("")),
         };
-        capabilities.insert(
-            answer.node.id.clone(),
-            json!({
-                "enabled": answer.flag("enabled") && answer.ok(),
-                "unavailable_reason": reason,
-                "sources": get("sources", json!({})),
-                "codex_sdk": answer.ok() && get("codex_sdk", json!(false)) == true,
-                "native_sdks": if answer.ok() { get("native_sdks", json!({})) } else { json!({}) },
-                "cli_chat_sources": get("cli_chat_sources", Value::Null),
-                "conversation_send": answer.ok() && get("conversation_send", json!(false)) == true,
-                "conversation_path_completion": answer.ok() && get("conversation_path_completion", json!(false)) == true,
-                "bug_report": answer.ok() && get("bug_report", json!(false)) == true,
-                "bug_report_worker": answer.ok() && get("bug_report_worker", json!(false)) == true,
-                "resume_sources": if answer.ok() { get("resume_sources", json!({})) } else { json!({}) },
-                "home": get("home", json!("")),
-            }),
-        );
+        let mut cap = json!({
+            "enabled": answer.flag("enabled") && answer.ok(),
+            "unavailable_reason": reason,
+            "sources": get("sources", json!({})),
+            "codex_sdk": answer.ok() && get("codex_sdk", json!(false)) == true,
+            "native_sdks": if answer.ok() { get("native_sdks", json!({})) } else { json!({}) },
+            "cli_chat_sources": get("cli_chat_sources", Value::Null),
+            "conversation_send": answer.ok() && get("conversation_send", json!(false)) == true,
+            "conversation_path_completion": answer.ok() && get("conversation_path_completion", json!(false)) == true,
+            "bug_report": answer.ok() && get("bug_report", json!(false)) == true,
+            "bug_report_worker": answer.ok() && get("bug_report_worker", json!(false)) == true,
+            "resume_sources": if answer.ok() { get("resume_sources", json!({})) } else { json!({}) },
+            "home": get("home", json!("")),
+        });
+        // Older nodes omit these fields. Only a current, explicit false
+        // (or empty source list) declares a capability unavailable.
+        if answer.ok() {
+            for key in [
+                "live",
+                "live_partial",
+                "session_delete_tree",
+                "session_clone_local_codex",
+                "session_transfer",
+            ] {
+                if let Some(flag) = data.get(key).and_then(Value::as_bool) {
+                    cap[key] = Value::Bool(flag);
+                }
+            }
+            if data["session_delete_tree_sources"].is_array() {
+                cap["session_delete_tree_sources"] = data["session_delete_tree_sources"].clone();
+            }
+        }
+        capabilities.insert(answer.node.id.clone(), cap);
         if answer.ok()
             && let Some(entries) = data.get("sources").and_then(Value::as_object)
         {

@@ -28,6 +28,8 @@ mod kiro;
 mod matchers;
 mod scan;
 mod tree;
+#[cfg(windows)]
+mod windows;
 
 pub use matchers::{
     SPAWN_ENV, SessionRoots, cli_family, cli_name, command_sids, is_cli, is_kiro_acp_cmd,
@@ -41,4 +43,6 @@ pub use tree::{ANCESTRY_DEPTH, ProcTree};
 
 // Sibling helpers (`activity`, `claude`, `droid`, `kiro`) import these from `super`.
 use matchers::{argv0_of, is_grok_agent_host_stdio_cmd};
-use tree::{PidStr, hash_str, lock, process_stamp};
+#[cfg(unix)]
+use tree::{PidStr, lock};
+use tree::{hash_str, process_stamp};

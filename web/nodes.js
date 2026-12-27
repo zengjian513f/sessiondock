@@ -648,6 +648,10 @@ async function newNodeExistingDirs(paths, node = newNodeId()) {
 }
 
 async function newNodeHasDir(path, node = newNodeId()) {
+  // 盘符根目录和 UNC 共享本身不一定有可列举的父目录，按原路径精确检查。
+  if (windowsSessionDir(path) || path.startsWith('~\\')) {
+    return (await newNodeExistingDirs([path], node)).includes(path);
+  }
   const value = path.length > 1 ? path.replace(/\/+$/, '') : path;
   if (value === '/' || value === '~') return true;
   if (!canCompleteCwd(value)) return false;

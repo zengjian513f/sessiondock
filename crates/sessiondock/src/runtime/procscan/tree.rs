@@ -402,6 +402,47 @@ impl ProcTree {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn windows(entries: &BTreeMap<u32, (String, u32, u64)>) -> Self {
+        let mut memo = Memo::default();
+        for (&pid, (name, parent, ticks)) in entries {
+            // A parent PID may have been recycled. Do not bridge that gap.
+            let ppid = entries
+                .get(parent)
+                .filter(|(_, _, t)| t <= ticks)
+                .map_or(0, |_| *parent);
+            memo.parents.insert(
+                pid,
+                Some(Parent {
+                    name: Arc::from(name.as_str()),
+                    ppid,
+                }),
+            );
+            memo.starts.insert(
+                pid,
+                Some(*ticks as f64 / ProcClock::FILETIME_PER_SECOND as f64),
+            );
+            memo.start_ticks.insert(pid, Some(*ticks));
+            // Retain only the image name, never the user's prompt or flags.
+            memo.cmdlines.insert(pid, Some(Arc::from(name.as_str())));
+            memo.spawn_env.insert(pid, empty_spawn_env());
+            memo.codex_app_servers.insert(pid, false);
+        }
+        Self {
+            root: "/proc".into(),
+            clock: Some(ProcClock {
+                boot_time: 0,
+                ticks_per_second: ProcClock::FILETIME_PER_SECOND,
+            }),
+            opened_epoch: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0., |d| d.as_secs_f64()),
+            pids: Mutex::new(Some(entries.keys().copied().collect())),
+            shared_memo: None,
+            memo: Mutex::new(memo),
+        }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

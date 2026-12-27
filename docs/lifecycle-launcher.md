@@ -141,76 +141,83 @@ pages' terminal leases keep their confirmation behavior. See
 
 ## Client versions and manual updates
 
-The Machines settings tab has an AI client matrix below the machine list: one
-row per enabled machine, one column per client installed on at least one of
-them. A cell shows only the installed version and an `↑` update button:
-highlighted when a newer version is known, plain when the version is the
-newest, and faded while that is unknown; the newest version, the lookup state
-and the last update's outcome are in the cell's tooltip. A client is judged
-against the highest of every machine's newest version and installed version
-for that client, so a machine whose own lookup failed, or that runs an older
-build than another machine, still shows as upgradable; it shows as newest only
-when some machine's lookup answered. `无` means that machine lacks the
-client; a whole row reads `…` while loading and `离线` when the machine is
-offline or cannot be read (reason in the tooltip). An update fails only when
-its command exits non-zero, times out or cannot start.
-`GET /api/clients` runs each profile's executable with its fixed `args` plus
-`--version` (10 s each, in parallel, under lifecycle admission) and answers
-`{clients:[{id, source, version?, detail, installed, latest?, latest_state?, update?}]}`:
-`detail` is the first output line and `version` its first `1.2.3`-shaped word.
+The Machines tab queries each enabled machine for its configured AI clients.
+The Hub uses the explicit `/api/nodes/<id>/api/clients…` proxy even if the
+machine was previously marked offline. The matrix has one row per enabled
+machine and an `↑` button beside each available client version.
+
+**DELTA (release channels).** The arrow compares the installed version with
+`latest` from the **same profile on the same machine**. Grok's `stable` and
+`unified` builds, for instance, can assign different numbers to the same
+public release. Only a confirmed newer version highlights the arrow. A missing
+version or a pending or failed lookup leaves the comparison unknown, even
+when the response includes an older cached lookup.
+
+`GET /api/clients` runs each non-shell profile's executable with `--version`
+(10 s each, in parallel, under lifecycle admission) and returns
+`{clients:[{id, source, version?, detail, installed, latest?, latest_state?, update?}]}`.
+On success `detail` is the first nonempty output line and `version` its first
+`1.2.3`-shaped word. If the probe cannot start, times out or exits nonzero,
+`installed` is false. A diagnostic in `detail` cannot supply a version.
 Installed-version answers, including missing commands, are cached per profile
 for 60 s after a probe finishes. Concurrent requests share one probe per
-profile; polling and reopening settings reuse its answer. An expired answer
-is refreshed on the next request. Background version checks (including startup
-availability and model-catalog checks), latest-version lookups and updates use
-Windows `CREATE_NO_WINDOW`, so these commands do not create desktop consoles.
-A profile whose command is missing (the picker's 126/127 rule) is
-`installed:false` and gets no cell. `latest` is the newest version on the
-channel the CLI's own updater follows, looked up with `curl` in the profile's
-environment (so its proxy applies): Claude's npm dist-tag named by
-`autoUpdatesChannel` in its `settings.json` (default `latest`), Codex's npm
-`latest`, OpenCode's `opencode.ai/update/api/latest/cli/npm`, and Grok's own
-`update --check --json`. Agy reads `version` from its official updater's
-platform manifest (`manifests/{os}_{arch}{suffix}.json`; macOS uses `darwin`,
-x86_64 uses `amd64`, aarch64 uses `arm64`, and Linux musl adds `_musl`) at
-`antigravity-cli-auto-updater-974169037036.us-central1.run.app`. This is a
-read-only lookup; Agy manual updates use `agy update`. These paths are
-implemented; local and Hub browser tests cover update success/failure using synthetic CLIs ([Agy](agy.md)).
-The lookup crosses the network, so it runs on its own
-thread and the answer never waits for it: `latest` is the last answer that
-arrived (a failed lookup never erases it), and `latest_state` is `pending`
-while a lookup runs or `failed` when the last one failed. A lookup starts when
-the answer is older than 10 minutes, or 1 minute after a failure; curl
-connects within 4 s, gives up after 8 s and retries twice. The page keeps
-polling every 2 s while any lookup is pending, and compares versions by
-numeric parts.
+profile. An expired answer is refreshed on the next request. Version probes
+and updates use the profile's fixed arguments, omitting Kiro's chat and
+engine selection arguments. On Windows, background version checks (including
+startup availability and model-catalog checks), latest-version lookups and
+updates use `CREATE_NO_WINDOW` to avoid opening desktop consoles.
+
+The node looks up `latest` in the profile's environment. Grok's
+`update --check --json` must succeed and report no error for the node to
+use `latestVersion`. Droid and OMP use `update --check`. Kiro has no latest
+version lookup. The HTTP lookups use `curl` with the profile's proxy. Claude
+reads the npm dist-tag named by `autoUpdatesChannel` in `settings.json`
+(default `latest`), Codex and CodeBuddy use npm `latest`, and OpenCode uses
+`opencode.ai/update/api/latest/cli/npm`. [Agy](agy.md) reads `version`
+from the official updater's `manifests/{os}_{arch}{suffix}.json` at
+`antigravity-cli-auto-updater-974169037036.us-central1.run.app`. macOS uses
+`darwin`, x86_64 uses `amd64`, aarch64 uses `arm64`, and Linux musl adds `_musl`.
+The read-only lookup runs in the background. The response retains the last
+successful `latest` and sets `latest_state` to `pending` during a lookup or
+`failed` after an error. The next lookup is due after 10 minutes on success
+or 1 minute on failure. Curl has a 4 s connect timeout, an 8 s total timeout
+per attempt and two retries. The page polls every 2 s while a lookup is pending.
 
 `POST /api/clients/update {id}` claims that profile's update slot (404
 `unknown_client` for an unknown or shell ID, 409 `client_update_running` while
-one runs) and answers `{started:true}` at once. The update runs on its own
-thread, holds no admission, and executes the profile's executable, `args` and
-environment plus `update`: Claude, Codex, Grok and OpenCode all install without
-asking under that name. Stdin is closed, the working directory is the profile's
-`HOME`, the whole process group is killed after 600 s, and output pipes left
-open by a background process are read for at most 5 s after exit. `before` and
-`after` come from `--version` probes run just before and after the update;
-both replace the installed-version cache immediately, even if the update fails.
-`ok` comes from its exit status alone. The latest outcome per profile
-(`running, started_at, finished_at, ok, code, before, after, output`, where
-`output` is the last 4000 characters of stdout then stderr with terminal
-escapes and carriage-return redraws removed) stays in memory until the service
-restarts. Clicking update immediately shows `…` and disables that button
-through matrix refreshes. After the request is accepted, or the node reports
-`client_update_running`, the page polls every 2 s until it can show the result
-in the Machines note. The Hub reaches each machine through the explicit
-`/api/nodes/<id>/api/clients…` proxy. Running sessions keep the binary they
-started with; new launches resolve the executable again.
+one runs). The immediate `{started:true}` response confirms acceptance.
+A background thread runs the profile's executable with `update` outside
+lifecycle admission. Stdin is closed. A configured `HOME` that exists as a
+directory becomes the working directory. After 600 s the node ends the child
+process and, on Unix, its process group. It waits at most 5 s for pipes left
+open after exit. Running sessions keep their original binary. New launches
+resolve the executable again.
 
-DELTA (update feedback): an updater's successful exit confirms the command
-completed. If the version remains unchanged, the page reports the version
-the profile still sees. It says the client is already current only when the
-node's last published-version lookup confirms it. If the probe could not read
-the installed version, the page says so.
+**DELTA (update results).** Each profile reports its latest task in `update`.
+The node records `running`, `started_at`, `finished_at`, `ok`, `code`, `before`,
+`after` and `output` as they become available. `ok` records whether the updater
+exited successfully. A failed start, timeout or nonzero exit sets it to false.
+The `--version` probes before and after the command refresh the installed
+version cache even on update failure. The page reports an unchanged or unreadable
+version separately and requires a successful channel lookup to say the
+client is current. The node joins stdout and stderr in that order, removes
+terminal escapes and progress redraws, redacts sensitive values and retains
+the last 4000 bytes at a UTF-8 boundary.
+
+With `SESSIONDOCK_STATE_DIR` set, the node saves the latest task per profile
+in `client-updates.json` under that directory. Without it, results stay in
+memory. A write failure logs a warning and lets the update continue. If the
+service restarts with a task recorded as running, the node reports
+`running:false`, `interrupted:true` and an unknown outcome, leaving `ok`,
+`code` and `finished_at` unset. Check the current version before retrying.
+The node does not replay the command on restart.
+
+Clicking the arrow disables it and shows `…`. The page distinguishes a
+rejected request from an unconfirmed submission. After acceptance or
+`client_update_running`, the page polls every 2 s. A failed poll leaves
+the result pending. When contact resumes, the page reports the result or
+an unknown outcome if the record has disappeared. The Machines tab keeps
+separate results for each machine and client.
 
 The child inherits the service environment, then applies `env` and
 `env_remove`. Session-lineage variables are cleared:
@@ -242,6 +249,14 @@ symlinks, hides dot entries until `.` is typed, sorts case-insensitively and
 then by original spelling, and returns at most 50 rows (default 24). The
 4096-character completion-input check remains. Empty, relative, missing,
 inaccessible, and `~other` completion inputs return an empty list.
+
+**DELTA (Windows paths).** Tab completion on a Windows node accepts drive
+paths such as `C:\work\` and `C:/work/`, UNC shares such as `\\server\share\`,
+and `~\`. It matches the last component without regard to case, keeps the
+typed parent path and appends the last separator used in the input. On Unix
+a backslash remains part of the filename. The new-session picker uses
+`POST /api/term/check-dirs` to check a Windows directory directly on the
+selected node, including a drive root or share with no listable parent.
 
 ## Launch identity
 

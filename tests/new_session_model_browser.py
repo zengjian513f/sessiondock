@@ -204,11 +204,49 @@ def check_catalog_source_change(browser, base):
         context.close()
 
 
+def check_windows_directories(page, node_id, history_dir):
+    # The Hub can show a Windows history row alongside suggestions persisted
+    # per node. Never ask the Linux test host to resolve these Windows paths.
+    recent_dir = r"\\files\team share\项目"
+    page.wait_for_function("dir => S.sessions.some(s => s.cwd === dir)", arg=history_dir)
+    page.evaluate("([id, dir]) => store.set('newDirs.' + id, [dir])", [node_id, recent_dir])
+    completions = {
+        r"C:\Users\测试 用户\D": "C:\\Users\\测试 用户\\Desktop\\",
+        "D:/Work Space/Pr": "D:/Work Space/Projects/",
+        r"\\files\team share\项": recent_dir + "\\",
+        r"~\Do": "~\\Documents\\",
+    }
+
+    def complete(route):
+        query = parse_qs(urlsplit(route.request.url).query)
+        path = query["path"][0]
+        rows = [completions[path]] if query.get("node") == [node_id] and path in completions else []
+        route.fulfill(json={"directories": rows})
+
+    page.route("**/api/term/complete-dir?*", complete)
+    open_dialog(page)
+    hit_select(page.locator("#new-node"), node_id)
+    field = page.locator("#new-cwd")
+    recent = page.locator('#new-cwd-options [data-cwd-kind="recent"]')
+    for path in (recent_dir, history_dir):
+        recent.get_by_text(path, exact=True).click()
+        expect(field).to_have_value(path)
+        page.locator("#new-cwd-clear").click()
+    for prefix, completed in completions.items():
+        hit_fill(field, prefix)
+        field.press("Tab")
+        expect(field).to_have_value(completed)
+        expect(field).to_be_focused()
+    page.locator("#new-session-dialog .modal-cancel").click()
+
+
 def check_shared_effort(browser, binary, root):
     (root / "hub").mkdir(mode=0o700)
     nodes = [FakeNode("a" * 32, "NodeA"), FakeNode("b" * 32, "NodeB")]
     hub = Hub(binary.parent / "sessiondock-hub", root / "hub", nodes)
     try:
+        history_dir = r"C:\Work Space\示例"
+        nodes[0].set(row={**nodes[0].state()["row"], "cwd": history_dir})
         hub.start()
         context = browser.new_context(service_workers="block")
         catalog = {"models": [
@@ -243,6 +281,7 @@ def check_shared_effort(browser, binary, root):
         choose_model(page, "Shared A")
         expect(page.locator("#new-effort")).to_have_value("low")
         page.keyboard.press("Escape")
+        check_windows_directories(page, nodes[0].nid, history_dir)
         context.close()
     finally:
         hub.stop()
@@ -751,6 +790,7 @@ def main():
         browser.close()
         pw.stop()
     print("PASS new_session_model_browser: claude/codex/grok/opencode catalogs, per-model effort shared across nodes, "
+          "Windows history and recent folders, drive and UNC Tab completion, "
           "drag selection outside keeps the dialog and text, backdrop/cancel/close/Escape dismiss (desktop + phone), "
           "steady row across sources, search above ten, argv and pre-created session carry the model, phone wrap, "
           "keyboard selection and wrapping, empty-result Enter, clearing search, Escape focus, stale catalog isolation, "

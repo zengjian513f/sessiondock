@@ -1,11 +1,33 @@
-# External CLI liveness: the `/proc` scan
+# External CLI liveness
 
-The process scan sits next to the managed
-host observations ([processes.md](processes.md)). On platforms with
-native process discovery, `/api/live` exposes the complete set the
-frontend expects (`capabilities.live: true`).
+The process scan complements [managed host observations](processes.md).
+Check both `capabilities.live` and `capabilities.live_partial` for the
+session's node. Only a complete scan can establish absence.
 
-## Scope
+## Windows native CLI discovery
+
+DELTA. With the default process provider Windows reports `live:true`,
+`live_partial:true` and `/api/live` returns `partial:true`. The scanner
+enumerates same-user processes, checks the native executable and creation
+time, and parses Windows argument boundaries. An explicit session selector
+or a matching handle to a known session file can identify a CLI. Open file
+evidence takes precedence over a stale resume argument after a fork. Files
+come from the session index, including Grok event files and leases and Agy
+presence locks and chat databases. A directory alone or a session ID in
+prompt text cannot identify an owner. Shared server commands and sdkhost
+descendants are excluded. Wrappers and clients without either form of
+evidence can remain unknown.
+
+An explicit stop or confirmed takeover requires fresh evidence. A shared
+owner blocks individual process termination. Before terminating any target,
+the service checks all selected process handles against the observed user,
+image family and creation time. It waits for exit on the same handles and
+checks for an external owner again before CLI takeover proceeds. A failed
+or unconfirmed stop blocks the SDK handoff. No process group is signalled.
+When detection is partial, the UI warns before starting or deleting an
+unobserved session. Cancelling leaves the original CLI and draft untouched.
+
+## Linux process scan
 
 - `SESSIONDOCK_PROC_ROOT=<dir>` (default `/proc`) is the process table to read;
   tests point it at a synthetic tree.
@@ -17,8 +39,7 @@ frontend expects (`capabilities.live: true`).
 - On a target without native process discovery, `/api/live` reports
   `scan: {status: "unsupported_platform"}`, `capabilities.live` stays false and
   managed observations remain available. External checks return no PID evidence
-  and therefore never signal a process. A Windows provider may
-  be added independently of the HTTP and lifecycle contract.
+  and therefore never signal a process.
 
 The scan is read-only: it lists the table, reads `cmdline` of every process,
 and `environ`, `cwd` and `fd/*` links of the processes whose command line

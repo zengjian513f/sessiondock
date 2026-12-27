@@ -67,13 +67,17 @@ del /q "%SRC%\.deploy-test.log" >nul 2>&1
 echo TEST_OK
 :build
 echo ===BUILD===
-for %%N in (@BINS@) do call :mtime %%N BEFORE
-"%TC%\cargo.exe" build --release --locked @PKGS@ @BIN_FLAGS@ > "%SRC%\.deploy-build.log" 2>&1
+rem Remove only the selected build outputs, never a running or staged image.
+rem Cargo restores a current artifact from deps even on an incremental build.
+for %%N in (@BINS@) do (
+  if exist "%SRC%\target\release\%%N.exe" del /q "%SRC%\target\release\%%N.exe"
+  if exist "%SRC%\target\release\%%N.exe" ( echo BUILD_OUTPUT_BUSY %%N & exit /b 16 )
+)
+"%TC%\cargo.exe" build --release --locked --target-dir "%SRC%\target" @PKGS@ @BIN_FLAGS@ > "%SRC%\.deploy-build.log" 2>&1
 set "RC=%ERRORLEVEL%"
 call :tail "%SRC%\.deploy-build.log" 25
 del /q "%SRC%\.deploy-build.log" >nul 2>&1
 if not "%RC%"=="0" ( echo BUILD_FAILED rc=%RC% & exit /b 16 )
-for %%N in (@BINS@) do call :mtime %%N AFTER
 echo ===STAGE===
 for %%N in (@BINS@) do call :stage %%N || exit /b 17
 echo BUILD_OK
@@ -86,15 +90,6 @@ if exist "%PY%" (
   exit /b 0
 )
 powershell -NoProfile -Command "Get-Content -LiteralPath '%~1' -Tail %2"
-exit /b 0
-
-:mtime
-if not exist "%SRC%\target\release\%1.exe" ( echo MTIME_%2 %1 0 & exit /b 0 )
-if exist "%PY%" (
-  for /f "usebackq delims=" %%T in (`"%PY%" -c "import os,sys;print(os.stat(sys.argv[1]).st_mtime_ns)" "%SRC%\target\release\%1.exe"`) do echo MTIME_%2 %1 %%T
-  exit /b 0
-)
-for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "(Get-Item -LiteralPath '%SRC%\target\release\%1.exe').LastWriteTimeUtc.Ticks"`) do echo MTIME_%2 %1 %%T
 exit /b 0
 
 :stage

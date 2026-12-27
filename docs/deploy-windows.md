@@ -90,7 +90,7 @@ python3 deploy/deploy.py rollback --targets <name> --backup <SD_RUNTIME>\backup-
   `build.cmd` 渲染 `TEST=1`，在解压之后、构建之前对选定软件包运行 `cargo.exe check <selected packages> --all-targets --locked`
   （`TEST_FAILED` → 退出码 18，该目标 `FAILED`，什么都没暂存；日志 `<SD_SOURCE>\.deploy-test.log`），
   处理器还要求输出里有 `TEST_OK`；除退出码外
-  还比较 `target\release\sessiondock.exe` 构建前后的 mtime，编译过但文件没更新即失败；产物
+  构建前仅清除源码目录 `target\release` 下本次选择的可执行文件，构建后逐个确认已生成。未选择的暂存文件不参与替换。产物
   `copy /y` 成 `bin\sessiondock.new.exe`，附带 `sessiondock.new.exe.version` 日期版本标记；web 快照 zip
   解到 `web.staging\`。
 - backup：`backup.cmd` 拷 `bin\*.exe`、`robocopy /MIR` 整个 `web\`（robocopy 退出码 < 8 为成功）。

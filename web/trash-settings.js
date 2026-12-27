@@ -162,9 +162,8 @@ const MACHINE_COLORS = [
 ];
 
 function machineTargets() {
-  if (typeof T === 'undefined' || !T.listLoaded) return [];
   if (!HUB_MODE) {
-    return T.enabled
+    return SessionDockCapabilities.config.terminal_create === true || typeof T !== 'undefined' && T.enabled
       ? [{id: '', name: '本机', color: '', online: true, local: true, enabled: true}] : [];
   }
   // 按注册表顺序列全部机器，停用的原位留着（只剩勾选框能把它接回来），不往后挪
@@ -185,10 +184,19 @@ function setMachineNote(text, isError = false) {
   note.dataset.state = isError ? 'error' : 'ok';
 }
 
-function renderMachineSettings() {
+function renderMachineSettings(refreshClients = false) {
   renderClientMatrix();
   const rows = $('#machine-rows');
   const targets = machineTargets();
+  // 会话列表超时不代表客户端接口不可达。首次拿到机器或重新打开此页时独立读取。
+  if (refreshClients && HUB_MODE && !targets.length) {
+    void loadNodes().then(() => renderMachineSettings()).catch(() => {});
+  }
+  for (const target of targets) {
+    const entry = machineClients.get(target.id);
+    if (target.enabled !== false && (refreshClients || !entry)
+        && !entry?.loading && !machineClientPolls.has(target.id)) void loadMachineClients(target);
+  }
   const active = document.activeElement;
   // 正在输入机器名时不要重绘，否则光标和未提交的文字都会没；拖动中也不能换 DOM
   if (active && rows.contains(active) && active.tagName === 'INPUT' && active.type === 'text') return;
@@ -363,34 +371,87 @@ function clientName(client) {
   return SOURCES[client.source]?.name || client.source;
 }
 
-function clientUpdateSummary(target, client) {
+function clientUpdateSummary(target, client, readError = '') {
   const update = client.update || {};
   const name = `${target.name}：${clientName(client)}`;
+  if (update.running) return readError
+    ? `${name} 更新已受理，暂时无法读取更新结果（${readError}），正在重试。`
+    : `${target.name}：正在更新 ${clientName(client)}…`;
+  if (update.interrupted || update.ok == null) return `${name} 更新结果未知，请核对当前版本。`;
   if (update.ok) {
     const version = update.after;
     if (!version) return `${name} 更新命令已完成，未读到当前版本。`;
     if (update.before && update.before !== version) return `${name} 已更新 ${update.before} → ${version}。`;
-    if (client.latest && compareVersions(version, client.latest) >= 0) {
+    if (client.latest && !client.latest_state && compareVersions(version, client.latest) >= 0) {
       return `${name} 已是最新版本 ${version}。`;
     }
     return `${name} 更新命令已完成，当前${update.before ? '仍' : '版本'}为 ${version}。`;
   }
-  const last = String(update.output || '').trim().split('\n').pop() || '';
+  const lines = String(update.output || '').trim().split('\n');
+  const reason = lines.find(line => /error|failed|denied|timed? out|失败|错误|无法|超时|已终止/i.test(line))
+    || lines.at(-1);
   const code = update.code == null ? '' : `（退出码 ${update.code}）`;
-  return `${name} 更新失败${code}${last ? `：${last}` : '。'}`;
+  return `${name} 更新失败${code}${reason ? `：${reason}` : '。'}`;
+}
+
+// 每个客户端保留独立结果。即使更新后探测不到可执行文件、矩阵中只剩“无”，也能查看命令输出。
+function renderClientResults(box, machines) {
+  let panel = $('#client-results');
+  if (!panel) {
+    panel = document.createElement('details');
+    panel.id = 'client-results';
+    panel.className = 'setting-note';
+    panel.append(document.createElement('summary'));
+    box.after(panel);
+  }
+  const previous = new Map([...panel.querySelectorAll('details')].map(item => [item.dataset.key, item]));
+  for (const target of machines) {
+    const entry = machineClients.get(target.id);
+    if (!entry) continue;
+    for (const client of entry.results.values()) {
+      const key = JSON.stringify([target.id, client.id]);
+      let item = previous.get(key);
+      if (!item) {
+        item = document.createElement('details');
+        item.dataset.key = key;
+        item.className = 'setting-note';
+        item.append(document.createElement('summary'), document.createElement('pre'));
+        panel.append(item);
+      }
+      previous.delete(key);
+      const update = client.update;
+      item.dataset.state = (update.running ? entry.error : !update.ok) ? 'error' : 'ok';
+      const summary = clientUpdateSummary(target, client, entry.error);
+      if (item.firstChild.textContent !== summary) item.firstChild.textContent = summary;
+      const time = update.started_at ? new Date(update.started_at * 1000).toLocaleString('zh-CN') : '';
+      const detail = [time, update.output, !client.installed && client.detail].filter(Boolean).join('\n');
+      if (item.lastChild.textContent !== detail) item.lastChild.textContent = detail;
+    }
+  }
+  for (const item of previous.values()) item.remove();
+  const count = panel.childElementCount - 1;
+  panel.hidden = !count;
+  panel.firstChild.textContent = `最近更新（${count}）`;
 }
 
 function scheduleMachineClients(target) {
   clearTimeout(machineClientPolls.get(target.id));
   machineClientPolls.delete(target.id);
-  // 更新在跑、或那台机器还在查最新版本（走外网，可能慢）时继续轮询
-  if (!(machineClients.get(target.id)?.clients || [])
-    .some(client => client.update?.running || client.latest_state === 'pending')) return;
-  machineClientPolls.set(target.id, setTimeout(() => void loadMachineClients(target), CLIENT_POLL_MS));
+  const entry = machineClients.get(target.id);
+  if (![...entry.results.values()].some(client => client.update.running)
+      && (entry.error || !entry.clients?.some(client => client.latest_state === 'pending'))) return;
+  machineClientPolls.set(target.id, setTimeout(() => {
+    machineClientPolls.delete(target.id);
+    if (entry.error && (!$('#settings-dialog').open || $('#settings-machines').hidden)) return;
+    const current = machineTargets().find(item => item.id === target.id && item.enabled !== false);
+    if (current) void loadMachineClients(current);
+  }, CLIENT_POLL_MS));
 }
 
 function machineClientEntry(target) {
-  const entry = machineClients.get(target.id) || {clients: null, error: '', seq: 0, submitting: new Set()};
+  const entry = machineClients.get(target.id) || {
+    clients: null, error: '', seq: 0, submitting: new Set(), results: new Map(),
+  };
   machineClients.set(target.id, entry);
   return entry;
 }
@@ -406,21 +467,33 @@ async function loadMachineClients(target) {
     const response = await fetch(appUrl(machineApi(target, 'api/clients')), {cache: 'no-store'});
     const data = await response.json().catch(() => ({}));
     if (seq !== entry.seq) return;
+    entry.offline = data.node_offline || [502, 503, 504].includes(response.status);
     if (response.status === 404 && !data.code) throw new Error('这台机器的 SessionDock 版本不支持查看客户端');
     if (!response.ok || data.error) throw new Error(data.error || `请求失败（HTTP ${response.status}）`);
-    const before = new Map((entry.clients || []).map(client => [client.id, client]));
-    entry.clients = Array.isArray(data.clients) ? data.clients : [];
+    if (!Array.isArray(data.clients)) throw new Error('未收到客户端列表');
+    const recovering = !!entry.error;
+    entry.clients = data.clients;
     entry.error = '';
-    // 本页看着跑完的更新才报结果；打开设置时早已结束的只留在悬停提示里
-    for (const client of entry.clients) {
-      if (!entry.submitting.has(client.id) && before.get(client.id)?.update?.running
-          && client.update && !client.update.running) {
-        setMachineNote(clientUpdateSummary(target, client), !client.update.ok);
+    // 刚提交的更新可能在第一次读取时就已结束。旧节点重启、配置撤销时也可能找不到记录。
+    for (const [id, previous] of entry.results) {
+      if (!previous.update.running || entry.submitting.has(id)) continue;
+      const found = entry.clients.find(client => client.id === id);
+      const current = found?.update ? found : {...previous,
+        update: {interrupted: true, output: '节点未返回本次更新记录。'}};
+      if (!current.update.running || recovering) {
+        setMachineNote(clientUpdateSummary(target, current), !current.update.running && !current.update.ok);
       }
+      entry.results.set(id, current);
+    }
+    for (const client of entry.clients) {
+      if (client.update && !entry.submitting.has(client.id)) entry.results.set(client.id, client);
     }
   } catch (error) {
     if (seq !== entry.seq) return;
     entry.error = error.message || String(error);
+    for (const client of entry.results.values()) {
+      if (client.update.running) setMachineNote(clientUpdateSummary(target, client, entry.error), true);
+    }
   } finally {
     if (seq === entry.seq) entry.loading = false;
   }
@@ -449,21 +522,8 @@ function renderClientMatrix() {
   const sources = Object.keys(SESSIONDOCK_CLIS).filter(source =>
     machines.some(target => installed(machineClients.get(target.id)).some(client => client.source === source)));
   box.textContent = '';
+  renderClientResults(box, machines);
   if (!machines.length) return;
-  // 同一个软件的参照版本：各机器查到的最新版本与各机器已装版本中最大的。一台
-  // 机器没查到（外网慢或失败）时借用别的机器的结果；别的机器装得更新也说明能升级。
-  const reference = {};
-  const published = new Set();   // 至少一台机器查到了最新版本的软件
-  for (const target of machines) {
-    for (const client of installed(machineClients.get(target.id))) {
-      if (client.latest) published.add(client.source);
-      for (const version of [client.latest, client.version]) {
-        if (version && (!reference[client.source] || compareVersions(version, reference[client.source]) > 0)) {
-          reference[client.source] = version;
-        }
-      }
-    }
-  }
   const table = document.createElement('table');
   table.className = 'client-matrix';
   const head = table.createTHead().insertRow();
@@ -479,15 +539,16 @@ function renderClientMatrix() {
     row.dataset.machine = target.id;
     const name = document.createElement('th');
     name.scope = 'row';
+    name.title = target.name;
     const swatch = document.createElement('span');
     swatch.className = 'machine-swatch';
     swatch.dataset.nodeColor = target.color;
     name.append(swatch, document.createTextNode(target.name));
     row.append(name);
     const entry = machineClients.get(target.id);
-    // 连不上这台机器就是离线；"失败"只留给更新命令本身（退出码非 0）
-    const unreachable = target.online === false || (entry?.error && !entry.clients);
-    const status = unreachable ? '离线' : !entry || (entry.loading && !entry.clients) ? '…' : '';
+    const pending = entry && [...entry.results.values()].some(client => client.update.running);
+    const status = entry?.error && !pending ? (entry.offline ? '离线' : '读取失败')
+      : !entry?.clients ? '…' : '';
     if (status) {
       const cell = row.insertCell();
       cell.colSpan = Math.max(1, sources.length);
@@ -500,41 +561,39 @@ function renderClientMatrix() {
       const client = installed(entry).find(item => item.source === source);
       const cell = row.insertCell();
       cell.dataset.clientSource = source;
-      if (client) fillClientCell(cell, target, client, reference[source], published.has(source),
-        entry.submitting.has(client.id));
+      if (client) fillClientCell(cell, target, client, entry);
       else {
         cell.className = 'client-missing';
         cell.textContent = '无';
+        cell.title = entry.clients.find(item => item.source === source)?.detail || '未配置';
       }
     }
   }
   box.append(table);
 }
 
-// 格子只有版本号和一个 ↑：有新版时 ↑ 高亮；最新版本号、更新结果都在悬停提示里
-// 能不能升级看参照版本；自己的最新版本还没查到但别的机器已给出参照时照样能判断。
-// 只有这台机器和别的机器都没给出更高版本、自己又没查到时才是 unknown（↑ 变淡）。
-function fillClientCell(cell, target, client, reference, published, submitting) {
-  const running = submitting || !!client.update?.running;
-  const outdated = client.version && reference && compareVersions(client.version, reference) < 0;
-  cell.dataset.state = running ? 'running' : outdated ? 'outdated'
-    : client.version && published ? 'current' : 'unknown';
+// 不同平台或发布渠道的版本号不能互相比较。查询中或失败时不拿旧的缓存结论高亮。
+function fillClientCell(cell, target, client, entry) {
+  const running = entry.submitting.has(client.id) || !!entry.results.get(client.id)?.update.running;
+  const latest = !entry.error && !client.latest_state && client.latest;
+  const outdated = client.version && latest && compareVersions(client.version, latest) < 0;
+  cell.dataset.state = entry.error ? 'unknown' : running ? 'running' : outdated ? 'outdated'
+    : client.version && latest ? 'current' : 'unknown';
   const version = document.createElement('code');
   version.className = 'client-version';
   version.textContent = client.version || '?';
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'client-update';
-  button.textContent = running ? '…' : '↑';
-  button.disabled = running;
+  button.textContent = entry.error ? '?' : running ? '…' : '↑';
+  button.disabled = running || !!entry.error;
   button.setAttribute('aria-label', `更新 ${target.name} 上的 ${clientName(client)}`);
   button.onclick = () => void updateMachineClient(target, client);
   const lookup = client.latest_state === 'pending' ? '正在查询最新版本'
     : client.latest_state === 'failed' ? '最新版本查询失败' : '';
-  const tips = [client.detail || '',
-    outdated ? `可更新到 ${reference}` : cell.dataset.state === 'current' ? `已是最新（${reference}）`
-      : '未查到最新版本',
-    lookup];
+  const tips = [client.detail || '', entry.error || lookup ||
+    (running ? '正在更新' : outdated ? `可更新到 ${latest}`
+      : cell.dataset.state === 'current' ? `已是最新（${latest}）` : '未查到最新版本')];
   if (client.update && !running) {
     tips.push(clientUpdateSummary(target, client));
     if (client.update.output) tips.push(client.update.output);
@@ -548,10 +607,11 @@ function fillClientCell(cell, target, client, reference, published, submitting) 
 
 async function updateMachineClient(target, client) {
   const entry = machineClientEntry(target);
-  if (entry.submitting.has(client.id) || client.update?.running) return;
+  if (entry.error || entry.submitting.has(client.id) || entry.results.get(client.id)?.update.running) return;
   // 版本轮询会替换整张表和 client 对象，提交状态单独按客户端记录。
   entry.submitting.add(client.id);
-  setMachineNote(`${target.name}：正在更新 ${clientName(client)}…`);
+  const name = `${target.name}：${clientName(client)}`;
+  setMachineNote(`${name} 正在提交更新…`);
   renderClientMatrix();
   try {
     const response = await fetch(appUrl(machineApi(target, 'api/clients/update')), {
@@ -560,16 +620,23 @@ async function updateMachineClient(target, client) {
     });
     const data = await response.json().catch(() => ({}));
     const alreadyRunning = response.status === 409 && data.code === 'client_update_running';
-    if (!alreadyRunning && (!response.ok || data.error)) {
+    if (!alreadyRunning && (data.node_offline || response.status >= 400 && response.status < 500)) {
+      setMachineNote(`${name} 更新未提交：${data.error || `HTTP ${response.status}`}`, true);
+      return;
+    }
+    if (!alreadyRunning && (!response.ok || data.error || !data.started)) {
       throw new Error(data.error || `请求失败（HTTP ${response.status}）`);
     }
-    // 回执之后只采信新的读取，并在当前快照上记下进行中，以便捕捉快速结束的更新。
-    const current = entry.clients?.find(item => item.id === client.id);
-    if (current) current.update = {...current.update, running: true};
+    // 回执之后只采信新的读取，不继承同一客户端上一次命令的输出。
+    const current = {...client, update: {running: true}};
+    entry.results.set(client.id, current);
+    setMachineNote(clientUpdateSummary(target, current));
     entry.seq++;
     entry.loading = false;
+    entry.error = '';
   } catch (error) {
-    setMachineNote(`${target.name}：${clientName(client)} 更新失败：${error.message || error}`, true);
+    setMachineNote(`${name} 未确认是否受理，请先核对更新记录（${error.message || error}）。`, true);
+    void loadMachineClients(target);
   } finally {
     entry.submitting.delete(client.id);
     renderClientMatrix();
@@ -738,13 +805,7 @@ function showSettingsTab(name) {
     ? '机器设置保存在中央服务端，所有浏览器一致'
     : name === 'features' ? '功能偏好保存在此浏览器' : '界面偏好保存在浏览器';
   store.set('settingsTab', name);
-  if (name === 'machines') {
-    renderMachineSettings();
-    for (const target of machineTargets()) {
-      if (target.enabled !== false && target.online !== false
-          && !machineClientPolls.has(target.id)) void loadMachineClients(target);
-    }
-  }
+  if (name === 'machines') renderMachineSettings(true);
 }
 
 const settingsTabs = [...document.querySelectorAll('.settings-tab')];

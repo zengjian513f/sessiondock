@@ -425,6 +425,7 @@ fn build_app(
         ))
     });
     capabilities["live"] = serde_json::json!(proc_scan.is_some());
+    capabilities["live_partial"] = serde_json::json!(cfg!(windows));
     // True only with the bundle directory, repository, audit log,
     // terminal transport and lifecycle service together; which CLI a worker
     // runs is decided per request from the source (503 when none).
@@ -478,24 +479,22 @@ fn build_app(
         "omp"
     ]);
     capabilities["conversation_path_completion"] = capabilities["conversation_send"].clone();
-    let tree_delete_sources: Vec<&'static str> = if trash.is_some()
-        && cfg!(target_os = "linux")
-        && config.state_dir.is_some()
-    {
-        [
-            ("claude", config.roots.claude.is_some()),
-            ("codex", config.roots.codex.is_some()),
-            ("grok", config.roots.grok.is_some()),
-            ("droid", config.roots.droid.is_some()),
-            ("codebuddy", config.roots.codebuddy.is_some()),
-            ("omp", config.roots.omp.is_some()),
-        ]
-        .into_iter()
-        .filter_map(|(source, enabled)| enabled.then_some(source))
-        .collect()
-    } else {
-        Vec::new()
-    };
+    let tree_delete_sources: Vec<&'static str> =
+        if trash.is_some() && cfg!(target_os = "linux") && config.state_dir.is_some() {
+            [
+                ("claude", config.roots.claude.is_some()),
+                ("codex", config.roots.codex.is_some()),
+                ("grok", config.roots.grok.is_some()),
+                ("droid", config.roots.droid.is_some()),
+                ("codebuddy", config.roots.codebuddy.is_some()),
+                ("omp", config.roots.omp.is_some()),
+            ]
+            .into_iter()
+            .filter_map(|(source, enabled)| enabled.then_some(source))
+            .collect()
+        } else {
+            Vec::new()
+        };
     capabilities["session_delete_tree"] = serde_json::json!(!tree_delete_sources.is_empty());
     capabilities["session_delete_tree_sources"] = serde_json::json!(tree_delete_sources);
     let voice = voice::VoiceService::from_env();

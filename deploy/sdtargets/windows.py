@@ -366,9 +366,12 @@ class WindowsNode(TargetHandler):
             })
         out["backup.cmd"] = render("backup.cmd", {"SD": p, "BACKUP": self.backup_dir or
                                                   f"{p}\\backup-deploy-{self.a.short}-<UTC stamp>", "BINS": bins})
+        rollback = getattr(self, "storage_rollback", False)
+        swap_bins = " ".join(self.staged) if rollback else (bins if self.ship_bin else "")
         out["swap-restart.cmd"] = render("swap-restart.cmd", {
             "SD": p, "PY": self.vars.get("PY", "<set PY= from restart-session1.cmd>"),
-            "LNK": self.vars.get("LNK", f"{p}\\SessionDock.lnk"), "BINS": bins, "TERM_LIST": term_list})
+            "LNK": self.vars.get("LNK", f"{p}\\SessionDock.lnk"), "BINS": swap_bins,
+            "SHIP_WEB": "1" if self.ship_web or rollback else "0", "TERM_LIST": term_list})
         return out
 
     def plan(self) -> list[str]:
@@ -384,7 +387,7 @@ class WindowsNode(TargetHandler):
                     if self.run_tests else "tests skipped (mode none), ")
             steps += [f"scp <source archive of {self.a.short}> -> {d}\\{archive_name}",
                       f"scp build.cmd -> {d}\\build.cmd ; run it (timeout {int(self.build_timeout)}s): tar.exe extract + mtime-preserving sync, {test}"
-                      f"real cargo.exe build --release --locked {packages} {bin_flags}, MTIME check, copy -> bin\\<name>.new.exe with release date"]
+                      f"real cargo.exe build --release --locked {packages} {bin_flags}, require newly materialized outputs, copy -> bin\\<name>.new.exe with release date"]
         if self.ship_voice_config:
             steps.append(f"scp voice.local.json -> {p}\\etc\\voice.json.new, then move /y over {p}\\etc\\voice.json")
         if self.ship_web:
@@ -413,22 +416,15 @@ class WindowsNode(TargetHandler):
             out = self._run_script(remote, "BUILD_OK", self.build_timeout)
             if self.run_tests and "TEST_OK" not in out:
                 raise RuntimeError(f"build.cmd printed no TEST_OK although the test phase was on\n{out[-1500:]}")
-            mt: dict[tuple[str, str], str] = {}
             for line in out.splitlines():
                 tok = line.split()
-                if len(tok) == 3 and tok[0] in ("MTIME_BEFORE", "MTIME_AFTER"):
-                    mt[(tok[0], tok[1])] = tok[2]
-                elif len(tok) >= 3 and tok[0] == "NEW_VERSION":
+                if len(tok) >= 3 and tok[0] == "NEW_VERSION":
                     self.expected_versions[tok[1]] = tok[2]
-            compiled = "Compiling" in out
             for name in self.bins:
                 if self.expected_versions.get(name) != self.a.version:
                     raise RuntimeError(f"build.cmd printed no NEW_VERSION for {name}")
-                fresh = mt.get(("MTIME_AFTER", name)) != mt.get(("MTIME_BEFORE", name))
-                if compiled and not fresh:
-                    raise RuntimeError(f"cargo compiled but target\\release\\{name}.exe kept its mtime")
                 self.staged.append(name)
-                self.log(f"staged {name}.new.exe version={self.expected_versions[name]} fresh={fresh}")
+                self.log(f"staged {name}.new.exe version={self.expected_versions[name]}")
         if self.ship_voice_config:
             self.sh.run(f'if not exist "{p}\\etc" mkdir "{p}\\etc"', timeout=30, check=True)
             self.sh.scp_upload(self.a.voice_config, f"{p}\\etc\\voice.json.new")

@@ -542,7 +542,9 @@ impl Launcher {
             profiles,
             entries,
             missing: std::sync::Mutex::new(missing),
-            updates: super::clients::Updates::default(),
+            updates: super::clients::Updates::new(
+                config.model_cache_dir.as_deref().and_then(Path::parent),
+            ),
             catalogs: super::models::CatalogCache::new(config.model_cache_dir),
             codex_remote: config.codex_remote,
         })
@@ -965,7 +967,9 @@ impl Launcher {
         let limit = limit.clamp(1, MAX_COMPLETIONS);
         let display = text.trim();
         if display.is_empty()
-            || (display.starts_with('~') && display != "~" && !display.starts_with("~/"))
+            || (display.starts_with('~')
+                && display != "~"
+                && !display[1..].starts_with(std::path::is_separator))
         {
             return Ok(Vec::new());
         }
@@ -982,8 +986,13 @@ impl Launcher {
         if !expanded.is_absolute() {
             return Ok(Vec::new());
         }
-        let (parent, prefix, display_parent) = if display.ends_with('/') {
-            (expanded.as_path(), "", display.to_owned())
+        // Preserve the typed parent and separator, including drive and UNC
+        // prefixes. On Unix a backslash is an ordinary filename character.
+        let split = display.rfind(std::path::is_separator).map_or(0, |i| i + 1);
+        let display_parent = &display[..split];
+        let slash = display_parent.chars().next_back().unwrap_or('/');
+        let (parent, prefix) = if split == display.len() {
+            (expanded.as_path(), "")
         } else {
             let Some(parent) = expanded.parent() else {
                 return Ok(Vec::new());
@@ -991,9 +1000,9 @@ impl Launcher {
             let Some(prefix) = expanded.file_name().and_then(|name| name.to_str()) else {
                 return Ok(Vec::new());
             };
-            let split = display.rfind('/').map_or(0, |index| index + 1);
-            (parent, prefix, display[..split].to_owned())
+            (parent, prefix)
         };
+        let folded = cfg!(windows).then(|| prefix.to_lowercase());
         let mut rows = BTreeSet::new();
         let Ok(entries) = std::fs::read_dir(parent) else {
             return Ok(Vec::new());
@@ -1001,11 +1010,15 @@ impl Launcher {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if !name.starts_with(prefix) || (name.starts_with('.') && !prefix.starts_with('.')) {
+            let matches = match &folded {
+                Some(prefix) => name.to_lowercase().starts_with(prefix),
+                None => name.starts_with(prefix),
+            };
+            if !matches || (name.starts_with('.') && !prefix.starts_with('.')) {
                 continue;
             }
             if entry.path().is_dir() {
-                rows.insert(format!("{display_parent}{name}/"));
+                rows.insert(format!("{display_parent}{name}{slash}"));
             }
         }
         let mut rows: Vec<String> = rows.into_iter().collect();

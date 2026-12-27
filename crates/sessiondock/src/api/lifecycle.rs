@@ -547,6 +547,7 @@ async fn resolve_resume(
 }
 
 struct ExternalProcesses {
+    observation: Option<std::sync::Arc<crate::runtime::procscan::Scan>>,
     scanner: std::sync::Arc<crate::runtime::procscan::ProcScanner>,
     pids: Vec<i64>,
     raw: bool,
@@ -604,7 +605,7 @@ async fn external_processes_with_receipt(
         .as_ref()
         .map(|snapshot| snapshot.hosts.iter().map(|host| host.summary.pid).collect())
         .unwrap_or_default();
-    let scan = match scanner.snapshot(true).await {
+    let scan = match scanner.snapshot_for(true, &sessions).await {
         Ok(scan) => Some(scan),
         // Off `/proc`, an unavailable provider is treated as
         // an empty observation. With no exact PID evidence this path can still
@@ -620,6 +621,7 @@ async fn external_processes_with_receipt(
     };
     let Some(scan) = scan else {
         return Ok(ExternalProcesses {
+            observation: None,
             scanner,
             pids: Vec::new(),
             raw: false,
@@ -653,7 +655,23 @@ async fn external_processes_with_receipt(
                     .as_deref()
                     .is_some_and(|cwd| process.cwd == crate::runtime::procscan::resolve_path(cwd))
         });
+    // Shared runtimes cannot be stopped on behalf of a single session.
+    if cfg!(windows)
+        && !hosted
+        && !pids.is_empty()
+        && active
+            .owned
+            .iter()
+            .any(|(owner, others)| owner != uid && others.iter().any(|other| pids.contains(other)))
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "session_owner_unknown",
+            "多个会话共用同一进程，无法单独接管或停止。",
+        ));
+    }
     Ok(ExternalProcesses {
+        observation: Some(scan.scan),
         scanner,
         pids,
         raw,
@@ -1157,7 +1175,7 @@ async fn takeover_owned(
     let killed = if !external.is_empty() && !processes.hosted && !shared_sdk && body.force {
         let outcome = processes
             .scanner
-            .kill_pids(&external)
+            .stop_observed(&external, processes.observation.as_ref())
             .await
             .map_err(|error| {
                 ApiError::new(
@@ -1166,7 +1184,7 @@ async fn takeover_owned(
                     format!("无法结束外部会话进程：{error:?}"),
                 )
             })?;
-        if source == Source::Droid {
+        if source == Source::Droid || cfg!(windows) {
             // A failed signal or a new external resume cannot count as a handoff.
             let remaining =
                 external_processes_with_receipt(&state, &scope.uid, receipt.as_ref()).await?;
@@ -1603,13 +1621,24 @@ pub async fn stop(
             )
             .await;
         }
-        let killed = external.scanner.kill_pids(&pids).await.map_err(|error| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "process_control_unavailable",
-                format!("无法结束外部会话进程：{error:?}"),
-            )
-        })?;
+        let killed = external
+            .scanner
+            .stop_observed(&pids, external.observation.as_ref())
+            .await
+            .map_err(|error| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "process_control_unavailable",
+                    format!("无法结束外部会话进程：{error:?}"),
+                )
+            })?;
+        if cfg!(windows) && (!killed.remaining.is_empty() || killed.killed.is_empty()) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "stop_incomplete",
+                "无法确认外部 CLI 已退出，未切换会话。",
+            ));
+        }
         return response(
             json!({"ok":true,"stopped":sdk_stopped || !killed.killed.is_empty(),"tmux":external.tmux,
                 "external_detection":"proc_scan"}),

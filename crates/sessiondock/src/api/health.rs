@@ -22,13 +22,19 @@ pub async fn get_health(State(state): State<AppState>) -> Result<Json<HealthResp
     if let Some(metadata) = state.metadata {
         // snapshot() can wait on an admitted fsync transaction's mutex. Keep
         // that wait off the reactor.
-        state
-            .reader
-            .run(move |_| {
-                metadata.snapshot();
-                Ok(())
-            })
-            .await?;
+        // Health depends on the metadata transaction, not on a session reader
+        // being free. Long Windows directory refreshes must not queue it.
+        tokio::task::spawn_blocking(move || {
+            metadata.snapshot();
+        })
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "metadata_unavailable",
+                "元数据健康检查未完成",
+            )
+        })?;
     }
     Ok(Json(HealthResponse {
         status: "ok",

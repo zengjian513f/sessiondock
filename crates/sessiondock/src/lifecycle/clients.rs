@@ -7,7 +7,9 @@
 //! The newest published version comes from where each CLI's own updater looks
 //! (Grok answers `update --check --json` itself), cached for a while.
 
-use serde::Serialize;
+mod history;
+
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     io::Read,
@@ -51,10 +53,13 @@ struct Latest {
     pending: bool,
 }
 
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Deserialize, Serialize, Clone, Debug, Default)]
 pub struct Update {
     pub running: bool,
     pub started_at: u64,
+    /// The service restarted before it could observe this installer's exit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,10 +81,9 @@ pub struct Client {
     /// The version number from `--version`, when one could be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// First line of the `--version` answer, as printed.
+    /// First line of the `--version` answer, or a diagnostic if the probe failed.
     pub detail: String,
-    /// False when the command cannot be started or the shell reports it
-    /// missing (126/127), the same rule as the new-session picker.
+    /// True only for a successful probe. Never treat an error as a version.
     pub installed: bool,
     /// The newest published version on the CLI's update channel: the last
     /// answer a lookup returned, kept when a later lookup fails.
@@ -108,11 +112,12 @@ struct InstalledVersion {
 
 type VersionSlot = Arc<Mutex<Option<InstalledVersion>>>;
 
-/// Latest update, installed and looked-up newest version per profile ID, kept for the
-/// life of the service.
+/// Keep one update per profile across restarts. Version caches are process-local.
 #[derive(Default)]
 pub struct Updates {
     updates: Mutex<BTreeMap<String, Update>>,
+    history_path: Option<PathBuf>,
+    history_writer: Mutex<()>,
     versions: Mutex<BTreeMap<String, VersionSlot>>,
     latest: std::sync::Arc<Mutex<BTreeMap<String, Latest>>>,
 }
@@ -191,11 +196,6 @@ impl Updates {
         );
         Ok(())
     }
-    fn finish(&self, id: &str, update: Update) {
-        if let Ok(mut updates) = self.updates.lock() {
-            updates.insert(id.to_owned(), update);
-        }
-    }
 }
 
 /// Every agent CLI profile with its current version, newest published version
@@ -253,17 +253,30 @@ pub fn list<'a>(profiles: impl Iterator<Item = &'a CliProfile>, updates: &Update
 /// must already be claimed with [`Updates::begin`]. Blocking for minutes;
 /// run it on its own thread.
 pub fn update(profile: &CliProfile, updates: &Updates) {
-    let started_at = updates
-        .get(&profile.id)
-        .map_or_else(now, |update| update.started_at);
-    let before = updates.version(profile, true).1;
+    let Some(mut task) = updates.get(&profile.id) else {
+        return;
+    };
+    // All checkpoint I/O runs here on the update worker, outside admission.
+    updates.record(&profile.id, task.clone());
+    let (installed, before) = updates.version(profile, true);
+    if installed {
+        task.before = version_number(&before);
+        updates.record(&profile.id, task.clone());
+    }
     let outcome = run(profile, &["update"], UPDATE_TIMEOUT);
-    let after = updates.version(profile, true).1;
+    let (installed, after) = updates.version(profile, true);
     let (ok, code, output) = match outcome {
         Ok(Outcome {
             status: Some(status),
             output,
-        }) => (status.success(), status.code(), output),
+        }) => {
+            let output = if !status.success() && output.trim().is_empty() {
+                format!("更新命令异常结束（{status}），没有输出。")
+            } else {
+                output
+            };
+            (status.success(), status.code(), output)
+        }
         Ok(Outcome {
             status: None,
             output,
@@ -277,38 +290,49 @@ pub fn update(profile: &CliProfile, updates: &Updates) {
         ),
         Err(error) => (false, None, format!("无法启动更新命令：{error}")),
     };
-    updates.finish(
-        &profile.id,
-        Update {
-            running: false,
-            started_at,
-            finished_at: Some(now()),
-            ok: Some(ok),
-            code,
-            before: version_number(&before),
-            after: version_number(&after),
-            output: tail(output.trim()),
-        },
-    );
+    task.running = false;
+    task.finished_at = Some(now());
+    task.ok = Some(ok);
+    task.code = code;
+    if installed {
+        task.after = version_number(&after);
+    }
+    task.output = diagnostic(profile, output);
+    updates.record(&profile.id, task);
 }
 
-/// Whether the CLI is installed, and the first line of its `--version`.
+fn diagnostic(profile: &CliProfile, text: String) -> String {
+    // Redact before truncation: the boundary could otherwise cut a credential in two.
+    let secrets = crate::sdk_common::diagnostic_secrets(profile);
+    tail(crate::sdk_common::redact(text, &secrets).trim())
+}
+
+/// Only a successful probe can supply the installed version.
 fn version(profile: &CliProfile) -> (bool, String) {
     match run(profile, &["--version"], VERSION_TIMEOUT) {
         Ok(Outcome {
             status: Some(status),
-            ..
-        }) if matches!(status.code(), Some(126 | 127)) => (false, String::new()),
-        Ok(Outcome { output, .. }) => (
-            true,
-            output
+            output,
+        }) if status.success() => {
+            let line = output
                 .lines()
                 .map(str::trim)
                 .find(|line| !line.is_empty())
-                .unwrap_or_default()
-                .to_owned(),
+                .unwrap_or_default();
+            (true, diagnostic(profile, line.to_owned()))
+        }
+        Ok(Outcome {
+            status: Some(status),
+            output,
+        }) => (
+            false,
+            format!("版本查询失败（{status}）\n{}", diagnostic(profile, output)),
         ),
-        Err(_) => (false, String::new()),
+        Ok(Outcome { status: None, .. }) => (
+            false,
+            format!("版本查询超过 {} 秒未结束。", VERSION_TIMEOUT.as_secs()),
+        ),
+        Err(error) => (false, format!("无法启动版本查询：{error}")),
     }
 }
 
@@ -355,11 +379,21 @@ fn latest(profile: &CliProfile) -> Option<String> {
         ),
         Source::Grok => {
             let outcome = run(profile, &["update", "--check", "--json"], LATEST_TIMEOUT).ok()?;
+            if !outcome.status?.success() {
+                return None;
+            }
             let answer = outcome
                 .output
                 .lines()
                 .find(|line| line.trim_start().starts_with('{'))?;
-            text(&serde_json::from_str(answer).ok()?, "latestVersion")
+            let answer: serde_json::Value = serde_json::from_str(answer).ok()?;
+            if answer["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+            {
+                return None;
+            }
+            text(&answer, "latestVersion")
         }
         Source::Agy => {
             let os = match std::env::consts::OS {
@@ -481,7 +515,7 @@ fn run(profile: &CliProfile, arguments: &[&str], timeout: Duration) -> std::io::
     let executable = current_executable(&profile.executable).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "configured executable is unusable",
+            "配置的可执行文件不存在或不可用",
         )
     })?;
     let mut command = Command::new(executable);

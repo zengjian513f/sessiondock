@@ -67,6 +67,67 @@ class Injector:
         route.fulfill(status=response.status, headers={"content-type": "application/json"}, body=json.dumps(data))
 
 
+def check_tree_capabilities(browser, hub, nodes, screenshot):
+    """All three machines are online. The third predates per-node tree flags."""
+    unsupported, source, legacy = nodes
+    unsupported.set(term_capabilities={"session_transfer": False, "session_delete_tree": False,
+                                      "session_delete_tree_sources": []})
+    source.set(term_capabilities={"session_transfer": True, "session_clone_local_codex": False,
+                                 "session_delete_tree": True, "session_delete_tree_sources": ["codex"]})
+    try:
+        for width, theme in ((1280, "light"), (390, "dark")):
+            context = browser.new_context(viewport={"width": width, "height": 900},
+                                          color_scheme=theme, service_workers="block")
+            try:
+                page = context.new_page()
+                page.route("**/api/session/transfer/tree", lambda route: route.fulfill(json={
+                    "selection": True, "sessions": [{"source": "claude", "sid": "same-native-id",
+                        "uid": scoped(source.nid, "claude:same-file-hash"), "title": "NodeB"}]}))
+                page.goto(f"http://127.0.0.1:{hub.port}/", wait_until="domcontentloaded")
+                page.wait_for_function("id => Nodes.capabilities[id]?.session_transfer === false", arg=unsupported.nid)
+
+                def row(node):
+                    uid = scoped(node.nid, "claude:same-file-hash")
+                    return page.locator(f'#side .item[data-uid="{uid}"]')
+
+                row(unsupported).click()
+                expect(page.locator("#a-clone-group")).to_have_attribute("aria-disabled", "true")
+                expect(page.locator("#a-delete-tree")).to_have_attribute("aria-disabled", "true")
+                if page.locator("#detail .mobile-back").is_visible():
+                    page.locator("#detail .mobile-back").click()
+                move = page.locator('#item-menu [data-act="clone"]')
+                delete = page.locator('#item-menu [data-act="delete-tree"]')
+                row(unsupported).click(button="right")
+                expect(move).to_have_attribute("title", "源机器不支持迁移会话树。")
+                expect(delete).to_have_attribute("title", "此节点尚未启用删除会话树。")
+                if screenshot:
+                    page.screenshot(path=Path(screenshot).with_stem(f"tree-disabled-{width}"))
+                move.click(force=True)
+                delete.click(force=True)
+                expect(page.locator("#clone-group-dialog, #delete-tree-dialog")).to_have_count(0)
+                page.keyboard.press("Escape")
+                row(legacy).click(button="right")
+                expect(move).to_be_enabled()
+                expect(delete).to_be_enabled()
+                page.keyboard.press("Escape")
+                row(source).click(button="right")
+                expect(delete).to_have_attribute("title", "此会话来源尚不支持整棵树移入回收站。")
+                move.click()
+                page.locator("#transfer-target").click()
+                options = page.locator("#transfer-target-options")
+                disabled = options.locator(f'[data-value="{unsupported.nid}"]')
+                expect(disabled).to_be_disabled()
+                expect(disabled).to_contain_text("不支持迁移")
+                expect(options.locator(f'[data-value="{legacy.nid}"]')).to_be_enabled()
+                if screenshot:
+                    page.screenshot(path=Path(screenshot).with_stem(f"transfer-targets-{width}"))
+            finally:
+                context.close()
+    finally:
+        unsupported.pop("term_capabilities")
+        source.pop("term_capabilities")
+
+
 def check_live_during_node_restart(browser, hub, nodes, screenshot):
     managed, external = nodes[:2]
     native_uid = "agy:restart-test"
@@ -779,6 +840,7 @@ def main():
                     if executable:
                         launch["executable_path"] = executable
                     browser = playwright.chromium.launch(**launch)
+                    check_tree_capabilities(browser, hub, nodes, args.screenshot)
                     check_live_during_node_restart(browser, hub, nodes, args.screenshot)
                     check_linked_reload(browser, hub, nodes, args.screenshot)
                     check_moved_search(browser, hub, nodes[0])

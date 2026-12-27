@@ -157,10 +157,14 @@ impl SessionRow {
 
     pub(crate) fn sid_lower(&self) -> &str {
         match self.source.as_str() {
-            "agy" | "kiro" | "opencode" if !self.sid.is_empty() => self
-                .identity_key
-                .split_once(':')
-                .map_or(&self.identity_key, |(_, rest)| rest),
+            source
+                if !self.sid.is_empty()
+                    && (cfg!(windows) || matches!(source, "agy" | "kiro" | "opencode")) =>
+            {
+                self.identity_key
+                    .split_once(':')
+                    .map_or(&self.identity_key, |(_, rest)| rest)
+            }
             _ => &self.identity_key,
         }
     }
@@ -1015,6 +1019,8 @@ pub struct ScanSnapshot {
 /// a forced caller reuses a scan that started after its own request.
 pub struct ProcScanner {
     pub(super) root: PathBuf,
+    #[cfg(windows)]
+    rows: Mutex<Arc<[SessionRow]>>,
     grok_active: Option<PathBuf>,
     roots: SessionRoots,
     ttl: Duration,
@@ -1032,6 +1038,8 @@ impl ProcScanner {
             grok_active,
             roots,
             ttl: TTL,
+            #[cfg(windows)]
+            rows: Mutex::new(Arc::from([])),
             cached: Mutex::new(None),
             shared_memo: Arc::new(Mutex::new(SharedScanMemo::default())),
             refresh: tokio::sync::Mutex::new(None),
@@ -1043,7 +1051,17 @@ impl ProcScanner {
     }
 
     pub fn supported() -> bool {
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", windows))
+    }
+
+    fn same_catalog(&self, catalog: Option<&[SessionRow]>) -> bool {
+        #[cfg(windows)]
+        return catalog.is_none_or(|rows| lock(&self.rows).as_ref() == rows);
+        #[cfg(not(windows))]
+        {
+            let _ = catalog;
+            true
+        }
     }
 
     fn fresh(&self) -> Option<ScanSnapshot> {
@@ -1064,6 +1082,13 @@ impl ProcScanner {
 
     /// One synchronous scan of the tree (tests and the blocking worker).
     pub fn scan_blocking(&self) -> Scan {
+        #[cfg(windows)]
+        if self.root == Path::new("/proc") {
+            let rows = lock(&self.rows).clone();
+            if let Ok(observation) = super::windows::collect(&rows, &self.roots) {
+                return observation;
+            }
+        }
         let tree = Arc::new(ProcTree::open_with_memo(
             self.root.clone(),
             Some(self.shared_memo.clone()),
@@ -1071,21 +1096,54 @@ impl ProcScanner {
         scan(tree, self.grok_active.as_deref(), &self.roots)
     }
 
+    // The Windows collector only looks up files in the native catalog.
+    // Do not enumerate disks or use an arbitrary request path as evidence.
+    pub(crate) async fn snapshot_for(
+        &self,
+        force: bool,
+        rows: &[SessionRow],
+    ) -> Result<ScanSnapshot, ScanError> {
+        #[cfg(windows)]
+        return self.snapshot_inner(force, Some(rows)).await;
+        #[cfg(not(windows))]
+        {
+            let _ = rows;
+            self.snapshot(force).await
+        }
+    }
+
     pub async fn snapshot(&self, force: bool) -> Result<ScanSnapshot, ScanError> {
+        self.snapshot_inner(force, None).await
+    }
+
+    async fn snapshot_inner(
+        &self,
+        force: bool,
+        catalog: Option<&[SessionRow]>,
+    ) -> Result<ScanSnapshot, ScanError> {
         if !Self::supported() {
             return Err(ScanError::UnsupportedPlatform);
         }
-        if !force && let Some(hit) = self.fresh() {
+        // Catalog-aware reads take the single-flight lock before comparing
+        // the Windows catalog and its observation as a pair.
+        if !force
+            && catalog.is_none()
+            && let Some(hit) = self.fresh()
+        {
             return Ok(hit);
         }
         let requested = Instant::now();
         let mut started = self.refresh.lock().await;
-        if !force && let Some(hit) = self.fresh() {
+        if !force
+            && self.same_catalog(catalog)
+            && let Some(hit) = self.fresh()
+        {
             return Ok(hit);
         }
         // A forced caller queued behind another scan reuses it when that
         // scan began after this request: it is as fresh as one of its own.
         if force
+            && self.same_catalog(catalog)
             && started.is_some_and(|at| at >= requested)
             && let Some(scan) = self.last()
         {
@@ -1101,13 +1159,27 @@ impl ProcScanner {
         let grok_active = self.grok_active.clone();
         let roots = self.roots.clone();
         let shared_memo = self.shared_memo.clone();
+        #[cfg(windows)]
+        let observed_rows = catalog
+            .map(Arc::<[SessionRow]>::from)
+            .unwrap_or_else(|| lock(&self.rows).clone());
+        #[cfg(windows)]
+        let rows = observed_rows.clone();
         let scan = tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            if root == Path::new("/proc") {
+                return super::windows::collect(&rows, &roots);
+            }
             let tree = Arc::new(ProcTree::open_with_memo(root, Some(shared_memo)));
-            scan(tree, grok_active.as_deref(), &roots)
+            Ok(scan(tree, grok_active.as_deref(), &roots))
         })
         .await
-        .map_err(|_| ScanError::Failed)?;
+        .map_err(|_| ScanError::Failed)??;
         let scan = Arc::new(scan);
+        #[cfg(windows)]
+        {
+            *lock(&self.rows) = observed_rows;
+        }
         *lock(&self.cached) = Some(scan.clone());
         *started = Some(begun);
         Ok(ScanSnapshot {

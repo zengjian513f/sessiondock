@@ -175,7 +175,12 @@ def node_source_picker(browser, hub, node, other):
             assert where["top"] < 1 and where["order"], (width, where)
         else:
             assert where["wrapped"], (width, where)
-        assert where["node_width"] <= 140 and where["cwd_width"] >= 180, (width, where)
+        # The <=380px container uses a full row for the machine picker.
+        if width == 1280:
+            assert where["node_width"] <= 140, (width, where)
+        else:
+            assert abs(where["node_width"] - where["cwd_width"]) < 1, (width, where)
+        assert where["cwd_width"] >= 180, (width, where)
         # All rendered sources fit in one segment. The current picker gives
         # each source a 30px minimum, including disabled choices.
         spans = page.evaluate("""() => [...document.querySelectorAll('#new-session-form .new-source label > span')]

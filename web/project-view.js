@@ -2,16 +2,30 @@
 
 // The compact project view is an opt-in, same-origin embedding of this page.
 const PROJECT_VIEW = (() => {
-  const input = new URLSearchParams(location.search).get('embedded_project') || '';
-  const path = input.trim().replace(/\/+$/, '');
+  const input = (new URLSearchParams(location.search).get('embedded_project') || '').trim();
+  // The Hub can serve Windows rows on a Unix host. Match the lexical key in
+  // ProjectScope, but keep the supplied spelling for new-session requests.
+  const windowsPath = /^(?:[a-z]:[\\/]|\\\\|\/\/)/i;
+  const windows = windowsPath.test(input);
+  const path = input.replace(windows ? /[\\/]+$/ : /\/+$/, '');
+  const validParts = parts => parts.split('/').every(part => part && part !== '.' && part !== '..');
+  function windowsKey(value) {
+    if (!windowsPath.test(value)) return '';
+    const key = value.replace(/[\\/]+$/, '').replaceAll('\\', '/').toLowerCase()
+      .replace(/^\/\/\?\/unc\//, '//').replace(/^\/\/\?\/(?=[a-z]:\/)/, '');
+    if (/^[a-z]:\//.test(key)) return validParts(key.slice(3)) ? key : '';
+    if (/^\/\/[^/?]+\/./.test(key)) return validParts(key.slice(2)) ? key : '';
+    return '';
+  }
   let sameOriginFrame = false;
   try { sameOriginFrame = window.parent !== window && window.parent.location.origin === location.origin; } catch {}
-  const cwd = sameOriginFrame && path.startsWith('/')
-    && path.split('/').slice(1).every(part => part && part !== '.' && part !== '..') ? path : '';
+  const key = windows ? windowsKey(path) : path.startsWith('/') && validParts(path.slice(1)) ? path : '';
+  const cwd = sameOriginFrame && key ? path : '';
   const match = row => {
     if (!cwd) return true;
-    const path = String(row?.cwd || '').replace(/\/+$/, '');
-    return path === cwd || path.startsWith(cwd + '/');
+    const raw = String(row?.cwd || '');
+    const candidate = windows ? windowsKey(raw) : raw.replace(/\/+$/, '');
+    return candidate === key || candidate.startsWith(key + '/');
   };
   // The embedding page may name what it is showing; new sessions start with
   // this text in the composer (never sent automatically).

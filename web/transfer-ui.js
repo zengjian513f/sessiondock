@@ -1,9 +1,14 @@
 'use strict';
 
 /** Migration selects native histories; display parents may remain on other nodes. */
+function transferUnsupported(nodeId) {
+  // Older nodes omit this flag. Local Codex cloning is a different capability.
+  return HUB_MODE && nodeCapabilities(nodeId).session_transfer === false;
+}
 function transferUnavailableReason(uid) {
   if (sessionTransferFrozen(uid)) return transferFrozenReason;
-  return !uid || uid.startsWith('tmux:') ? '此会话尚无可迁移的原生记录。' : '';
+  if (!uid || uid.startsWith('tmux:')) return '此会话尚无可迁移的原生记录。';
+  return transferUnsupported(nodeOf(uid)) ? '源机器不支持迁移会话树。' : '';
 }
 function paintTransferAvailability(button, uid) {
   if (!button) return;
@@ -33,11 +38,12 @@ function setupTransferTarget(dialog, machines, sourceId, selectedId) {
   if (!machines.has(selectedId)) choices.push({id:selectedId, name:'目标机器不可用', online:false});
   for (const node of choices) {
     const option = document.createElement('button');
-    const unavailable = node.online === false || node.enabled === false;
+    const unavailable = node.online === false || node.enabled === false ? '不可用'
+      : transferUnsupported(node.id) ? '不支持迁移' : '';
     option.type = 'button'; option.className = 'new-model-option'; option.tabIndex = -1;
     option.value = node.id; option.dataset.value = node.id; option.setAttribute('role', 'option');
-    option.disabled = unavailable && node.id !== sourceId;
-    const name = document.createElement('span'); name.textContent = node.name + (unavailable ? ' · 不可用' : '');
+    option.disabled = !!unavailable && node.id !== sourceId;
+    const name = document.createElement('span'); name.textContent = node.name + (unavailable ? ' · ' + unavailable : '');
     const check = document.createElement('small'); check.setAttribute('aria-hidden', 'true');
     option.append(name, check); options.append(option);
     option.onclick = () => {
@@ -220,7 +226,9 @@ async function cloneSessionGroup(uid, resumed = null) {
     if (!destination || destination.online === false || destination.enabled === false) return '目标机器当前不可用。';
     if (machines.get(sourceId)?.online === false) return '源机器已离线。';
     if (resumed) return '';
+    if (transferUnsupported(sourceId)) return '源机器不支持迁移会话树。';
     if (crossMachine()) {
+      if (transferUnsupported(target.value)) return '目标机器不支持迁移会话树。';
       if (SessionDockCapabilities.config[mode() === 'move' ? 'session_move_remote' : 'session_clone_remote'] !== true) return '跨机器传输尚未接入。';
       return '';
     }
@@ -889,10 +897,11 @@ if (HUB_MODE) {
 
 function treeDeleteUnavailable(row) {
   if (sessionTransferFrozen(row?.uid)) return transferFrozenReason;
-  if (SessionDockCapabilities.config.session_delete_tree !== true) return '此节点尚未启用删除会话树。';
-  const allowedSources = Array.isArray(SessionDockCapabilities.config.session_delete_tree_sources)
-    ? SessionDockCapabilities.config.session_delete_tree_sources
-    : ['claude', 'codex', 'grok', 'droid'];
+  const config = SessionDockCapabilities.config;
+  const cap = HUB_MODE ? nodeCapabilities(row?.node_id || nodeOf(row?.uid)) : config;
+  if (config.session_delete_tree !== true || cap.session_delete_tree === false) return '此节点尚未启用删除会话树。';
+  const sources = cap.session_delete_tree_sources ?? config.session_delete_tree_sources;
+  const allowedSources = Array.isArray(sources) ? sources : ['claude', 'codex', 'grok', 'droid'];
   if (!row || row.pending || !allowedSources.includes(row.source)) return '此会话来源尚不支持整棵树移入回收站。';
   if (sessionStoppable(row.uid)) return '会话正在运行，请先停止后再删除会话树。';
   return '';

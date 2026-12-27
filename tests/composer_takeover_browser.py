@@ -1,7 +1,9 @@
 """Explicit footer takeover: real private external processes, CLI host and fake SDK."""
 import argparse
+import html
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,10 +29,37 @@ def external_process(sid, cwd):
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def exercise(browser, base, mode, label, root, sid, daemon, shots):
-    for width, theme in [(1280, 'light'), (390, 'dark')]:
-        print('takeover', label, mode, width, flush=True)
-        child = external_process(sid, root/'work')
+def external_scan_capability(page, base, label, *, partial):
+    # Only change the capability advertised to Chromium. All opens, resumes,
+    # managed terminal observations and stops still use the private services.
+    flags = {'live': partial, 'live_partial': partial}
+
+    def node_caps(route):
+        response = route.fetch()
+        body = response.text()
+        encoded = re.search(r'<meta name="sessiondock-capabilities" content="([^"]+)"', body)[1]
+        caps = json.loads(html.unescape(encoded))
+        caps.update(flags)
+        route.fulfill(response=response, body=body.replace(encoded, html.escape(json.dumps(caps)), 1))
+
+    def hub_caps(route):
+        response = route.fetch()
+        body = response.json()
+        for cap in body['capabilities'].values():
+            cap.update(flags)
+        route.fulfill(response=response, json=body)
+
+    if label == 'node':
+        page.route(base+'/', node_caps)
+    else:
+        page.route('**/api/term/list*', hub_caps)
+
+
+def exercise(browser, base, mode, label, root, sid, daemon, shots, *, unknown=False):
+    for width, theme, partial in [(1280, 'light', False), (390, 'dark', True)]:
+        case = f'{label}-{mode}-{width}' + ('-unknown' if unknown else '')
+        print('takeover', case, flush=True)
+        child = None if unknown else external_process(sid, root/'work')
         unrelated = external_process(str(uuid.uuid4()), root/'work')
         context = browser.new_context(viewport={'width':width, 'height':900}, color_scheme=theme,
                                       service_workers='block', has_touch=width < 720)
@@ -41,6 +70,10 @@ def exercise(browser, base, mode, label, root, sid, daemon, shots):
                 if request.method == 'POST' and any(request.url.endswith('/'+path) for path in
                     ('stop','takeover','open','turn')) else None)
         try:
+            # Partial observation can still positively identify an owner. An
+            # empty observation in this mode cannot prove that a session is idle.
+            if unknown or partial:
+                external_scan_capability(page, base, label, partial=partial)
             page.goto(base, wait_until='networkidle')
             page.wait_for_function('T.listLoaded')
             choose_mode(page, 'codex', 'cli' if mode == 'sdk' else 'sdk')
@@ -52,27 +85,41 @@ def exercise(browser, base, mode, label, root, sid, daemon, shots):
             page.locator('#a-sdk' if mode == 'sdk' else '#a-chat').click()
             footer = page.locator('#sdk-composer' if mode == 'sdk' else '#conversation-status')
             editor = page.locator('#sdk-input' if mode == 'sdk' else '#cinput')
-            expect(footer.locator('.sdk-status')).to_have_text('正在外部CLI运行')
+            status = footer.locator('.sdk-status')
+            expect(status).to_have_text('外部状态未知' if unknown else '正在外部CLI运行')
             action = footer.locator('.composer-run-action')
-            expect(action).to_have_text('接管')
+            expect(action).to_have_text('启动' if unknown else '接管')
             expect(action).to_be_enabled()
+            if unknown:
+                if not page.locator('#a-session-action').is_visible():
+                    page.locator('#a-more').click()
+                page.locator('#a-session-action').click()
+                warning = page.locator('dialog.app-popup[open]')
+                expect(warning).to_contain_text('请先确认对应的外部 CLI 已退出')
+                page.screenshot(path=str(shots/f'{case}-delete.png'))
+                warning.locator('[data-popup-action="cancel"]').click()
+                expect(action).to_be_enabled()
             draft = f'保留当前草稿，接管后不自动发送 {mode} {label} {width}'
             editor.click(); editor.fill(draft); editor.click()
             expect(editor).to_have_value(draft)
             assert not mutations, mutations
-            page.screenshot(path=str(shots/f'{label}-{mode}-{width}-external.png'))
+            page.screenshot(path=str(shots/f'{case}-external.png'))
             action.click()
             dialog = page.locator('dialog.app-popup[open]')
-            expect(dialog).to_contain_text(f'以 {mode.upper()} 模式重新启动')
+            if unknown:
+                expect(dialog).to_contain_text('可能仍在外部 CLI')
+                expect(dialog).to_contain_text(f'启动 {mode.upper()} 模式')
+            else:
+                expect(dialog).to_contain_text(f'以 {mode.upper()} 模式重新启动')
             expect(action).to_be_disabled()
-            assert not mutations and child.poll() is None and unrelated.poll() is None
-            page.screenshot(path=str(shots/f'{label}-{mode}-{width}-confirm.png'))
+            assert not mutations and (child is None or child.poll() is None) and unrelated.poll() is None
+            page.screenshot(path=str(shots/f'{case}-confirm.png'))
             dialog.locator('[data-popup-action="cancel"]').click()
             expect(action).to_be_enabled()
-            assert not mutations and child.poll() is None
+            assert not mutations and (child is None or child.poll() is None)
             expect(editor).to_have_value(draft)
-            if mode == 'sdk' and label == 'node' and width == 1280:
-                for response in ({'error':'Synthetic stop failure'}, {'ok':True,'stopped':False,'stage':'uncertain'}):
+            if not unknown and mode == 'sdk' and label == 'node' and width == 1280:
+                for response in ({'error':'Synthetic stop failure'}, {'ok':True,'stopped':False,'stage':'uncertain'}, {'ok':True,'stopped':False}):
                     page.route('**/api/session/stop', lambda route, *, response=response:
                                route.fulfill(status=503 if 'error' in response else 200,json=response),times=1)
                     action.click(); dialog.locator('[data-popup-action="ok"]').click()
@@ -89,21 +136,23 @@ def exercise(browser, base, mode, label, root, sid, daemon, shots):
             if mode == 'sdk':
                 page.wait_for_function('SdkView.connected && !SdkView.readOnly')
                 expect(page.locator('#a-sdk')).to_have_attribute('aria-pressed','true')
-                assert [path for path, _ in mutations] == ['stop','open'], mutations
+                assert [path for path, _ in mutations] == (['open'] if unknown else ['stop','open']), mutations
                 assert len(daemon.methods('thread/resume')) == resumes+1
             else:
                 page.wait_for_function('!!takenOver(S.sel)')
                 expect(page.locator('#a-chat')).to_have_attribute('aria-pressed','true')
                 assert [path for path, _ in mutations] == ['takeover'], mutations
-                assert mutations[0][1]['force'] is True
+                assert mutations[0][1].get('force', False) is (not unknown)
                 assert len(daemon.methods('thread/resume')) == resumes
-            child.wait(timeout=8)
+            if child is not None:
+                child.wait(timeout=8)
             assert unrelated.poll() is None, 'takeover must not stop an unrelated native SID'
             assert all(body['uid'] == uid for _, body in mutations)
             expect(editor).to_have_value(draft)
             expect(editor).to_be_focused()
             expect(action).to_be_hidden()
-            page.screenshot(path=str(shots/f'{label}-{mode}-{width}-managed.png'))
+            expect(status).not_to_have_text('外部状态未知')
+            page.screenshot(path=str(shots/f'{case}-managed.png'))
             assert not errors, errors
             # Explicitly stop only this private fixture before the next case.
             endpoint = '/api/codex-sdk/stop' if mode == 'sdk' else '/api/session/stop'
@@ -112,6 +161,7 @@ def exercise(browser, base, mode, label, root, sid, daemon, shots):
         finally:
             context.close()
             for process in (child, unrelated):
+                if process is None: continue
                 if process.poll() is None: process.terminate()
                 process.wait(timeout=8)
 
@@ -140,9 +190,11 @@ def main():
                     [SimpleNamespace(name='FooterNode',token=TOKEN,port=int(extra['SESSIONDOCK_NODE_BIND'].rsplit(':',1)[1]))])
                 hub.start();browser=pw.chromium.launch(headless=True)
                 try:
-                    for label,url in [('node',base),('hub',f'http://127.0.0.1:{hub.port}')]:
-                        for mode in ('sdk','cli'): exercise(browser,url,mode,label,root,sid,daemon,args.screenshots)
+                    for unknown in (True, False):
+                        for label,url in [('node',base),('hub',f'http://127.0.0.1:{hub.port}')]:
+                            for mode in ('sdk','cli'):
+                                exercise(browser,url,mode,label,root,sid,daemon,args.screenshots,unknown=unknown)
                 finally: browser.close();hub.stop()
-    print('PASS footer takeover: node/Hub, CLI/SDK, cancel, stop failure/uncertainty, exact process stop and preserved draft')
+    print('PASS footer takeover: node/Hub, CLI/SDK, unknown external status, cancel, stop failure/uncertainty, exact process stop and preserved draft')
 
 if __name__=='__main__':main()

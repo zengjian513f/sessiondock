@@ -143,11 +143,6 @@ pub async fn tick(state: &AppState) -> Result<Option<usize>, ServiceError> {
         .await
         .map_err(|_| ServiceError::Busy)?
         .ok_or(ServiceError::Busy)?;
-    let scan = scanner
-        .snapshot(true)
-        .await
-        .map_err(|_| ServiceError::WorkerFailed)?
-        .scan;
     let (sessions, catalog, report_ids) = state
         .reader
         .run_wait(&state.shutdown, {
@@ -216,6 +211,11 @@ pub async fn tick(state: &AppState) -> Result<Option<usize>, ServiceError> {
         })
         .await
         .map_err(|_| ServiceError::Busy)?;
+    let scan = scanner
+        .snapshot_for(true, &sessions)
+        .await
+        .map_err(|_| ServiceError::WorkerFailed)?
+        .scan;
     let pairings = tokio::task::spawn_blocking(move || {
         let active = scan.active_processes(&sessions);
         let mut pairings = Vec::new();

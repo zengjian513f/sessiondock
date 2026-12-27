@@ -7,6 +7,8 @@ use super::{scan::ProcScanner, tree::process_stamp};
 #[derive(Debug, PartialEq, Eq)]
 pub enum KillError {
     UnsupportedPlatform,
+    #[cfg(windows)]
+    IdentityMismatch,
     UnsafeProcessRoot,
 }
 
@@ -35,6 +37,29 @@ fn still_same(root: &Path, pid: u32, start: u64) -> bool {
 }
 
 impl ProcScanner {
+    pub async fn stop_observed(
+        &self,
+        pids: &[i64],
+        observation: Option<&std::sync::Arc<super::Scan>>,
+    ) -> Result<KillOutcome, KillError> {
+        #[cfg(windows)]
+        {
+            if self.root != Path::new("/proc") {
+                return Err(KillError::UnsafeProcessRoot);
+            }
+            let scan = observation.cloned().ok_or(KillError::IdentityMismatch)?;
+            let pids = pids.to_vec();
+            tokio::task::spawn_blocking(move || super::windows::stop(&scan, &pids))
+                .await
+                .map_err(|_| KillError::IdentityMismatch)?
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = observation;
+            self.kill_pids(pids).await
+        }
+    }
+
     /// TERM the positively owned CLI main processes,
     /// wait up to six seconds, then KILL survivors. This is available only for
     /// the real Linux `/proc`; synthetic proc trees remain read-only fixtures.

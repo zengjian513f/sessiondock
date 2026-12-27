@@ -29,6 +29,51 @@ def open_project_frame(page, base, project_url):
     return page.frame_locator('iframe')
 
 
+def exercise_windows_projects(browser, base, other, screenshots):
+    original = other.state()['row']
+    for name, project, child, width, theme in (
+        ('drive', r'C:\Work Area\项目', r'\\?\c:\work area\项目/sub', 1100, 'light'),
+        ('unc', '//Server/Share/Work', r'\\?\UNC\server\SHARE\work\sub', 390, 'dark'),
+    ):
+        title = 'Windows project ' + name
+        other.set(row={**original, 'title': title, 'cwd': child})
+        page = browser.new_page(viewport={'width': width, 'height': 760}, color_scheme=theme,
+                                service_workers='block')
+        try:
+            url = base + '/?' + urlencode({'embedded_project': project + '\\'})
+            frame = open_project_frame(page, base, url)
+            expect(frame.locator('html')).to_have_class('project-view')
+            if width <= 720:
+                frame.get_by_role('button', name='会话列表', exact=True).click()
+            expect(frame.locator('#side .item')).to_have_count(1, timeout=12000)
+            expect(frame.locator('#side .item')).to_contain_text(title)
+            # The fake node ignores project=, so the Hub must filter its rows too.
+            checks = frame.locator('html').evaluate('''async (_, project) => {
+              async function paths(scope) {
+                const url = appUrl('api/sessions?' + new URLSearchParams({project: scope}));
+                const {data} = await SessionDockNetwork.readList(url);
+                return data.sessions.map(row => row.cwd);
+              }
+              return [await paths(project), await paths(project.slice(0, -1)),
+                      PROJECT_VIEW.match({cwd: project + '-archive'}),
+                      PROJECT_VIEW.match({cwd: project + '/../../outside'})];
+            }''', project)
+            assert checks == [[child], [], False, False], checks
+            frame.locator('#project-view-tools #new-session').click()
+            dialog = frame.get_by_role('dialog', name='新建会话')
+            expect(dialog).to_be_visible()
+            expect(dialog.locator('#new-cwd')).to_be_hidden()
+            expect(dialog.locator('#new-cwd')).to_have_value(project)
+            if screenshots:
+                page.screenshot(path=str(screenshots / f'{width}-{theme}-windows-{name}.png'))
+            page.goto(url)
+            expect(page.locator('html')).not_to_have_class('project-view')
+        finally:
+            page.close()
+            other.set(row=original)
+    print('PASS embedded Windows drive and UNC scope, directory boundaries and launcher cwd', flush=True)
+
+
 def exercise_link_recovery(browser, base, project, theme, screenshots):
     missing = 'claude:00000000-0000-4000-8000-000000000000'
     project_url = base + '/?' + urlencode({'embedded_project': str(project), 'sid': missing})
@@ -361,6 +406,7 @@ def main():
                 exercise_link_recovery(browser, f'http://127.0.0.1:{hub.port}', fixture.cwd, theme, args.screenshots)
             for width, theme in ((1100,'light'), (390,'dark'), (1100,'dark'), (390,'light')):
                 exercise(browser, f'http://127.0.0.1:{hub.port}', fixture.cwd, width, theme, args.screenshots)
+            exercise_windows_projects(browser, f'http://127.0.0.1:{hub.port}', other, args.screenshots)
             browser.close()
     print('PASS embedded project view browser')
 

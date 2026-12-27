@@ -1,39 +1,51 @@
 'use strict';
 
 // ---------------------------------------------------------------- 新建会话
+function windowsSessionDir(path) {
+  return isWindowsDrivePath(path) || /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/.test(path);
+}
+
+function absoluteSessionDir(path) {
+  return path.startsWith('/') || windowsSessionDir(path);
+}
+
 function suggestedSessionDir(cwd) {
-  const path = String(cwd || '').replace(/\/+$/, '') || '/';
+  if (!absoluteSessionDir(cwd)) return false;
+  const path = cwd.replace(/\/+$/, '') || '/';
   // CLI/SDK 经常在这些易失根目录里生成一次性测试会话。它们仍属于会话
   // 历史，但不该因一次自动任务污染“最近使用”的新建目录建议。
-  return path.startsWith('/') && !['/tmp', '/var/tmp', '/dev/shm'].some(
+  return !['/tmp', '/var/tmp', '/dev/shm'].some(
     root => path === root || path.startsWith(root + '/'));
 }
 
 function commonSessionDirs(includeOtherNodes = false) {
   const dirs = new Map();
+  const rowFor = cwd => {
+    const key = cwdPathKey(cwd);
+    if (!dirs.has(key)) dirs.set(key, { cwd, count: 0, updated: '' });
+    return dirs.get(key);
+  };
   for (const s of S.sessions) {
     if (s.nest_parent?.sid || s.agent_id) continue;
     if (HUB_MODE && !includeOtherNodes && s.node_id !== newNodeId()) continue;
     const cwd = String(s.cwd || '');
     if (!suggestedSessionDir(cwd)) continue;
-    const row = dirs.get(cwd) || { cwd, count: 0, updated: '' };
+    const row = rowFor(cwd);
     row.count++;
     if ((s.updated || '') > row.updated) row.updated = s.updated || '';
-    dirs.set(cwd, row);
   }
   const keys = includeOtherNodes && HUB_MODE
     ? [...new Set([newDirsKey(), ...Nodes.machines.map(node => 'newDirs.' + node.id)])]
     : [newDirsKey()];
   for (const key of keys) {
     for (const [i, cwd] of store.get(key, []).entries()) {
-      if (!cwd?.startsWith('/')) continue;
-      const row = dirs.get(cwd) || { cwd, count: 0, updated: '' };
+      if (typeof cwd !== 'string' || !absoluteSessionDir(cwd)) continue;
+      const row = rowFor(cwd);
       row.recent = Math.max(row.recent || 0, 20 - i);
-      dirs.set(cwd, row);
     }
   }
   const home = newNodeCapabilities().home;
-  if (home && !dirs.has(home)) dirs.set(home, { cwd: home, count: 0, updated: '' });
+  if (home) rowFor(home);
   return [...dirs.values()].sort((a, b) =>
     (b.recent || 0) - (a.recent || 0) || b.count - a.count
     || (a.updated < b.updated ? 1 : a.updated > b.updated ? -1 : 0)
@@ -85,7 +97,7 @@ const cwdCompletion = {
 
 function canCompleteCwd(value) {
   const path = String(value || '').trim();
-  return path.startsWith('/') || path === '~' || path.startsWith('~/');
+  return absoluteSessionDir(path) || path === '~' || /^~[\\/]/.test(path);
 }
 
 function cancelCwdCompletionRequest() {
@@ -114,14 +126,19 @@ function cwdOption(path, meta = '', kind = 'recent') {
 }
 
 function cwdPathKey(path) {
-  const value = String(path || '');
+  // 只在匹配时统一 Windows 路径，显示、请求、提交都保留原文。
+  let value = String(path || '');
+  if (windowsSessionDir(value)) value = value.replaceAll('\\', '/').toLowerCase();
   return value === '/' ? value : value.replace(/\/+$/, '');
 }
 
 function matchingRecentCwdOptions(value = '') {
   const query = String(value || '').trim().toLocaleLowerCase();
+  const windowsQuery = query.replaceAll('\\', '/');
   return cwdCompletion.common
-    .filter(row => !query || String(row.cwd || '').toLocaleLowerCase().includes(query))
+    .filter(row => !query || (windowsSessionDir(row.cwd)
+      ? row.cwd.replaceAll('\\', '/').toLocaleLowerCase().includes(windowsQuery)
+      : row.cwd.toLocaleLowerCase().includes(query)))
     .map(row => cwdOption(row.cwd, row.count ? `${row.count} 个会话` : '', 'recent'));
 }
 
@@ -132,7 +149,7 @@ function renderCwdOptions(value, recentRows, completionRows = [], completionNote
     ? cwdOption(row, '', 'recent') : row);
   const rawCompletions = completionRows.map(row => typeof row === 'string'
     ? cwdOption(row, '', 'completion') : row);
-  const completionFirst = String(value || '').startsWith('/');
+  const completionFirst = absoluteSessionDir(value);
   const seen = new Set();
   const unique = rows => rows.filter(row => {
     const key = cwdPathKey(row.path);
@@ -259,9 +276,11 @@ function setCwdValue(value, refresh = true) {
 function longestCommonPrefix(values) {
   if (!values.length) return '';
   let prefix = values[0];
+  const windows = windowsSessionDir(prefix) || prefix.startsWith('~\\');
+  const same = (a, b) => a === b || (windows && a.toLowerCase() === b.toLowerCase());
   for (const value of values.slice(1)) {
     let i = 0;
-    while (i < prefix.length && i < value.length && prefix[i] === value[i]) i++;
+    while (i < prefix.length && i < value.length && same(prefix[i], value[i])) i++;
     prefix = prefix.slice(0, i);
     if (!prefix) break;
   }

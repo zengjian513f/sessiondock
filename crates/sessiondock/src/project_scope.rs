@@ -2,16 +2,64 @@ use serde_json::Value;
 
 /// The embedded view uses lexical directory boundaries, without resolving
 /// filesystem paths. This scope narrows the normal authenticated read.
-pub(crate) struct ProjectScope(String);
+pub(crate) struct ProjectScope {
+    path: String,
+    windows: bool,
+}
+
+fn valid_parts(parts: &str) -> bool {
+    !parts.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
+
+// The Hub may be running on Unix even for a Windows project. Do not use
+// host-specific Path components here. Keep this in sync with project-view.js.
+fn windows_key(value: &str) -> Option<String> {
+    if !value.starts_with("//")
+        && !value.starts_with(r"\\")
+        && value.as_bytes().get(1) != Some(&b':')
+    {
+        return None;
+    }
+    let mut path = value
+        .trim_end_matches(['/', '\\'])
+        .replace('\\', "/")
+        .to_lowercase();
+    if path.starts_with("//?/unc/") {
+        path.replace_range(.."//?/unc/".len(), "//");
+    } else if let Some(drive) = path.strip_prefix("//?/") {
+        if drive.starts_with("//") {
+            return None;
+        }
+        path.replace_range(.."//?/".len(), "");
+    }
+    let parts = if let Some(unc) = path.strip_prefix("//") {
+        let (server, _) = unc.split_once('/')?;
+        if server.contains('?') {
+            return None;
+        }
+        unc
+    } else if path.as_bytes().first()?.is_ascii_alphabetic() {
+        path[1..].strip_prefix(":/")?
+    } else {
+        return None;
+    };
+    valid_parts(parts).then_some(path)
+}
 
 impl ProjectScope {
     pub(crate) fn parse(value: &str) -> Option<Self> {
-        let path = value.trim().trim_end_matches('/');
-        let parts = path.strip_prefix('/')?;
-        if parts.split('/').any(|part| matches!(part, "" | "." | "..")) {
-            return None;
+        let value = value.trim();
+        if value.starts_with('/') && !value.starts_with("//") {
+            let path = value.trim_end_matches('/');
+            return valid_parts(path.strip_prefix('/')?).then(|| Self {
+                path: path.to_owned(),
+                windows: false,
+            });
         }
-        Some(Self(path.to_owned()))
+        windows_key(value).map(|path| Self {
+            path,
+            windows: true,
+        })
     }
 
     pub(crate) fn from_query(query: &str) -> Option<Self> {
@@ -22,15 +70,21 @@ impl ProjectScope {
     }
 
     pub(crate) fn path(&self) -> &str {
-        &self.0
+        &self.path
     }
 
     pub(crate) fn contains(&self, path: &str) -> bool {
-        let path = path.trim_end_matches('/');
-        path == self.0
-            || path
-                .strip_prefix(&self.0)
-                .is_some_and(|tail| tail.starts_with('/'))
+        let within = |candidate: &str| {
+            candidate == self.path
+                || candidate
+                    .strip_prefix(&self.path)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        };
+        if self.windows {
+            windows_key(path).is_some_and(|key| within(&key))
+        } else {
+            within(path.trim_end_matches('/'))
+        }
     }
 
     /// Preserve the shared full reply and copy only rows belonging to

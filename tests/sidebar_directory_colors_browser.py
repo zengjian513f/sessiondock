@@ -105,6 +105,38 @@ def wheel(page, delta):
     settle(page)
 
 
+def windows_paths(browser, base, shots, theme, viewport):
+    share = r'office\shared\long project name\working directory\checkout\版本一\service'
+    paths = [
+        r'C:\Projects\src', 'D:/Projects/src/', 'C:/Projects/src',
+        '\\\\' + share, '\\\\?\\UNC\\' + share.replace('版本一', '版本二'),
+        '\\\\?\\E:\\', r'/srv/one\two',
+    ]
+    rows = sessions(len(paths), short=True)
+    for row, path in zip(rows, paths):
+        row['cwd'] = path
+    context, page = open_page(browser, base, rows, theme, viewport)
+    try:
+        shown = page.evaluate(SHOWN)
+        assert [r['shown'] for r in shown[:3]] == [paths[0], r'D:\Projects\src', paths[0]], shown
+        for index in (3, 4):
+            label = shown[index]['shown']
+            assert label.startswith('\\\\office\\') and '…' in label, label
+            assert label.endswith('\\' + paths[index].split('\\')[-2] + '\\service'), label
+            expect(page.locator('#side .item .cwd').nth(index)).to_have_attribute('title', paths[index])
+        page.screenshot(path=str(shots / f'{theme}-windows-paths.png'))
+        open_settings(page)
+        page.locator('#setting-list-path').select_option('tint')
+        page.locator('#settings-dialog .modal-close').click()
+        settle(page)
+        tinted = [r['shown'] for r in page.evaluate(SHOWN)]
+        assert tinted == [paths[0], r'D:\Projects\src', paths[0], r'版本一\service',
+                          r'版本二\service', 'E:\\', r'one\two'], tinted
+        page.screenshot(path=str(shots / f'{theme}-windows-tint.png'))
+    finally:
+        context.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, default=BINARY)
@@ -120,6 +152,7 @@ def main():
             try:
                 for theme, viewport in [('light', {'width': 1280, 'height': 900}),
                                         ('dark', {'width': 445, 'height': 850})]:
+                    windows_paths(browser, base, shots, theme, viewport)
                     context, page = open_page(browser, base, rows, theme, viewport)
                     page.screenshot(path=str(shots / f'{theme}-{viewport["width"]}-top.png'))
                     state, colors, distinct = screen(page)
