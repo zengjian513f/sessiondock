@@ -132,7 +132,10 @@ It targets 100 messages or 512 KiB of text. Tool events, attachments,
 inherited history and records larger than the range require normal history.
 `partial.preview` distinguishes these fragments. A positive `partial.before`
 can be used as `start` with the same preview query to read earlier text.
-A preview never establishes an append checkpoint, media capability, SSE
+The web view may read up to three additional ranges within one second
+when the tail has fewer than six messages and no user text, or to skip
+empty ranges during backward paging. A failed extra read keeps the text
+already obtained. A preview never establishes an append checkpoint, media capability, SSE
 subscription or ordinary page cursor. The visible tail refreshes on list
 changes while following the bottom. “读取完整历史” requests the regular
 indexed opening window and its normal gap controls. Only this explicit

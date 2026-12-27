@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+from urllib.parse import urlencode
 import uuid
 
 from playwright.sync_api import sync_playwright, expect
@@ -160,6 +161,7 @@ def exercise(browser, base, mode, label, root, sid, daemon, shots, *, unknown=Fa
             result = page.request.post(base+endpoint,data={'uid':uid})
             assert result.ok, result.text()
         finally:
+            page.unroute_all(behavior='wait')
             context.close()
             for process in (child, unrelated):
                 if process is None: continue
@@ -202,18 +204,33 @@ def preview_desktop(browser, base, label, shots):
         page.route('**/api/live*', observed)
         page.on('request', record)
         try:
-            page.goto(base, wait_until='domcontentloaded')
-            page.wait_for_function('T.listLoaded && S.sessions.some(s => s.size >= 256*1024*1024)')
-            card = page.locator('#side .item[data-uid^="codex:"]').first
-            uid = card.get_attribute('data-uid')
-            page.evaluate('refreshLive(true)')
-            card.click()
+            if label == 'hub' and width == 1280 and theme == 'dark':
+                rows = page.request.get(base+'/api/sessions').json()['sessions']
+                row = next(r for r in rows if r['source']=='codex' and r['size']>=256*1024*1024)
+                uid = row['uid']
+                spec = urlencode({'node':row['node_id'], 'sid':'codex:'+row['sid'], 'record':row['path']})
+                # A fast catalog can resolve a shared link before term.js loads.
+                pending = []
+                page.route('**/term.js*', lambda route: pending.append(route))
+                page.goto(base+'/?'+spec, wait_until='commit')
+                page.wait_for_function('u=>typeof S!=="undefined" && S.sel===u', arg=uid)
+                pending.pop().continue_()
+                page.wait_for_load_state('domcontentloaded')
+                page.evaluate('refreshLive(true)')
+            else:
+                page.goto(base, wait_until='domcontentloaded')
+                page.wait_for_function('T.listLoaded && S.sessions.some(s => s.size >= 256*1024*1024)')
+                card = page.locator('#side .item[data-uid^="codex:"]').first
+                uid = card.get_attribute('data-uid')
+                page.evaluate('refreshLive(true)')
+                card.click()
             for mode, selector, box, bar in [('cli','#a-chat','#msgs','#conversation-status'),
                                               ('sdk','#a-sdk','.sdk-history','#sdk-composer')]:
                 page.locator(selector).click()
                 messages = page.locator(box)
                 footer = page.locator(bar)
                 expect(messages).to_contain_text('Latest preview answer')
+                expect(messages).to_contain_text('Recent question')
                 expect(messages).not_to_contain_text('Earlier preview answer')
                 expect(messages).not_to_contain_text('unfinished tail')
                 expect(footer.locator('.sdk-status')).to_have_text('ChatGPT Desktop 已打开')
@@ -238,9 +255,29 @@ def preview_desktop(browser, base, label, shots):
             earlier.click()
             expect(messages).to_contain_text('Earlier preview answer')
             expect(messages).to_contain_text('Latest preview answer')
+            expect(messages).not_to_contain_text('Second previous page')
+            earlier.click()
+            expect(messages).to_contain_text('Second previous page')
+            expect(earlier).to_be_enabled()
+            expect(messages).to_contain_text('Latest preview answer')
             assert reads and all('window=preview' in r for r in reads), reads
+            page.screenshot(path=str(shots/f'{case}-earlier.png'))
+            if label == 'hub' and width == 390 and theme == 'light':
+                page.route('**/api/messages/*from_preview=1*', lambda route:
+                           route.fulfill(status=503, json={'error':'unavailable'}), times=1)
+                messages.get_by_role('button', name='读取完整历史').click()
+                expect(messages).to_contain_text('Latest preview answer')
+                retry = messages.get_by_role('button', name='完整历史读取失败，点击重试')
+                expect(retry).to_be_visible()
+                page.screenshot(path=str(shots/f'{case}-retry.png'))
+                retry.click()
+                expect(messages).to_contain_text('earlier synthetic question', timeout=45000)
+                expect(messages).to_contain_text('Latest preview answer')
+                expect(messages).not_to_contain_text('对话文字预览')
+                page.screenshot(path=str(shots/f'{case}-complete.png'))
             assert not writes and not errors, (writes, errors)
         finally:
+            page.unroute_all(behavior='wait')
             context.close()
 
 
@@ -250,10 +287,16 @@ def grow_preview(native):
     with native.open('ab') as stream:
         for _ in range((256*1024*1024)//len(padding)+1):
             stream.write(padding)
-        stream.write(encoded(codex_message('assistant','Earlier preview answer')))
+        stream.write(encoded(codex_message('assistant','Second previous page')))
         for _ in range((9*1024*1024)//len(padding)):
             stream.write(padding)
+        stream.write(encoded(codex_message('assistant','Earlier preview answer')))
+        for _ in range((18*1024*1024)//len(padding)):
+            stream.write(padding)
         stream.write(encoded(codex_message('user','Recent question')))
+        # Tool-heavy tails can have an answer, an empty range, then its prompt.
+        for _ in range((18*1024*1024)//len(padding)):
+            stream.write(padding)
         stream.write(encoded(codex_message('assistant','Latest preview answer')))
         stream.write(encoded(codex_row('event_msg',{'type':'task_complete','turn_id':'t'})))
         stream.write(encoded(codex_message('assistant','unfinished tail'))[:-3])

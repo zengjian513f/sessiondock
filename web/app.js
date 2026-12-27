@@ -1240,8 +1240,11 @@ async function fetchMessages(uid, opts = {}) {
   };
   activity();
   try {
-    const result = await fetchMessageBody(uid, {...opts,
-      signal: AbortSignal.any([stall.signal, opts.signal].filter(Boolean)), onActivity: activity, deadline});
+    const request = {...opts,
+      signal: AbortSignal.any([stall.signal, opts.signal].filter(Boolean)), onActivity: activity, deadline};
+    const result = await fetchMessageBody(uid, request);
+    if (opts.preview && result.data.partial?.preview)
+      await fillSparsePreview(uid, result, request);
     noteNetworkIssue(viewKey(uid, opts.agent || null));
     return result;
   } catch (error) {
@@ -1252,6 +1255,32 @@ async function fetchMessages(uid, opts = {}) {
     if (stall.signal.aborted) throw stall.signal.reason;
     throw error;
   } finally { deadline.clear(); }
+}
+
+// One large tool result can fill a range. Look back a little for context
+// without making an already readable preview depend on another response.
+async function fillSparsePreview(uid, result, opts) {
+  const {data} = result;
+  let signal;
+  for (let i = 1; i < 4 && data.partial.before > 0 && result.bytes < 512 * 1024; i++) {
+    if (data.messages.length && (opts.before || data.messages.length >= 6 ||
+        data.messages.some(m => m.role === 'user'))) break;
+    signal ??= AbortSignal.any([opts.signal, AbortSignal.timeout(1000)]);
+    if (signal.aborted) break;
+    const before = data.partial.before;
+    let page;
+    try {
+      page = await fetchMessageBody(uid, {...opts, before, signal});
+    } catch (error) {
+      if (opts.signal.aborted) throw error;
+      break;
+    }
+    if (!page.data.partial?.preview || page.data.end !== before || page.data.partial.before >= before) break;
+    data.messages = page.data.messages.concat(data.messages);
+    data.partial = page.data.partial;
+    result.bytes += page.bytes;
+    result.networkBytes += page.networkBytes;
+  }
 }
 
 async function fetchMessageBody(uid, opts = {}) {
@@ -3758,7 +3787,7 @@ async function openSelectedSession(uid, selectedAgent, {historyMode, follow, sid
     // On a cold Hub deep link the row can arrive before the node advertises
     // preview support. Do not accidentally start a multi-GB parse in between.
     if (HUB_MODE && row?.source === 'codex' && !selectedAgent && row.size >= CODEX_PREVIEW_BYTES
-        && !Nodes.capabilities[nodeOf(uid)]) await loadTermList(false, nodeOf(uid)).catch(() => {});
+        && !Nodes.capabilities[nodeOf(uid)]) await waitForTermList(nodeOf(uid));
     return fetchMessages(uid, {agent: selectedAgent, signal: ac.signal, windowed: true,
       preview: useCodexPreview(uid, selectedAgent)});
   })().then(result => {
@@ -6044,9 +6073,10 @@ function hasSdkReceiptSource(spec) {
   return colon > 0 && Object.hasOwn(SESSIONDOCK_CLIS, spec.slice(0, colon));
 }
 let deepLinkSequence = 0;
-async function waitForTermList() {
+async function waitForTermList(readyNode = '') {
   if (typeof T === 'undefined') await new Promise(resolve =>
     document.addEventListener('DOMContentLoaded', resolve, {once: true}));
+  if (readyNode) return loadTermList(false, readyNode);
   let request = T.listRequest || loadTermList();
   do {
     await request;

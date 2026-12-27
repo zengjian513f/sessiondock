@@ -1366,7 +1366,8 @@ const SdkUI = {
     };
     const plan = partial
       ? [...historyPlan(messages.slice(0, split), {tailComplete: false, foldTail: true}),
-         {gap: {uid: view.uid, agent: view.agent, omitted: partial.omitted}},
+         {gap: {uid: view.uid, agent: view.agent, omitted: partial.omitted,
+           preview: partial.preview ? partial : null}},
          ...historyPlan(messages.slice(split), {tailComplete, openTail: !tailComplete})]
       : historyPlan(messages, {tailComplete, openTail: !tailComplete});
     const choiceKeys = this.processChoiceKeys(view, plan);
@@ -1446,18 +1447,21 @@ const SdkUI = {
       return group;
     };
     const key = p => p.m || p.g?.[0] || p.turn?.items[0] || 'gap';
+    // A preview button captures its page and offset. Reusing it across
+    // pages would leave a disabled button pointing at a retired entry.
+    const sameGap = (a, b) => !!a && !!b && a.omitted === b.omitted && a.preview === b.preview;
     const unchanged = (a, b) => a.m ? Boolean(b.m) && equalWatched(a.m, b.m)
       : a.g ? !!b.g && equalItems(a.g, b.g) && a.open === b.open
       : a.turn ? !!b.turn && a.turn.key === b.turn.key && equalItems(a.turn.items, b.turn.items)
         && a.turn.hasConclusion === b.turn.hasConclusion && a.turn.inferred === b.turn.inferred
         && a.turn.interrupted === b.turn.interrupted
-      : !!b.gap && a.gap.omitted === b.gap.omitted;
+      : sameGap(a.gap, b.gap);
     const samePlanRefs = (saved, next) => saved.m ? Boolean(next.m) && saved.m?.ref === next.m
       : saved.g ? Boolean(next.g) && saved.g.length === next.g.length && saved.open === next.open
         && saved.g.every((s, i) => s?.ref === next.g[i])
       : saved.turn ? Boolean(next.turn) && saved.turn.items.length === next.turn.items.length
         && saved.turn.items.every((s, i) => s?.ref === next.turn.items[i])
-      : Boolean(next.gap) && saved.gap?.omitted === next.gap.omitted;
+      : sameGap(saved.gap, next.gap);
     const savePlan = p => p.m ? {...p, m: watchMessage(p.m)}
       : p.g ? {...p, g: p.g.map(watchMessage)}
       : p.turn ? {...p, turn: {...p.turn, items: p.turn.items.map(watchMessage)}}
