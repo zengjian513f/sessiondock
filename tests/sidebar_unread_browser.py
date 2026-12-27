@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from urllib.parse import unquote
 from playwright.sync_api import expect, sync_playwright
 from agy_history_browser import SCHEMA, record, write_transcript
-from history_fixtures import BINARY, Corpus, claude_row, encoded, isolated_server
+from history_fixtures import BINARY, Corpus, claude_row, codex_message, codex_row, encoded, isolated_server
 from hub_fixtures import Hub, free_port
 from node_auth_fixtures import node_env, TOKEN
 
@@ -126,6 +126,85 @@ def agy_unread(page, url, native, db, case, *, mobile, screenshot):
     expect(sibling_badge).to_have_count(0)
 
 
+def busy_unread(browser, binary, root):
+    """A slow Codex view and duplicate requests must not occupy foreground readers."""
+    data = Corpus(root)
+    for source in ('claude', 'codex', 'grok'):
+        (root / source).mkdir(parents=True)
+    data.put('small', 'claude', [claude_row('small', 'user', 'q', None, 'Open this row'),
+                                 claude_row('small', 'assistant', 'a', 'q', 'Interactive answer')], [])
+    large = data.put('large', 'codex', [
+        codex_row('session_meta', {'id': 'large', 'cwd': '/synthetic/history'}),
+        codex_message('user', 'Background transcript'),
+        codex_row('event_msg', {'type':'task_started', 'turn_id':'t1'}),
+    ], [])
+    padding = encoded(codex_row('turn_context', {'model': 'gpt-5', 'padding': 'p' * 16384}))
+    with large.open('ab') as out:
+        for _ in range(2048):
+            out.write(padding)
+        out.write(encoded(codex_message('assistant', 'Ready')))
+    env = {'SESSIONDOCK_READ_WORKERS': '1', 'SESSIONDOCK_CACHE_ENTRIES': '0'}
+    with isolated_server(data, binary, extra_env=env) as (base, opener):
+        ctx = browser.new_context()
+        page = ctx.new_page()
+        page.goto(base, wait_until='networkidle')
+        page.wait_for_function('S.sessions.length === 2 && T.listLoaded')
+        small = data.uid('small')
+        big = data.uid('large')
+        page.evaluate("""() => {S.view = 'date'; S.closed.clear(); renderView(); renderSide()}""")
+        row = page.locator(f'#side .item[data-uid="{small}"] .t')
+        expect(row).to_be_visible()
+        io = Path(f'/proc/{opener.sessiondock_pid}/io')
+        def read_volume():
+            return int(io.read_text().split('rchar: ')[1].splitlines()[0]) if io.is_file() else 0
+        # Force a list, then append inside its TTL. Correcting that row must
+        # not require a second parse even when the view cache is disabled.
+        page.evaluate("closeUiEvents()")
+        ctx.request.get(base + '/api/sessions?force=1')
+        with large.open('ab') as out:
+            out.write(encoded(codex_message('assistant', 'Append after listing')))
+        initial = read_volume()
+        page.evaluate("""uid => {
+          window.order = [];
+          const count = async (defer = false) => {
+            let reply, rounds = 0;
+            do {
+              const response = await fetch(appUrl('api/sessions/unread'), {
+                method: 'POST', headers: {'Content-Type':'application/json'},
+                body: JSON.stringify({defer, views:[{uid, resume:reply?.resume}]})
+              });
+              reply = (await response.json()).results[0];
+              if (reply.pending && !(defer && reply.resume && ++rounds < 60))
+                throw new Error('unexpected unread continuation');
+            } while (reply.pending);
+            order.push('unread');
+            return reply;
+          };
+          window.duplicates = Promise.all([count(), count(), count(true)]);
+        }""", big)
+        if io.is_file():
+            for _ in range(250):
+                if read_volume() - initial > 1024 * 1024:
+                    break
+                page.wait_for_timeout(5)
+            else:
+                raise AssertionError('unread did not start')
+        page.evaluate("""() => fetch(appUrl('api/sessions')).then(r => r.json()).then(data => {
+          if (data.sessions.length === 2) order.push('list')
+        })""")
+        row.click()
+        expect(page.locator('#msgs')).to_contain_text('Interactive answer')
+        results = page.evaluate('duplicates')
+        order = page.evaluate('order')
+        volume = read_volume() - initial
+        print('Background requests:', order, 'process read', volume, 'native', large.stat().st_size, flush=True)
+        ctx.close()
+        assert order[0] == 'list', order
+        assert all(r['reset'] and r['incoming'] == 0 and r['end'] == large.stat().st_size for r in results), results
+        if io.is_file():
+            assert volume < large.stat().st_size * 2, 'duplicate background reads'
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',type=Path,default=BINARY)
@@ -155,6 +234,7 @@ def main():
             hub=Hub(args.binary.resolve().with_name('sessiondock-hub'),hubroot,[node])
             hub.start();stack.callback(hub.stop)
             browser=pw.chromium.launch(headless=True);stack.callback(browser.close)
+            busy_unread(browser, args.binary, root / "pressure")
             for hub_mode in (False,True):
                 for sid,path in data.paths.items():path.write_bytes(b''.join(encoded(row) for row in rows[sid]))
                 context=browser.new_context();page=context.new_page();errors=[]
@@ -252,9 +332,15 @@ def main():
                 pending_uid=uid_for('unread-2')
                 page.evaluate('uid=>{closeUiEvents();clearUnread(uid)}',pending_uid)
                 first_summary=[]
+                resumed=[]
                 def hold_first_summary(route):
+                    body=route.request.post_data_json
+                    assert body['defer'] is True
                     if not first_summary:
                         first_summary.append((route,route.fetch()))
+                    elif body['views'][0].get('resume') == 77:
+                        resumed.append(body['views'][0]['start'])
+                        route.fulfill(response=first_summary[0][1])
                     else:
                         route.continue_()
                 page.route('**/api/sessions/unread',hold_first_summary)
@@ -271,10 +357,35 @@ def main():
                 row=next(row for row in update['sessions'] if row['uid']==pending_uid)
                 page.evaluate('row=>syncSidebarUpdates([row])',row)
                 assert page.evaluate('uid=>sidebarPendingCursors.has(uid)',pending_uid)
-                route,response=first_summary[0];route.fulfill(response=response)
+                # Slow node returns the first count only on a continuation.
+                # A pending response must not move the cursor or its badge.
+                route,response=first_summary[0]
+                start=route.request.post_data_json['views'][0]['start']
+                route.fulfill(json={'results':[{'pending':True,'resume':77}]})
                 page.wait_for_function('uid=>S.unread.get(uid)?.count===2 && !sidebarSyncing.has(uid)',arg=pending_uid)
                 assert page.evaluate('uid=>!sidebarPendingCursors.has(uid)',pending_uid)
+                assert resumed==[start],resumed
                 page.unroute('**/api/sessions/unread',hold_first_summary)
+                # A completed projection that raced a native write can
+                # return 503. Retrying the failed receipt would replay it.
+                tries=[]
+                def retry_changed(route):
+                    view=route.request.post_data_json['views'][0]
+                    tries.append(view.get('resume'))
+                    if len(tries)==1:
+                        route.fulfill(json={'results':[{'pending':True,'resume':123}]})
+                    elif len(tries)==2:
+                        route.fulfill(json={'results':[{'error':'native append','status':503}]})
+                    else:
+                        route.continue_()
+                page.route('**/api/sessions/unread',retry_changed)
+                with data.paths['unread-2'].open('ab') as f:
+                    f.write(encoded(claude_row('unread-2','assistant','pending-3','pending-2','Third reply')))
+                context.request.get(url+'/api/sessions?force=1')
+                page.evaluate('pollSessions()')
+                page.wait_for_function('uid=>S.unread.get(uid)?.count===3 && !sidebarSyncing.has(uid)',arg=pending_uid)
+                assert tries==[None,123,None],tries
+                page.unroute('**/api/sessions/unread',retry_changed)
                 page.evaluate('startUiEvents()')
                 # Old-node fallback never downloads inactive message bodies.
                 page.route('**/api/sessions/unread',lambda r:r.fulfill(status=404,json={'error':'old node'}))

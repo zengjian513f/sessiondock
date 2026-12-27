@@ -625,6 +625,10 @@ pub(crate) struct PendingView<'a> {
 }
 
 impl PendingView<'_> {
+    pub(in crate::sessions) fn snapshot(&self) -> &ViewSnapshot {
+        &self.cached.snapshot
+    }
+
     pub(crate) fn refresh(
         &mut self,
         request: &ViewRequest,

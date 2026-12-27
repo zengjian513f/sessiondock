@@ -623,6 +623,9 @@ def main(binary=BINARY, interrupt_only=False):
                                            ("compacting", "compacting"), ("idle", None)]:
                         if not page.locator("#termpane").is_visible():
                             page.locator("#a-term").click()
+                        # Reloading the conversation detaches the previous
+                        # terminal. Wait for the new input stream before typing.
+                        page.wait_for_function("T.ws?.readyState === WebSocket.OPEN && currentTermViewObject()?.term?._firstPaint")
                         page.locator("#xterm").click()
                         page.keyboard.type(command)
                         page.keyboard.press("Enter")
@@ -750,6 +753,9 @@ def main(binary=BINARY, interrupt_only=False):
 
                     for command in ["quoted", "quoted-quota", "draft", "background-zero", "idle"]:
                         observed = page.evaluate("uid => cache.get(uid).cli.observed_at", codex_uid)
+                        # Reloading the conversation detaches the previous
+                        # terminal. Wait for the new input stream before typing.
+                        page.wait_for_function("T.ws?.readyState === WebSocket.OPEN && currentTermViewObject()?.term?._firstPaint")
                         page.locator("#xterm").click()
                         page.keyboard.type(command)
                         page.keyboard.press("Enter")

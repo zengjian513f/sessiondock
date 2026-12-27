@@ -474,13 +474,18 @@ impl SessionStore {
         };
         drop(self.views()?);
         let opened = Views::open(&self.views, &prepared.request, &deps).and_then(|mut pending| {
+            // A native append can be newer than the list. Refresh the row
+            // while we still hold the parsed view. Publishing first and then
+            // opening again rereads the whole file if it did not fit the LRU.
+            let mut align_row =
+                !force && !rescanned && !leaf_is_published(&prepared, pending.snapshot());
             loop {
                 // A request may have waited behind another open. Resolve the
                 // newest published row, pin and dependency graph before admitting
                 // its result; recomposition and all stats run outside cache locks.
                 // Metadata can change while no other request has published a
                 // list yet. Refresh its snapshot here as well as the index TTL.
-                let published = self.publish_within(false, OPEN_TTL)?;
+                let published = self.publish_within(std::mem::take(&mut align_row), OPEN_TTL)?;
                 let latest = prepare(&published, uid, agent)?;
                 let deps = IndexDeps {
                     index: &published.index,
@@ -517,18 +522,6 @@ impl SessionStore {
             }
         });
         match opened {
-            // The view read a newer version of its file than the index
-            // published (an append, rewrite or a Grok chat created between
-            // the last walk and this open): rescan once so the row the view
-            // reports as `meta` (size, updated, title, chat_exists) describes
-            // the same bytes. The cached view is reused, only its row changes.
-            // (Pacing this rescan was tried and rejected: the
-            // read-model tests and docs promise that `meta` and the bytes
-            // agree; the walk+rebuild per observed append stays, see
-            // docs/performance.md.)
-            Ok(snapshot) if !force && !rescanned && !leaf_is_published(&prepared, &snapshot) => {
-                self.open_pass(uid, agent, true, true)
-            }
             Ok(snapshot) => Ok(snapshot),
             // A parent or agent file created, replaced or removed since the
             // index last walked the roots: rescan once and retry.

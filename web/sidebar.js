@@ -1998,10 +1998,13 @@ function sidebarRowIdentity(r, picked, sessionSignatures) {
   }
   const meta = a ? agentMeta(s.uid, a) : itemMeta(s);
   const snippet = sidebarRowSnippet(s, a);
-  const agentPart = a ? `${a.id || ''}\x1f${a.title || ''}\x1f${a.active ? 1 : 0}\x1f${a.hits || 0}\x1f${a.snippet || ''}` : '';
+  // An interrupt or an idle turn can change the badge without changing
+  // the title, rounded size, unread count or displayed timestamps.
+  const status = a ? `${a.id || ''}\x1f${a.title || ''}\x1f${a.active ? 1 : 0}\x1f${a.hits || 0}\x1f${a.snippet || ''}`
+    : !s.pending && S.live.has(s.uid) ? sessionTurn(s.uid) : '';
   const selected = S.sel === s.uid && (a ? S.agent === a.id : !S.agent) ? 1 : 0;
   const pickState = S.picking ? (picked?.has(s.uid) ? 2 : 1) : 0;
-  const signature = `${base}\x1e${agentPart}\x1e${r.depth || 0}\x1f${r.kids || 0}\x1f${r.closed ? 1 : 0}\x1f${r.inactive || 0}\x1f${r.busy ? 1 : 0}\x1f${r.matchingChildren ? 1 : 0}\x1f${meta}\x1f${snippet}\x1f${S.view}\x1f${S.nestAttachUids.includes(s.uid) ? 1 : 0}\x1f${S.term}\x1f${S.opts.case ? 1 : 0}${S.opts.word ? 1 : 0}${S.opts.regex ? 1 : 0}${S.opts.mode || ''}\x1f${S.opts.regex ? regexResultRevision : 0}\x1f${selected}\x1f${S.starBusy.has(s.uid) ? 1 : 0}\x1f${S.live.has(s.uid) ? 1 : 0}\x1f${S.liveTmux.has(s.uid) ? 1 : 0}\x1f${pickState}`;
+  const signature = `${base}\x1e${status}\x1e${r.depth || 0}\x1f${r.kids || 0}\x1f${r.closed ? 1 : 0}\x1f${r.inactive || 0}\x1f${r.busy ? 1 : 0}\x1f${r.matchingChildren ? 1 : 0}\x1f${meta}\x1f${snippet}\x1f${S.view}\x1f${S.nestAttachUids.includes(s.uid) ? 1 : 0}\x1f${S.term}\x1f${S.opts.case ? 1 : 0}${S.opts.word ? 1 : 0}${S.opts.regex ? 1 : 0}${S.opts.mode || ''}\x1f${S.opts.regex ? regexResultRevision : 0}\x1f${selected}\x1f${S.starBusy.has(s.uid) ? 1 : 0}\x1f${S.live.has(s.uid) ? 1 : 0}\x1f${S.liveTmux.has(s.uid) ? 1 : 0}\x1f${pickState}`;
   const structure = `${a ? 1 : 0}\x1f${S.view}\x1f${S.term ? 1 : 0}\x1f${r.depth || 0}\x1f${r.kids || r.inactive ? 1 : 0}\x1f${s.pending ? 1 : 0}\x1f${snippet ? 1 : 0}\x1f${s.source || ''}`;
   return {signature, structure};
 }

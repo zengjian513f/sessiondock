@@ -42,6 +42,7 @@ mod transfer;
 pub(crate) use transfer::fence as transfer_fence;
 mod trash;
 mod trash_tree;
+pub(crate) mod unread;
 mod voice;
 
 use axum::{
@@ -261,7 +262,7 @@ pub fn router() -> Router<AppState> {
         .route("/sessions/resolve", post(read::resolve_links))
         .route(
             "/sessions/unread",
-            post(read::unread).layer(axum::extract::DefaultBodyLimit::disable()),
+            post(unread::unread).layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/messages/{uid}", get(read::messages))
         .route("/messages/{uid}/page", get(read::history_page))

@@ -92,6 +92,16 @@ assistant·subagent, thinking, tool, tool_result and question events. Individual
 view failures return `{error,status}` without discarding the other entries.
 No message bodies, media grants or prompt probes are produced.
 
+Unread batches run separately from interactive readers. Concurrent requests
+for the same local UID, agent and checkpoint share one read. Browsers send
+`defer: true` so the whole batch can return after two seconds with slow entries
+marked `{pending:true,resume}`. Only those entries are requested again, with
+the original checkpoint and the returned `resume` value. A null value means the
+entry has not started. The node retains a deferred reply for 30 seconds after
+the last deferral. An expired or mismatched receipt starts or joins a fresh
+read. A pending reply never advances the cursor or changes the badge. Callers
+omitting `defer` still receive synchronous results.
+
 The `unread_batch` capability enables this for all background views, including
 previously opened views whose history remains cached. Background updates advance
 an independent unread checkpoint for each `(uid, agent)`; cached message bodies

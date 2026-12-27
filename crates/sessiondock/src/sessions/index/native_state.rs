@@ -132,13 +132,16 @@ fn same_or_grown_inode(file: &mut std::fs::File, stamp: Stamp) -> bool {
     })
 }
 
+/// None asks the caller to reopen an obsolete tail. Never combine scalars
+/// from a newer append with the row and cursor of an earlier file version.
 pub(super) fn read(
     data: &DataFile<'_>,
     mut open: impl FnMut() -> io::Result<std::fs::File>,
     previous: Option<&Scan>,
     source: &str,
     sidecar: bool,
-) -> io::Result<Scan> {
+    attempt: usize,
+) -> io::Result<Option<Scan>> {
     let stamp = data.stamp;
     // Same-size rewrites, truncations and inode changes must not inherit state.
     let previous = previous.filter(|scan| {
@@ -161,6 +164,7 @@ pub(super) fn read(
     let mut model = None;
     let mut activity_at = None;
     let mut opened: Option<std::fs::File> = None;
+    let mut last_check = std::time::Instant::now();
     'chunks: while position > floor {
         let start = position.saturating_sub(TAIL_BYTES).max(floor);
         let bytes: Cow<'_, [u8]> = if start >= data.tail_start {
@@ -182,6 +186,19 @@ pub(super) fn read(
                     opened.insert(file)
                 }
             };
+            // A large import may still be writing the turn boundary while
+            // we walk backwards through earlier context. Once an entire new
+            // tail is available, try it before continuing a multi-GB scan
+            // under the shared index lock. The last pass always completes.
+            if source == "codex"
+                && attempt < super::reader::READ_ATTEMPTS
+                && last_check.elapsed() >= super::CHECK_TTL * (2 * attempt as u32)
+            {
+                last_check = std::time::Instant::now();
+                if file.metadata()?.len().saturating_sub(stamp.size) >= TAIL_BYTES {
+                    return Ok(None);
+                }
+            }
             let bytes = file.read_range(start, position - start)?;
             if bytes.len() as u64 != position - start {
                 return Err(io::Error::other("Native state scan changed during read"));
@@ -206,11 +223,20 @@ pub(super) fn read(
                     };
                     let relevant = match source {
                         "codex" => {
-                            memchr::memmem::find(&raw, b"event_msg").is_some()
-                                || memchr::memmem::find(&raw, b"response_item").is_some()
-                                || memchr::memmem::find(&raw, b"compacted").is_some()
-                                || memchr::memmem::find(&raw, b"turn_context").is_some()
-                                || memchr::memmem::find(&raw, b"retained_context").is_some()
+                            // Walk newest first. Once a scalar is settled,
+                            // older records that can only supply that scalar
+                            // no longer need decoding under the index lock.
+                            ((activity_at.is_none() || boundary.is_none())
+                                && memchr::memmem::find(&raw, b"event_msg").is_some())
+                                || ((activity_at.is_none()
+                                    || (boundary.is_none() && asking.is_none()))
+                                    && memchr::memmem::find(&raw, b"response_item").is_some())
+                                || (model.is_none()
+                                    && memchr::memmem::find(&raw, b"turn_context").is_some())
+                                || (activity_at.is_none()
+                                    && (memchr::memmem::find(&raw, b"compacted").is_some()
+                                        || memchr::memmem::find(&raw, b"retained_context")
+                                            .is_some()))
                         }
                         "claude" => {
                             (activity_at.is_none()
@@ -420,7 +446,7 @@ pub(super) fn read(
     // their starting stamp. A concurrent mtime update is not an I/O failure.
     // The next refresh sees the changed stamp; the filter above rebuilds on
     // same-size rewrites, truncation and inode changes, or scans a new suffix.
-    Ok(Scan {
+    Ok(Some(Scan {
         first_user_title,
         title_committed,
         stamp,
@@ -435,7 +461,7 @@ pub(super) fn read(
             .or_else(|| previous.map(|scan| scan.model.clone()))
             .unwrap_or(Value::Null),
         activity_at: activity_at.or_else(|| previous.and_then(|scan| scan.activity_at.clone())),
-    })
+    }))
 }
 
 fn parse_record(raw: &[u8]) -> Option<Record> {

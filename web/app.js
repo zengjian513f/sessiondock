@@ -2731,9 +2731,9 @@ async function flushUnreadBatch(node, batch) {
   try {
     const response = await fetch(appUrl(path), {method: 'POST', signal: controller.signal,
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({views: batch.map(({uid, opts}) => ({
+      body: JSON.stringify({defer: true, views: batch.map(({uid, opts}) => ({
         uid: node ? uid.replace(`:${node}~`, ':') : uid, agent: opts.agent || '',
-        start: opts.start || 0, head: opts.head || '', anchor: opts.anchor || '',
+        start: opts.start || 0, head: opts.head || '', anchor: opts.anchor || '', resume: opts.resume,
       }))})});
     if ([404, 405, 501].includes(response.status)) {
       await response.arrayBuffer();
@@ -2750,6 +2750,7 @@ async function flushUnreadBatch(node, batch) {
     payload.results.forEach((data, i) => {
       if (data.error) {
         const error = new Error(data.error); error.status = data.status;
+        error.unreadResult = true;
         batch[i].reject(error);
       } else batch[i].resolve({data, bytes: 0});
     });
@@ -2758,7 +2759,7 @@ async function flushUnreadBatch(node, batch) {
   } finally { clearTimeout(timer); }
 }
 
-async function syncSidebarView(row, base, latest, attempt = 0) {
+async function syncSidebarView(row, base, latest) {
   const key = viewKey(row.uid, row.agent);
   if (sidebarSyncing.has(key)) {
     sidebarPendingCursors.set(key, row.agent
@@ -2773,15 +2774,31 @@ async function syncSidebarView(row, base, latest, attempt = 0) {
       return current && current.end === base.end && current.head === base.head
         && current.anchor === base.anchor;
     };
-    if (!sameCheckpoint()) return;
-    const {data} = await fetchUnreadSummary(row.uid, {
-      agent: row.agent, start: base.end, head: base.head, anchor: base.anchor,
-      appendOnly: true,
-    });
-    // Selection or another accepted update owns the newer checkpoint. A delayed
-    // summary must neither reintroduce unread badges nor rewind that checkpoint.
-    if (!sameCheckpoint() || (S.sel === row.uid && S.agent === row.agent
-        && (!MOBILE.matches || document.body.classList.contains('mobile-detail')))) return;
+    const selected = () => S.sel === row.uid && S.agent === row.agent
+      && (!MOBILE.matches || document.body.classList.contains('mobile-detail'));
+    const opts = {agent: row.agent, start: base.end, head: base.head, anchor: base.anchor};
+    let data, attempt = 0;
+    // Keep ownership of this cursor through slow reads and backoff. Events
+    // arriving meanwhile replace one pending cursor instead of starting retries.
+    for (;;) {
+      if (!sameCheckpoint() || selected()) return;
+      try {
+        ({data} = await fetchUnreadSummary(row.uid, opts));
+      } catch (error) {
+        if (attempt >= 3 || !transientReadFailure(error)) return;
+        // A completed job that failed while the native file was changing
+        // needs a fresh read. Replaying its receipt would repeat the error.
+        if (error.unreadResult) delete opts.resume;
+        await new Promise(resolve => setTimeout(resolve, retryDelay(attempt++)));
+        continue;
+      }
+      if (!sameCheckpoint() || selected()) return;
+      if (!data.pending) break;
+      // A pending entry has no count or checkpoint yet. Only this entry needs
+      // another request. Old nodes answer synchronously and skip this branch.
+      opts.resume = data.resume;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
     if (data.unsupported) {
       // Old nodes cannot give an exact count without downloading history. Show
       // at least one unread item and defer the actual content until selection.
@@ -2793,14 +2810,7 @@ async function syncSidebarView(row, base, latest, attempt = 0) {
     else if (data.incoming) addUnread(row.uid, row.agent, data.incoming);
     S.cursors.set(key, cleanCursor({end: data.end, head: data.version.head,
                                    anchor: data.anchor}) || latest);
-  } catch (error) {
-    // 列表签名可能不会再变化；瞬时失败（断网、503）按退避补三次（1.5/3/6 s），
-    // 仍不影响其他会话；4xx 这类请求本身不成立的失败不重试。
-    if (attempt < 3 && transientReadFailure(error)) {
-      setTimeout(() => syncSidebarView(row, base, latest, attempt + 1), retryDelay(attempt));
-    }
-  }
-  finally {
+  } finally {
     sidebarSyncing.delete(key);
     const pending = sidebarPendingCursors.get(key);
     sidebarPendingCursors.delete(key);

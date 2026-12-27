@@ -119,7 +119,13 @@ def verify_large_tree_refresh_and_mutations(binary: Path):
             try:
                 has_proc_stat = os.name != 'nt' and Path(f'/proc/{opener.sessiondock_pid}/stat').exists()
                 opener.open(base + '/api/sessions?children=hidden').read()
-                while not json.loads(opener.open(base + '/api/sessions/cleanup-counts').read())['ready']:
+                # The initial asynchronous count is null until the first pass completes.
+                deadline = time.monotonic() + 15
+                while True:
+                    summary = json.loads(opener.open(base + '/api/sessions/cleanup-counts').read())
+                    if (summary or {}).get('ready'):
+                        break
+                    assert time.monotonic() < deadline, summary
                     time.sleep(0.05)
                 if has_proc_stat:
                     hz = os.sysconf('SC_CLK_TCK')

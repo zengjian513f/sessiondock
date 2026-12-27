@@ -261,6 +261,14 @@ pub(super) fn read_candidate(
     candidate: &Discovered,
     previous_turn: Option<&native_state::Scan>,
 ) -> Option<ReadOutcome> {
+    read_candidate_pass(candidate, previous_turn, 1)
+}
+
+fn read_candidate_pass(
+    candidate: &Discovered,
+    previous_turn: Option<&native_state::Scan>,
+    attempt: usize,
+) -> Option<ReadOutcome> {
     let data = match candidate.stamp {
         Some(_) => match read_data(&candidate.root, &candidate.data) {
             FileRead::Vanished
@@ -363,9 +371,11 @@ pub(super) fn read_candidate(
             previous_turn,
             candidate.source,
             summary.agent.is_some(),
+            attempt,
         );
         match scan {
-            Ok(scan) => {
+            Ok(None) => return read_candidate_pass(candidate, previous_turn, attempt + 1),
+            Ok(Some(scan)) => {
                 summary.model = scan.model.clone();
                 match candidate.source {
                     "codex" => {

@@ -740,6 +740,7 @@ fn build_app(
         runtime,
         runtime_probes,
         proc_scan,
+        unread: api::unread::Pool::new(pools.read_workers),
         observations: observe::WatchHub::new(reader.clone(), shutdown.clone()),
         reader,
         searches: Arc::new(Semaphore::new(2)),
