@@ -67,11 +67,26 @@ const CodexSdkView = {
     })();
     void this.loadRecordedUsage(generation);
     this.refreshHistory(generation);
+    this.observeExternal();
     this.setNotice('载入中', 'connecting');
     this.start(generation, false, observing);
   },
 
+  observeExternal() {
+    if (!this.pane || this.agent) return false;
+    const external = S.liveExternalSdk.has(this.uid);
+    if (external !== !!this.externalObserved) {
+      this.externalObserved = external;
+      this.input.placeholder = external ? '请在 ChatGPT Desktop 中发送' : '通过 Codex SDK 发送';
+      this.input.disabled = external;
+      CodexSdkCompose.paint(this);
+      if (external) this.pane.querySelector('#sdk-send').disabled = true;
+    }
+    return external;
+  },
+
   close() {
+    this.externalObserved = false;
     UsageUI.watchers.delete(this.pane);
     if (this.uid) UsageUI.remember(this.uid, this.agent, {usage: this.summary && Object.hasOwn(this.summary, 'usage') ? this.summary.usage : this.cachedUsage});
     this.quotaRead?.abort(); this.quotaRead = null;
@@ -107,7 +122,7 @@ const CodexSdkView = {
   },
 
   async start(generation, reconnecting = false, observing = false) {
-    if (this.readOnly || !this.current(generation) || this.openRead || this.es) return;
+    if (this.readOnly || S.liveExternalSdk.has(this.uid) || !this.current(generation) || this.openRead || this.es) return;
     if (!reconnecting) this.observeOnly = observing && !!this.agent;
     clearTimeout(this.openRetryTimer);
     this.openRetryTimer = 0;
@@ -276,7 +291,7 @@ const CodexSdkView = {
   },
 
   async loadRecordedUsage(generation) {
-    if(this.recordedRead || this.connected || !this.uid)return;
+    if(this.recordedRead || this.connected || !this.uid || useCodexPreview(this.uid, this.agent))return;
     const read=new AbortController();this.recordedRead=read;
     try {
       const params=new URLSearchParams({uid:this.uid,agent:this.agent || ''});

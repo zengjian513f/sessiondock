@@ -923,6 +923,7 @@ async fn build_list_value(
         "cli_chat_sources": state.capabilities["cli_chat_sources"],
         "live": state.capabilities["live"],
         "live_partial": state.capabilities["live_partial"],
+        "codex_preview": state.capabilities["codex_preview"],
         "session_delete_tree": state.capabilities["session_delete_tree"],
         "session_delete_tree_sources": state.capabilities["session_delete_tree_sources"],
         "session_clone_local_codex": state.capabilities["session_clone_local_codex"],

@@ -247,6 +247,10 @@ pub async fn open(
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
     let sdk = service(&state)?;
+    #[cfg(windows)]
+    if body.agent.is_empty() {
+        super::lifecycle::check_desktop(&state, &body.uid).await?;
+    }
     crate::log::phase("sdk_thread_identity");
     let thread = thread_id(&state, &body.uid, &body.agent).await?;
     crate::log::phase("sdk_open");

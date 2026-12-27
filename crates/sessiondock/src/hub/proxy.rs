@@ -1140,6 +1140,13 @@ pub async fn proxy(
     let transfer_tree = forward.method == "POST" && forward.path == "/api/session/transfer/tree";
     let idle = if transfer_tree {
         TRANSFER_TREE_IDLE_TIMEOUT
+    } else if forward.path.starts_with("/api/messages/")
+        && first(forward.query, "window") == Some("1")
+        && first(forward.query, "from_preview") == Some("1")
+    {
+        // Only the explicit transition from the bounded text preview pays
+        // for full indexing. Keep ordinary reads on the normal deadline.
+        Duration::from_secs(120)
     } else if forward.path == "/api/watch" {
         WATCH_TIMEOUT
     } else if matches!(

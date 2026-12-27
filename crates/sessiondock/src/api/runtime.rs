@@ -300,7 +300,9 @@ pub(crate) async fn live_document(state: &AppState, force: bool) -> Result<Value
         .map(|snapshot| {
             rows.iter()
                 .filter(|row| {
-                    row.source == "kiro" && snapshot.scan.kiro_acp.contains_key(row.sid_lower())
+                    snapshot.scan.desktop.contains(&row.uid)
+                        || (row.source == "kiro"
+                            && snapshot.scan.kiro_acp.contains_key(row.sid_lower()))
                 })
                 .map(|row| row.uid.clone())
                 .collect()

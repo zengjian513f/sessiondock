@@ -1346,7 +1346,8 @@ mark.cur { background: #ff9f43; box-shadow: 0 0 0 2px rgba(255, 159, 67, .45); }
 }
 .history-gap::before { grid-column: 1; }
 .history-gap::after { grid-column: 3; }
-.history-gap-button { grid-column: 2; justify-self: center; }
+.history-gap-button, .history-preview-note { grid-column: 2; justify-self: center; }
+.history-preview-note { font-size: 12px; }
 .history-gap-backward { grid-row: 3; }
 .history-gap-button, .history-gap-reload {
   min-height: 31px; max-width: 100%; padding: 5px 12px; border: 0; border-radius: 0;
@@ -2951,6 +2952,7 @@ header .header-actions > #transfer-tasks:has(.transfer-task-count:not([hidden]))
 }
 @container sdk-footer (max-width: 400px) {
   .sdk-status-row > .sdk-status { min-width: 0; }
+  .external-cli-status ~ .sdk-gauges .sdk-bar { display: none; }
   .sdk-gauges { gap: 6px; }
   .sdk-status-row > :is(.background-commands, .sdk-background-status) { padding-inline: 3px; }
   .background-commands .ui-icon { display: none; }

@@ -48,6 +48,9 @@ pub struct ScanStats {
 pub struct Scan {
     /// External ACP observations, never stoppable/takeover process PIDs.
     pub kiro_acp: BTreeMap<String, BTreeSet<u32>>,
+    /// Exact Codex rollout UIDs observed in ChatGPT Desktop. Display-only:
+    /// the shared app-server is never a CLI PID or a signal target.
+    pub desktop: BTreeSet<String>,
     /// Lowercase session id → owning pids.
     pub sids: BTreeMap<String, BTreeSet<i64>>,
     /// Open session file → holders (`pid` main, `-pid` helper).
@@ -576,6 +579,7 @@ pub fn scan(tree: Arc<ProcTree>, grok_active: Option<&Path>, roots: &SessionRoot
     }
     stats.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Scan {
+        desktop: BTreeSet::new(),
         kiro_acp,
         sids,
         paths,
@@ -858,7 +862,9 @@ impl Scan {
 
     /// A listed Grok session id counts even without a pid.
     pub fn is_live(&self, session: &SessionRow) -> bool {
-        if session.source == "kiro" && self.kiro_acp.contains_key(session.sid_lower()) {
+        if self.desktop.contains(&session.uid)
+            || (session.source == "kiro" && self.kiro_acp.contains_key(session.sid_lower()))
+        {
             return true;
         }
         if matches!(session.source.as_str(), "codex" | "kiro") {
@@ -954,6 +960,9 @@ impl Scan {
                 }
                 if raw.contains_key(uid) {
                     return false;
+                }
+                if self.desktop.contains(uid) {
+                    return true;
                 }
                 if session.source == "kiro" {
                     return self.kiro_acp.contains_key(session.sid_lower());

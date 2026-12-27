@@ -14,7 +14,7 @@ from playwright.sync_api import sync_playwright, expect
 from codex_sdk_browser import build, server, THREAD
 from codex_sdk_actions_browser import environment
 from sdk_start_stop_fixtures import StartDaemon
-from history_fixtures import BINARY, REPO
+from history_fixtures import BINARY, REPO, codex_message, codex_row, encoded
 from hub_fixtures import Hub, free_port
 from node_auth_fixtures import TOKEN, node_env
 from private_hosts import private_hosts
@@ -86,7 +86,8 @@ def exercise(browser, base, mode, label, root, sid, daemon, shots, *, unknown=Fa
             footer = page.locator('#sdk-composer' if mode == 'sdk' else '#conversation-status')
             editor = page.locator('#sdk-input' if mode == 'sdk' else '#cinput')
             status = footer.locator('.sdk-status')
-            expect(status).to_have_text('外部状态未知' if unknown else '正在外部CLI运行')
+            expected = '未检测到外部 CLI' if partial else '外部状态未知'
+            expect(status).to_have_text(expected if unknown else '正在外部CLI运行')
             action = footer.locator('.composer-run-action')
             expect(action).to_have_text('启动' if unknown else '接管')
             expect(action).to_be_enabled()
@@ -166,6 +167,97 @@ def exercise(browser, base, mode, label, root, sid, daemon, shots, *, unknown=Fa
                 process.wait(timeout=8)
 
 
+
+def preview_desktop(browser, base, label, shots):
+    """Use the real preview on a large synthetic file. Only the Windows
+    observation is simulated on Linux, including a failed scan and recovery."""
+    for width, theme in ((1280, 'light'), (390, 'dark'), (1280, 'dark'), (390, 'light')):
+        case = f'{label}-{width}-{theme}'
+        print('desktop', case, flush=True)
+        context = browser.new_context(viewport={'width':width, 'height':900},
+                                      color_scheme=theme, service_workers='block')
+        page = context.new_page()
+        page.set_default_timeout(10000)
+        errors, reads, writes = [], [], []
+        page.on('pageerror', lambda exc: errors.append(str(exc)))
+        external_scan_capability(page, base, label, partial=True)
+        external = 'desktop'
+        uid = None
+
+        def observed(route):
+            response = route.fetch()
+            body = response.json()
+            if uid and external == 'desktop':
+                body.update(uids=[uid], external_sdk_uids=[uid], sdk_uids=[], tmux_uids=[])
+            elif external == 'failed':
+                body.update(scan={'enabled':True,'status':'failed'}, observed_nodes=[])
+            route.fulfill(response=response, json=body)
+
+        def record(request):
+            if '/api/messages/' in request.url or '/api/watch?' in request.url:
+                reads.append(request.url)
+            if request.method == 'POST' and request.url.endswith(('/open','/stop','/takeover','/turn')):
+                writes.append(request.url)
+
+        page.route('**/api/live*', observed)
+        page.on('request', record)
+        try:
+            page.goto(base, wait_until='domcontentloaded')
+            page.wait_for_function('T.listLoaded && S.sessions.some(s => s.size >= 256*1024*1024)')
+            card = page.locator('#side .item[data-uid^="codex:"]').first
+            uid = card.get_attribute('data-uid')
+            page.evaluate('refreshLive(true)')
+            card.click()
+            for mode, selector, box, bar in [('cli','#a-chat','#msgs','#conversation-status'),
+                                              ('sdk','#a-sdk','.sdk-history','#sdk-composer')]:
+                page.locator(selector).click()
+                messages = page.locator(box)
+                footer = page.locator(bar)
+                expect(messages).to_contain_text('Latest preview answer')
+                expect(messages).not_to_contain_text('Earlier preview answer')
+                expect(messages).not_to_contain_text('unfinished tail')
+                expect(footer.locator('.sdk-status')).to_have_text('ChatGPT Desktop 已打开')
+                expect(footer.locator('.composer-run-action')).to_be_hidden()
+                if mode == 'sdk':
+                    expect(page.locator('#sdk-input')).to_be_disabled()
+                page.screenshot(path=str(shots/f'{case}-{mode}-desktop.png'))
+                external = 'failed'
+                page.evaluate('refreshLive(true)')
+                expect(footer.locator('.sdk-status')).to_have_text('外部状态未知')
+                external = 'scanned'
+                page.evaluate('refreshLive(true)')
+                expect(footer.locator('.sdk-status')).to_have_text('未检测到外部 CLI')
+                expect(footer.locator('.composer-run-action')).to_have_text('启动')
+                page.screenshot(path=str(shots/f'{case}-{mode}-idle.png'))
+                external = 'desktop'
+                page.evaluate('refreshLive(true)')
+                expect(footer.locator('.sdk-status')).to_have_text('ChatGPT Desktop 已打开')
+            earlier = messages.get_by_role('button', name='↑ 预览更早的对话')
+            earlier.scroll_into_view_if_needed()
+            page.screenshot(path=str(shots/f'{case}-gap.png'))
+            earlier.click()
+            expect(messages).to_contain_text('Earlier preview answer')
+            expect(messages).to_contain_text('Latest preview answer')
+            assert reads and all('window=preview' in r for r in reads), reads
+            assert not writes and not errors, (writes, errors)
+        finally:
+            context.close()
+
+
+def grow_preview(native):
+    # A bounded projection should never decode the padding as a full history.
+    padding = encoded(codex_row('turn_context', {'model':'synthetic', 'padding':'x'*65536}))
+    with native.open('ab') as stream:
+        for _ in range((256*1024*1024)//len(padding)+1):
+            stream.write(padding)
+        stream.write(encoded(codex_message('assistant','Earlier preview answer')))
+        for _ in range((9*1024*1024)//len(padding)):
+            stream.write(padding)
+        stream.write(encoded(codex_message('user','Recent question')))
+        stream.write(encoded(codex_message('assistant','Latest preview answer')))
+        stream.write(encoded(codex_row('event_msg',{'type':'task_complete','turn_id':'t'})))
+        stream.write(encoded(codex_message('assistant','unfinished tail'))[:-3])
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',type=Path,default=BINARY)
@@ -194,6 +286,9 @@ def main():
                         for label,url in [('node',base),('hub',f'http://127.0.0.1:{hub.port}')]:
                             for mode in ('sdk','cli'):
                                 exercise(browser,url,mode,label,root,sid,daemon,args.screenshots,unknown=unknown)
+                    grow_preview(native)
+                    for label,url in [('node',base),('hub',f'http://127.0.0.1:{hub.port}')]:
+                        preview_desktop(browser, url, label, args.screenshots)
                 finally: browser.close();hub.stop()
     print('PASS footer takeover: node/Hub, CLI/SDK, unknown external status, cancel, stop failure/uncertainty, exact process stop and preserved draft')
 

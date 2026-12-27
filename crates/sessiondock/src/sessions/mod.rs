@@ -19,6 +19,7 @@ mod native_input;
 mod native_media;
 pub mod opencode;
 mod pages;
+mod preview;
 mod providers;
 mod publish;
 mod records;

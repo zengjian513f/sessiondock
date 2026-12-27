@@ -188,8 +188,9 @@ scan supplies that complete set:
 `partial:false`, `external_detection:"proc_scan"`, `live:true`, and the
 managed `running` instances are merged into `uids`/`tmux_uids`/`started_at`
 ([liveness.md](liveness.md#apilive-with-the-scan)).
-Windows exposes positive native CLI observations with `live:true` and
-`live_partial:true`. Unlisted external sessions remain unknown. See
+Windows exposes positive native CLI and read-only Desktop observations
+with `live:true` and `live_partial:true`. An unmatched session after a successful
+scan remains unverified for launch and deletion. See
 [Windows native CLI discovery](liveness.md#windows-native-cli-discovery).
 
 Concurrent `/api/live` and `/api/term/list` requests share one cached

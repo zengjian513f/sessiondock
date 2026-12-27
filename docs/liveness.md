@@ -14,9 +14,19 @@ or a matching handle to a known session file can identify a CLI. Open file
 evidence takes precedence over a stale resume argument after a fork. Files
 come from the session index, including Grok event files and leases and Agy
 presence locks and chat databases. A directory alone or a session ID in
-prompt text cannot identify an owner. Shared server commands and sdkhost
-descendants are excluded. Wrappers and clients without either form of
-evidence can remain unknown.
+prompt text cannot identify an owner. File-holder queries run in up to six
+parallel batches, followed by the same process identity checks. An open
+Codex rollout identifies its exact path even when multiple files share a SID.
+A resume argument alone cannot disambiguate these files.
+
+A same-user Codex app-server under ChatGPT Desktop (including its Skydive
+launcher) holding an indexed rollout contributes that file's UID to
+`uids` and `external_sdk_uids`. This is a read-only observation. The server
+PID never enters CLI ownership, stop or takeover. SessionDock sdkhost
+descendants and other shared servers are excluded. The Hub scopes these
+UIDs and returns `observed_nodes` for successful process scans only.
+A completed partial scan without a match shows “未检测到外部 CLI”. A failed
+or unavailable scan shows “外部状态未知”. Neither establishes absence.
 
 An explicit stop or confirmed takeover requires fresh evidence. A shared
 owner blocks individual process termination. Before terminating any target,

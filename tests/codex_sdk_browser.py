@@ -134,12 +134,25 @@ def opening_check(browser, corpus, base, expect, screenshots):
     page = context.new_page()
     held = []
     reads = []
+    # This test exercises an explicit start. A retained SDK thread would
+    # reconnect directly to its event stream without an open RPC.
+    def stopped(route):
+        response = route.fetch()
+        body = response.json()
+        body.update(known=True, sdk=False, running=False, uids=[], sdk_uids=[], sdk_sessions=[])
+        route.fulfill(response=response, json=body)
+    for endpoint in ('live*', 'session/runtime?*', 'term/list*'):
+        page.route('**/api/'+endpoint, stopped)
     page.route("**/api/codex-sdk/open", lambda route: held.append(route))
     page.on("request", lambda request: reads.append(request.url) if "/api/messages/" in request.url else None)
     page.goto(base, wait_until="networkidle")
     page.locator(f'#side .item[data-uid="{corpus.uid("sdk")}"]').click()
     history = page.locator('.sdk-history')
     expect(history).to_contain_text("earlier synthetic answer")
+    with page.expect_request('**/api/codex-sdk/open'):
+        page.locator('#sdk-composer .composer-run-action').click()
+    for endpoint in ('live*', 'session/runtime?*', 'term/list*'):
+        page.unroute('**/api/'+endpoint, stopped)
     expect(page.locator('.sdk-pane .sdk-status')).to_have_text("载入中")
     assert len(reads) == 1, reads
     assert held, "SDK connection was not started"
@@ -223,16 +236,14 @@ def usage_opening_check(browser, corpus, base, expect, screenshots):
         expect(page.locator('#sdk-input')).to_have_value('Draft while account usage refresh is pending')
         if width == 1280 and theme == 'light':
             # A successful empty account result also outranks recorded windows.
-            page.unroute('**/api/codex-sdk/events?*')
-            pending_open = []
-            page.route('**/api/codex-sdk/open', lambda route: pending_open.append(route))
+            # Re-entry observes the retained thread via SSE without resuming it.
             page.route('**/api/codex-sdk/limits?*', lambda route: route.fulfill(
                 status=200, content_type='application/json', body=json.dumps({'ok': True, 'raw': {}})))
             page.locator('#a-chat').click()
-            with page.expect_response('**/api/codex-sdk/limits?*'):
+            with page.expect_request('**/api/codex-sdk/events?*'), page.expect_response('**/api/codex-sdk/limits?*'):
                 page.locator('#a-sdk').click()
             page.wait_for_function('CodexSdkView.limitsFresh')
-            pending_open.pop().continue_()
+            snapshots.pop().continue_()
             page.wait_for_function('CodexSdkView.connected')
             expect(week).to_be_hidden()
             expect(pane.locator('.sdk-gauge[data-gauge="context"] b')).to_have_text('20%')
@@ -330,7 +341,7 @@ def browser_check(corpus, base, fake, screenshots=None):
 
             pane = open_sdk(page, corpus, expect)
             # Resume must show persisted context before any turn is submitted.
-            expect(pane.locator('.sdk-gauge[data-gauge="context"] > span')).to_have_text("上下文")
+            expect(pane.locator('.sdk-gauge[data-gauge="context"] > span')).to_have_text("ctx")
             expect(pane.locator('.sdk-gauge[data-gauge="context"] b')).to_have_text("20%")
             # Failed HTTP and network reads recover without a turn, notification, or reload.
             expect(pane.locator('.sdk-gauge[data-gauge="5h"]')).to_be_hidden()
@@ -393,7 +404,7 @@ def browser_check(corpus, base, fake, screenshots=None):
             command_box = pane.locator('#sdk-input')
             command_box.fill('/help')
             pane.locator('#sdk-send').click()
-            expect(pane.locator('#sdk-status-menu')).to_contain_text('可用命令')
+            expect(pane.locator('.sdk-input-feedback')).to_contain_text('可用命令')
             expect(command_box).to_have_value('')
             command_box.fill('/model')
             pane.locator('#sdk-send').click()
@@ -403,10 +414,10 @@ def browser_check(corpus, base, fake, screenshots=None):
             expect(pane.locator('#sdk-effort')).to_be_focused()
             command_box.fill('/status')
             pane.locator('#sdk-send').click()
-            expect(pane.locator('#sdk-status-menu')).to_contain_text('fake-sol')
+            expect(pane.locator('.sdk-input-feedback')).to_contain_text('fake-sol')
             command_box.fill('/unknown-sdk-command')
             pane.locator('#sdk-send').click()
-            expect(pane.locator('#sdk-status-menu')).to_contain_text('不支持的命令')
+            expect(pane.locator('.sdk-input-feedback')).to_contain_text('不支持的命令')
             expect(command_box).to_have_value('/unknown-sdk-command')
             assert not fake.methods('turn/start')
 
@@ -468,24 +479,24 @@ def browser_check(corpus, base, fake, screenshots=None):
             # Keep the real SSE/snapshot path; inject only the transport failure.
             box.fill('draft survives a disconnected stream')
             reconnect_failures = [503]
-            def reconnect_open(route):
+            def reconnect_events(route):
                 if reconnect_failures:
                     route.fulfill(status=reconnect_failures.pop(), content_type='application/json',
                                   body=json.dumps({'ok': False, 'error': 'temporary service restart'}))
                 else:
                     route.continue_()
-            page.route('**/api/codex-sdk/open', reconnect_open)
+            page.route('**/api/codex-sdk/events?*', reconnect_events)
             page.evaluate('''() => {
                 window.closedSdkStream = CodexSdkView.es;
                 closedSdkStream.close();
                 closedSdkStream.dispatchEvent(new Event('error'));
             }''')
-            expect(pane.locator('.sdk-status')).to_have_text('载入中')
+            expect(pane.locator('.sdk-status')).to_have_text('重连中')
             page.wait_for_function('CodexSdkView.es !== closedSdkStream && CodexSdkView.es?.readyState === 1')
             expect(pane).to_contain_text('Progress while the view is closed')
             expect(box).to_have_value('draft survives a disconnected stream')
             assert not reconnect_failures
-            page.unroute('**/api/codex-sdk/open', reconnect_open)
+            page.unroute('**/api/codex-sdk/events?*', reconnect_events)
             box.fill('')
 
             # The open approval survives a reload: it comes back in the snapshot.

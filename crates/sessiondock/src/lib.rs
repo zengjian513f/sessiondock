@@ -426,6 +426,7 @@ fn build_app(
     });
     capabilities["live"] = serde_json::json!(proc_scan.is_some());
     capabilities["live_partial"] = serde_json::json!(cfg!(windows));
+    capabilities["codex_preview"] = serde_json::json!(true);
     // True only with the bundle directory, repository, audit log,
     // terminal transport and lifecycle service together; which CLI a worker
     // runs is decided per request from the source (503 when none).

@@ -559,6 +559,39 @@ struct ExternalProcesses {
     managed_fork: Option<(String, String)>,
 }
 
+fn desktop_busy() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "sdk_session_busy",
+        "ChatGPT Desktop 已打开此会话，请先在原程序中关闭它。",
+    )
+}
+
+#[cfg(windows)]
+pub(super) async fn check_desktop(state: &AppState, uid: &str) -> Result<(), ApiError> {
+    if let Some(scanner) = &state.proc_scan {
+        let rows = state
+            .reader
+            .run(|store| {
+                Ok(crate::runtime::procscan::SessionRow::from_list(
+                    &store.list_recent()?,
+                ))
+            })
+            .await?;
+        let observed = scanner.snapshot_for(true, &rows).await.map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "process_scan_unavailable",
+                "无法核对外部会话状态",
+            )
+        })?;
+        if observed.scan.desktop.contains(uid) {
+            return Err(desktop_busy());
+        }
+    }
+    Ok(())
+}
+
 async fn external_processes(state: &AppState, uid: &str) -> Result<ExternalProcesses, ApiError> {
     external_processes_with_receipt(state, uid, None).await
 }
@@ -631,6 +664,9 @@ async fn external_processes_with_receipt(
             managed_fork: None,
         });
     };
+    if scan.scan.desktop.contains(uid) {
+        return Err(desktop_busy());
+    }
     let raw = !scan.scan.pids_of(&target).is_empty();
     let active = scan.scan.active_processes(&sessions);
     let pids = active.owned.get(uid).cloned().unwrap_or_default();

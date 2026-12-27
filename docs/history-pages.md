@@ -119,6 +119,26 @@ checkpoint or reintroduce an unread badge. Cursor changes arriving during an
 in-flight summary retain the latest checkpoint and reconcile it after that
 request finishes, without requiring another event.
 
+## Large Codex text preview
+
+DELTA. On a node advertising `codex_preview`, the web CLI and SDK views
+initially use `GET /api/messages/{uid}?window=preview` for Codex main
+rollouts of at least 256 MiB. This is a display choice. Normal history
+queries remain available at every size.
+
+The preview reads an 8 MiB range of the indexed native file, projecting
+complete user and assistant text records with the normal Codex filters.
+It targets 100 messages or 512 KiB of text. Tool events, attachments,
+inherited history and records larger than the range require normal history.
+`partial.preview` distinguishes these fragments. A positive `partial.before`
+can be used as `start` with the same preview query to read earlier text.
+A preview never establishes an append checkpoint, media capability, SSE
+subscription or ordinary page cursor. The visible tail refreshes on list
+changes while following the bottom. “读取完整历史” requests the regular
+indexed opening window and its normal gap controls. Only this explicit
+transition (`window=1&from_preview=1`) has a 120 second Hub idle deadline.
+The preview stays visible if the indexed open fails.
+
 ## Opening a session: on-demand views
 
 `GET /api/messages/{uid}?agent=&start=&head=&anchor=&append=&window=` opens

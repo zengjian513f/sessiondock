@@ -209,7 +209,8 @@ const S = {
   agent: null,        // 当前查看的子代理 id；null = 主会话
   syncGap: 350,       // 当前会话的同步间隔, 随有无新内容自适应
   live: new Set(),    // 仍在运行的会话 uid
-  liveExternalSdk: new Set(), // observed external ACP owners, no control authority
+  liveExternalSdk: new Set(), // external ACP / ChatGPT Desktop, observation only
+  observedNodes: new Set(), // a completed external scan, independent of coverage
   retainedSdk: new Set(), // stopped native threads awaiting unload; display only
   liveSdkChildren: new Set(), // loaded Codex descendants and their owners
   liveSdk: new Set(), // threads loaded on the node’s live SDK bridge
@@ -1221,10 +1222,18 @@ function cacheMessages(key, data, bytes, partial = data.partial || null) {
     prompt: data.prompt || null, cli: data.cli ?? null,
     total: data.message_total, partial});
 }
+const CODEX_PREVIEW_BYTES = 256 * 1024 * 1024;
+function useCodexPreview(uid, agent) {
+  if (agent || !uid?.startsWith('codex:')) return false;
+  const cap = HUB_MODE ? Nodes.capabilities[nodeOf(uid)] : SessionDockCapabilities.config;
+  const row = indexedSessions().byUid.get(uid);
+  return cap?.codex_preview === true && row?.size >= CODEX_PREVIEW_BYTES;
+}
+
 async function fetchMessages(uid, opts = {}) {
   const stall = new AbortController();
   const deadline = browserRequestDeadline(() => stall.abort(
-    new DOMException('会话读取超时，请检查连接后重试。', 'TimeoutError')), SYNC_STALL_MS);
+    new DOMException('会话读取超时，请检查连接后重试。', 'TimeoutError')), opts.fromPreview ? 125000 : SYNC_STALL_MS);
   const activity = () => {
     deadline.restart();
     opts.onActivity?.();
@@ -1254,7 +1263,11 @@ async function fetchMessageBody(uid, opts = {}) {
   }
   if (opts.agent) p.set('agent', opts.agent);
   if (opts.appendOnly) p.set('append', '1');
-  if (opts.windowed) p.set('window', '1');
+  if (opts.fromPreview) p.set('from_preview', '1');
+  if (opts.preview) {
+    p.set('window', 'preview');
+    if (opts.before) p.set('start', opts.before);
+  } else if (opts.windowed) p.set('window', '1');
   const traceId = requestId();
   const url = `api/messages/${encodeURIComponent(uid)}?${p}`;
   const started = performance.now();
@@ -1810,6 +1823,14 @@ function syncSession(uid, agent = S.agent) {
       stallTimer = setTimeout(() => ac.abort(), SYNC_STALL_MS);
     };
     try {
+      if (e.partial?.preview) {
+        const row = indexedSessions().byUid.get(uid);
+        const box = SdkView.uid === uid && SdkView.pane ? SdkView.box : $('#msgs');
+        if (row && !e.loadingPreview && (!box || atBottom(box))
+            && (row.size !== e.meta.size || row.updated !== e.meta.updated))
+          await readCodexPreview(uid, e, ac.signal);
+        return 0;
+      }
       keepAlive();
       const { data, bytes } = await fetchMessages(uid, {
         agent, start: e.end, head: e.version.head, anchor: e.anchor,
@@ -1876,7 +1897,7 @@ function watchSession(uid, agent = S.agent) {
       && SdkView.es && SdkView.es.readyState !== EventSource.CLOSED) return;
   if (SessionDockNetwork.paused || document.hidden) return;
   if (migrationReadPaused(uid, agent)) { renderMigrationReadFailure(uid, agent); return; }
-  if (!e || !window.EventSource) return;
+  if (!e || e.partial?.preview || !window.EventSource) return;
   const connectionId = requestId();
   const p = new URLSearchParams({ uid, start: e.end, head: e.version.head,
     anchor: e.anchor || '', page: AUDIT_PAGE_ID, connection: connectionId });
@@ -2053,7 +2074,7 @@ function paintItemStatus(node, liveIndex = null) {
   const turn = !active || frozen || pending ? '' : sessionTurn(uid);
   badge.classList.toggle('turn-working', turn === 'working' && !attention);
   badge.classList.toggle('turn-waiting', turn === 'waiting');
-  const running = (status.children && !status.sdk ? '原生子代理仍在运行' : S.liveExternalSdk.has(uid) ? '外部 ACP 会话运行中' : status.sdk ? '受管 SDK 会话运行中' : tmux ? '受管会话运行中' : '会话运行中')
+  const running = (status.children && !status.sdk ? '原生子代理仍在运行' : S.liveExternalSdk.has(uid) ? externalOwnerLabel(uid) : status.sdk ? '受管 SDK 会话运行中' : tmux ? '受管会话运行中' : '会话运行中')
     + turnLabel(turn, uid) + (attention && turn !== 'waiting' ? inputAttentionLabel(attention) : '');
   const label = frozen ? '会话已暂停' : retained ? '已停止，等待原生卸载' : active ? running
     : unconfirmed ? unconfirmedLiveLabel : '会话已退出';
@@ -2185,7 +2206,7 @@ function paintHeaderBadge(h, uid, liveIndex = null) {
   h.classList.toggle('turn-working', turn === 'working' && !attention);
   h.classList.toggle('turn-waiting', turn === 'waiting');
   const running = status.children && !status.sdk ? '原生子代理仍在运行'
-    : S.liveExternalSdk.has(uid) ? '外部 ACP 会话运行中'
+    : S.liveExternalSdk.has(uid) ? externalOwnerLabel(uid)
     : status.sdk ? '运行于受管 SDK' : tmux ? '运行于受管终端' : '运行中';
   h.title = h.ariaLabel = frozen ? '会话已暂停' : retained ? '已停止，等待原生卸载'
     : !SessionDockCapabilities.allows('live') ? '运行状态未知，尚未实现进程探测'
@@ -2262,8 +2283,16 @@ async function refreshLive(force = false, onlineOnly = false, observation) {
     const response = await fetch(appUrl('api/live' + (query.size ? '?' + query : '')), {signal:controller.signal, headers:observationHeaders(observation)});
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     d = await response.json();
+    if (!Array.isArray(d?.uids)) throw new Error('运行状态格式错误');
+  } catch (error) {
+    if (S.observedNodes.size) {
+      S.observedNodes.clear();
+      refreshComposerRunControls();
+    }
+    throw error;
   } finally { clearTimeout(timeout); }
-  if (!Array.isArray(d.uids)) throw new Error('运行状态格式错误');
+  const observed = new Set(HUB_MODE ? d.observed_nodes || []
+    : d.scan?.enabled && d.scan.stats && !d.scan.status ? [''] : []);
   applyNodeState(d, 'live');
   const nextChildren = new Set(d.sdk_child_uids || []);
   const nextRetained = new Set(d.retained_sdk_uids || []);
@@ -2304,6 +2333,7 @@ async function refreshLive(force = false, onlineOnly = false, observation) {
   const changed = setChanged(nextChildren, S.liveSdkChildren) || setChanged(nextRetained, S.retainedSdk) || setChanged(next, S.live) || setChanged(nextTmux, S.liveTmux)
     || setChanged(nextSdk, S.liveSdk)
     || setChanged(nextExternalSdk, S.liveExternalSdk)
+    || setChanged(observed, S.observedNodes)
     || setChanged(nextWorking, S.liveWorking)
     || mapChanged(lastKnownLive, S.lastKnownLive)
     || mapChanged(nextStarted, S.liveStarted);
@@ -2314,6 +2344,7 @@ async function refreshLive(force = false, onlineOnly = false, observation) {
   S.liveTmux = nextTmux;
   S.liveSdk = nextSdk;
   S.liveExternalSdk = nextExternalSdk;
+  S.observedNodes = observed;
   S.liveWorking = nextWorking;
   S.liveStarted = nextStarted;
   lastLiveLoadedAt = performance.now();
@@ -3723,9 +3754,14 @@ async function openSelectedSession(uid, selectedAgent, {historyMode, follow, sid
   showMobileDetail();
   const key = viewKey(uid, selectedAgent);
   let historyReady;
-  const readHistory = () => historyReady ||= fetchMessages(uid, {
-    agent: selectedAgent, signal: ac.signal, windowed: true,
-  }).then(result => {
+  const readHistory = () => historyReady ||= (async () => {
+    // On a cold Hub deep link the row can arrive before the node advertises
+    // preview support. Do not accidentally start a multi-GB parse in between.
+    if (HUB_MODE && row?.source === 'codex' && !selectedAgent && row.size >= CODEX_PREVIEW_BYTES
+        && !Nodes.capabilities[nodeOf(uid)]) await loadTermList(false, nodeOf(uid)).catch(() => {});
+    return fetchMessages(uid, {agent: selectedAgent, signal: ac.signal, windowed: true,
+      preview: useCodexPreview(uid, selectedAgent)});
+  })().then(result => {
     if (ac.signal.aborted || S.sel !== uid || S.agent !== selectedAgent || inflight !== ac) return null;
     const {data, bytes} = result;
     cacheMessages(key, data, bytes);
@@ -3823,7 +3859,8 @@ async function openSelectedSession(uid, selectedAgent, {historyMode, follow, sid
   // was pending. Finalizing selection must not rewind that accepted history.
   const current = cacheGet(key);
   const checkpoint = current || data;
-  S.cursors.set(key, {end: checkpoint.end, head: checkpoint.version.head, anchor: checkpoint.anchor});
+  if (!checkpoint.partial?.preview)
+    S.cursors.set(key, {end: checkpoint.end, head: checkpoint.version.head, anchor: checkpoint.anchor});
   await renderSession(current?.meta || data.meta, current?.msgs || data.messages,
     current ? current.activity : data.activity);
 }
@@ -4168,9 +4205,67 @@ addEventListener('resize', () => {
 /** 整份渲染。消息可能上万条, 分批交还主线程, 否则页面会卡住不动。 */
 let renderSeq = 0;
 
+// Preview offsets belong to this display only. They are never sent to
+// append, page or watch as a validated native checkpoint.
+async function readCodexPreview(uid, entry, signal, button = null, full = false) {
+  const key = viewKey(uid, null);
+  const selection = inflight;
+  if (entry.loadingPreview || cache.get(key) !== entry) return;
+  entry.loadingPreview = true;
+  if (button) {
+    button.disabled = true;
+    button.textContent = full ? '正在读取完整历史…' : '正在读取更早的对话…';
+  }
+  try {
+    const before = button && !full ? entry.partial.before : 0;
+    const {data, bytes} = await fetchMessages(uid, {signal, windowed:true, preview:!full, fromPreview:full, before});
+    if (signal?.aborted || S.sel !== uid || S.agent || selection !== inflight || cache.get(key) !== entry) return;
+    if (before && data.partial?.preview) {
+      if (data.partial.before >= before) throw new Error('预览位置已变化，请重新打开');
+      data.messages = data.messages.concat(entry.msgs);
+      data.end = entry.end;
+      data.meta = entry.meta;
+    }
+    const top = before && button.closest('.history-gap')?.getBoundingClientRect().top;
+    const sdkGeneration = before ? sdkHistoryPageGeneration(uid, null, button) : null;
+    cacheMessages(key, data, bytes + (before ? entry.bytes : 0));
+    if (!data.partial?.preview)
+      S.cursors.set(key, {end:data.end, head:data.version.head, anchor:data.anchor});
+    await renderSession(data.meta, data.messages, data.activity);
+    if (SdkView.uid === uid && !SdkView.agent) SdkView.useHistory(cache.get(key), true);
+    if (before && Number.isFinite(top)) {
+      const request = {uid, agent:null, key, entry:cache.get(key), sdkGeneration, viewRequest:selection};
+      restoreHistoryPageScroll(top, 0, request.entry, request);
+    }
+  } catch (error) {
+    if (!button) throw error;
+    if (!signal?.aborted && button.isConnected) {
+      button.disabled = false;
+      button.textContent = full ? '完整历史读取失败，点击重试' : '预览读取失败，点击重试';
+      button.title = error.message;
+    }
+  } finally {
+    entry.loadingPreview = false;
+  }
+}
+
 function historyGapNode(info) {
   const gap = el('div', 'history-gap');
   const partial = cache.get(viewKey(info.uid, info.agent))?.partial;
+  if (partial?.preview) {
+    const entry = cache.get(viewKey(info.uid, info.agent));
+    const note = el('span', 'history-preview-note', entry.msgs.length ? '大文件 · 对话文字预览' : '本段没有可预览的对话文字');
+    gap.append(note);
+    for (const full of [true, false]) {
+      if (!full && !partial.before) continue;
+      const button = el('button', 'history-gap-button history-gap-' + (full ? 'load' : 'backward'),
+        full ? '读取完整历史' : '↑ 预览更早的对话');
+      button.type = 'button';
+      button.onclick = () => readCodexPreview(info.uid, entry, inflight?.signal, button, full);
+      gap.append(button);
+    }
+    return gap;
+  }
   const batch = partial?.batch || 200;
   const allLabel = `载入全部${Number(info.omitted || 0).toLocaleString()}条`;
   const choices = historyPagesEnabled()
@@ -4346,7 +4441,7 @@ function restoreHistoryPageScroll(top, scrollTop, entry, request) {
 async function loadHistoryPage(uid, agent, button, mode = 'all', seek = null) {
   agent = agent || null;
   const key = viewKey(uid, agent), entry = cache.get(key);
-  if (!historyPagesEnabled() || !entry?.partial) return;
+  if (!historyPagesEnabled() || !entry?.partial || entry.partial.preview) return;
   const previous = historyPageRequests.get(key);
   if (previous && currentHistoryPage(previous)) {
     // 连续翻页进行中再点一次 = 中止；已取到的页保留。
@@ -5044,7 +5139,7 @@ function sessionStopUnavailable(row) {
 function sessionRunUnavailable(row, mode = agentStartMode(row?.source)) {
   if (sessionTransferFrozen(row?.uid)) return transferFrozenReason;
   if (!row) return '会话状态尚未读取。';
-  if (S.liveExternalSdk.has(row.uid)) return '外部 ACP 会话仅可查看，请在原程序中操作。';
+  if (S.liveExternalSdk.has(row.uid)) return externalOwnerReason(row.uid);
   if (typeof ConsoleUI !== 'undefined' && ConsoleUI.busy.has(row.uid)) return '正在切换会话运行状态，请稍候。';
   if (sessionRunActive(row)) return sessionStopUnavailable(row);
   if (row.pending) return row.source === 'shell'
@@ -5077,7 +5172,7 @@ function currentSessionRunMode(row) {
 }
 function sessionModeUnavailable(row, mode, intent) {
   if (!row) return '会话状态尚未读取。';
-  if (S.liveExternalSdk.has(row.uid)) return '外部 ACP 会话仅可查看，请在原程序中操作。';
+  if (S.liveExternalSdk.has(row.uid)) return externalOwnerReason(row.uid);
   if (ConsoleUI.busy.has(row.uid)) return '正在切换会话运行状态，请稍候。';
   if (intent === 'stop') return !sessionModeActive(row, mode) ? `${mode.toUpperCase()} 模式未运行。` : sessionStopUnavailable(row);
   if (sessionModeActive(row, mode)) return `${mode.toUpperCase()} 模式已运行。`;
@@ -5122,11 +5217,18 @@ function refreshSessionRunControls() {
   if (menuUid) paintSessionRunMenu(sessionRunRow(menuUid));
   refreshComposerRunControls();
 }
+function externalOwnerLabel(uid) {
+  return sessionSourceOf(uid) === 'codex' ? 'ChatGPT Desktop 已打开' : '外部 ACP 会话运行中';
+}
+function externalOwnerReason(uid) {
+  return sessionSourceOf(uid) === 'codex' ? 'ChatGPT Desktop 已打开此会话，请在原窗口中操作。'
+    : '外部 ACP 会话仅可查看，请在原程序中操作。';
+}
 function composerExternalCli(uid, agent = null) {
   const live = sessionLiveStatus(uid);
-  return !agent && live.live && !live.tmux && !live.sdk && !(typeof takenOver === 'function' && takenOver(uid));
+  return !agent && !S.liveExternalSdk.has(uid) && live.live && !live.tmux && !live.sdk && !(typeof takenOver === 'function' && takenOver(uid));
 }
-function externalCliStatusUnknown(row) {
+function needsExternalCheck(row) {
   if (!row?.uid || row.agent_id || row.pending || row.source === 'shell') return false;
   // Missing capability fields on older nodes retain their existing behavior.
   const cap = HUB_MODE ? Nodes.capabilities[nodeOf(row.uid)] : SessionDockCapabilities.config;
@@ -5144,15 +5246,22 @@ function composerRunState(uid, agent, mode, view = null) {
   const idle = mode === 'sdk' ? view?.readOnly || view?.openFailed
     : !agent && !sessionModeActive(row, 'cli');
   const discovering = mode === 'sdk' && SdkView.discovering;
-  const unknown = !discovering && idle && externalCliStatusUnknown(row);
+  // A successful partial scan describes what was seen. It still cannot
+  // authorize a launch or deletion without the original confirmation.
+  const unverified = !discovering && idle && needsExternalCheck(row);
+  const observed = unverified && S.observedNodes.has(HUB_MODE ? nodeOf(uid) : '')
+    && (HUB_MODE ? Nodes.capabilities[nodeOf(uid)] : SessionDockCapabilities.config)?.live === true;
+  const unknown = unverified && !observed;
   const status = !discovering && idle && !agent && S.lastKnownLive.has(uid)
     ? {text: '状态待确认', kind: 'warning'}
+    : !agent && externalAcp && sessionSourceOf(uid) === 'codex' ? {text: externalOwnerLabel(uid), kind: 'neutral'}
+    : observed && !view?.openFailed ? {text: '未检测到外部 CLI', kind: 'idle'}
     : unknown && !view?.openFailed ? {text: '外部状态未知', kind: 'warning'}
     : !discovering && !observingAgent && !externalAcp
     && (external || idle && !busy && !view?.openFailed)
     ? external ? {text: '正在外部CLI运行', kind: 'neutral'} : {text: '未运行', kind: 'idle'}
     : null;
-  return {row, historyOnly, observingAgent, external, externalAcp, unknown, busy, idle, discovering, status};
+  return {row, historyOnly, observingAgent, external, externalAcp, unverified, busy, idle, discovering, status};
 }
 function paintComposerRunControl(notice, uid, agent, mode, state) {
   if (!notice || !uid) return;
@@ -5166,16 +5275,16 @@ function paintComposerRunControl(notice, uid, agent, mode, state) {
   } else notice.after(button);
   button.hidden = discovering || !!historyOnly || !!(agent && mode === 'cli') || externalAcp || (!external && !idle && !busy);
   if (discovering) return;
-  notice.classList.toggle('external-cli-status', external && !state.observingAgent);
+  notice.classList.toggle('external-cli-status', !state.observingAgent && (external || externalAcp || state.unverified));
   const action = external ? '接管' : mode === 'sdk' && codexAgentLoaded(uid, agent) ? '连接' : '启动';
   button.textContent = action;
   button.setAttribute('aria-label', action);
   button.setAttribute('aria-busy', String(busy));
-  const reason = S.liveExternalSdk.has(uid) ? '外部 ACP 会话仅可查看，请在原程序中操作。'
+  const reason = S.liveExternalSdk.has(uid) ? externalOwnerReason(uid)
     : external && mode === 'sdk' && !sessionStopCapable() ? '此节点不支持停止外部 CLI。'
     : sessionStartUnavailable(row, mode);
   button.disabled = busy || !!reason;
-  button.title = reason || (state.unknown ? '无法核实外部 CLI 状态，请先确认原窗口里的会话已退出。'
+  button.title = reason || (state.unverified ? '无法核实外部 CLI 状态，请先确认原窗口里的会话已退出。'
     : `${action}${mode === 'sdk' ? ' SDK' : ' CLI'}会话`);
   button.onclick = () => runComposerSession(uid, agent, mode, external);
 }
@@ -5252,10 +5361,10 @@ async function toggleSessionRun(row, button = null, intent = null, mode = null, 
       else await stopSession(row, button, mode);
       return;
     }
-    if (externalCliStatusUnknown(row)) {
+    if (needsExternalCheck(row)) {
       if (!await appConfirm(`继续启动 ${mode.toUpperCase()} 模式吗？\n\n此会话可能仍在外部 CLI 中运行，当前节点无法核实。请先确认原窗口里的会话已退出，避免重复启动。`)) return;
       // The confirmation only covers an unobserved launch, never a newly discovered takeover.
-      if ((!fromMenu && (S.sel !== row.uid || S.agent)) || !externalCliStatusUnknown(row)) return;
+      if ((!fromMenu && (S.sel !== row.uid || S.agent)) || !needsExternalCheck(row)) return;
     }
     const other = mode === 'sdk' ? 'cli' : 'sdk';
     const replacing = sessionModesExclusive(row) && sessionModeActive(row, other);
@@ -5442,7 +5551,7 @@ async function requestSessionDelete(uid) {
 // OpenCode 会话在它自己的数据库里：直接删除（连同子会话），不进回收站。
 const opencodeDeleteNote = () => 'OpenCode 会话会从 OpenCode 直接删除（连同子会话），不进回收站，无法恢复。';
 const agyDeleteNote = () => 'Agy 会话会永久删除，不进回收站，无法恢复。';
-const externalDeleteNote = rows => rows.some(row => externalCliStatusUnknown(row))
+const externalDeleteNote = rows => rows.some(row => needsExternalCheck(row))
   ? '部分会话无法确认外部运行状态。请先确认对应的外部 CLI 已退出，再删除记录。\n\n' : '';
 const kiroDeleteNote = () => 'Kiro 会话会通过原生接口永久删除，不进回收站，无法恢复。';
 

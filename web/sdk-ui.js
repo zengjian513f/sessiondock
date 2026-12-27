@@ -1747,7 +1747,7 @@ const SdkUI = {
         if (!this.current(generation)) return;
         let cached = cacheGet(key);
         if (!cached) {
-          const {data, bytes} = await fetchMessages(this.uid, {agent: this.agent, windowed: true});
+          const {data, bytes} = await fetchMessages(this.uid, {agent: this.agent, windowed: true, preview: useCodexPreview(this.uid, this.agent)});
           if (!this.current(generation)) return;
           cacheMessages(key, data, bytes);
           cached = cacheGet(key);

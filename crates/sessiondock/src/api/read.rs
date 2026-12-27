@@ -153,6 +153,15 @@ pub async fn messages(
     headers: HeaderMap,
 ) -> Result<JsonBytes, ApiError> {
     let Query(query) = query.map_err(query_error)?;
+    if query.window == "preview" && query.agent.is_empty() && query.append.is_empty() {
+        return Ok(state
+            .reader
+            .run(move |store| {
+                let preview = store.codex_preview(&uid, query.start)?;
+                Ok(JsonBytes::new(&preview))
+            })
+            .await?);
+    }
     let media = state.media.clone();
     let files = state.files.clone();
     let pages = state.history_pages.clone();

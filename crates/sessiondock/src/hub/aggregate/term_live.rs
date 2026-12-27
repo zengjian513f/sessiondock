@@ -186,6 +186,19 @@ fn live_body(nodes: Vec<Value>, answers: &[Answer]) -> Value {
             ))
         })
         .collect();
+    // A partial provider can finish successfully. Keep success per node:
+    // another peer's answer or a stale fallback cannot establish this.
+    let observed = answers
+        .iter()
+        .filter(|answer| {
+            answer.ok()
+                && answer.data["scan"]["enabled"] == true
+                && answer.data["scan"]["stats"].is_object()
+                && answer.data["scan"].get("status").is_none()
+        })
+        .map(|answer| &answer.node.id)
+        .collect::<Vec<_>>();
+    result.insert("observed_nodes".into(), json!(observed));
     result.insert("draft_epochs".into(), Value::Object(epochs));
     Value::Object(result)
 }
@@ -351,6 +364,7 @@ fn build_merged_term_list(answers: &[Answer]) -> MergedTermList {
             for key in [
                 "live",
                 "live_partial",
+                "codex_preview",
                 "session_delete_tree",
                 "session_clone_local_codex",
                 "session_transfer",

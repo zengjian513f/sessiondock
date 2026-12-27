@@ -149,9 +149,14 @@ fn family(name: &str) -> Option<&'static str> {
     }
 }
 
+enum Role<'a> {
+    Cli(Option<&'a str>),
+    CodexServer,
+}
+
 // Keep argument boundaries: a pasted "resume <id>" prompt, a --config value,
 // and text following -- are not session selectors. Never claim a shared daemon.
-fn selector<'a>(source: &str, args: &'a [String]) -> Result<Option<&'a str>, ()> {
+fn selector<'a>(source: &str, args: &'a [String]) -> Result<Role<'a>, ()> {
     let mut words = args.iter().skip(1).map(String::as_str);
     let mut sid = None;
     while let Some(word) = words.next() {
@@ -161,6 +166,9 @@ fn selector<'a>(source: &str, args: &'a [String]) -> Result<Option<&'a str>, ()>
         let (flag, value) = word
             .split_once('=')
             .map_or((word, None), |(k, v)| (k, Some(v)));
+        if source == "codex" && matches!(flag, "app-server" | "--app-server") {
+            return Ok(Role::CodexServer);
+        }
         if matches!(
             flag,
             "app-server"
@@ -183,7 +191,7 @@ fn selector<'a>(source: &str, args: &'a [String]) -> Result<Option<&'a str>, ()>
             continue;
         }
         if flag == "resume" && source == "codex" {
-            return Ok(words.next().filter(|s| !s.starts_with('-')));
+            return Ok(Role::Cli(words.next().filter(|s| !s.starts_with('-'))));
         }
         if !word.starts_with('-') {
             break;
@@ -222,7 +230,7 @@ fn selector<'a>(source: &str, args: &'a [String]) -> Result<Option<&'a str>, ()>
             words.next();
         }
     }
-    Ok(sid)
+    Ok(Role::Cli(sid))
 }
 
 // Query one exact file from the index without reading it or following
@@ -316,6 +324,7 @@ pub(super) fn collect(rows: &[SessionRow], roots: &SessionRoots) -> Result<Scan,
     let started = Instant::now();
     let mut entries = BTreeMap::new();
     let mut candidates = BTreeMap::new();
+    let mut servers = BTreeSet::new();
     // SAFETY: ToolHelp returns a snapshot with an independent owned handle.
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if raw == INVALID_HANDLE_VALUE {
@@ -349,9 +358,16 @@ pub(super) fn collect(rows: &[SessionRow], roots: &SessionRoots) -> Result<Scan,
                 if let Some(source) = family(name)
                     && image(handle).as_deref() == Some(name)
                     && let Some(args) = arguments(handle)
-                    && let Ok(sid) = selector(source, &args)
+                    && let Ok(role) = selector(source, &args)
                 {
-                    candidates.insert(pid, (source, sid.map(str::to_owned)));
+                    match role {
+                        Role::CodexServer => {
+                            servers.insert(pid);
+                        }
+                        Role::Cli(sid) => {
+                            candidates.insert(pid, (source, sid.map(str::to_owned)));
+                        }
+                    }
                 }
             }
         }
@@ -363,43 +379,93 @@ pub(super) fn collect(rows: &[SessionRow], roots: &SessionRoots) -> Result<Scan,
     }
     let tree = Arc::new(ProcTree::windows(&entries));
     candidates.retain(|pid, _| !tree.is_sdkhost_descendant(*pid));
+    // Windows parents are same-user, creation-time checked. Never infer
+    // ownership from a Desktop window, a SID or an app-server alone.
+    servers.retain(|&pid| {
+        if tree.is_sdkhost_descendant(pid) {
+            return false;
+        }
+        let mut current = pid;
+        for _ in 0..2 {
+            let Some(parent) = tree.parent(current) else {
+                return false;
+            };
+            current = parent.ppid;
+            match entries.get(&current).map(|e| e.0.as_str()) {
+                Some("chatgpt") => return true,
+                Some("skydive") => continue,
+                _ => return false,
+            }
+        }
+        false
+    });
     let mut sids: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
     let mut held = BTreeSet::new();
+    let mut desktop = BTreeSet::new();
     let mut paths = BTreeMap::<String, BTreeSet<i64>>::new();
-    for row in rows {
-        if !candidates.values().any(|(source, _)| *source == row.source) {
-            continue;
+    let files: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            (row.source == "codex" && !servers.is_empty())
+                || candidates.values().any(|(source, _)| *source == row.source)
+        })
+        .flat_map(|row| {
+            session_files(row, roots)
+                .into_iter()
+                .map(move |path| (row, path))
+        })
+        .collect();
+    // FileProcessIdsUsingFileInformation can wait tens of ms per file.
+    // Parallelize only these independent queries, never the identity checks.
+    let mut observations = vec![Vec::new(); files.len()];
+    let chunk = files.len().div_ceil(6).max(1);
+    std::thread::scope(|scope| {
+        for (batch, result) in files.chunks(chunk).zip(observations.chunks_mut(chunk)) {
+            scope.spawn(move || {
+                for ((_, path), slot) in batch.iter().zip(result) {
+                    *slot = holders(path);
+                }
+            });
         }
-        for path in session_files(row, roots) {
-            for pid in holders(&path) {
-                if !candidates
+    });
+    for ((row, _), owners) in files.into_iter().zip(observations) {
+        for pid in owners {
+            let shared = row.source == "codex" && servers.contains(&pid);
+            if !shared
+                && !candidates
                     .get(&pid)
                     .is_some_and(|(source, _)| *source == row.source)
-                {
-                    continue;
-                }
-                // A PID seen on a file after process enumeration could have been reused.
-                let Some(handle) = open(pid, 0) else { continue };
-                if !identity(handle.as_raw_handle(), pid, true)
-                    .is_ok_and(|id| Some(id.start_time.0) == tree.start_ticks_of(pid))
-                {
-                    continue;
-                }
-                held.insert(pid);
+            {
+                continue;
+            }
+            let Some(handle) = open(pid, 0) else { continue };
+            if !identity(handle.as_raw_handle(), pid, true)
+                .is_ok_and(|id| Some(id.start_time.0) == tree.start_ticks_of(pid))
+            {
+                continue;
+            }
+            if shared {
+                desktop.insert(row.uid.clone());
+                continue;
+            }
+            held.insert(pid);
+            // Several Codex files may have the same SID. A file handle
+            // identifies only this path, never the other copies.
+            if row.source != "codex" {
                 sids.entry(row.identity_key().to_owned())
                     .or_default()
                     .insert(i64::from(pid));
-                if !row.path.is_empty()
-                    && matches!(
-                        row.source.as_str(),
-                        "codex" | "grok" | "claude" | "droid" | "omp"
-                    )
-                {
-                    paths
-                        .entry(row.path.clone())
-                        .or_default()
-                        .insert(i64::from(pid));
-                }
+            }
+            if !row.path.is_empty()
+                && matches!(
+                    row.source.as_str(),
+                    "codex" | "grok" | "claude" | "droid" | "omp"
+                )
+            {
+                paths
+                    .entry(row.path.clone())
+                    .or_default()
+                    .insert(i64::from(pid));
             }
         }
     }
@@ -408,6 +474,13 @@ pub(super) fn collect(rows: &[SessionRow], roots: &SessionRoots) -> Result<Scan,
     for (&pid, (source, sid)) in &candidates {
         if !held.contains(&pid)
             && let Some(sid) = sid
+            && (*source != "codex"
+                || rows
+                    .iter()
+                    .filter(|row| row.source == "codex" && row.sid.eq_ignore_ascii_case(sid))
+                    .take(2)
+                    .count()
+                    <= 1)
         {
             sids.entry(build_identity_key(source, sid).into_string())
                 .or_default()
@@ -417,9 +490,15 @@ pub(super) fn collect(rows: &[SessionRow], roots: &SessionRoots) -> Result<Scan,
     Ok(Scan {
         stats: ScanStats {
             processes: entries.len(),
-            matched: sids.len(),
+            matched: sids.len()
+                + desktop.len()
+                + rows
+                    .iter()
+                    .filter(|r| r.source == "codex" && paths.contains_key(&r.path))
+                    .count(),
             elapsed_ms: started.elapsed().as_millis() as u64,
         },
+        desktop,
         sids,
         paths,
         tree,
@@ -444,6 +523,7 @@ pub(super) fn stop(scan: &Scan, pids: &[i64]) -> Result<KillOutcome, KillError> 
             || !scan
                 .sids
                 .values()
+                .chain(scan.paths.values())
                 .any(|owners| owners.contains(&i64::from(pid)))
         {
             return Err(KillError::IdentityMismatch);
