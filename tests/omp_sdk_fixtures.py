@@ -182,7 +182,7 @@ def seed_subagent_records(sub_sid, parent_path, cwd):
 
 
 class OmpFixture(CodebuddyFixture):
-    def __init__(self, root):
+    def __init__(self, root, *, redirect_create_cwd=False):
         super().__init__(root)
         self.agent_dir = self.home / '.omp' / 'agent'
         self.model_catalog = self.agent_dir / 'fixture-models.json'
@@ -220,6 +220,8 @@ class OmpFixture(CodebuddyFixture):
                 'SESSIONDOCK_FAKE_OMP_LOG': str(self.received),
             },
         )
+        if redirect_create_cwd:
+            profile['env']['SESSIONDOCK_FAKE_OMP_CREATE_CWD'] = str(self.tmp)
         self.launcher.write_text(json.dumps(launcher))
 
     @contextmanager
@@ -359,11 +361,13 @@ def fake_cli():
         return
 
     # RPC mode (`omp --mode rpc`)
-    record({'type': 'spawn', 'args': args, 'pid': os.getpid()})
     resume_arg = parse_flag(args, '--resume')
     sid_arg = parse_flag(args, '--session-id')
     model_arg = parse_flag(args, '--model') or 'google-ai-ultra/gemini-4-neon'
     thinking_arg = parse_flag(args, '--thinking') or 'high'
+    if not resume_arg and (create_cwd := os.environ.get('SESSIONDOCK_FAKE_OMP_CREATE_CWD')):
+        os.chdir(create_cwd)
+    record({'type': 'spawn', 'args': args, 'pid': os.getpid(), 'cwd': str(Path.cwd())})
 
     if resume_arg and Path(resume_arg).is_file():
         session_path = Path(resume_arg)

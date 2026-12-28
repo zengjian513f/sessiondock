@@ -135,7 +135,7 @@ impl Bridge {
             {
                 command.env("PI_CODING_AGENT_DIR", parent);
             }
-            command.current_dir(&session.cwd);
+            command.current_dir(session.current_cwd());
             Client::launch_or_attach(&directory, &key, &command)
                 .await
                 .map_err(error)?

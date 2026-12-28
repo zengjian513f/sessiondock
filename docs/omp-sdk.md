@@ -11,6 +11,8 @@
 - 新建：通过 `sdkhost` 启动 `omp --mode rpc --session-id <uuid>`（携带显式 `--model` 与 `--thinking`），
   等待 `ready` 事件后调用 `get_state` 读取 OMP 实际计算的 `sessionFile`（包含时间戳前缀），
   以此路径计算与读模型一致的 `uid`，确保首条消息落盘后与列表行无缝合并。
+  OMP 首次落盘时可能记录与启动请求不同的工作目录。已匹配 UID 和 SID 的会话继续
+  连接原进程，并采用原生记录的目录作为后续启动参数。
 - 打开/恢复：若原生 JSONL 已落盘则启动 `omp --mode rpc --resume <session_path>`，
   否则复用 `--session-id <sid>`；启动前经 Linux `/proc` 检查同一 SID、会话文件或 `.lock.os`
   的外部进程占用（`shared_tui: false`）。

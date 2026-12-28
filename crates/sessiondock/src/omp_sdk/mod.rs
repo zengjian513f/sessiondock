@@ -51,7 +51,7 @@ struct BridgeState {
 struct Session {
     uid: Mutex<String>,
     sid: String,
-    cwd: PathBuf,
+    cwd: Mutex<PathBuf>,
     path: Mutex<PathBuf>,
     observed_model: Option<String>,
     runtime: RwLock<()>,
@@ -216,7 +216,7 @@ impl Session {
         Self {
             uid: Mutex::new(uid),
             sid,
-            cwd,
+            cwd: Mutex::new(cwd),
             path: Mutex::new(path),
             observed_model: None,
             runtime: RwLock::new(()),
@@ -269,6 +269,10 @@ impl Session {
     }
     fn current_uid(&self) -> String {
         lock(&self.uid).clone()
+    }
+
+    fn current_cwd(&self) -> PathBuf {
+        lock(&self.cwd).clone()
     }
 
     fn current_path(&self) -> PathBuf {
@@ -329,7 +333,7 @@ impl Session {
         json!({
             "uid": self.current_uid(),
             "session_id": self.sid,
-            "cwd": self.cwd,
+            "cwd": self.current_cwd(),
             "capabilities": capabilities(),
             "raw": self.snapshot(&live)["raw"]
         })
@@ -442,8 +446,14 @@ impl Bridge {
         let (uid, sid, cwd) = parse_select_identity("omp_sdk", target)?;
         let mut state = lock(&self.state);
         if let Some(session) = state.sessions.get(uid) {
-            if session.sid != sid || session.cwd != cwd {
+            if session.sid != sid {
                 return Err("omp_sdk: native session identity changed".into());
+            }
+            // OMP can choose a different cwd before publishing its first JSONL.
+            // The indexed UID and SID still identify the same running session.
+            // Prefer the indexed directory over pending creation or queue data.
+            if target["native_uid"].as_str() == Some(uid) {
+                *lock(&session.cwd) = cwd;
             }
             return Ok(session.clone());
         }

@@ -436,21 +436,17 @@ impl Bridge {
                         .map(|m| Value::String(m.clone()))
                         .unwrap_or(Value::Null)
                 };
+                let cwd = session.current_cwd();
                 let mut receipt = json!({
                     "uid": new_uid,
                     "session_id": new_sid,
-                    "cwd": session.cwd,
+                    "cwd": cwd,
                     "source_uid": old_uid,
                     "native": raw
                 });
                 if new_uid != old_uid || new_sid != session.sid {
-                    receipt["session"] = pending_session_value(
-                        &new_uid,
-                        "omp",
-                        &new_sid,
-                        &session.cwd,
-                        &reported_model,
-                    );
+                    receipt["session"] =
+                        pending_session_value(&new_uid, "omp", &new_sid, &cwd, &reported_model);
                 }
                 Ok(receipt)
             }

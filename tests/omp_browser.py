@@ -510,6 +510,62 @@ def verify_sdkhost_restart(fixture, browser):
             context.close()
 
 
+def verify_native_cwd_reopen(page, base, fixture, expect, screenshots, node_id=None):
+    page.goto(base, wait_until='networkidle')
+    open_dialog(page)
+    page.locator('input[name="new-source"][value="omp"]').check()
+    if node_id:
+        page.locator('#new-node').select_option(node_id)
+    page.locator('#new-cwd').fill(str(fixture.cwd))
+    spawns_before = len(fixture.frames('spawn'))
+    prompts_before = len(fixture.frames('prompt'))
+    with page.expect_response('**/api/native-sdk/create') as creation:
+        page.locator('#new-session-go').click()
+    assert creation.value.ok, creation.value.text()
+    created = creation.value.json()
+    uid = created['uid']
+    assert created['session']['cwd'] == str(fixture.cwd), created['session']
+    editor = page.locator('#sdk-input')
+    page.wait_for_function('uid => NativeSdkView.uid === uid && NativeSdkView.connected', arg=uid)
+    first_prompt = 'persist OMP history after changing directories'
+    send(page, first_prompt)
+    transcript = page.locator('.sdk-history, .sdk-live')
+    answer = transcript.get_by_text(f'OMP final {first_prompt}', exact=True).last
+    expect(answer).to_be_visible()
+    page.wait_for_function('''async ([uid, cwd]) => {
+        await loadSessions(true);
+        return S.sessions.some(row => row.uid === uid && row.cwd === cwd && row.size > 0)
+            && !T.sdkSessions.some(row => row.uid === uid);
+    }''', arg=[uid, str(fixture.tmp)])
+    editor.fill('keep this unsent draft')
+
+    back = page.locator('#detail .mobile-back')
+    if back.is_visible():
+        back.click()
+    page.locator(f'#side .item[data-uid$="{fixture.uid.split(":")[1]}"]').click()
+    expect(page.locator('.sdk-history')).to_contain_text('earlier OMP answer')
+    if back.is_visible():
+        back.click()
+    with page.expect_response('**/api/native-sdk/open') as reopened:
+        page.locator(f'#side .item[data-uid="{uid}"]').click()
+    assert reopened.value.ok, reopened.value.text()
+    assert reopened.value.json()['cwd'] == str(fixture.tmp)
+    page.wait_for_function('uid => NativeSdkView.uid === uid && NativeSdkView.connected', arg=uid)
+    expect(editor).to_have_value('keep this unsent draft')
+    expect(page.locator('#sdk-send')).to_be_enabled()
+    expect(answer).to_be_visible()
+    spawns = fixture.frames('spawn')[spawns_before:]
+    assert len(spawns) == 1 and spawns[0]['cwd'] == str(fixture.tmp), spawns
+    if screenshots:
+        entry = 'hub' if node_id else 'node'
+        page.screenshot(path=screenshots / f'omp-native-cwd-reopen-{entry}.png', full_page=True)
+    followup = 'continue on the same OMP process'
+    send(page, followup)
+    expect(transcript.get_by_text(f'OMP final {followup}', exact=True).last).to_be_visible()
+    assert fixture.frames('spawn')[spawns_before:] == spawns
+    assert [frame['message'] for frame in fixture.frames('prompt')[prompts_before:]] == [first_prompt, followup]
+
+
 def stop_new_sdk(page, base, fixture, expect, node_id=None):
     page.goto(base, wait_until='networkidle')
     open_dialog(page)
@@ -605,6 +661,31 @@ def verify_stopped_discard(fixture, screenshots, browser):
             context.close()
 
 
+def verify_native_cwd_reopen_entries(fixture, screenshots, browser):
+    from playwright.sync_api import expect
+
+    port = free_port()
+    with fixture.server(BINARY, node_env(fixture.root, port, '127.0.0.0/8')) as base:
+        hub_root = fixture.root / 'hub'
+        hub_root.mkdir()
+        hub = Hub(BINARY.resolve().with_name('sessiondock-hub'), hub_root,
+                  [SimpleNamespace(name='OMP Node', token=TOKEN, port=port)])
+        hub.start()
+        try:
+            node_id = (fixture.root / 'ids/node-id').read_text().strip()
+            for url, node, width, theme in [
+                (base, None, 1280, 'light'),
+                (f'http://127.0.0.1:{hub.port}', node_id, 390, 'dark'),
+            ]:
+                page = browser.new_page(viewport={'width': width, 'height': 900}, color_scheme=theme)
+                try:
+                    verify_native_cwd_reopen(page, url, fixture, expect, screenshots, node)
+                finally:
+                    page.context.close()
+        finally:
+            hub.stop()
+
+
 def main():
     from playwright.sync_api import sync_playwright
     parser = argparse.ArgumentParser()
@@ -615,6 +696,8 @@ def main():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, ignore_default_args=['--hide-scrollbars'])
         try:
+            with tempfile.TemporaryDirectory(prefix='sessiondock-omp-cwd-') as tmp:
+                verify_native_cwd_reopen_entries(OmpFixture(Path(tmp), redirect_create_cwd=True), args.screenshots, browser)
             with tempfile.TemporaryDirectory(prefix='sessiondock-omp-discard-') as tmp:
                 verify_stopped_discard(OmpFixture(Path(tmp)), args.screenshots, browser)
             with tempfile.TemporaryDirectory(prefix='sessiondock-omp-test-') as tmp:
