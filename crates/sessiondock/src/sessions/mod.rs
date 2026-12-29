@@ -653,6 +653,7 @@ fn prepare(published: &Arc<Published>, uid: &str, agent: &str) -> Result<Prepare
             pin: pin_for(published.metadata.as_ref(), &owner_candidate, uid),
             owner: owner_candidate,
             selected: selected.map(Candidate::of),
+            owner_missing_initial_rollout: selected.is_some() && index.missing_initial_rollout(uid),
             row,
         },
         published: published.clone(),

@@ -44,12 +44,24 @@ pub(crate) struct ViewRequest {
     /// The agent's own file (Claude `agent-<id>.jsonl` sidecar, Codex subagent
     /// rollout) when `agent` is not empty; `None` selects the owner itself.
     pub selected: Option<Candidate>,
+    /// A Codex agent can display its own transcript while its owner's
+    /// initial rollout is missing from the index.
+    pub owner_missing_initial_rollout: bool,
     /// Persisted Claude display pin of the owner (main sessions only).
     pub pin: Option<TimelinePin>,
     /// The owner's published list row (topology, names and metadata already
     /// applied by the index); `messages.meta` is this row, so the
     /// view's metadata comes from here, never from a second derivation.
     pub row: Value,
+}
+
+impl ViewRequest {
+    /// The index already establishes ownership for a Codex agent even when
+    /// its main conversation cannot be projected. Its history is readable
+    /// independently, while native operations still need a readable owner.
+    pub(super) fn requires_owner_history(&self) -> bool {
+        self.selected.is_some() && !self.owner_missing_initial_rollout
+    }
 }
 
 /// How `Views` obtains the files a view depends on beyond the request:
@@ -338,10 +350,12 @@ impl Views {
             trim: Trim::None,
         };
         let cached = if let Some(cached) = previous.as_ref()
-            && cached
-                .snapshot
-                .is_current(&leaf, &owner, pin.as_ref(), deps)?
-        {
+            && cached.snapshot.is_current(
+                &leaf,
+                request.requires_owner_history().then_some(&owner),
+                pin.as_ref(),
+                deps,
+            )? {
             let mut cached = cached.clone();
             cached.snapshot = recompose(request, &cached.snapshot)?;
             cached.used = Instant::now();

@@ -76,7 +76,8 @@ fn unsupported(message: impl Into<String>) -> SessionError {
     SessionError::new(501, message)
 }
 
-const MISSING_INITIAL_ROLLOUT: &str = "Codex 最早的历史文件不在已配置索引中，无法读取继承历史";
+pub(super) const MISSING_INITIAL_ROLLOUT: &str =
+    "Codex 最早的历史文件不在已配置索引中，无法读取继承历史";
 
 /// A rotated native file can still identify its thread when its initial
 /// rollout is gone. Its own UUID cannot substitute for that missing prefix.

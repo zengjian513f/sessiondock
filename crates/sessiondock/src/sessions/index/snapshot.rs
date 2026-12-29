@@ -179,6 +179,13 @@ impl IndexSnapshot {
             .is_some_and(|entry| entry.scope.is_ok())
     }
 
+    pub(in crate::sessions) fn missing_initial_rollout(&self, uid: &str) -> bool {
+        self.catalog
+            .get(uid)
+            .and_then(|entry| entry.scope.as_ref().err())
+            .is_some_and(|error| error.message == graph::MISSING_INITIAL_ROLLOUT)
+    }
+
     /// The healthy agent `id` listed under the main session `owner`
     /// (`row["agent_items"]`), by exact id; never by joining paths.
     pub fn agent(&self, owner: &str, id: &str) -> Option<&CandidateRef> {

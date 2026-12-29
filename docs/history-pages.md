@@ -268,8 +268,10 @@ DELTA. If the initial native rollout is absent, rotated files can still prove th
 thread identity through matching filename/header IDs and explicit generation
 links. The list folds unavailable older versions into the latest unavailable
 version, and native subagents remain attached to that thread. History explains
-which dependency is missing. Runtime bindings and durable replacement links
-still require validated history.
+which dependency is missing. Attached Codex subagents can open their own
+history while their owner's initial rollout is missing. Their views offer no
+native operations until the owner becomes readable. Runtime bindings and
+durable replacement links still require validated history.
 This is an intentional extension beyond the frozen Python oracle for a newer
 native format. Regression: `tests/history_browser.py` and
 `tests/lifecycle_cli_browser.py` use synthetic rollouts and fake CLIs.

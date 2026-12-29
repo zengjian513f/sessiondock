@@ -426,17 +426,13 @@ impl ViewSnapshot {
     pub(super) fn is_current(
         &self,
         leaf: &Candidate,
-        owner: &Candidate,
+        owner: Option<&Candidate>,
         pin: Option<&TimelinePin>,
         deps: &dyn Dependencies,
     ) -> Result<bool, SessionError> {
         if self.view.parsed.candidate != *leaf
             || self.validation.pin.as_ref() != pin
-            || self
-                .validation
-                .owner
-                .as_ref()
-                .is_some_and(|cached| cached != owner)
+            || self.validation.owner.as_ref() != owner
         {
             return Ok(false);
         }
@@ -471,7 +467,12 @@ impl ViewSnapshot {
             .map(restamp)
             .transpose()?
             .unwrap_or_else(|| owner.clone());
-        if !self.is_current(&leaf, &owner, leaf_pin(request, &leaf).as_ref(), deps)? {
+        if !self.is_current(
+            &leaf,
+            request.requires_owner_history().then_some(&owner),
+            leaf_pin(request, &leaf).as_ref(),
+            deps,
+        )? {
             return Ok(None);
         }
         recompose(request, self).map(Some)

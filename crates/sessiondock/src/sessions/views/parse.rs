@@ -488,9 +488,10 @@ pub(super) fn build(
 ) -> Result<Built, SessionError> {
     let leaf = selected.clone().unwrap_or_else(|| owner.clone());
     let (parsed, _) = files.file(leaf, Pin::Exact(pin.as_ref()))?;
-    let owner_parsed = match selected {
-        Some(_) if include_native_scope => Some(files.file(owner, Pin::Any)?.0),
-        _ => None,
+    let owner_parsed = if include_native_scope && request.requires_owner_history() {
+        Some(files.file(owner, Pin::Any)?.0)
+    } else {
+        None
     };
     if let Some(error) = parsed.raw_error.as_ref().or(parsed.unsupported.as_ref()) {
         return Err(SessionError::new(501, error.clone()));
@@ -498,10 +499,17 @@ pub(super) fn build(
     // Search consumes only the leaf's semantic text and inherited prefixes.
     // Reading the full owner for every sidecar would multiply cold-search I/O;
     // transient search views are never used to authorize native operations.
-    let native_scope = if include_native_scope {
-        native_scope(request, owner_parsed.as_deref().unwrap_or(&parsed), &parsed)
-    } else {
-        Err(SessionError::new(501, "搜索投影不提供原生操作范围"))
+    let native_scope = match (
+        include_native_scope,
+        selected.is_some(),
+        owner_parsed.as_deref(),
+    ) {
+        (true, true, None) => Err(SessionError::new(
+            501,
+            "主会话历史不可读取，子代理只提供历史视图",
+        )),
+        (true, _, owner) => native_scope(request, owner.unwrap_or(&parsed), &parsed),
+        (false, _, _) => Err(SessionError::new(501, "搜索投影不提供原生操作范围")),
     };
     // Inherited fixed prefixes: reuse the previous chain only when the leaf
     // still declares the same direct parent/cut and every parent file still

@@ -411,6 +411,9 @@ def main():
                                     (review_sid, "Native guardian answer")):
                     page.locator(f'#side .item.agent[data-owner="{latest_uid}"][data-agent="{sid}"]').click()
                     expect(page.locator("#msgs")).to_contain_text(answer)
+                review_usage = f"{base}/api/codex-sdk/recorded-usage?uid={latest_uid}&agent={review_sid}"
+                usage = page.request.get(review_usage)
+                assert usage.status == 501 and "子代理只提供历史视图" in usage.json()["error"]
                 if args.screenshots:
                     args.screenshots.mkdir(parents=True, exist_ok=True)
                     page.screenshot(path=args.screenshots / "codex-rollout-desktop.png")
@@ -434,6 +437,7 @@ def main():
                 hidden.rename(original)
                 page.reload(wait_until="networkidle")
                 select("native-latest", "Native physical inherited answer")
+                assert page.request.get(review_usage).ok
                 print("PASS Codex missing initial rollout: one thread, true fork preserved, same-title independent session, attached worker/review, history recovers")
                 # Before-first-prompt rewind: a physical generation starts over
                 # without inheriting any of the thread's previous history.
