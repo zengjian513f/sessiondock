@@ -76,6 +76,35 @@ fn unsupported(message: impl Into<String>) -> SessionError {
     SessionError::new(501, message)
 }
 
+const MISSING_INITIAL_ROLLOUT: &str = "Codex 最早的历史文件不在已配置索引中，无法读取继承历史";
+
+/// A rotated native file can still identify its thread when its initial
+/// rollout is gone. Its own UUID cannot substitute for that missing prefix.
+fn inherits_initial_rollout(entry: &CandidateRef, sid: &str) -> bool {
+    entry.summary.sid == sid
+        && entry.summary.agent.is_none()
+        && entry.codex_rollout_id().is_some_and(|id| id != sid)
+        && entry.summary.codex.as_ref().is_some_and(|meta| {
+            meta.history_base["thread_id"].as_str() == Some(sid)
+                && meta.history_base["end_byte_offset"].is_u64()
+                && meta.history_base["end_ordinal_exclusive"]
+                    .as_u64()
+                    .is_some_and(|end| Some(end) == meta.start_ordinal)
+        })
+}
+
+/// Called only after an exact lookup of the immutable UUID found no entry.
+pub(super) fn missing_initial_rollout(
+    entries: &Candidates,
+    child: &str,
+    sid: &str,
+) -> Option<SessionError> {
+    entries
+        .get(child)
+        .filter(|entry| inherits_initial_rollout(entry, sid))
+        .map(|_| unsupported(MISSING_INITIAL_ROLLOUT))
+}
+
 pub fn mark_unsupported(row: &mut Value, message: &str) {
     row["supported"] = json!(false);
     if !row["migration_warnings"].is_array() {
@@ -162,6 +191,10 @@ pub(super) fn generations(mut entries: Vec<&CandidateRef>) -> Option<Vec<&Candid
         .ok()
         .flatten()
         .is_some_and(|(parent, _)| parent == sid)
+        && !(inherits_initial_rollout(entries[0], sid)
+            && entries
+                .iter()
+                .all(|entry| entry.codex_rollout_id().is_some_and(|id| id != sid)))
     {
         return None;
     }
@@ -531,6 +564,9 @@ impl<'a> Graph<'a> {
         if let Some(parent) = rollout_parent(self.entries, &self.rollouts, sid) {
             return parent.map(|entry| entry.uid.clone());
         }
+        if let Some(error) = missing_initial_rollout(self.entries, child, sid) {
+            return Err(error);
+        }
         let uid = match self.sids.get(&("codex", sid)) {
             Some(ids) if ids.len() > 1 => physical_parent(
                 ids.iter().map(|uid| self.entries[uid].as_ref()).collect(),
@@ -681,8 +717,9 @@ impl<'a> Graph<'a> {
 
     /// A rotated Codex rollout is one native thread: an older generation
     /// row names the latest generation as `continued_in` (the list shows
-    /// that one only) once the latest row's own chain validates. Subagent
-    /// rollouts declare the same session id and are not generations.
+    /// that one only) once the latest row's chain validates, or both rows
+    /// lack the same initial rollout. Keep readable older rows accessible
+    /// when their replacement lacks history.
     fn later_generation(&self, uid: &str) -> Option<&str> {
         let entry = &self.entries[uid];
         if entry.source != "codex" {
@@ -695,10 +732,18 @@ impl<'a> Graph<'a> {
             .filter(|entry| entry.summary.agent.is_none())
             .collect();
         let latest = generations(mains)?.last()?.uid.as_str();
-        (latest != uid
-            && self.entries[latest].summary.unsupported.is_none()
-            && self.chain(latest).is_ok())
-        .then_some(latest)
+        if latest == uid || self.entries[latest].summary.unsupported.is_some() {
+            return None;
+        }
+        match self.chain(latest) {
+            Ok(_) => Some(latest),
+            Err(error) if error.message == MISSING_INITIAL_ROLLOUT => self
+                .chain(uid)
+                .err()
+                .filter(|error| error.message == MISSING_INITIAL_ROLLOUT)
+                .map(|_| latest),
+            Err(_) => None,
+        }
     }
 
     /// A Codex subagent's own turn state; a

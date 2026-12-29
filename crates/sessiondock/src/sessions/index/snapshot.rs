@@ -173,6 +173,12 @@ impl IndexSnapshot {
         self.candidates.values().map(Arc::as_ref)
     }
 
+    pub(in crate::sessions) fn has_native_scope(&self, uid: &str) -> bool {
+        self.catalog
+            .get(uid)
+            .is_some_and(|entry| entry.scope.is_ok())
+    }
+
     /// The healthy agent `id` listed under the main session `owner`
     /// (`row["agent_items"]`), by exact id; never by joining paths.
     pub fn agent(&self, owner: &str, id: &str) -> Option<&CandidateRef> {
@@ -229,6 +235,11 @@ impl IndexSnapshot {
             && let Some(parent) = graph::rollout_parent(&self.candidates, &self.rollouts, sid)
         {
             return parent;
+        }
+        if source == "codex"
+            && let Some(error) = graph::missing_initial_rollout(&self.candidates, child, sid)
+        {
+            return Err(error);
         }
         if source == "codex"
             && let Some(ids) = self.threads.get(&(source.to_owned(), sid.to_owned()))

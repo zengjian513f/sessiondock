@@ -316,7 +316,12 @@ impl SessionStore {
             let continued: Vec<Value> = index
                 .row_arcs()
                 .iter()
-                .filter(|r| r["source"] == "codex" && r["continued_in"].is_string())
+                .filter(|r| {
+                    r["source"] == "codex"
+                        && r["continued_in"]
+                            .as_str()
+                            .is_some_and(|uid| index.has_native_scope(uid))
+                })
                 .map(|r| (**r).clone())
                 .collect();
             if !continued.is_empty()

@@ -264,6 +264,12 @@ Both physical rows remain readable by uid, but older generations carry
 frontend's continuation hiding); agent ownership, point title lookup and
 runtime resume identity use the latest generation. Existing UID bindings remain
 aliases for that same native session once all generation chains validate.
+DELTA. If the initial native rollout is absent, rotated files can still prove their
+thread identity through matching filename/header IDs and explicit generation
+links. The list folds unavailable older versions into the latest unavailable
+version, and native subagents remain attached to that thread. History explains
+which dependency is missing. Runtime bindings and durable replacement links
+still require validated history.
 This is an intentional extension beyond the frozen Python oracle for a newer
 native format. Regression: `tests/history_browser.py` and
 `tests/lifecycle_cli_browser.py` use synthetic rollouts and fake CLIs.

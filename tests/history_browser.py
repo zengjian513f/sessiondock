@@ -22,6 +22,7 @@ from history_fixtures import batch35_meta, batch35_agent_meta, BINARY, build_cor
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=BINARY)
+    parser.add_argument("--screenshots", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="sessiondock-history-browser-") as temporary:
         corpus = build_corpus(Path(temporary))
@@ -374,6 +375,66 @@ def main():
                 select("native-fork", "Native fork of reverted thread")
                 expect(page.locator("#msgs")).to_contain_text("Native middle answer")
                 print("PASS Codex immutable rollout IDs: three versions, archived dependency, fork of revert, search, missing/duplicate dependency and recovery")
+                # Several versions of one native thread remain after its
+                # original vanishes, along with a worker and its review agent.
+                worker_sid = "00000000-0000-7000-8000-000000000010"
+                review_sid = "00000000-0000-7000-8000-000000000011"
+                worker = batch35_agent_meta(worker_sid, native_sid)
+                corpus.put("native-worker", "codex", [worker,
+                    codex_message("assistant", "Native worker answer")], [])
+                review = batch35_meta(review_sid, thread_source="guardian_review",
+                    parent_thread_id=worker_sid, source={"subagent": {"other": "guardian"}})
+                review["payload"]["session_id"] = native_sid
+                corpus.put("native-review", "codex", [review,
+                    codex_message("assistant", "Native guardian answer")], [])
+                corpus.put("same-title-independent", "codex", [
+                    batch35_meta("same-title-independent"),
+                    codex_message("user", "Native middle question"),
+                    codex_message("assistant", "Independent same-title answer")], [])
+                original.rename(hidden)
+                page.reload(wait_until="networkidle")
+                latest_uid = corpus.uid("native-latest")
+                latest_row = page.locator(f'#side .item[data-uid="{latest_uid}"]:not(.agent)')
+                expect(latest_row.locator(".t")).to_have_text("Native middle question")
+                for key in ("native-middle", "native-worker", "native-review"):
+                    expect(page.locator(f'#side .item[data-uid="{corpus.uid(key)}"]')).to_have_count(0)
+                select("same-title-independent", "Independent same-title answer")
+                expect(page.locator("#a-fork-chain")).to_have_count(0)
+                fork_row = page.locator(f'#side .item[data-uid="{corpus.uid("native-fork")}"]')
+                fork_row.click()
+                missing_initial = "Codex 最早的历史文件不在已配置索引中"
+                expect(page.locator("#detail")).to_contain_text(missing_initial)
+                latest_row.locator(".t").click()
+                expect(page.locator("#detail")).to_contain_text(missing_initial)
+                latest_row.locator(".nest-caret").click()
+                for sid, answer in ((worker_sid, "Native worker answer"),
+                                    (review_sid, "Native guardian answer")):
+                    page.locator(f'#side .item.agent[data-owner="{latest_uid}"][data-agent="{sid}"]').click()
+                    expect(page.locator("#msgs")).to_contain_text(answer)
+                if args.screenshots:
+                    args.screenshots.mkdir(parents=True, exist_ok=True)
+                    page.screenshot(path=args.screenshots / "codex-rollout-desktop.png")
+                    mobile = browser.new_context(viewport={"width": 390, "height": 900},
+                        color_scheme="dark", service_workers="block")
+                    mobile.route("**/*", lambda route: route.continue_()
+                                 if route.request.url.startswith(base + "/") else route.abort())
+                    mobile.add_init_script('localStorage.setItem("sessiondock.theme", JSON.stringify("dark"))')
+                    try:
+                        narrow = mobile.new_page()
+                        narrow.goto(base, wait_until="networkidle")
+                        mobile_row = narrow.locator(f'#side .item[data-uid="{latest_uid}"]:not(.agent)')
+                        mobile_row.locator(".nest-caret").click()
+                        review_row = narrow.locator(f'#side .item.agent[data-agent="{review_sid}"]')
+                        expect(review_row).to_be_visible()
+                        narrow.screenshot(path=args.screenshots / "codex-rollout-mobile.png")
+                        review_row.click()
+                        expect(narrow.locator("#msgs")).to_contain_text("Native guardian answer")
+                    finally:
+                        mobile.close()
+                hidden.rename(original)
+                page.reload(wait_until="networkidle")
+                select("native-latest", "Native physical inherited answer")
+                print("PASS Codex missing initial rollout: one thread, true fork preserved, same-title independent session, attached worker/review, history recovers")
                 # Before-first-prompt rewind: a physical generation starts over
                 # without inheriting any of the thread's previous history.
                 reset_id = "00000000-0000-7000-8000-000000000005"
