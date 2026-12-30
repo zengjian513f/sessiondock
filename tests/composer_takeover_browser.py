@@ -234,13 +234,16 @@ def preview_desktop(browser, base, label, shots):
                 footer = page.locator(bar)
                 expect(messages).to_contain_text('Latest preview answer')
                 expect(messages).to_contain_text('Recent question')
+                expect(messages.locator('.msg')).to_have_count(200, timeout=30000)
+                expect(messages.locator('.msg').first).to_contain_text('Progress 223')
+                expect(messages.locator('.turn-process.folded')).to_have_count(0)
                 expect(messages).not_to_contain_text('Earlier preview answer')
                 expect(messages).not_to_contain_text('unfinished tail')
                 # A catalog refresh must not splice yesterday's rename into a text range.
                 assert page.evaluate('loadSessions(true)')
                 assert page.evaluate('cache.get(viewKey(S.sel, null)).meta.renamed_to') == 'Older title'
                 roles = page.evaluate('cache.get(viewKey(S.sel, null)).msgs.map(m => m.role)')
-                assert roles == ['user', 'assistant'], roles
+                assert roles == ['assistant']*198 + ['user', 'assistant'], roles
                 expect(messages).not_to_contain_text('/rename Older title')
                 expect(footer.locator('.sdk-status')).to_have_text('ChatGPT Desktop 已打开')
                 expect(footer.locator('.composer-run-action')).to_be_hidden()
@@ -293,13 +296,21 @@ def preview_desktop(browser, base, label, shots):
             earlier.scroll_into_view_if_needed()
             page.screenshot(path=str(shots/f'{case}-gap.png'))
             earlier.click()
-            expect(messages).to_contain_text('Earlier preview answer')
+            expect(messages.locator('.msg')).to_have_count(400, timeout=30000)
+            expect(messages.locator('.msg').first).to_contain_text('Progress 023')
+            expect(messages).not_to_contain_text('Earlier preview answer')
             expect(messages).to_contain_text('Latest preview answer')
             expect(messages).not_to_contain_text('Second previous page')
+            page.screenshot(path=str(shots/f'{case}-batch.png'))
             earlier.click()
-            expect(messages).to_contain_text('Second previous page')
+            expect(messages).to_contain_text('Second previous page', timeout=30000)
+            expect(messages).to_contain_text('Earlier preview answer')
+            expect(messages).to_contain_text('earlier synthetic question')
+            assert messages.locator('.msg').evaluate_all(
+                "nodes => nodes.map(n => n.textContent.match(/Progress ([0-9]+)/)?.[1]).filter(Boolean).map(Number)"
+            ) == list(range(1,421))
             expect(messages).not_to_contain_text('/rename Older title')
-            expect(earlier).to_be_enabled()
+            expect(earlier).to_have_count(0)
             expect(messages).to_contain_text('Latest preview answer')
             assert reads and all('window=preview' in r for r in reads), reads
             page.screenshot(path=str(shots/f'{case}-earlier.png'))
@@ -312,9 +323,9 @@ def preview_desktop(browser, base, label, shots):
                 expect(retry).to_be_visible()
                 page.screenshot(path=str(shots/f'{case}-retry.png'))
                 retry.click()
-                expect(messages).to_contain_text('earlier synthetic question', timeout=45000)
+                expect(messages).not_to_contain_text('对话文字预览', timeout=45000)
+                expect(messages).to_contain_text('earlier synthetic question')
                 expect(messages).to_contain_text('Latest preview answer')
-                expect(messages).not_to_contain_text('对话文字预览')
                 expect(messages.get_by_text('/rename Older title', exact=True)).to_have_count(1)
                 page.screenshot(path=str(shots/f'{case}-complete.png'))
             assert not writes and not errors, (writes, errors)
@@ -335,8 +346,14 @@ def grow_preview(native):
         stream.write(encoded(codex_message('assistant','Earlier preview answer')))
         for _ in range((18*1024*1024)//len(padding)):
             stream.write(padding)
+        for i in range(1,421):
+            row = codex_message('assistant',f'Progress {i:03}')
+            row['payload']['phase'] = 'commentary'
+            stream.write(encoded(row))
+        for _ in range((40*1024*1024)//len(padding)):
+            stream.write(padding)
         stream.write(encoded(codex_message('user','Recent question')))
-        # Tool-heavy tails can have an answer, an empty range, then its prompt.
+        # Tool-heavy tails can have an answer, empty ranges, then its prompt.
         for _ in range((18*1024*1024)//len(padding)):
             stream.write(padding)
         stream.write(encoded(codex_message('assistant','Latest preview answer [Album](./album.html#section/twin)')))

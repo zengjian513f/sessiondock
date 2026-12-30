@@ -1243,8 +1243,6 @@ async function fetchMessages(uid, opts = {}) {
     const request = {...opts,
       signal: AbortSignal.any([stall.signal, opts.signal].filter(Boolean)), onActivity: activity, deadline};
     const result = await fetchMessageBody(uid, request);
-    if (opts.preview && result.data.partial?.preview)
-      await fillSparsePreview(uid, result, request);
     noteNetworkIssue(viewKey(uid, opts.agent || null));
     return result;
   } catch (error) {
@@ -1255,32 +1253,6 @@ async function fetchMessages(uid, opts = {}) {
     if (stall.signal.aborted) throw stall.signal.reason;
     throw error;
   } finally { deadline.clear(); }
-}
-
-// One large tool result can fill a range. Look back a little for context
-// without making an already readable preview depend on another response.
-async function fillSparsePreview(uid, result, opts) {
-  const {data} = result;
-  let signal;
-  for (let i = 1; i < 4 && data.partial.before > 0 && result.bytes < 512 * 1024; i++) {
-    if (data.messages.length && (opts.before || data.messages.length >= 6 ||
-        data.messages.some(m => m.role === 'user'))) break;
-    signal ??= AbortSignal.any([opts.signal, AbortSignal.timeout(1000)]);
-    if (signal.aborted) break;
-    const before = data.partial.before;
-    let page;
-    try {
-      page = await fetchMessageBody(uid, {...opts, before, signal});
-    } catch (error) {
-      if (opts.signal.aborted) throw error;
-      break;
-    }
-    if (!page.data.partial?.preview || page.data.end !== before || page.data.partial.before >= before) break;
-    data.messages = page.data.messages.concat(data.messages);
-    data.partial = page.data.partial;
-    result.bytes += page.bytes;
-    result.networkBytes += page.networkBytes;
-  }
 }
 
 async function fetchMessageBody(uid, opts = {}) {
@@ -4239,28 +4211,61 @@ let renderSeq = 0;
 
 // Preview offsets belong to this display only. They are never sent to
 // append, page or watch as a validated native checkpoint.
-async function readCodexPreview(uid, entry, signal, button = null, full = false) {
+const PREVIEW_BATCH = 200;
+
+// Each native range can contain zero to 100 text messages. Keep any excess
+// from the oldest range with its original preview_end for file resolution.
+async function previewBatch(uid, entry, signal, mode) {
+  const prepend = mode !== 'refresh';
+  const count = mode === 'initial' ? PREVIEW_BATCH - entry.msgs.length : PREVIEW_BATCH;
+  const {data, bytes} = prepend
+    ? {data: {meta:entry.meta, end:entry.end, partial:entry.partial,
+        messages:entry.partial.pending || []}, bytes:entry.bytes}
+    : await fetchMessages(uid, {signal, windowed:true, preview:true});
+  let total = bytes;
+  while (data.partial?.preview && data.partial.before && data.messages.length < count) {
+    const before = data.partial.before;
+    const page = await fetchMessages(uid, {signal, windowed:true, preview:true, before});
+    if (!page.data.partial?.preview || page.data.end !== before || page.data.partial.before >= before)
+      throw new Error('预览位置已变化，请重新打开');
+    data.messages = page.data.messages.concat(data.messages);
+    data.partial = page.data.partial;
+    total += page.bytes;
+  }
+  if (data.partial?.preview) {
+    const pending = data.messages.slice(0, -count);
+    data.partial = {...data.partial, pending};
+    data.messages = data.messages.slice(-count);
+    if (prepend) data.messages = data.messages.concat(entry.msgs);
+  }
+  return {data, bytes:total};
+}
+
+async function readCodexPreview(uid, entry, signal, mode = 'refresh', button = null) {
   const key = viewKey(uid, null);
   const selection = inflight;
-  if (entry.loadingPreview || cache.get(key) !== entry) return;
-  entry.loadingPreview = true;
+  const full = mode === 'full';
+  if (cache.get(key) !== entry) return;
+  if (entry.loadingPreview) {
+    if (!full || entry.loadingPreview.mode === 'full') return;
+    entry.loadingPreview.controller.abort();
+  }
+  const controller = new AbortController();
+  entry.loadingPreview = {mode, controller};
+  signal = AbortSignal.any([signal, controller.signal].filter(Boolean));
   if (button) {
     button.disabled = true;
     button.textContent = full ? '正在读取完整历史…' : '正在读取更早的对话…';
   }
   try {
-    const before = button && !full ? entry.partial.before : 0;
-    const {data, bytes} = await fetchMessages(uid, {signal, windowed:true, preview:!full, fromPreview:full, before});
-    if (signal?.aborted || S.sel !== uid || S.agent || selection !== inflight || cache.get(key) !== entry) return;
-    if (before && data.partial?.preview) {
-      if (data.partial.before >= before) throw new Error('预览位置已变化，请重新打开');
-      data.messages = data.messages.concat(entry.msgs);
-      data.end = entry.end;
-      data.meta = entry.meta;
-    }
+    const before = mode === 'earlier';
+    const {data, bytes} = full
+      ? await fetchMessages(uid, {signal, windowed:true, fromPreview:true})
+      : await previewBatch(uid, entry, signal, mode);
+    if (signal.aborted || S.sel !== uid || S.agent || selection !== inflight || cache.get(key) !== entry) return;
     const top = before && button.closest('.history-gap')?.getBoundingClientRect().top;
     const sdkGeneration = before ? sdkHistoryPageGeneration(uid, null, button) : null;
-    cacheMessages(key, data, bytes + (before ? entry.bytes : 0));
+    cacheMessages(key, data, bytes);
     if (!data.partial?.preview)
       S.cursors.set(key, {end:data.end, head:data.version.head, anchor:data.anchor});
     await renderSession(data.meta, data.messages, data.activity);
@@ -4270,6 +4275,7 @@ async function readCodexPreview(uid, entry, signal, button = null, full = false)
       restoreHistoryPageScroll(top, 0, request.entry, request);
     }
   } catch (error) {
+    if (mode === 'initial') return; // Keep the first range and let the reader retry.
     if (!button) throw error;
     if (!signal?.aborted && button.isConnected) {
       button.disabled = false;
@@ -4277,9 +4283,17 @@ async function readCodexPreview(uid, entry, signal, button = null, full = false)
       button.title = error.message;
     }
   } finally {
-    entry.loadingPreview = false;
+    if (entry.loadingPreview?.controller === controller) entry.loadingPreview = null;
+    if (cache.get(key) === entry && S.sel === uid && !S.agent && !entry.loadingPreview) {
+      for (const next of document.querySelectorAll('.history-gap-backward:disabled')) {
+        next.disabled = false;
+        next.textContent = PREVIEW_LABEL;
+      }
+    }
   }
 }
+
+const PREVIEW_LABEL = `↑ 预览更早的对话（最多 ${PREVIEW_BATCH} 条）`;
 
 function historyGapNode(info) {
   const gap = el('div', 'history-gap');
@@ -4289,11 +4303,12 @@ function historyGapNode(info) {
     const note = el('span', 'history-preview-note', entry.msgs.length ? '大文件 · 对话文字预览' : '本段没有可预览的对话文字');
     gap.append(note);
     for (const full of [true, false]) {
-      if (!full && !partial.before) continue;
+      if (!full && !partial.before && !partial.pending?.length) continue;
       const button = el('button', 'history-gap-button history-gap-' + (full ? 'load' : 'backward'),
-        full ? '读取完整历史' : '↑ 预览更早的对话');
+        full ? '读取完整历史' : entry.loadingPreview ? '正在补齐对话…' : PREVIEW_LABEL);
+      button.disabled = !full && !!entry.loadingPreview;
       button.type = 'button';
-      button.onclick = () => readCodexPreview(info.uid, entry, inflight?.signal, button, full);
+      button.onclick = () => readCodexPreview(info.uid, entry, inflight?.signal, full ? 'full' : 'earlier', button);
       gap.append(button);
     }
     return gap;
@@ -4647,6 +4662,10 @@ async function renderSession(meta, msgs, activity = null, { startWatch = true, h
   disposeMessageObservers($('#msgs'));
   d.replaceChildren();
   const entry = cache.get(viewKey(uid, agent));
+  // Paint the first range immediately while older text loads.
+  if (entry?.partial?.preview && entry.partial.before && entry.msgs.length < PREVIEW_BATCH
+      && !entry.partial.pending && !entry.loadingPreview)
+    void readCodexPreview(uid, entry, inflight?.signal, 'initial');
   d.appendChild(head(meta, entryTotal(entry || {msgs})));
   syncSessionNotices();
   layoutSessionHead();

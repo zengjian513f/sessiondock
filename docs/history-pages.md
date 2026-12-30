@@ -132,10 +132,13 @@ It targets 100 messages or 512 KiB of text. Tool events, attachments,
 inherited history and records larger than the range require normal history.
 `partial.preview` distinguishes these fragments. A positive `partial.before`
 can be used as `start` with the same preview query to read earlier text.
-The web view may read up to three additional ranges within one second
-when the tail has fewer than six messages and no user text, or to skip
-empty ranges during backward paging. A failed extra read keeps the text
-already obtained. A preview never establishes an append checkpoint, media capability, SSE
+The web view paints the first range immediately, then reads backward to
+fill a batch of 200 user and assistant texts or reach the file start.
+Each earlier-page click adds up to 200 more texts. Empty ranges do not
+end a batch. Excess texts stay buffered for the next click. Preview
+commentary stays expanded because these fragments omit turn boundaries.
+A failed read leaves the displayed history available for retry.
+A preview never establishes an append checkpoint, media capability, SSE
 subscription or ordinary page cursor. Each message carries its page's
 `preview_end` for [file link resolution](files.md). Draft identity and
 read-only background task discovery use the indexed main rollout's declared

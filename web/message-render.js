@@ -275,6 +275,8 @@ function backendPlan(messages, {tailComplete = false, foldTail = tailComplete, o
 }
 
 function planTurns(messages, options = {}) {
+  // Text previews omit tools and turn boundaries. Show commentary directly.
+  if (messages[0]?.preview_end != null) return messages.map(m => ({m}));
   return backendPlan(messages, options) || planTurnsLocal(messages, options);
 }
 
