@@ -97,7 +97,7 @@ python3 deploy/deploy.py rollback --targets <name> --backup <SD_RUNTIME>\backup-
 - swap + restart 是**同一份** `swap-restart.cmd`，逐行镜像 `restart-session1.cmd`：
   `process_identity.py --include-supervisor` 停旧进程 → `move /y bin\sessiondock.new.exe
   bin\sessiondock.exe`（运行中的 exe 被锁，必须停后再换；旧文件先改名停放，ptyhost.exe 宿主不受影响）
-  → `robocopy /MIR web.staging web` → 清 STOP/lock → `/IT` 一次性计划任务
+  → `robocopy /MIR web.staging web` → 清 STOP/lock → PowerShell ScheduledTasks 模块创建并启动仅交互登录时可运行的一次性任务
   `explorer.exe SessionDock.lnk` 在桌面会话里拉起（会话号随登录变化，不固定是 1；只有 session 0 不合格）→ 打印 pid/session/父进程与 `term/list` 状态码。
   因此重启发生在 swap 里，`restart()` 之后是空操作；rollback 把备份拷回 `.new.exe` / `web.staging` 后
   再跑同一份脚本。绝不从 SSH 直接 `start_sessiondock.py start`（会造出 session 0 的 supervisor）。

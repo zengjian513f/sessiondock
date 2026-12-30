@@ -2,7 +2,7 @@
 rem Template rendered by deploy/sdtargets/windows.py (ASCII only, CRLF on upload).
 rem Line-for-line mirror of the node's restart-session1.cmd with the binary swap and the
 rem web mirror inserted between the stop phase and the relaunch. SSH lives in session 0 and
-rem cannot start the node there: a one-shot /IT scheduled task asks the desktop explorer to
+rem cannot start the node there: a one-shot interactive task asks the desktop explorer to
 rem open the Startup shortcut, exactly like a fresh logon launch, so the node lands in the
 rem logged-in desktop session outside the task's no-breakaway Job. The stop phase is the
 rem node's own process_identity.py, which never touches ptyhost.exe hosts.
@@ -28,15 +28,16 @@ echo WEB_MIRRORED
 del /q "%SD%\STOP" 2>nul
 del /q "%SD%\supervisor.lock" 2>nul
 echo ===LAUNCH_ON_DESKTOP===
-schtasks /delete /tn sd-restart-s1 /f >nul 2>&1
-schtasks /create /tn sd-restart-s1 /tr "explorer.exe %LNK%" /sc once /st 23:59 /it /f >nul
-schtasks /run /tn sd-restart-s1
+rem Use the ScheduledTasks module directly. A failed schtasks.exe can exit
+rem without output even when Task Scheduler itself is healthy.
+powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $name='sd-restart-s1'; $action=New-ScheduledTaskAction -Execute 'explorer.exe' -Argument $env:LNK; $principal=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive; Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Force | Out-Null; Start-ScheduledTask -TaskName $name"
+if errorlevel 1 ( echo DESKTOP_LAUNCH_FAILED & exit /b 6 )
 for /l %%I in (1,1,15) do (
   curl.exe -sf --max-time 1 "@TERM_LIST@" >nul 2>&1 && goto :launched
   ping -n 2 127.0.0.1 >nul
 )
 :launched
-schtasks /delete /tn sd-restart-s1 /f >nul 2>&1
+powershell.exe -NoProfile -NonInteractive -Command "Unregister-ScheduledTask -TaskName 'sd-restart-s1' -Confirm:$false -ErrorAction Stop"
 echo ===VERIFY===
 tasklist /FI "IMAGENAME eq sessiondock.exe" /FO CSV /NH
 curl.exe -s -o NUL -w "term/list=%%{http_code}\n" -m 5 "@TERM_LIST@"

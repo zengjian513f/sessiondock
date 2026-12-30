@@ -395,7 +395,7 @@ class WindowsNode(TargetHandler):
                          "(release date version)")
         steps += [f"scp backup.cmd ; run: copy bin\\*.exe + robocopy /MIR web -> {p}\\backup-deploy-{self.a.short}-<stamp>\\",
                   f"scp swap-restart.cmd ; run (timeout {int(SWAP_TIMEOUT)}s): process_identity.py --include-supervisor "
-                  "-> move /y .new.exe -> robocopy /MIR web.staging web -> schtasks /IT explorer.exe SessionDock.lnk (poll ready <=15s)",
+                  "-> move /y .new.exe -> robocopy /MIR web.staging web -> interactive task: explorer.exe SessionDock.lnk (poll ready <=15s)",
                   "restart: no-op (done inside swap-restart.cmd)",
                   f"verify: {self.t.health_url} within {self.o.health_timeout:.0f}s, new sessiondock.exe pid in a desktop session (not 0), "
                   "release versions match staged date, ptyhost.exe pids kept, host records >= before",
