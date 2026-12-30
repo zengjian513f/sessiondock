@@ -170,9 +170,10 @@ def exercise(browser, base, mode, label, root, sid, daemon, shots, *, unknown=Fa
 
 
 
-def preview_desktop(browser, base, label, shots):
+def preview_desktop(browser, base, label, shots, native):
     """Use the real preview on a large synthetic file. Only the Windows
     observation is simulated on Linux, including a failed scan and recovery."""
+    original_size = native.stat().st_size
     for width, theme in ((1280, 'light'), (390, 'dark'), (1280, 'dark'), (390, 'light')):
         case = f'{label}-{width}-{theme}'
         print('desktop', case, flush=True)
@@ -314,6 +315,28 @@ def preview_desktop(browser, base, label, shots):
             expect(messages).to_contain_text('Latest preview answer')
             assert reads and all('window=preview' in r for r in reads), reads
             page.screenshot(path=str(shots/f'{case}-earlier.png'))
+            # The list learns about a completed turn while the reader is
+            # looking at older text. Returning to the tail must fetch it.
+            if label == 'node':
+                page.locator('#a-chat').click()
+                messages = page.locator('#msgs')
+            scroll = page.locator('#msgs' if label == 'node' else '.sdk-msgs')
+            scroll.evaluate('box => box.scrollTop = 0')
+            with native.open('ab') as stream:
+                stream.write(b'\n')
+                stream.write(encoded(codex_message('user', 'Follow-up question')))
+                stream.write(encoded(codex_message('assistant', 'New final reply')))
+            assert page.evaluate('loadSessions(true)')
+            assert page.evaluate('indexedSessions().byUid.get(S.sel).size') == native.stat().st_size
+            expect(messages).not_to_contain_text('New final reply')
+            scroll.hover()
+            page.mouse.wheel(0, 10000000)
+            expect(messages.get_by_text("Latest preview answer", exact=False).last).to_be_in_viewport()
+            page.evaluate("syncSession(S.sel)")
+            expect(messages).to_contain_text('New final reply', timeout=30000)
+            expect(messages).to_contain_text('Follow-up question')
+            expect(messages.locator('.msg')).to_have_count(200)
+            page.screenshot(path=str(shots/f'{case}-updated.png'))
             if label == 'hub' and width == 390 and theme == 'light':
                 page.route('**/api/messages/*from_preview=1*', lambda route:
                            route.fulfill(status=503, json={'error':'unavailable'}), times=1)
@@ -332,6 +355,8 @@ def preview_desktop(browser, base, label, shots):
         finally:
             page.unroute_all(behavior='wait')
             context.close()
+            with native.open("r+b") as stream:
+                stream.truncate(original_size)
 
 
 def grow_preview(native):
@@ -395,7 +420,7 @@ def main():
                         'id':sid, 'thread_name':'Older title', 'updated_at':'2026-09-10T10:00:00Z'}))
                     grow_preview(native)
                     for label,url in [('node',base),('hub',f'http://127.0.0.1:{hub.port}')]:
-                        preview_desktop(browser, url, label, args.screenshots)
+                        preview_desktop(browser, url, label, args.screenshots, native)
                 finally: browser.close();hub.stop()
     print('PASS footer takeover: node/Hub, CLI/SDK, unknown external status, cancel, stop failure/uncertainty, exact process stop and preserved draft')
 

@@ -1217,6 +1217,10 @@ function cachePut(uid, e) {
 }
 
 function cacheMessages(key, data, bytes, partial = data.partial || null) {
+  // Catalog refreshes merge into meta without fetching any text. Keep the
+  // timestamp of the actual tail read, including across backward pages.
+  if (partial?.preview && !Object.hasOwn(partial, 'tailUpdated'))
+    partial = {...partial, tailUpdated:data.meta.updated};
   cachePut(key, {meta: data.meta, msgs: data.messages, presentation: data.presentation, version: data.version,
     end: data.end, anchor: data.anchor, activity: data.activity, bytes,
     prompt: data.prompt || null, cli: data.cli ?? null,
@@ -1828,7 +1832,7 @@ function syncSession(uid, agent = S.agent) {
         const row = indexedSessions().byUid.get(uid);
         const box = SdkView.uid === uid && SdkView.pane ? SdkView.box : $('#msgs');
         if (row && !e.loadingPreview && (!box || atBottom(box))
-            && (row.size !== e.meta.size || row.updated !== e.meta.updated))
+            && (row.size !== e.end || row.updated !== e.partial.tailUpdated))
           await readCodexPreview(uid, e, ac.signal);
         return 0;
       }
@@ -4234,7 +4238,8 @@ async function previewBatch(uid, entry, signal, mode) {
   }
   if (data.partial?.preview) {
     const pending = data.messages.slice(0, -count);
-    data.partial = {...data.partial, pending};
+    data.partial = {...data.partial, pending,
+      tailUpdated:prepend ? entry.partial.tailUpdated : data.meta.updated};
     data.messages = data.messages.slice(-count);
     if (prepend) data.messages = data.messages.concat(entry.msgs);
   }
