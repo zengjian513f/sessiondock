@@ -2914,6 +2914,9 @@ function syncSidebarUpdates(sessions) {
 }
 
 function mergeSessionMetaEvent(entry, session) {
+  // Text previews concatenate byte ranges. Only full history can place
+  // inferred commands relative to messages outside the loaded range.
+  if (entry.partial?.preview) return false;
   if (entry.meta.agent_id || !session.renamed_at || !session.renamed_to) return false;
   const eventId = `rename:${session.sid}:${session.renamed_at}`;
   if (entry.msgs.some(m => m.event_id === eventId)) return false;
