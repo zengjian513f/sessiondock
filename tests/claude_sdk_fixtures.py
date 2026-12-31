@@ -511,7 +511,10 @@ def fake_cli():
         with log.open("a") as stream:
             stream.write(json.dumps(frame) + "\n")
         if frame["type"] == "user":
-            inputs.put(frame)
+            if frame.get("priority") == "next":
+                send(frame)
+            else:
+                inputs.put(frame)
         elif frame["type"] == "control_response":
             key = frame["response"]["request_id"]
             with mutex:

@@ -80,7 +80,7 @@ def check_autonomous(page, base, fixture, output):
     expect(header).to_have_attribute('title', re.compile('正在处理'))
     expect(task).to_have_count(0)
     expect(page.locator('#sdk-stop')).to_be_visible()
-    send(page, 'queue behind the native follow-up')
+    send(page, 'queue behind the native follow-up', queue=True)
     queued = page.locator('.sdk-queued').filter(has_text='queue behind the native follow-up')
     expect(queued).to_be_visible()
     assert sum(frame.get('method') == 'droid.add_user_message' for frame in fixture.frames()) == 1

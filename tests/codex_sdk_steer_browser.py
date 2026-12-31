@@ -32,7 +32,7 @@ def exercise(browser,base,fake,width,theme,screenshots,label):
     errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     box=page.locator('#sdk-input');send=page.locator('#sdk-send')
     def submit(text):
-        box.fill(text);send.click();expect(box).to_have_value('')
+        box.fill(text);send.click(modifiers=['Shift']);expect(box).to_have_value('')
     def steer(text):
         box.fill(text)
         with page.expect_response('**/api/codex-sdk/turn') as response:box.press('Control+Enter')
@@ -43,7 +43,7 @@ def exercise(browser,base,fake,width,theme,screenshots,label):
         assert len([m for m in fake.methods('turn/start') if m['params']['input'][0]['text']==text])==1
         fake.complete();page.wait_for_function('!CodexSdkView.turn')
     exercise_idle_send_gestures(page,'codex',label,finish_idle,screenshots)
-    submit('working '+label);expect(send).to_have_text('排队')
+    submit('working '+label);expect(send).to_have_text('引导')
     exercise_send_gestures(page,'codex',label,screenshots)
     starts=len(fake.methods('turn/start'))
     submit('ordinary queue '+label)

@@ -31,6 +31,7 @@
 | `create` | 生成 CLI 原生 UUID 和路径派生 UID；不启动 CLI、不创建目录或 JSONL。相同 `request_id` 与相同输入返回同一回执 |
 | `open` | 启动或复用本桥接拥有的持久 CLI，等待 `initialize`；已有文件按**完整原生路径** `--resume=…` 恢复，避免跨项目同 SID 搜索歧义 |
 | `turn` | 把 `{type:"user",uuid,session_id,message:{role:"user",content:text}}` 写入原生 stdin；返回 `{accepted,request_id,session_id,message_id}` |
+| `steer` | 活动实例的 stream-json 用户帧带 `priority:"next"`，原生可在工具步骤之间吸收输入，临近结束时也可能另起一轮。沿用当前模型，不中断任务，不为补充输入额外等待一条 result，写入回执不代表消费 |
 | `interrupt` | 原生 `{subtype:"interrupt"}` 控制请求；回执说明原生控制已确认，实际结束由原生 result/state 事件更新；保留原生 `still_queued` 等结果于 `raw` |
 | `respond` | 按原生 request ID 回送一条 `control_response`；已取消或已回答的卡片返回 request-gone 错误 |
 | `models` | 使用 `initialize.response.models`；保留原生字段并添加 `id/name/efforts` 对应 `value/displayName/supportedEffortLevels`。无 uid 时优先复用已打开会话或 `<SESSIONDOCK_STATE_DIR>/models/sdk-claude.json` 持久缓存；仅首次未命中或显式 `{refresh:true}` 时启动仅初始化的临时原生进程查询并清理该进程 |

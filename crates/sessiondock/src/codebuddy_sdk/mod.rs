@@ -173,7 +173,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn capabilities() -> Value {
-    json!({"send":true,"interrupt":true,"respond":true,"approval":true,"question":true,
+    json!({"send":true,"steer":true,"interrupt":true,"respond":true,"approval":true,"question":true,
         "models":true,"create":true,"resume":cfg!(any(target_os="linux",target_os="macos",windows)),"shared_tui":false,
         "subagents":false,"effort":true,"settings":true,"permission_mode":true,"fast_mode":false,
         "usage":false,"context_usage":false,"compact":false,"rename":false,
@@ -621,6 +621,38 @@ impl Bridge {
                 lock(&session.live).actions.get_mut(&request_id).unwrap()["receipt"] =
                     receipt.clone();
                 Ok(receipt)
+            }
+            "steer" => {
+                let request = input["request_id"].as_str().ok_or("missing request_id")?;
+                let text = input["text"]
+                    .as_str()
+                    .ok_or("codebuddy_sdk: text must be a string")?;
+                self.check_conflict(&session).await?;
+                {
+                    let live = lock(&session.live);
+                    if (live.turns.is_empty() && !live.native_running) || live.interrupt_requested {
+                        return Err("codebuddy_sdk_idle: no active turn to steer".into());
+                    }
+                }
+                // The native control buffers input in the running request.
+                // Only its later user echo belongs in the transcript.
+                let result = session
+                    .control(json!({
+                        "subtype":"steer","session_id":session.sid,"client_user_message_id":request,
+                        "content_blocks":[{"type":"text","text":text}]
+                    }))
+                    .await?;
+                if result["steered"] != true || result["session_id"] != session.sid {
+                    return Err(format!(
+                        "CodeBuddy 未确认引导：{}",
+                        result["reason"]
+                            .as_str()
+                            .unwrap_or("请核对当前任务及 CLI 版本")
+                    ));
+                }
+                Ok(
+                    json!({"accepted":true,"steered":true,"request_id":request,"session_id":session.sid}),
+                )
             }
             "turn" => {
                 let request_id = input["request_id"]

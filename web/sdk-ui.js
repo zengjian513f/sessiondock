@@ -343,7 +343,6 @@ const SdkUI = {
       }
       ConversationUI.submitOnEnter(event, () => view.send());
     };
-    pane.querySelector('#sdk-send').onclick = () => view.send();
     pane.querySelector('#sdk-stop').onclick = () => view.interrupt();
     // Match the conversation editor: clicking SEND must not leave focus on a
     // disabled button while the request is pending.
@@ -760,8 +759,17 @@ const SdkUI = {
   },
 
   canSteer(view) {
-    const source=view.uid.split(':')[0];
-    return ['codex','kiro'].includes(source) || ['droid','agy','omp'].includes(source) && !!view.capabilities?.steer;
+    return view.uid.startsWith('codex:') || !!view.capabilities?.steer;
+  },
+
+  activeSend(view) {
+    return view.uid.startsWith('codex:') ? !!view.turn?.id : view.running;
+  },
+
+  steerActive(view) {
+    // OpenCode can be busy with only an inbox, Grok while opening a prompt.
+    if (/^(opencode|grok):/.test(view.uid) && !view.raw?.progress) return false;
+    return this.activeSend(view) && this.canSteer(view) && !this.agySteerBlocked(view);
   },
 
   agySteerBlocked(view) {
@@ -799,15 +807,12 @@ const SdkUI = {
   paintSend(view) {
     const button = view.pane?.querySelector('#sdk-send');
     if (!button) return;
-    const active = view.uid.startsWith('codex:') ? !!view.turn : view.running;
-    const supported = this.canSteer(view);
-    const canSteer = supported && active && !this.agySteerBlocked(view);
-    const steer = canSteer && !!(view.steerSend?.ctrl || view.steerSend?.held);
-    const queued = active && !this.agyCanSend(view);
+    const canSteer = this.steerActive(view);
+    const steer = canSteer && !(view.steerSend?.shift || view.steerSend?.held);
+    const queued = this.activeSend(view) && !this.agyCanSend(view);
     const mode = steer ? 'steer' : queued ? 'queue' : 'send';
     let title = queued ? '排队：等当前任务腾出发送位置；尚未投递的消息可撤销' : '发送消息';
-    if (steer) title = '引导当前任务';
-    else if (canSteer) title += '；按住 Ctrl 点击或手机长按可引导当前任务';
+    if (steer) title = '引导当前任务；按住 Shift 点击或手机长按可排队';
     // Keyboard events also arrive for ordinary typing. Replacing unchanged DOM
     // invalidates ancestor :has() rules and needlessly restyles long histories.
     this.setSendButtonMode(button, mode);
@@ -816,10 +821,9 @@ const SdkUI = {
   },
 
   bindSteerSend(view) {
-    if (!['codex', 'kiro', 'droid', 'agy', 'omp'].includes(view.uid.split(':')[0])) return;
     const button = view.pane.querySelector('#sdk-send'), generation = view.generation;
     const controller = new AbortController(), {signal} = controller;
-    const state = view.steerSend = {ctrl:false, held:false, controller};
+    const state = view.steerSend = {shift:false, held:false, controller};
     let timer, pointer, consumed = false;
     const current = () => view.current(generation) && view.steerSend === state;
     const cancel = (suppress = false) => {
@@ -828,15 +832,15 @@ const SdkUI = {
       pointer = null; state.held = false;
       if (current()) this.paintSend(view);
     };
-    const reset = () => { state.ctrl = false; cancel(true); };
+    const reset = () => { state.shift = false; cancel(true); };
     signal.addEventListener('abort', reset, {once:true});
     button.classList.add('sdk-steer-send');
     for (const type of ['keydown', 'keyup']) document.addEventListener(type, event => {
       if (!current()) return;
       if (type === 'keydown' && !pointer) consumed = false;
-      const ctrl = Boolean(event.ctrlKey);
-      if (state.ctrl === ctrl) return;
-      state.ctrl = ctrl; this.paintSend(view);
+      const shift = Boolean(event.shiftKey);
+      if (state.shift === shift) return;
+      state.shift = shift; this.paintSend(view);
     }, {signal});
     window.addEventListener('blur', reset, {signal});
     document.addEventListener('visibilitychange', () => { if (document.hidden) reset(); }, {signal});
@@ -847,7 +851,7 @@ const SdkUI = {
       timer = setTimeout(() => {
         if (!pointer || !current() || button.disabled || !this.canSteer(view)) return;
         consumed = true; state.held = true; this.paintSend(view);
-        void view.send('steer');
+        void view.send('turn');
       }, 500);
     }, {signal});
     button.addEventListener('pointermove', event => {
@@ -859,7 +863,7 @@ const SdkUI = {
     button.addEventListener('contextmenu', event => { if (pointer || consumed || event.pointerType === 'touch') event.preventDefault(); }, {signal});
     button.onclick = event => {
       if (consumed) { consumed = false; event.preventDefault(); return; }
-      if (current()) void view.send(this.canSteer(view) && (event.ctrlKey || state.ctrl) ? 'steer' : 'turn');
+      if (current()) void view.send(this.steerActive(view) && !event.shiftKey ? 'steer' : 'turn');
     };
     this.paintSend(view);
   },

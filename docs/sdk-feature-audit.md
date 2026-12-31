@@ -9,13 +9,13 @@
 | --- | --- | --- | --- |
 | [Codex](codex-sdk.md) | 直接引导或操作排队消息 | `fork`、`revert`，按原生回合定位 | 走独立的 `/api/codex-sdk/` 路由 |
 | [Agy](agy-sdk.md) | 直接引导或将排队消息转为引导，等待原生步骤消费 | 按原生步骤分支或就地回退对话 | 运行实例支持 Connect 压缩，headless 无审批回答接口 |
-| [Claude](claude-sdk.md) | 排队 | 按 UUID 边界分支，`revert` 保留 SID | 压缩由原生 `/compact` 驱动 |
-| [CodeBuddy](codebuddy-sdk.md) | 排队 | 原生分支和对话回退取决于检查点 | 桥接未开放改名和压缩 |
+| [Claude](claude-sdk.md) | 流式输入引导或将排队消息转为引导 | 按 UUID 边界分支，`revert` 保留 SID | 压缩由原生 `/compact` 驱动 |
+| [CodeBuddy](codebuddy-sdk.md) | 通过原生 steer 控制引导或将排队消息转为引导 | 原生分支和对话回退取决于检查点 | 桥接未开放改名和压缩 |
 | [Droid](droid-sdk.md) | 直接引导或将排队消息转为引导 | `fork` 或 `rewind` 创建会话，留意文件恢复选择 | 压缩也会创建会话 |
-| [Grok](grok-sdk.md) | ACP 广告能力时用单独的引导操作 | 原生分支，`rewind_points` 选择仅对话回退点 | 方法可用性以实际协商为准 |
+| [Grok](grok-sdk.md) | ACP 广告能力时直接引导或将排队消息转为引导 | 原生分支，`rewind_points` 选择仅对话回退点 | 方法可用性以实际协商为准 |
 | [Kiro](kiro.md) | [运行中引导](kiro-sdk.md#运行中引导)只支持文字 | 分支保留所选整轮，回退在该条之前新建，打开成功后隐藏原分支 | 按消息操作需要原生 message ID 和对应能力 |
 | [OMP](omp-sdk.md) | 直接引导或将排队消息转为引导 | `fork` 或按 `entryId` 分支 | RPC 的交互式扩展请求可回答 |
-| [OpenCode](opencode-sdk.md) | 操作原生 inbox 的未投递项 | 原生分支，暂存回退后可撤销或提交 | 回退固定 `files:false` |
+| [OpenCode](opencode-sdk.md) | 直接引导或修改原生 inbox 的未投递项 | 原生分支，暂存回退后可撤销或提交 | 回退固定 `files:false` |
 
 ## 交互与呈现审阅
 

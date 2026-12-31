@@ -4,10 +4,6 @@ import json
 import time
 
 
-DIRECT_STEER = {'codex', 'grok', 'agy', 'kiro', 'droid'}
-BRIDGE_STEER = {'agy', 'kiro', 'droid'}
-
-
 def until(read, accept, label, timeout=18):
     end = time.monotonic() + timeout
     while True:
@@ -160,12 +156,8 @@ def check_options(cmd, uid, source, peer, root, model):
         item = until(queue_item, bool, 'queued guidance')['id']
     for invalid in (['--confirm'], ['--request-id', 'ignored-on-steer']):
         assert invalid[0] in cmd('queue', work, 'steer', item, *invalid, succeeds=False)
-    if source in BRIDGE_STEER | {'opencode', 'codex'}:
-        cmd('queue', work, 'steer', item)
-        if source == 'opencode':
-            cmd('queue', work, 'cancel', item)
-    else:
-        assert '引导' in cmd('queue', work, 'steer', item, succeeds=False)
+    cmd('queue', work, 'steer', item)
+    if source == 'opencode':
         cmd('queue', work, 'cancel', item)
     prompt, _ = prompt_args(root, 'file', 'matrix options steering')
     steer = ['steer', work, '--mode', 'sdk', '--request-id', 'options-steer', *prompt]
@@ -175,9 +167,7 @@ def check_options(cmd, uid, source, peer, root, model):
         assert '--turn-id' in error and 'Codex' in error, error
         error = cmd('wait', work, '--mode', 'sdk', '--turn-id', turn_id, '--timeout', '2', succeeds=False)
         assert 'Codex' in error and '--request-id' in error, error
-    if source not in DIRECT_STEER:
-        assert 'steer' in cmd(*steer, '--wait', '--timeout', '3', succeeds=False)
-    elif source == 'codex':
+    if source == 'codex':
         live_turn = running['turn']['id']
         receipt = cmd(*steer, '--turn-id', live_turn)
         assert receipt['request_id'] == 'options-steer', receipt
@@ -186,7 +176,10 @@ def check_options(cmd, uid, source, peer, root, model):
         err = cmd(*steer, '--wait', '--timeout', '1', '--turn-id', live_turn, succeeds=False)
         assert '超时' in err and 'options-steer' in err, err
     else:
-        check_receipt(cmd(*steer, '--wait', '--timeout', '12'), 'options-steer')
+        result = cmd(*steer, '--wait', '--timeout', '12')
+        check_receipt(result, 'options-steer')
+        if source == 'opencode':
+            cmd('queue', work, 'cancel', result['message_id'])
     cmd('interrupt', work)
     until(snapshot, lambda r: not r.get('running') and not r.get('turn'), 'interrupted hold')
     if source in ('claude', 'codebuddy', 'kiro', 'agy'):

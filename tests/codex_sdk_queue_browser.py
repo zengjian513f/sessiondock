@@ -154,7 +154,7 @@ def exercise(browser, base, fake, width, theme, screenshots, label, binary):
     page.on('pageerror', lambda error: errors.append(str(error)))
     box, send = page.locator('#sdk-input'), page.locator('#sdk-send')
     def submit(text):
-        box.fill(text); send.click(); expect(box).to_have_value('')
+        box.fill(text); send.click(modifiers=['Shift']); expect(box).to_have_value('')
     def row(text):
         return page.locator('.sdk-queued').filter(has_text=text)
     def click_while_streaming(button, action):
@@ -177,7 +177,7 @@ def exercise(browser, base, fake, width, theme, screenshots, label, binary):
     with page.expect_request(lambda req: req.url.endswith('/api/codex-sdk/turn')) as first_send:
         submit('working ' + label)
     submitted = first_send.value.post_data_json
-    expect(send).to_have_text('排队')
+    expect(send).to_have_text('引导')
     source = '  <div class="notice">Saving A & B</div>'
     diff = '\n'.join([
         'diff --git a/panel.js b/panel.js', '--- a/panel.js', '+++ b/panel.js',
@@ -220,14 +220,14 @@ def exercise(browser, base, fake, width, theme, screenshots, label, binary):
         route.fetch()
         route.abort('failed')
     page.route('**/api/codex-sdk/turn', lose_reply)
-    box.fill(cancel_text); send.click()
+    box.fill(cancel_text); send.click(modifiers=['Shift'])
     expect(row('撤销这条')).to_be_visible()
     expect(page.locator('.sdk-input-feedback')).to_contain_text('发送失败')
     expect(box).to_have_value(cancel_text)
     page.unroute('**/api/codex-sdk/turn', lose_reply)
     page.reload(wait_until='networkidle')
     expect(box).to_have_value(cancel_text)
-    send.click(); expect(box).to_have_value('')
+    send.click(modifiers=['Shift']); expect(box).to_have_value('')
     expect(page.locator('.sdk-queued')).to_have_count(1)
     submit('立即引导当前工作 ' + label)
     first = '/tmp开头的路径请从结果中排除 · ' + label
@@ -297,7 +297,7 @@ def exercise_existing(browser, base, fake, screenshots):
     fake.turn = 'already-running-in-terminal'
     context, page = open_page(browser, base, 1280, 'light')
     page.locator('#sdk-input').fill('引导已经运行的终端回合')
-    page.locator('#sdk-send').click()
+    page.locator('#sdk-send').click(modifiers=['Shift'])
     row = page.locator('.sdk-queued').filter(has_text='引导已经运行')
     button = row.locator('[data-queue-action="steer"]')
     expect(button).to_be_enabled()
@@ -362,9 +362,9 @@ def main():
                     context, page = open_page(browser, base, 390, 'dark')
                     page.locator('#sdk-input').fill('working across service restart')
                     page.locator('#sdk-send').click()
-                    expect(page.locator('#sdk-send')).to_have_text('排队')
+                    expect(page.locator('#sdk-send')).to_have_text('引导')
                     page.locator('#sdk-input').fill('durable queued message across service restart')
-                    page.locator('#sdk-send').click()
+                    page.locator('#sdk-send').click(modifiers=['Shift'])
                     expect(page.locator('.sdk-queued')).to_have_count(1)
                     context.close()
                 assert queue_rows(state.parent)

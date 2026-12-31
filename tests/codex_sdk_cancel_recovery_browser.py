@@ -48,7 +48,7 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
         box.fill('Hold this synthetic turn while checking cancellation recovery')
         send.click()
         expect(box).to_have_value('')
-        expect(send).to_have_text('排队')
+        expect(send).to_have_text('引导')
 
         text = '撤销后保留完整草稿，等待用户明确重发 · realistic-project/analysis-report ' + label
         quote = '保留引用：do not silently replace this research context or submit an empty prompt.'
@@ -71,7 +71,7 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
             route.abort('failed')
 
         page.route('**/api/codex-sdk/turn', lose_reply, times=1)
-        send.click()
+        send.click(modifiers=['Shift'])
         expect(page.locator('.sdk-queued')).to_contain_text(text)
         expect(page.locator('.sdk-input-feedback')).to_contain_text('发送失败')
         expect(box).to_have_value(text)
@@ -102,7 +102,7 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
         # A successful HTTP response reporting a cancelled receipt cannot
         # consume any text, staged file or quote, or replay the request.
         with page.expect_response('**/api/codex-sdk/turn') as cancelled:
-            send.click()
+            send.click(modifiers=['Shift'])
         assert cancelled.value.json()['raw']['state'] == 'cancelled'
         expect(page.locator('.sdk-input-feedback')).to_contain_text('该消息已撤销，草稿已保留')
         expect(box).to_have_value(text)
@@ -128,7 +128,7 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
         expect(page.locator('#sdk-compose-items .draft-card')).to_have_count(3)
         assert len(submissions) == 3
         with page.expect_response('**/api/codex-sdk/turn') as resent:
-            send.click()
+            send.click(modifiers=['Shift'])
         assert resent.value.json()['raw']['state'] == 'queued'
         assert submissions[-1]['request_id'] != cancelled_id
         assert submissions[-1]['attachments'] == original['attachments']

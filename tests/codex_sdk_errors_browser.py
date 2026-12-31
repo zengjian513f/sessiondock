@@ -71,11 +71,11 @@ def exercise(browser, base, fake, width, theme, screenshots):
     box.click()
     start_sdk(page)
 
-    def submit(text):
+    def submit(text, *, queue=False):
         box.fill(text)
-        send.click()
+        send.click(modifiers=['Shift'] if queue else [])
         expect(box).to_have_value('')
-        expect(send).to_have_text('排队')
+        expect(send).to_have_text('引导')
 
     def reload():
         page.reload(wait_until='networkidle')
@@ -185,7 +185,7 @@ def exercise(browser, base, fake, width, theme, screenshots):
     expect(page.locator('.sdk-live')).to_contain_text('容量错误后再次发送')
     expect(page.locator('.sdk-queued')).to_have_count(0)
     assert len(fake.methods('turn/start')) == starts + 1, 'systemError left the next input queued'
-    submit('失败回合结束后自动续发 · ' + label)
+    submit('失败回合结束后自动续发 · ' + label, queue=True)
     expect(page.locator('.sdk-queued')).to_have_count(1)
     fake.finish('failed', status_type='systemError')
     expect(page.locator('.sdk-live')).to_contain_text('失败回合结束后自动续发')

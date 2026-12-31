@@ -958,9 +958,11 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
         exercise_idle_send_gestures(page, 'agy', label, idle_done)
         check_waiting_steer(page, fixture, uid, shots, label)
 
+    # Restart reconciliation needs the native clientMessageId for each steered step.
+    (fixture.root / 'native-echo-store').touch()
     send(page, 'hold:steer')
     wait_snapshot(page, uid, lambda raw: raw['running'])
-    expect(button).to_have_text('排队')
+    expect(button).to_have_text('引导')
 
     # Recall-edit check on a queued message, then FIFO + queue_steer conversion preserving draft.
     recall_text = 'recall edit ' + label
@@ -982,7 +984,7 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
         page.on('request', record_call)
         box.fill(recall_text)
         with page.expect_response('**/api/native-sdk/turn') as sent:
-            button.click()
+            button.click(modifiers=['Shift'])
         receipt = sent.value.json()['raw']
         assert receipt['accepted'] and receipt['state'] == 'queued', receipt
         expect(box).to_have_value('')
@@ -1065,11 +1067,11 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
     expect(fifo).to_be_visible()
     assert not fixture.steers('ordinary FIFO ' + label)
 
-    # Ctrl+click, mobile 500ms touch-hold, and short-tap queueing on the held turn.
+    # Click and short-tap steering, Shift+click and touch-hold queueing on the held turn.
     resize_sdk(page, uid, 390)
     exercise_send_gestures(page, 'agy', label, shots)
-    wait_snapshot(page, uid, lambda raw: any('Agy steered: Ctrl click ' + label in (item.get('content') or '') for item in raw['items']))
-    wait_snapshot(page, uid, lambda raw: any('Agy steered: touch hold ' + label in (item.get('content') or '') for item in raw['items']))
+    wait_snapshot(page, uid, lambda raw: any('Agy steered: plain click ' + label in (item.get('content') or '') for item in raw['items']))
+    wait_snapshot(page, uid, lambda raw: any('Agy steered: short tap ' + label in (item.get('content') or '') for item in raw['items']))
     resize_sdk(page, uid, 1280)
     expect(messages).to_contain_text('hold:steer')
     transcript = page.evaluate('''() => [...document.querySelectorAll('.sdk-history > *, .sdk-live > *')].map(node => ({
@@ -1202,7 +1204,7 @@ def check(page, base: str, fixture: AgyFixture, shots: Path | None, label: str,
     open_sdk(page, fixture, expect, uid=uid)
     expect(page.locator('.native-sdk-pane .msgs').get_by_text('converted steer ' + label, exact=True)).to_have_count(1)
     msgs_text = page.locator('.native-sdk-pane .msgs').inner_text()
-    assert msgs_text.index('hold:steer') < msgs_text.index('converted steer ' + label) < msgs_text.index('Agy steered: converted steer ' + label) < msgs_text.index('finished steer') < msgs_text.index('ordinary FIFO ' + label)
+    assert msgs_text.index('hold:steer') < msgs_text.index('converted steer ' + label) < msgs_text.index('Agy steered: converted steer ' + label) < msgs_text.index('finished steer') < msgs_text.index('ordinary FIFO ' + label), msgs_text
     api_msgs = page.request.get(f"{base}/api/messages/{quote(uid, safe='')}").json()
     raw_history = json.dumps(api_msgs.get('messages', []), ensure_ascii=False)
     assert raw_history.index('hold:steer') < raw_history.index('converted steer ' + label) < raw_history.index('Agy steered: converted steer ' + label) < raw_history.index('finished steer') < raw_history.index('ordinary FIFO ' + label)

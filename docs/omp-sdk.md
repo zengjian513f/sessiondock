@@ -26,7 +26,7 @@
 | 能力 | 原生 RPC 命令 / 事件 |
 | --- | --- |
 | 发送（`turn`） | `{"type":"prompt","message":...}`；持久化 FIFO 队列由 `native_sdk_queue` 管理，用户消息回显通过 `message_start`（`role:"user"`）核对 |
-| 引导（`steer` / `queue_steer`） | `{"type":"steer","message":...}`；运行中支持 `Ctrl+Enter`、按住 `Ctrl` 点击发送及排队气泡“立即引导” |
+| 引导（`steer` / `queue_steer`） | `{"type":"steer","message":...}`；运行中支持 `Ctrl+Enter`、点击发送及排队气泡“立即引导” |
 | 中断（`interrupt`） | `{"type":"abort"}`；保留当前进程与上下文 |
 | 审批与问答（`respond`） | `extension_ui_request`（仅交互方法 `select`/`confirm`/`input`/`editor`）投影为审批/问题卡片，回复 `extension_ui_response`；非交互通知（`setWidget`/`notify` 等）忽略不阻塞 |
 | 在线设置（`settings`） | `set_model`（`provider` + `modelId`）、`set_thinking_level`（`level`）、`set_fast_mode`（`enabled`） |

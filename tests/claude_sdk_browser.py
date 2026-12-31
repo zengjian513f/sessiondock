@@ -19,6 +19,7 @@ import time
 import uuid
 
 from claude_sdk_fixtures import ClaudeFixture, MonotonicClock, native_uid, project_key
+from sdk_send_gesture_fixtures import click_native_steer
 from history_fixtures import BINARY
 
 
@@ -101,9 +102,9 @@ def open_sdk(page, fixture, expect, uid=None):
     page.wait_for_function("uid => NativeSdkView.connected && NativeSdkView.uid === uid",arg=uid)
 
 
-def send(page, text):
+def send(page, text, *, queue=False):
     page.locator("#sdk-input").fill(text)
-    page.locator("#sdk-send").click()
+    page.locator("#sdk-send").click(modifiers=["Shift"] if queue else [])
 
 
 def confirm_permission_after_receipt(page, mode, capture, layout):
@@ -283,6 +284,18 @@ def browser_check(fixture, base, screenshots, browser):
         accepted = dict(turns[-1])
         post(page, "turn", accepted)
         # Browser and individual SSE consumers can leave while work continues.
+        original = snapshot(page, fixture.uid)["raw"]["progress"]["request_id"]
+        response = click_native_steer(page, "live guidance", screenshots)
+        post(page, "steer", response.request.post_data_json)
+        expect(page.locator(".sdk-live").get_by_text("live guidance", exact=True)).to_have_count(1)
+        send(page, "queued guidance", queue=True)
+        queued = page.locator(".sdk-queued").filter(has_text="queued guidance")
+        queued.get_by_role("button", name="立即引导", exact=True).click()
+        expect(queued).to_have_count(0)
+        expect(page.locator(".sdk-live").get_by_text("queued guidance", exact=True)).to_have_count(1)
+        assert snapshot(page, fixture.uid)["raw"]["progress"]["request_id"] == original
+        assert [f["message"]["content"] for f in fixture.frames("user") if f.get("priority") == "next"] == [
+            "live guidance", "queued guidance"]
         context.close()
         context = browser.new_context(viewport={"width": 390, "height": 844}, color_scheme='dark', service_workers="block")
         page = context.new_page()

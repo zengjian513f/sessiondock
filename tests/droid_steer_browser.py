@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from playwright.sync_api import sync_playwright, expect
 from claude_sdk_browser import open_sdk, send, wait_snapshot
 from droid_sdk_fixtures import DroidFixture
+from codex_sdk_compose_browser import saved
 from droid_actions_browser import calls, capture
 from history_fixtures import BINARY
 from hub_fixtures import Hub
@@ -42,11 +43,11 @@ def check(page, base, fixture, shots, label):
     page.set_viewport_size({'width':1280, 'height':900})
     open_sdk(page, fixture, expect, uid=uid)
 
-    send(page, 'ordinary FIFO ' + label)
+    send(page, 'ordinary FIFO ' + label, queue=True)
     fifo = page.locator('.sdk-queued').filter(has_text='ordinary FIFO ' + label)
     expect(fifo).to_be_visible()
     assert not sent('ordinary FIFO ' + label)
-    send(page, 'converted steer ' + label)
+    send(page, 'converted steer ' + label, queue=True)
     converted = page.locator('.sdk-queued').filter(has_text='converted steer ' + label)
     expect(converted).to_be_visible()
     queue_id = converted.get_attribute('data-queue-id')
@@ -90,7 +91,7 @@ def check(page, base, fixture, shots, label):
     assert any('attachment steering ' + label in frame['params']['text'] and 'droid-steer-context.txt' in frame['params']['text'] for frame in calls(fixture, 'droid.add_user_message'))
 
     page.locator('#sdk-file').set_input_files({'name':'droid-queued-context.txt','mimeType':'text/plain','buffer':b'queued steer context'})
-    send(page, 'queued attachment ' + label)
+    send(page, 'queued attachment ' + label, queue=True)
     attached = page.locator('.sdk-queued').filter(has_text='queued attachment ' + label)
     attached.get_by_role('button', name='立即引导', exact=True).click()
     expect(attached).to_have_count(0)
@@ -142,6 +143,7 @@ def check(page, base, fixture, shots, label):
     expect(box).to_have_value('newer draft ' + label)
     wait_snapshot(page, uid, lambda raw: any(item.get('native_echo') and item.get('text') == 'delayed steer ' + label for item in raw['items']))
     expect(page.locator('.native-sdk-pane').get_by_text('delayed steer ' + label, exact=True)).to_have_count(1)
+    saved(page, uid, 'newer draft ' + label)
     page.reload(wait_until='networkidle')
     open_sdk(page, fixture, expect, uid=uid)
     expect(box).to_have_value('newer draft ' + label)
@@ -177,6 +179,9 @@ def check(page, base, fixture, shots, label):
     page.reload(wait_until='networkidle')
     page.unroute('**/term.js?*', release_terminal_after_restore)
     assert delayed_terminal, 'terminal script delay did not exercise the restored page'
+    expect(box).to_have_value('unknown steer')
+    assert len(sent('unknown steer')) == 1
+    open_sdk(page, fixture, expect, uid=uid)
     expect(page.locator('.sdk-queue [data-queue-origin="bridge"]').filter(has_text='unknown steer')).to_be_visible()
     expect(box).to_have_value('unknown steer')
     assert len(sent('unknown steer')) == 1

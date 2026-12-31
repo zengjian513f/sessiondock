@@ -82,7 +82,7 @@ def exercise(browser, binary, root, width, theme, screenshots):
         page.goto(base, wait_until='networkidle')
         page.locator(f'#side .item[data-uid="{corpus.uid("sdk")}"]').click()
         start_sdk(page)
-        expect(page.locator('#sdk-send')).to_have_text('排队')
+        expect(page.locator('#sdk-send')).to_have_text('引导')
         expect(page.locator('.sdk-history')).to_contain_text('上一次同文提示的答复应保留。')
         page.screenshot(path=str(screenshots/f'{width}-{theme}-recovered.png'))
         live = page.locator('.sdk-live')

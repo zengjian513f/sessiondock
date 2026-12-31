@@ -87,7 +87,7 @@ def select_sdk(page, uid=None, connected=True):
 def send(page, text):
     page.locator('#sdk-input').fill(text)
     with page.expect_response(lambda response: '/api/native-sdk/turn' in response.url and response.request.method == 'POST') as event:
-        page.locator('#sdk-send').click()
+        page.locator('#sdk-send').click(modifiers=['Shift'])
     assert event.value.ok, event.value.text()
     receipt = event.value.json()
     page.wait_for_function('''id =>

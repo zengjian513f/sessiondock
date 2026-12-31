@@ -1445,19 +1445,16 @@ const NativeSdkView = {
 
   async send(operation = 'turn') {
     if (!this.input || !this.pane) return;
-    const source = this.uid.split(':')[0], composerSteer = ['kiro', 'droid', 'agy', 'omp'].includes(source);
-    if (operation === 'steer' && composerSteer && (!this.running || SdkUI.agySteerBlocked(this))) operation = 'turn';
-    const steer = operation === 'steer', auditUid = this.uid;
-    if (steer && (!composerSteer || !this.running || !this.capabilities.steer)) {
-      this.setFeedback('当前没有可引导的运行中任务；请用 Enter 开始新回合。', true); return;
-    }
+    const source = this.uid.split(':')[0], auditUid = this.uid;
+    if (operation === 'steer' && !SdkUI.steerActive(this)) operation = 'turn';
+    const steer = operation === 'steer';
     await this.runSend(async generation => {
       let request_id;
       try {
-        if (!steer && await NativeSdkControls.command(this, this.input.value)) return;
+        if (await NativeSdkControls.command(this, this.input.value)) return;
         const payload = await CodexSdkCompose.collect(this);
         if (!payload || !this.current(generation)) return;
-        if (steer && source === 'kiro' && payload.attachments.length) throw new Error('Kiro 原生引导只支持文字；请移除附件或使用普通排队发送。');
+        if (steer && source === 'kiro' && payload.attachments.length) throw new Error('Kiro 原生引导只支持文字；请移除附件或按住 Shift 点击发送排队。');
         request_id = await CodexSdkCompose.submission(payload, null, null, this.agent, steer ? 'steer' : undefined);
         if (!this.current(generation)) return;
         if (!steer) { this.clearInputReceipt(); this.pendingInputReceipt = request_id; }

@@ -23,6 +23,7 @@
 | `create` | 生成 UUID 和路径派生 UID，不启动 CLI、不写文件；相同 `request_id` 返回同一回执 |
 | `open` | 启动或复用持久 CLI，发送 `initialize`（带 `askUserQuestion` 能力） |
 | `turn` | 写入 `{type:user,session_id,message:{role,content}}`；相同 `request_id` 只发一次 |
+| `steer` | 活动实例使用 `{subtype:"steer",session_id,client_user_message_id,content_blocks}`（2.189.0）。仅同一 SID 且 `steered:true` 确认原生缓冲，正文以原生回显为准。版本不支持、已空闲或被拒时保留草稿 |
 | `interrupt` | `{subtype:interrupt,session_id}`；实际结束由后续 `result` 更新 |
 | `respond` | 回送 `control_response`；审批 `{allowed,updatedInput,tool_use_id}`，拒绝 `{allowed:false,reason,interrupt,tool_use_id}`（与 Claude 的 `behavior` 不同） |
 | `models` | `initialize.response.models`（`id/name`），强度为固定六档 |

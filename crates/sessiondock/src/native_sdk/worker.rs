@@ -74,7 +74,7 @@ impl NativeSdks {
         capabilities["input_queue"] = json!(true);
         capabilities["queue_cancel"] = json!(true);
         capabilities["queue_retry"] = json!(true);
-        if matches!(source, "kiro" | "droid" | "agy" | "omp") {
+        if source != "opencode" && capabilities["steer"] == true {
             capabilities["queue_steer"] = json!(true);
         }
     }
@@ -229,7 +229,7 @@ impl NativeSdks {
     ) -> Result<Value, String> {
         if !matches!(
             target["source"].as_str(),
-            Some("kiro" | "droid" | "agy" | "omp")
+            Some("kiro" | "droid" | "agy" | "omp" | "claude" | "codebuddy" | "grok")
         ) {
             return Err("此来源不支持将排队输入转为引导".into());
         }
@@ -260,7 +260,9 @@ impl NativeSdks {
                     .map_or_else(|| uid.to_owned(), |agent| format!("{uid}:{agent}"));
                 let (snapshot, _) =
                     self.subscribe(target["source"].as_str().unwrap_or_default(), &native_key)?;
-                if snapshot["raw"]["running"] != true {
+                if snapshot["raw"]["running"] != true
+                    || snapshot["raw"]["capabilities"]["steer"] != true
+                {
                     return Err("当前没有可引导的运行中任务；输入仍保留在普通队列。".into());
                 }
                 row.operation = "steer".into();

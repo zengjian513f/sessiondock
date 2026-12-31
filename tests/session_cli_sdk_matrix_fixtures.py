@@ -164,12 +164,13 @@ def check_source(browser, binary, root, source):
         cmd('queue', uid, 'cancel', item['id'])
         until(queue_rows, lambda rows: not any(r.get('id') == item['id'] for r in rows), 'queue cancellation')
 
-        if source in ('claude', 'codebuddy', 'opencode'):
-            cmd('steer', uid, '-p', 'matrix live steer', '--request-id', 'matrix-steer', succeeds=False)
-        else:
-            steering = ['--turn-id', raw['turn']['id']] if source == 'codex' else []
-            result = cmd('steer', uid, '-p', 'matrix live steer', '--request-id', 'matrix-steer', *steering)
-            assert result.get('ok') is not False and result.get('accepted') is not False, result
+        steering = ['--turn-id', raw['turn']['id']] if source == 'codex' else []
+        result = cmd('steer', uid, '-p', 'matrix live steer', '--request-id', 'matrix-steer', *steering)
+        assert result.get('ok') is not False and result.get('accepted') is not False, result
+        if source == 'opencode':
+            until(queue_rows, lambda rows: any(r['id'] == result['message_id'] and r['delivery'] == 'steer'
+                                               for r in rows), 'direct native steer')
+            cmd('queue', uid, 'cancel', result['message_id'])
         cmd('interrupt', uid)
         until(snapshot, lambda raw: not busy(raw), 'native interrupt')
         print(f'PASS {source} active send, queue, cancel, steer and interrupt', flush=True)

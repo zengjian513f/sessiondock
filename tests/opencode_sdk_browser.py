@@ -20,6 +20,7 @@ from sdk_usage_fixtures import select_sdk_model, assert_inline_usage, assert_usa
 from sdk_ui_fixtures import start_sdk
 
 from browser_runtime import wait_for_async
+from sdk_send_gesture_fixtures import click_native_steer
 from history_fixtures import BINARY, Corpus, isolated_server
 from hub_fixtures import Hub, free_port
 from node_auth_fixtures import TOKEN, node_env
@@ -151,9 +152,9 @@ def main():
                     wait_for_async(page, script, timeout=20000, polling=50)
                     return page.evaluate(script)
 
-                def send(text):
+                def send(text, *, queue=False):
                     page.locator('#sdk-input').fill(text)
-                    page.locator('#sdk-send').click()
+                    page.locator('#sdk-send').click(modifiers=['Shift'] if queue else [])
 
                 def action(method):
                     reveal(page, f'[data-sdk-action="{method}"]').click()
@@ -195,8 +196,8 @@ def main():
                     assert final['raw']['usage']['cost_usd'] == 0.0125
                     assert final['raw']['usage']['context']['used_tokens'] == 2100
                     footer = page.locator('.native-sdk-pane .sdk-status-row > .sdk-gauges')
-                    for text in ('1,200', '0.0125', '上下文'):
-                        expect(footer).to_have_attribute('title', re.compile(re.escape(text)))
+                    expect(footer).to_have_attribute('title', re.compile('上下文.*2,100'))
+                    expect(footer).not_to_have_attribute('title', re.compile(r'1,200|0\.0125'))
                     assert_usage_outside_menu(page)
 
                     # Queue entries are native durable inbox items. Steering only
@@ -207,7 +208,12 @@ def main():
                         native.inbox[SID].append({'id': 'msg_shell_steer', 'sessionID': SID,
                                                   'type': 'synthetic', 'delivery': 'steer',
                                                   'payload': {'text': 'Native shell output waiting for guidance'}})
-                    send('queue cancel from browser')
+                    direct = click_native_steer(page, 'direct guidance', args.screenshot.parent if args.screenshot else None)
+                    mid = direct.json()['message_id']
+                    snapshot("r => r.queue?.some(q => q.id === '" + mid + "' && q.delivery === 'steer')")
+                    page.locator(f'.sdk-queue [data-queue-id="{mid}"]').get_by_role('button', name='撤销', exact=True).click()
+                    snapshot("r => !r.queue?.some(q => q.id === '" + mid + "')")
+                    send('queue cancel from browser', queue=True)
                     queued = snapshot("r => r.queue?.some(q => q.text === 'queue cancel from browser')")
                     entry = next(q for q in queued['raw']['queue'] if q['text'] == 'queue cancel from browser')
                     assert entry['delivery'] == 'queue'
@@ -232,7 +238,7 @@ def main():
                     card.get_by_role('button', name='撤回编辑', exact=True).click()
                     expect(page.locator('#sdk-input')).to_have_value('queue cancel from browser')
                     snapshot('r => r.queue?.length === 0')
-                    send('queue steer from browser')
+                    send('queue steer from browser', queue=True)
                     queued = snapshot("r => r.queue?.some(q => q.text === 'queue steer from browser')")
                     entry = next(q for q in queued['raw']['queue'] if q['text'] == 'queue steer from browser')
                     card = page.locator(f'.sdk-queue [data-queue-id="{entry["id"]}"]')
@@ -247,9 +253,10 @@ def main():
                     assert not any(row.get('text', '').startswith('queue ') for row in native.messages[SID])
 
                     # Same request_id while running admits exactly one native input.
-                    post('turn', {'uid': uid, 'text': 'slow', 'request_id': 'dedup-inflight',
-                                  'model': 'synthetic/fake-opencode', 'effort': 'low'})
-                    post('turn', {'uid': uid, 'text': 'slow', 'request_id': 'dedup-inflight'})
+                    submission = {'uid': uid, 'text': 'slow', 'request_id': 'dedup-inflight',
+                                  'model': 'synthetic/fake-opencode', 'effort': 'low'}
+                    post('turn', submission)
+                    post('turn', submission)
                     snapshot('r => r.running')
                     page.locator('#sdk-stop').click()
                     stopped = snapshot('r => !r.running')

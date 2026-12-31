@@ -637,9 +637,9 @@ behavior; they do not require other sources to expose unsupported controls.
   at the narrowest pane/scale it moves into the existing toolbar overflow menu.
   Coverage: [controls](../tests/codex_sdk_controls_browser.py) and
   [layout](../tests/codex_sdk_layout_browser.py).
-- DELTA: Ctrl+Enter directly steers the active turn. During a turn, holding Ctrl changes SEND to
-  引导 and clicking steers; touch-holding SEND for 500 ms steers once without a
-  second ordinary send on release. Short taps retain ordinary send/queue.
+- DELTA: During a turn, clicking or tapping 引导 or pressing Ctrl+Enter steers.
+  Shift+click queues the message. Holding SEND for 500 ms on touch screens
+  queues once with no second submission on release.
   When idle, these editor submission gestures use ordinary send to start a new
   turn. Rejected or uncertain submissions retain the draft. Shift+Enter and IME
   composition do not steer.
@@ -651,8 +651,7 @@ behavior; they do not require other sources to expose unsupported controls.
   remains available. Confirmed native reception does not prove consumption.
   Coverage: [direct steer browser](../tests/codex_sdk_steer_browser.py).
 - Composer: same look as the message composer. Enter sends (Shift+Enter
-  newline, not on mobile); the button reads 发送 or, during a turn, 排队.
-  Inputs are queued by default. Each pending bubble has 撤销, 撤回编辑 and 立即引导
+  newline, not on mobile). Enter during a turn queues the input. Each pending bubble has 撤销, 撤回编辑 and 立即引导
   (explicit steer); failed deliveries have 重试. 停止 interrupts the current turn. Model and effort selectors come from `model/list`;
   displaying the current setting does not send an override; only a user change applies to the
   started turn and, per app-server semantics, to later turns.

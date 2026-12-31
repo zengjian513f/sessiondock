@@ -174,7 +174,7 @@ fn parse_json(text: &str) -> Result<Value, String> {
 }
 
 fn capabilities() -> Value {
-    json!({"send":true,"interrupt":true,"respond":true,"approval":true,"question":true,
+    json!({"send":true,"steer":true,"interrupt":true,"respond":true,"approval":true,"question":true,
         "models":true,"create":true,"resume":cfg!(any(target_os="linux",target_os="macos",windows)),"shared_tui":false,
         "subagents":false,"effort":true,"settings":true,"permission_mode":true,"fast_mode":true,
         "usage":true,"context_usage":true,"compact":true,"rename":true,
@@ -633,7 +633,7 @@ impl Bridge {
                     receipt.clone();
                 Ok(receipt)
             }
-            "turn" | "compact" => {
+            "turn" | "compact" | "steer" => {
                 if method == "compact" && input["request_id"].as_str().is_none_or(str::is_empty) {
                     return Err("claude_sdk: compact request_id is required".into());
                 }
@@ -642,15 +642,18 @@ impl Bridge {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or(uuid()?);
-                let dedup_key = if method == "compact" {
-                    format!("compact:{request_id}")
+                let dedup_key = if method != "turn" {
+                    format!("{method}:{request_id}")
                 } else {
                     request_id.clone()
                 };
                 if let Some(receipt) = lock(&session.live).accepted.get(&dedup_key).cloned() {
                     return Ok(receipt);
                 }
-                self.ensure(&session).await?;
+                let steer = method == "steer";
+                if !steer {
+                    self.ensure(&session).await?;
+                }
                 self.check_conflict(&session).await?;
                 let compact_text;
                 let text = if method == "compact" {
@@ -675,18 +678,20 @@ impl Bridge {
                     let live = lock(&session.live);
                     (live.model.clone(), live.effort.clone())
                 };
-                if let Some(next) = input["model"]
-                    .as_str()
-                    .filter(|next| model.as_deref() != Some(*next))
+                if !steer
+                    && let Some(next) = input["model"]
+                        .as_str()
+                        .filter(|next| model.as_deref() != Some(*next))
                 {
                     session
                         .control(json!({"subtype":"set_model","model":next}))
                         .await?;
                     lock(&session.live).model = Some(next.into());
                 }
-                if let Some(next) = input["effort"]
-                    .as_str()
-                    .filter(|next| effort.as_deref() != Some(*next))
+                if !steer
+                    && let Some(next) = input["effort"]
+                        .as_str()
+                        .filter(|next| effort.as_deref() != Some(*next))
                 {
                     session.control(json!({"subtype":"apply_flag_settings","settings":{"effortLevel":next}})).await?;
                     lock(&session.live).effort = Some(next.into());
@@ -697,7 +702,15 @@ impl Bridge {
                     .outbound
                     .clone()
                     .ok_or("claude_sdk: native transport disconnected")?;
-                let frame = user_turn_frame(&session.sid, &message_id, content);
+                let mut frame = user_turn_frame(&session.sid, &message_id, content);
+                if steer {
+                    if (live.turns.is_empty() && !live.native_running) || live.interrupt_requested {
+                        return Err("claude_sdk_idle: no active turn to steer".into());
+                    }
+                    // Stream into the current CLI. A follow-up can be absorbed at
+                    // a tool boundary without a separate result frame.
+                    frame["priority"] = json!("next");
+                }
                 let receipt = user_turn_receipt(
                     &request_id,
                     &session.sid,
@@ -705,20 +718,22 @@ impl Bridge {
                     live.host_key.is_some(),
                 );
                 live.accepted.insert(dedup_key, receipt.clone());
-                live.turns.push_back(request_id.clone());
                 live.items
                     .push(user_turn_item(&message_id, text, &request_id));
-                if method == "compact" {
-                    live.compact = json!({"state":"requested","request_id":request_id});
-                } else {
-                    live.compact = Value::Null;
+                if !steer {
+                    live.turns.push_back(request_id.clone());
+                    if method == "compact" {
+                        live.compact = json!({"state":"requested","request_id":request_id});
+                    } else {
+                        live.compact = Value::Null;
+                    }
+                    live.retry = Value::Null;
+                    live.error = None;
+                    live.error_kind = None;
+                    live.runtime_error = None;
+                    live.last_turn = Value::Null;
+                    live.interrupt_requested = false;
                 }
-                live.retry = Value::Null;
-                live.error = None;
-                live.error_kind = None;
-                live.runtime_error = None;
-                live.last_turn = Value::Null;
-                live.interrupt_requested = false;
                 session.publish(&mut live);
                 if let Some(err) = live.last_checkpoint_error.clone() {
                     return Err(err);

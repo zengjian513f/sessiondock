@@ -19,6 +19,7 @@ from playwright.sync_api import expect,sync_playwright
 from codex_sdk_browser import server
 from grok_sdk_browser import api,select,snapshot,watch,capture_state
 from grok_sdk_fixtures import GrokFixture
+from sdk_send_gesture_fixtures import click_native_steer
 from history_fixtures import BINARY
 from sdk_usage_fixtures import close_more,reveal
 from send_browser import initialize
@@ -104,6 +105,9 @@ def steer_checks(browser,base,fixture,marker,screenshots):
     api(page,"steer",media)
     assert len(fixture.received("x.ai/interject"))==2,"image retry repeated native interject"
     capture_state(page,screenshots,"steer-pending",page.locator('[data-queue-origin="steer"]').first)
+    click_native_steer(page, "Composer safe point", screenshots)
+    guided = fixture.received("x.ai/interject")[-1]["params"]["text"]
+    assert "Composer safe point" in guided and "steer-native-image.png" in guided, guided
     fixture.safe_point.write_text("allow native drain")
     expect(page.locator(".sdk-live")).to_contain_text("Native safe point consumed: Use the native safe point")
     page.wait_for_function("window.__grokSnapshot && !window.__grokSnapshot.running")
@@ -115,7 +119,7 @@ def steer_checks(browser,base,fixture,marker,screenshots):
     assert alive(pid),"native accepted steer with no consumption proof was reclaimed"
     reopened,again=page_for(context,base,fixture)
     assert again==uid and snapshot(reopened,uid)["steers"][0]["request_id"]==receipt["request_id"]
-    assert len(fixture.received("x.ai/interject"))==2
+    assert len(fixture.received("x.ai/interject"))==3
     context.close()
 
 

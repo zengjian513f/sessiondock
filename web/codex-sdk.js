@@ -1181,7 +1181,7 @@ const CodexSdkView = {
       let steerRequest, steerOutcome;
       try {
         const rawText = this.input.value;
-        if (!steer && rawText.trim()) {
+        if (rawText.trim()) {
           if (await this.command(rawText)) return;
           // A leading slash can be part of a path or ordinary prose.
           if (/^\/[a-z][a-z0-9_-]*(?:\s|$)/i.test(rawText)) {

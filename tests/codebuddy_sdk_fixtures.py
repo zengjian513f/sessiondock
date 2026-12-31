@@ -456,6 +456,14 @@ def fake_cli():
                     path.write_text("".join(lines[:index]))
                     previous = rows[index - 1]["id"] if index else None
                     response["historyRewound"] = True
+            elif subtype == "steer":
+                assert request["session_id"] == sid and request["client_user_message_id"]
+                blocks = request["content_blocks"]
+                assert len(blocks) == 1 and blocks[0]["type"] == "text"
+                accepted = blocks[0]["text"] != "stale guidance"
+                if accepted:
+                    send({"type": "user", "uuid": str(uuid.uuid4()), "message": {"role": "user", "content": blocks}})
+                response = {"session_id": sid, "steered": accepted, "reason": "stale" if not accepted else None}
             elif subtype == "interrupt":
                 interrupted.set()
                 response = {"session_id": sid, "interrupted": True, "reason": "SDK request"}

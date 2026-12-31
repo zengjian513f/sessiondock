@@ -10,6 +10,7 @@ from codex_sdk_actions_browser import environment
 from codex_sdk_browser import THREAD, build, server
 from codex_sdk_queue_browser import QueueServer, open_page
 from history_fixtures import BINARY
+from sdk_usage_fixtures import select_sdk_model
 from hub_fixtures import Hub, free_port
 from node_auth_fixtures import TOKEN, node_env
 
@@ -57,9 +58,10 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
         ('sdk-control-approval','never','approvalPolicy'), ('sdk-control-sandbox','workspaceWrite','sandboxPolicy'),
     ]:
         control = page.locator('#' + selector)
-        if not control.is_visible(): page.locator('#sdk-more').click()
+        if field != 'model' and not control.is_visible(): page.locator('#sdk-more').click()
         with page.expect_response('**/api/codex-sdk/controls/settings'):
-            control.select_option(value)
+            if field == 'model': select_sdk_model(page, value)
+            else: control.select_option(value)
         params = fake.methods('thread/settings/update')[-1]['params']
         assert field in params, params
         expect(control).to_have_value(value); expect(control).to_be_disabled()
@@ -76,24 +78,22 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     fake.hold_controls = False
     fake.reject_policy = True
     control = page.locator('#sdk-model')
-    if not control.is_visible(): page.locator('#sdk-more').click()
-    control.select_option('fake-sol')
-    expect(page.locator('#sdk-status-menu')).to_contain_text('Synthetic policy rejected')
+    select_sdk_model(page, 'fake-sol')
+    expect(page.locator('.sdk-input-feedback')).to_contain_text('Synthetic policy rejected')
     expect(control).to_have_value('fake-luna'); expect(control).to_be_enabled()
     fake.reject_policy = False
     page.keyboard.press('Escape')
     def submit(text):
-        box.fill(text); send.click(); expect(box).to_have_value('')
+        box.fill(text); send.click(modifiers=['Shift']); expect(box).to_have_value('')
     submit('working with immediately selected model ' + label)
-    expect(send).to_have_text('排队')
+    expect(send).to_have_text('引导')
     active_turn = fake.turn
     assert fake.active_settings['model'] == 'fake-luna'
     submit('queued before another model change ' + label)
     box.fill('运行中切模型时保留的草稿 / ' + label)
     control = page.locator('#sdk-model')
-    if not control.is_visible(): page.locator('#sdk-more').click()
     with page.expect_response('**/api/codex-sdk/controls/settings') as response:
-        control.select_option('fake-sol')
+        select_sdk_model(page, 'fake-sol')
     assert response.value.ok, response.value.text()
     expect(control).to_be_enabled()
     expect(control).to_have_value('fake-sol')
@@ -103,8 +103,8 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     assert not fake.methods('turn/settings/update')
     # A genuine rejection during a turn restores the confirmed selection.
     fake.reject_policy = True
-    control.select_option('fake-luna')
-    expect(page.locator('#sdk-status-menu')).to_contain_text('Synthetic policy rejected')
+    select_sdk_model(page, 'fake-luna')
+    expect(page.locator('.sdk-input-feedback')).to_contain_text('Synthetic policy rejected')
     expect(control).to_have_value('fake-sol'); expect(control).to_be_enabled()
     assert fake.settings['model'] == 'fake-sol' and fake.turn == active_turn
     if screenshots: page.screenshot(path=str(screenshots/f'{label}-running-rejected.png'))
@@ -147,9 +147,8 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     # Native settings confirmation can arrive after the current turn ends.
     fake.hold_controls = True
     control = page.locator('#sdk-model')
-    if not control.is_visible(): page.locator('#sdk-more').click()
     with page.expect_response('**/api/codex-sdk/controls/settings') as response:
-        control.select_option('fake-luna')
+        select_sdk_model(page, 'fake-luna')
     assert response.value.ok, response.value.text()
     expect(control).to_be_disabled()
     fake.complete(); expect(send).to_have_text('发送')
@@ -158,7 +157,7 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     fake.hold_controls = False
     page.keyboard.press('Escape')
     submit('next turn observes confirmed settings ' + label)
-    expect(send).to_have_text('排队')
+    expect(send).to_have_text('引导')
     assert fake.active_settings['model'] == 'fake-luna'
     assert fake.active_settings['effort'] == 'high'
     assert fake.active_settings['serviceTier'] == 'priority'

@@ -248,12 +248,27 @@ impl Bridge {
                     json!({"uid":session.uid,"session_id":session.sid,"cwd":session.cwd,"key":key,"capabilities":capabilities()}),
                 )
             }
-            "turn" | "interrupt" | "respond" | "models" | "discard" | "queue_cancel"
+            "turn" | "steer" | "interrupt" | "respond" | "models" | "discard" | "queue_cancel"
             | "queue_update" | "fork" | "revert" | "unrevert" | "revert_commit" | "compact"
             | "shell" | "command" | "settings" | "agents" | "commands" | "usage" | "rename" => {
                 let (session, _) = self.open(&target).await?;
                 match method {
                     "turn" => self.turn(session, input).await,
+                    "steer" => {
+                        let request = string(&input, "request_id")?;
+                        let text = string(&input, "text")?;
+                        self.check_runtime(&session.sid, &session.cwd).await?;
+                        let _guard = session.operation.lock().await;
+                        if session.state.lock().map_err(|_| "OpenCode SDK state poisoned")?.raw["progress"].is_null() {
+                            return Err("OpenCode 当前没有可引导的任务".into());
+                        }
+                        let id = random_id("msg_")?;
+                        self.transport.api(&session.cwd,"POST",
+                            &format!("/api/session/{}/prompt",encoded(&session.sid)),
+                            Some(json!({"id":id,"text":text,"delivery":"steer"}))).await?;
+                        session.wake.notify_one();
+                        Ok(json!({"accepted":true,"request_id":request,"message_id":id}))
+                    }
                     "interrupt" => {
                         self.check_runtime(&session.sid, &session.cwd).await?;
                         let _guard = session.operation.lock().await;
@@ -1041,7 +1056,7 @@ impl Bridge {
 }
 
 fn capabilities() -> Value {
-    json!({"send":true,"interrupt":true,"respond":true,"models":true,"create":true,
+    json!({"send":true,"steer":true,"interrupt":true,"respond":true,"models":true,"create":true,
     "discard":false,"queue_cancel":true,"queue_update":true,"fork":true,
     "revert":true,"unrevert":true,"revert_commit":true,"compact":true,"shell":true,
     "command":true,"settings":true,"agents":true,"commands":true,"usage":true,"rename":true,

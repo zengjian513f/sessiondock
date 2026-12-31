@@ -211,11 +211,11 @@ def main():
                         check_ready_settings(page, root, state, uid, hosts, pid, args.screenshots)
                         return
 
-                    # Ctrl hold switches #sdk-send from 排队 to 引导; Ctrl+Enter steers immediately.
-                    expect(page.locator('#sdk-send')).to_have_text('排队')
-                    page.keyboard.down('Control')
+                    # Shift switches #sdk-send from 引导 to 排队; Ctrl+Enter steers immediately.
                     expect(page.locator('#sdk-send')).to_have_text('引导')
-                    page.keyboard.up('Control')
+                    page.keyboard.down('Shift')
+                    expect(page.locator('#sdk-send')).to_have_text('排队')
+                    page.keyboard.up('Shift')
                     page.locator('#sdk-input').fill('Direct real Ctrl+Enter steer')
                     with page.expect_response(lambda r: r.url.endswith('/api/native-sdk/steer')) as direct_resp:
                         page.locator('#sdk-input').press('Control+Enter')

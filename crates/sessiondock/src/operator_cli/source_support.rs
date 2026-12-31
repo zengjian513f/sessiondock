@@ -32,7 +32,10 @@ pub(super) fn agent_selector(uid: &str) -> Result<()> {
 }
 
 pub(super) fn history_only_agent(uid: &str) -> bool {
-    matches!(provider(uid), "claude" | "agy" | "kiro" | "codebuddy" | "omp")
+    matches!(
+        provider(uid),
+        "claude" | "agy" | "kiro" | "codebuddy" | "omp"
+    )
 }
 
 pub(super) fn sdk_agent_selector(uid: &str) -> Result<()> {
@@ -45,13 +48,6 @@ pub(super) fn sdk_agent_selector(uid: &str) -> Result<()> {
         .into());
     }
     Ok(())
-}
-
-fn direct_steer(source: Source) -> bool {
-    matches!(
-        source,
-        Source::Codex | Source::Grok | Source::Agy | Source::Kiro | Source::Droid | Source::Omp
-    )
 }
 
 fn model_syntax(source: Source, args: &Args) -> Result<()> {
@@ -132,13 +128,6 @@ pub(super) fn sending(args: &Args, uid: &str, mode: &str, steer: bool) -> Result
         if args.flag("turn-id") && source != Source::Codex {
             return Err("--turn-id 只适用于 Codex SDK 的 steer".into());
         }
-        if !direct_steer(source) {
-            return Err(format!(
-                "{} 不支持直接 steer。查看 queue --help 了解队列操作",
-                source.as_str()
-            )
-            .into());
-        }
         if args.flag("model") || args.flag("effort") {
             return Err("steer 向现有轮次投递，不接受 --model 或 --effort".into());
         }
@@ -201,7 +190,13 @@ pub(super) fn management(cmd: &str, args: &Args, uid: &str) -> Result<()> {
                 && bridge
                 && !matches!(
                     source,
-                    Source::Kiro | Source::Agy | Source::Droid | Source::Omp
+                    Source::Kiro
+                        | Source::Agy
+                        | Source::Droid
+                        | Source::Omp
+                        | Source::Claude
+                        | Source::Codebuddy
+                        | Source::Grok
                 )
             {
                 return Err(format!("{} 不支持把 bridge: 队列项转为引导", source.as_str()).into());
@@ -245,7 +240,7 @@ pub(super) fn help(cmd: &str, mode: Option<&str>) -> &'static str {
             "codex、claude、grok、agy、opencode、codebuddy、omp 的 SDK 消息可带 --model/--effort，kiro、droid 沿用会话设置。OpenCode 和 OMP 使用 --model provider/model。PTY 只发送文字。Codex 和 Droid 可用 --agent 向独立子代理投递。Grok、OpenCode 按子会话自身的 UID 投递。"
         }
         ("steer", _) => {
-            "直接引导支持 codex、grok、agy、kiro、droid、omp，沿用当前轮次模型。Codex 可用 --turn-id 指定正在运行的轮次，对 Codex 子代理使用 --agent 时须同时指定 --turn-id。Grok 取决于已安装的原生扩展。OpenCode 通过 queue steer 更改既有 inbox 项。"
+            "九个 SDK 均可直接引导，沿用当前轮次模型。Codex 可用 --turn-id 指定正在运行的轮次，对 Codex 子代理使用 --agent 时须同时指定 --turn-id。Grok、CodeBuddy 取决于原生版本。OpenCode 也可通过 queue steer 更改既有 inbox 项。"
         }
         ("history" | "watch", _) => {
             "Codex、Droid 可用 --agent 定位有独立会话的子代理。Claude、Agy、Kiro、CodeBuddy、OMP 可用 --agent 读取已索引的子代理历史，watch 使用历史流。Grok、OpenCode 的子会话使用各自的 UID。"
@@ -254,7 +249,7 @@ pub(super) fn help(cmd: &str, mode: Option<&str>) -> &'static str {
             "Codex、Droid 的独立子会话可用主 UID 加 --agent 查询 SDK 投递。Grok、OpenCode 的子会话使用各自的 UID。Claude、Agy、Kiro、CodeBuddy、OMP 的子代理可通过 history 读取。"
         }
         ("queue", _) => {
-            "Codex 队列项支持 cancel/retry/steer，具体操作取决于条目状态。八个 native SDK 的 bridge: 项支持 cancel/retry，其中 agy、kiro、droid、omp 还支持 steer。OpenCode 原生 inbox 项支持 cancel/steer。取消或重试 bridge: 项可用 --request-id 去重，--confirm 确认处理未知投递状态。"
+            "Codex 队列项支持 cancel/retry/steer，具体操作取决于条目状态。八个 native SDK 的 bridge: 项支持 cancel/retry，其中 claude、codebuddy、grok、agy、kiro、droid、omp 还可按原生能力支持 steer。OpenCode 原生 inbox 项支持 cancel/steer。取消或重试 bridge: 项可用 --request-id 去重，--confirm 确认处理未知投递状态。"
         }
         ("requests" | "respond", _) => {
             "除 agy 外各 SDK 可处理来源实际提供的审批或问题。Agy headless 无答复接口。以 requests 返回的 key 和来源要求的 result 为准。答复由 key 定位。"

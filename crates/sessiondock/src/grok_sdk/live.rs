@@ -152,6 +152,7 @@ impl Live {
         steers.sort_by_key(|r| r["order"].as_u64());
         let mut raw = json!({"session_id":self.sid,"running":self.running,"requests":requests,
             "progress":self.prompt_started.then(||json!({})),
+            "capabilities":{"steer":self.extensions.get("steer").copied().unwrap_or(true)},
             "last_turn":self.last_turn,"runtime_error":self.runtime_error,"retry":self.retry,"compact":self.compact,
             "native_tasks":self.native_tasks,"native_tasks_incomplete":self.incomplete_tasks,"steers":steers,"configOptions":self.config,"modes":self.modes,"mode":self.modes["currentModeId"],
             "background_commands":self.background.commands(true),"background_timers":self.background.timers(),

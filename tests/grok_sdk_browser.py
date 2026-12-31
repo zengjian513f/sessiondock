@@ -363,7 +363,7 @@ def exercise(browser, base, fixture, screenshots):
     page.locator("#sdk-send").click()
     page.wait_for_function("window.__grokSnapshot?.running === true")
     page.locator("#sdk-input").fill("FIFO queued while active")
-    page.locator("#sdk-send").click()
+    page.locator("#sdk-send").click(modifiers=["Shift"])
     page.wait_for_function("window.__grokSnapshot?.input_queue?.some(i=>i.text==='FIFO queued while active' && i.state==='queued')")
     expect(page.locator("#sdk-input")).to_have_value("")
     page.locator("#sdk-stop").click()

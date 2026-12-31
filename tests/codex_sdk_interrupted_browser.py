@@ -90,7 +90,7 @@ def exercise(browser, base, fake, corpus, screenshots, label, width, theme):
 
     box.fill('停止本轮后应保留中断结果，不能只显示空闲 · ' + label)
     send.click()
-    expect(send).to_have_text('排队')
+    expect(send).to_have_text('引导')
     stop = page.locator('#sdk-stop')
     requests = []
     page.route('**/api/codex-sdk/interrupt', lambda route: requests.append(route))

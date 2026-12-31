@@ -155,9 +155,9 @@ Hub 转换命名空间，新建用 `_node` 指定目标节点。
 | POST `/api/native-sdk/fork` | 原生分支，返回稳定身份。Kiro 回退也走此方法。成功回执持久化，Hub 转换命名空间 |
 | POST `/api/native-sdk/compact`、`shell` | 按 capability 走原生操作；mutation 带 request_id |
 | POST `/api/native-sdk/queue_cancel`、`queue_retry` | 本地队列撤销/重试，`id` 以 bridge: 开头；未知结果须 confirmed:true；操作带 request_id |
-| POST `/api/native-sdk/queue_steer` | Kiro/Droid/Agy/OMP `{uid,id}`；将未投递的桥接队列项原子转为引导（Kiro 仅纯文字，Droid/Agy/OMP 保留已发布附件引用），复用投递身份，重复操作返回原记录 |
+| POST `/api/native-sdk/queue_steer` | Claude/CodeBuddy/Grok/Kiro/Droid/Agy/OMP `{uid,id}`；按能力将未投递的桥接队列项原子转为引导（Kiro 仅纯文字，其他来源保留已发布附件引用），复用投递身份，重复操作返回原记录 |
 | POST `/api/native-sdk/queue_update` | OpenCode 未投递 inbox 显式 steer；其 queue_cancel 仍只撤销原生未投递项 |
-| POST `/api/native-sdk/steer` | Grok/Kiro/Droid/Agy/OMP 显式原生引导，独立 request_id；不进入普通 FIFO，不把接收回执当消费 |
+| POST `/api/native-sdk/steer` | Claude/CodeBuddy/Grok/Kiro/Droid/Agy/OMP/OpenCode 显式原生引导，独立 request_id；不进入普通 FIFO，不把接收回执当消费 |
 | POST `/api/native-sdk/revert` | Agy、Claude、CodeBuddy 按原生边界回退对话。OpenCode 暂存回退，固定 `files:false` |
 | POST `/api/native-sdk/unrevert`、`revert_commit` | OpenCode 撤销或永久提交已暂存的回退 |
 | POST `/api/native-sdk/rewind_points`、`rewind` | Grok 仅回退对话，Droid 查询指定消息的恢复信息并新建会话 |

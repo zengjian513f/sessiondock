@@ -59,10 +59,10 @@ def send(page, text, *, lose_ack=False):
             route.abort('failed')
         page.route('**/api/native-sdk/turn', lose, times=1)
         with page.expect_event('requestfailed', predicate=lambda request: request.url.endswith('/api/native-sdk/turn')) as event:
-            page.locator('#sdk-send').click()
+            page.locator('#sdk-send').click(modifiers=['Shift'])
         return event.value.post_data_json
     with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/turn')) as response:
-        page.locator('#sdk-send').click()
+        page.locator('#sdk-send').click(modifiers=['Shift'])
     assert response.value.ok, response.value.text()
     return response.value.request.post_data_json
 
@@ -153,7 +153,7 @@ def basic_queue(browser, fixture, screenshots):
                 # This second session is only being viewed, so its idle SDK
                 # history need not expose a composer or start a native peer.
                 expect(page.locator('.native-sdk-pane')).to_be_visible()
-                page.wait_for_function('uid => NativeSdkView.uid===uid && !_es', arg=other_uid)
+                page.wait_for_function('uid => NativeSdkView.uid===uid && NativeSdkView.readOnly && _esUid===uid && !!_es', arg=other_uid)
                 page.locator('#a-chat').click()
                 page.wait_for_function('uid => !!_es && _esUid===uid', arg=other_uid)
                 page.locator(f'#side .item[data-uid="{uid}"]').click()
@@ -211,7 +211,7 @@ def basic_queue(browser, fixture, screenshots):
             page.reload(wait_until='domcontentloaded')
             expect(page.locator('#sdk-input')).to_have_value(expected)
             with page.expect_response(lambda response: response.url.endswith('/api/native-sdk/turn')) as resubmitted:
-                page.locator('#sdk-send').click()
+                page.locator('#sdk-send').click(modifiers=['Shift'])
             fresh = resubmitted.value.request.post_data_json
             assert fresh['request_id'] != recalled['request_id']
             state(page, fresh['request_id'], 'queued')

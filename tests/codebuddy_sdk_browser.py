@@ -21,6 +21,7 @@ import uuid
 
 from codebuddy_sdk_fixtures import SECRET, CodebuddyFixture, native_uid, project_key
 from claude_sdk_browser import post, receipt, snapshot, wait_snapshot, open_sdk, send
+from sdk_send_gesture_fixtures import click_native_steer
 from history_fixtures import BINARY
 
 
@@ -240,6 +241,25 @@ def browser_check(fixture, base, screenshots, browser):
         send(page, "hold")
         expect(page.locator(".sdk-live")).to_contain_text("streaming CodeBuddy progress")
         wait_snapshot(page, fixture.uid, lambda raw: raw["running"])
+        original = snapshot(page, fixture.uid)["raw"]["progress"]["request_id"]
+        response = click_native_steer(page, "live guidance", screenshots)
+        post(page, "steer", response.request.post_data_json)
+        expect(page.locator(".sdk-live").get_by_text("live guidance", exact=True)).to_have_count(1)
+        send(page, "queued guidance", queue=True)
+        queued = page.locator(".sdk-queued").filter(has_text="queued guidance")
+        queued.get_by_role("button", name="立即引导", exact=True).click()
+        expect(queued).to_have_count(0)
+        expect(page.locator(".sdk-live").get_by_text("queued guidance", exact=True)).to_have_count(1)
+        assert snapshot(page, fixture.uid)["raw"]["progress"]["request_id"] == original
+        assert [f["request"]["content_blocks"][0]["text"] for f in fixture.frames("control_request")
+                if f["request"]["subtype"] == "steer"] == ["live guidance", "queued guidance"]
+        send(page, "stale guidance")
+        failed = page.locator(".sdk-queue").filter(has_text="stale guidance")
+        expect(failed).to_contain_text("stale")
+        expect(page.locator("#sdk-input")).to_have_value("stale guidance")
+        failed.get_by_role("button", name="撤销", exact=True).click()
+        expect(failed).to_have_count(0)
+        page.locator("#sdk-input").fill("")
         context.close()
         context = browser.new_context(viewport={"width": 390, "height": 844}, color_scheme="dark", service_workers="block")
         page = context.new_page()

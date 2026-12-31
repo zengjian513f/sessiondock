@@ -67,7 +67,7 @@ def exercise(browser, base, fake, width, theme, screenshots, long):
     def submit(text):
         box.fill(text); send.click(); expect(box).to_have_value('')
         expect(page.locator('.sdk-queued')).to_have_count(0)
-        expect(send).to_have_text('排队')
+        expect(send).to_have_text('引导')
     def fail(delay, native=False):
         at = time.monotonic()
         fake.finish('failed', None if native else CAPACITY,

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from urllib.parse import quote
 
 from claude_sdk_browser import open_sdk, post, send, snapshot, wait_snapshot
+from sdk_send_gesture_fixtures import click_native_steer
 from history_fixtures import BINARY
 from hub_fixtures import Hub
 from new_session_model_browser import open_dialog
@@ -383,7 +384,7 @@ def verify_sdk_and_cli(fixture, base, screenshots, readmodel=None, browser=None)
         # 9. Hold -> Steer -> Completed, and Hold -> Interrupt -> Aborted
         send(page, 'hold')
         wait_snapshot(page, fixture.uid, lambda r: r['running'])
-        steered = post(page, 'steer', {'uid': fixture.uid, 'text': 'pivot now', 'request_id': 'omp-steer-1'})
+        steered = click_native_steer(page, 'pivot now', screenshots).json()
         assert steered.get('steered') is True, steered
         wait_snapshot(
             page,

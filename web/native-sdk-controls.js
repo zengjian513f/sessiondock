@@ -410,7 +410,7 @@ const NativeSdkControls = {
       }
     }
     const deliveryKey=userDeliveries.size ? [...userDeliveries].sort().join('\0') : '';
-    const queueSteer = view.running && view.capabilities.queue_steer && !SdkUI.agySteerBlocked(view);
+    const queueSteer = view.capabilities.queue_steer && SdkUI.steerActive(view);
     const prev=holder._queuePrev;
     if(prev && prev.nativeRows===nativeRows && prev.bridgeRows===bridgeRows && prev.steers===steers
         && prev.deliveryKey===deliveryKey && prev.queueSteer===queueSteer)return;
@@ -469,7 +469,7 @@ const NativeSdkControls = {
       if(['failed','unknown'].includes(item.state) && item.operation!=='steer')operation(body,item,'queue_retry',item.state==='unknown'?'重新发送':'重试');
       if(['queued','failed','unknown'].includes(item.state))operation(body,item,'queue_cancel',item.state==='unknown'?'移除记录':'撤销');
       if(item.state==='queued')operation(body,item,'queue_cancel','撤回编辑',{},true);
-      if(item.state==='queued' && item.operation==='turn' && queueSteer && (!item.attachments?.length || ['droid','agy','omp'].includes(view.uid.split(':')[0])))operation(body,item,'queue_steer',uid.startsWith('kiro:')?'转为引导':'立即引导');
+      if(item.state==='queued' && item.operation==='turn' && queueSteer && (!item.attachments?.length || !uid.startsWith('kiro:')))operation(body,item,'queue_steer',uid.startsWith('kiro:')?'转为引导':'立即引导');
       if(['failed','unknown'].includes(item.state) && (item.edit_text ?? item.text)){const restore=el('button','btn','恢复文字');restore.type='button';restore.onclick=()=>{if(!view.current(generation))return;view.input.value=[view.input.value,inputText(item)].filter(Boolean).join('\n');view.fitInput();CodexSdkCompose.input(view);view.input.focus();view.setNotice('文字已追加到输入框；队列记录保留');};actionsFor(body).append(restore);}
     }
     for(const item of nativeRows){const body=userCardFor(item,item.delivery==='steer'?'等待引导':'排队中');body.parentElement.dataset.queueOrigin='native';
@@ -626,7 +626,7 @@ const NativeSdkControls = {
       }
       if(!view.current(generation))return false;
       if(method==='steer'){
-        const modal=SdkUI.form('引导当前任务','原生会在可插入时处理；临近任务结束时可能另开一轮。普通发送仍进入队列。','发送引导');
+        const modal=SdkUI.form('引导当前任务','原生会在可插入时处理；临近任务结束时可能另开一轮。按住 Shift 点击发送可排队。','发送引导');
         const input=document.createElement('textarea');input.setAttribute('aria-label','引导内容');modal.fields.append(input);
         modal.form.onsubmit=event=>{event.preventDefault();if(input.value.trim())modal.finish({text:input.value});};body=await modal.answer;if(!body)return false;
       }

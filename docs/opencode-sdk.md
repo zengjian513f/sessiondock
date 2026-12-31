@@ -132,6 +132,7 @@ models 只返回模型标识、名称、variants、enabled，不回传 provider 
 时返回 null，等待下一次 provider usage。此估计不含之后尚未计量的新输入，
 也不冒充原生账号或精确即时占用仪表。
 
+运行中 `steer` 直接向原生 prompt 提交 `delivery:"steer"`，等待原生准入，保留当前模型。
 `raw.queue` 投影原生持久 inbox，保留 `id/type/delivery/native` 和 user text；
 这是尚未投递的工作，不能把 HTTP 已准入回执等同于已被模型消费。
 `queue_cancel({id})` 使用 DELETE inbox，原生已不可用项目为 no-op；

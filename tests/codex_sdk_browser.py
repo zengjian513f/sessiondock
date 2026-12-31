@@ -461,7 +461,7 @@ def browser_check(corpus, base, fake, screenshots=None):
             expect(card).to_contain_text("echo synthetic")
             expect(card).to_contain_text("Synthetic approval reason")
             expect(pane.locator("#sdk-stop")).to_be_visible()
-            expect(pane.locator("#sdk-send")).to_have_text("排队")
+            expect(pane.locator("#sdk-send")).to_have_text("引导")
 
             # Closing the SDK surface detaches only the browser subscriber.
             # Daemon work and its server-side snapshot continue without a page.
