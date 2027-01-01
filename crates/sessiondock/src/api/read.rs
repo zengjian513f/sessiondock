@@ -154,14 +154,14 @@ pub async fn messages(
 ) -> Result<JsonBytes, ApiError> {
     let Query(query) = query.map_err(query_error)?;
     if query.window == "preview" && query.agent.is_empty() && query.append.is_empty() {
-        return Ok(state
+        return state
             .reader
             .run(move |store| {
                 let preview =
                     store.codex_preview_window(&uid, query.start, query.preview_batch == "1")?;
                 Ok(JsonBytes::new(&preview))
             })
-            .await?);
+            .await;
     }
     let media = state.media.clone();
     let files = state.files.clone();
