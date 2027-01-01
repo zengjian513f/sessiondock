@@ -175,8 +175,9 @@ browser ─HTTP/SSE─▶ SessionDock adapter ─local IPC─▶ sdkhost channel
   view cancels the watchdog. Reconnection retains the unsent draft and restores
   the live stream from its accepted cursor or a fresh snapshot.
   A native RPC that reaches its 120-second deadline retires the whole bridge
-  connection, fails its pending calls and triggers the same retained-subscription
-  recovery even when the socket remains open. Waiting for that deadline outlives
+  connection, fails its pending calls and triggers retained-subscription
+  recovery. After checkpoint writes finish, the adapter terminates the timed-out
+  WebSocket relay so recovery opens a fresh socket to the same native daemon. Waiting for that deadline outlives
   a cancelled HTTP request; a Hub timeout or page navigation cannot disable it.
   Uncertain input is not replayed, and a fresh snapshot replaces stale turn state.
   [Silent-socket browser coverage](../tests/codex_sdk_stalled_browser.py) interrupts

@@ -129,6 +129,8 @@ fn read_range(
     reader.finish()?;
     let mut cursor = offset;
     let mut records = Vec::new();
+    let mut user_items = std::collections::HashMap::new();
+    let mut user_end = None;
     let mut next = start;
     // Ignore partial lines at either boundary. A split first record belongs
     // to the previous range, whose end is the next complete line's start.
@@ -140,6 +142,20 @@ fn read_range(
             if cursor < end {
                 next = cursor;
             }
+            continue;
+        }
+        // The rollout message and its SDK UserMessage have different IDs.
+        // Only the immediately following completion identifies this input.
+        if let Some(end) = user_end.take()
+            && memchr::memmem::find(line, b"UserMessage").is_some()
+            && let Ok(event) = serde_json::from_slice::<Value>(line)
+            && event["type"] == "event_msg"
+            && event["payload"]["type"] == "item_completed"
+            && let item = &event["payload"]["item"]
+            && item["type"] == "UserMessage"
+            && let Some(id) = item["id"].as_str().filter(|id| !id.is_empty())
+        {
+            user_items.insert(end, id.to_owned());
             continue;
         }
         if memchr::memmem::find(line, b"response_item").is_none()
@@ -156,6 +172,9 @@ fn read_range(
             && payload["type"] == "message"
             && matches!(payload["role"].as_str(), Some("user" | "assistant"))
         {
+            if payload["role"] == "user" {
+                user_end = Some(cursor);
+            }
             records.push((value, cursor));
         }
     }
@@ -189,6 +208,9 @@ fn read_range(
             object.retain(|key, _| {
                 matches!(key.as_str(), "role" | "text" | "ts" | "phase" | "turn_id")
             });
+        }
+        if let Some(id) = user_items.get(&event.end) {
+            msg["sdk_user_item_id"] = json!(id);
         }
         // A hint for finding the evidence again, never a file grant.
         msg["preview_end"] = json!(end);

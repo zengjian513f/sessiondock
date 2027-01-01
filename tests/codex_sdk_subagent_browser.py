@@ -21,6 +21,7 @@ from codex_sdk_fixtures import FakeAppServer
 from history_fixtures import BINARY, batch35_agent_meta, codex_message, encoded
 from hub_fixtures import Hub, free_port
 from node_auth_fixtures import TOKEN, node_env
+from sdk_ui_fixtures import start_sdk as start_main_sdk
 
 CHILD = '0199a100-0000-7000-8000-000000000002'
 NESTED = '0199a100-0000-7000-8000-000000000003'
@@ -149,11 +150,15 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
         expect(page.locator('#a-sdk')).to_have_attribute('aria-pressed', 'true')
         pane = page.locator('.sdk-pane')
         expect(pane.locator('.sdk-history')).to_contain_text('Child history sentinel ' + agent if agent else 'earlier synthetic answer')
-        start_sdk(page)
+        if agent:
+            start_sdk(page)
+        else:
+            start_main_sdk(page)
         expect(pane.locator("#sdk-model")).to_have_value("fake-sol")
         assert page.evaluate('CodexSdkView.agent') == agent
         return pane
     root_before = fake.paths[THREAD].read_bytes()
+    visit()  # Establish a live root before exercising independent child controls.
     pane = visit(CHILD)
     expect(pane.locator('.sdk-history')).not_to_contain_text('earlier synthetic answer')
     resumes_before = len(fake.methods('thread/resume'))
@@ -189,7 +194,7 @@ def exercise(browser, base, fake, width, theme, screenshots, label):
     pane.locator('#sdk-send').click()
     expect(pane.locator('#sdk-stop')).to_be_visible()
     box.fill('steer selected child ' + label)
-    pane.locator('#sdk-send').click()
+    pane.locator('#sdk-send').click(modifiers=["Shift"])
     expect(pane.locator('.sdk-queued')).to_contain_text('steer selected child ' + label)
     pane.locator('.sdk-queued [data-queue-action="steer"]').click()
     expect(pane.locator('.sdk-live')).to_contain_text('steer selected child ' + label)
@@ -242,6 +247,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='sd-sdk-agent-') as tmp:
         root = Path(tmp)
         corpus = build(root)
+        rollout = corpus.paths['sdk']
+        rollout.write_bytes(rollout.read_bytes().replace(b'/synthetic/sdk', str(root).encode()))
         add_children(corpus)
         port = free_port()
         with SubagentServer(root/'app.sock', corpus) as fake, server(corpus, args.binary, root/'app.sock', node_env(root, port, '127.0.0.0/8')) as base:

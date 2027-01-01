@@ -1138,10 +1138,12 @@ pub async fn proxy(
         "/api/term/attach" | "/api/voice/realtime" | "/api/ime/ws"
     );
     let transfer_tree = forward.method == "POST" && forward.path == "/api/session/transfer/tree";
-    // Both direct sends and queue actions can wait for a 120 s Codex
-    // turn/start or turn/steer RPC. Keep the normal connection deadline.
-    let codex_delivery = forward.method == "POST"
-        && matches!(forward.path, "/api/codex-sdk/turn" | "/api/codex-sdk/queue");
+    // Delivery and interruption can wait for a 120 s Codex RPC. Keep the normal connection deadline.
+    let codex_turn_action = forward.method == "POST"
+        && matches!(
+            forward.path,
+            "/api/codex-sdk/turn" | "/api/codex-sdk/queue" | "/api/codex-sdk/interrupt"
+        );
     let idle = if transfer_tree {
         TRANSFER_TREE_IDLE_TIMEOUT
     } else if forward.path.starts_with("/api/messages/")
@@ -1160,7 +1162,7 @@ pub async fn proxy(
         // OMP/Droid compact and native/Codex direct `!command` shell actions can
         // take up to 240s on the node.
         Duration::from_secs(250)
-    } else if codex_delivery || forward.path == "/api/codex-sdk/compact" {
+    } else if codex_turn_action || forward.path == "/api/codex-sdk/compact" {
         Duration::from_secs(135)
     } else if forward.path.starts_with("/api/session/clone")
         || matches!(
@@ -1279,7 +1281,7 @@ pub async fn proxy(
                 target: &request_target,
                 headers: &borrowed,
                 body: payload.as_deref(),
-                connect: if transfer_tree || codex_delivery {
+                connect: if transfer_tree || codex_turn_action {
                     PROXY_TIMEOUT
                 } else {
                     idle

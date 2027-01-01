@@ -110,6 +110,10 @@ def corpus_rows():
 
 class PreviewDaemon(StatusDaemon):
     async def _handle(self, writer, message):
+        if message.get('method') == 'turn/interrupt':
+            self.turn = TURN
+            await asyncio.sleep(11)  # Beyond the ordinary Hub response deadline.
+            return await super()._handle(writer, message)
         if message.get('method') == 'thread/resume':
             result = {'thread': {'id': THREAD, 'status': {'type': 'active'}, 'turns': []},
                       'model': 'fake-sol', 'reasoningEffort': 'low'}
@@ -201,8 +205,42 @@ def exercise_preview(browser, base, daemon, shots, label, corpus):
         card.get_by_text('查看差异', exact=True).click()
         expect(card.locator('pre.tool-out')).to_contain_text('+after')
         if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-diff.png'))
+        # The rollout message id differs from the SDK completion id. A tail
+        # refresh must keep each live input in place exactly once, even for repeats.
+        prompt = f'继续复核 {label}-{width}'
+        bubbles = page.locator('.sdk-msgs .msg[data-role="user"]').filter(has_text=prompt)
+        for n in (1, 2):
+            item_id = f'input-{label}-{width}-{n}'
+            item = {'type': 'userMessage', 'id': item_id, 'content': [{'type': 'text', 'text': prompt}]}
+            daemon.emit('item/completed', item=item)
+            expect(bubbles).to_have_count(n)
+            row = codex_message('user', prompt)
+            row['payload']['id'] = f'msg-{item_id}'
+            with corpus.paths['sdk'].open('ab') as stream:
+                stream.write(encoded(row) + encoded(codex_row('event_msg', {
+                    'type': 'item_completed', 'turn_id': TURN, 'item': {**item, 'type': 'UserMessage'}})))
+            page.wait_for_function('atBottom(CodexSdkView.box)')
+            page.wait_for_function('id => CodexSdkView.historyData.messages.some(m => m.sdk_user_item_id === id)',
+                                   arg=item_id, timeout=20000)
+            expect(bubbles.last).to_be_in_viewport()
+            expect(bubbles).to_have_count(n)
+            daemon.emit('item/started', item=item)
+            daemon.emit('item/completed', item=item)
+            daemon.emit('item/agentMessage/delta', itemId='stream', delta=f' 已收到 {n}')
+            expect(live.first).to_contain_text(f'已收到 {n}')
+            expect(bubbles).to_have_count(n)
+        if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-inputs.png'))
         if label == 'hub' and width == 675:
-            daemon.emit('turn/completed', turn={'id': TURN, 'status': 'completed'})
+            stop = page.locator('#sdk-stop')
+            with page.expect_response('**/api/codex-sdk/interrupt') as response:
+                stop.click()
+                expect(stop).to_be_disabled()
+                daemon.wait_for(lambda: daemon.methods('turn/interrupt'), timeout=5)
+                if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-stopping.png'))
+            assert response.value.ok, response.value.status
+            assert [m['params'] for m in daemon.methods('turn/interrupt')] == [
+                {'threadId': THREAD, 'turnId': TURN}]
+            page.wait_for_function('!CodexSdkView.turn')
             expect(status).to_have_text('就绪')
             assert not daemon.methods('turn/start')
             if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-ready.png'))

@@ -65,6 +65,7 @@ pub struct Connection {
     pending: Mutex<HashMap<i64, Waiter>>,
     closed: CancellationToken,
     done: CancellationToken,
+    timed_out: AtomicBool,
     generation: u64,
     background_list_unsupported: AtomicBool,
 }
@@ -172,6 +173,7 @@ impl Connection {
             pending: Mutex::new(HashMap::new()),
             closed,
             done: CancellationToken::new(),
+            timed_out: AtomicBool::new(false),
             generation,
             background_list_unsupported: AtomicBool::new(false),
         });
@@ -308,6 +310,7 @@ impl Connection {
                     );
                     // A socket can remain open while no replies are arriving.
                     // Retire it so retained subscriptions recover fresh snapshots.
+                    connection.timed_out.store(true, Ordering::Release);
                     connection.close();
                     Err(RpcError::Disconnected)
                 }
@@ -561,6 +564,24 @@ fn spawn_io(inner: Arc<Inner>, connection: Arc<Connection>) {
             );
         }
         connection.close();
+        // Ordinary service shutdown preserves the hosted WebSocket. After an
+        // RPC timeout, reattaching that same silent relay stalls thread/resume.
+        // Retire only this channel before allowing the next generation to open.
+        if connection.timed_out.load(Ordering::Acquire) {
+            let retire = async {
+                channel.client.signal(15).await?;
+                channel.client.wait().await
+            };
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), retire).await,
+                Ok(Ok(_))
+            ) {
+                crate::log::warn(
+                    "codex_sdk.channel_retire_failed",
+                    json!({"generation":connection.generation()}),
+                );
+            }
+        }
         inner.disconnected(
             connection.generation(),
             if result.is_ok() {

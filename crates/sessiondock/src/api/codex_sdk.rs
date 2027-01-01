@@ -535,7 +535,10 @@ pub async fn interrupt(
     State(state): State<AppState>,
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
-    let (sdk, thread) = resolve_thread(&state, &body.uid, &body.agent).await?;
+    // Interrupt the same indexed main thread used by the events stream.
+    // Opening a full snapshot here can outlast the request on large rollouts.
+    let sdk = service(&state)?;
+    let thread = resolve_identity(&state, &body.uid, &body.agent, true).await?;
     ok_raw(sdk.interrupt(&thread).await.map_err(rpc)?)
 }
 

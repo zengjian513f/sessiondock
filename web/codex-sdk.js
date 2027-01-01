@@ -580,9 +580,13 @@ const CodexSdkView = {
     const crossesGap = firstTailItem && !startsInTail && (nativeStart < tailStart || firstTailItem.role !== 'user'
       || !firstTailItem.native_item_id || firstTailItem.native_item_id !== replayUser?.id);
     this.messageTimeReplayStart = null;
-    // Preview ranges omit native item IDs and turn boundaries. Keep the
-    // snapshot exclusions across backfills, without hiding later events.
-    if (!partial?.preview) this.replayOmitted = new Set();
+    // A preview can catch up with a live input. Only its paired SDK id
+    // proves overlap, since users can submit identical text repeatedly.
+    if (partial?.preview) {
+      // Keep live inputs in order with the surrounding tools and replies.
+      messages = messages.filter(({sdk_user_item_id: id}) =>
+        !id || !this.items.has(id) || this.replayOmitted.has(id));
+    } else this.replayOmitted = new Set();
     if (!partial?.preview && (crossesGap || (turnId && nativeStart < 0))) {
       // A turn can span hours and the omitted middle. Turn identity alone does
       // not locate its replay relative to the history gap. Join at an actual
@@ -844,7 +848,10 @@ const CodexSdkView = {
     if (method === 'item/started' || method === 'item/completed') {
       if (item) {
         item.sdk_active = method === 'item/started';
-        if (item.sdk_active && this.previewingHistory()) this.replayOmitted.delete(item.id);
+        if (item.type === 'userMessage' && item.id && !this.nodes.has(item.id) && this.historyData?.partial?.preview
+            && this.historyData.messages.some(message => message.sdk_user_item_id === item.id)) {
+          this.replayOmitted.add(item.id);
+        } else if (item.sdk_active && this.previewingHistory()) this.replayOmitted.delete(item.id);
         item.sdk_turn_id ??= raw.turnId;
         if (item.type === 'contextCompaction')
           item.status = method === 'item/started' ? 'inProgress' : 'completed';
