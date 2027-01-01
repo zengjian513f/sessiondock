@@ -155,6 +155,9 @@ client 会把连接池、解析器、`tower`、`tracing` 一并带进锁文件�
 - DELTA（SDK 启动）：`native-sdk` 和 `codex-sdk` 的 `open/create/models` 代理等待
   采用 50 s，允许原生初始化、历史回放和账号模型目录查询超过普通代理的 10 s。
   超时仍报告结果未知，不自动重试写操作；其它代理保持原等待规则。
+- DELTA（Codex SDK 投递）`POST /api/codex-sdk/turn` 和 `POST /api/codex-sdk/queue`
+  连接仍限 10 s，响应空闲超时为 135 s，覆盖节点等待原生启动或引导回执的 120 s。
+  Hub 不自动重试写操作。
 - 响应框架按 `http.client` 规则：1xx/204/304/HEAD 无正文；`Transfer-Encoding: chunked`；
   `Content-Length`（多值必须相同）；否则读到对端关闭；`100 Continue` 跳过；
 - 状态行与每条响应头分别以 64 KiB 为界，响应头最多 100 条；不对全部响应头另设累计上限；

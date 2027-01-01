@@ -17,9 +17,14 @@ from node_auth_fixtures import TOKEN, node_env
 
 class DirectServer(SelectionServer):
     hold_steer = False
+    delay_next_steer = False
     reject_steer = False
     async def _handle(self, writer, message):
         if message.get('method')=='turn/steer':
+            # Exercise a native acknowledgement beyond the Hub's ordinary 10 s timeout.
+            if self.delay_next_steer:
+                self.delay_next_steer = False
+                await asyncio.sleep(11)
             while self.hold_steer:await asyncio.sleep(0.02)
             if self.reject_steer or message['params']['expectedTurnId']!=self.turn:
                 await self.send(writer,{'id':message['id'],'error':{'code':-32000,'message':'Synthetic steer rejected'}})
@@ -48,7 +53,10 @@ def exercise(browser,base,fake,width,theme,screenshots,label):
     starts=len(fake.methods('turn/start'))
     submit('ordinary queue '+label)
     expect(page.locator('.sdk-queued')).to_contain_text('ordinary queue '+label)
-    steer('direct steer '+label);expect(box).to_have_value('')
+    fake.delay_next_steer = label.startswith('hub-') and width == 390
+    response = steer('direct steer '+label)
+    assert response.ok, (response.status, response.text())
+    expect(box).to_have_value('')
     params=fake.methods('turn/steer')[-1]['params']
     assert params['expectedTurnId']==fake.turn and params['input'][0]['text']=='direct steer '+label,params
     assert 'model' not in params and 'effort' not in params
@@ -70,7 +78,10 @@ def exercise(browser,base,fake,width,theme,screenshots,label):
     n=len(fake.methods('turn/steer'));steer('rejected '+label)
     assert len(fake.methods('turn/steer'))==n,'duplicate rejection was sent again'
     fake.reject_steer=False
-    page.locator('.sdk-queued').filter(has_text='rejected '+label).get_by_role('button',name='重试引导',exact=True).click()
+    fake.delay_next_steer = label.startswith('hub-') and width == 1280
+    with page.expect_response('**/api/codex-sdk/queue') as retry:
+        page.locator('.sdk-queued').filter(has_text='rejected '+label).get_by_role('button',name='重试引导',exact=True).click()
+    assert retry.value.ok, (retry.value.status, retry.value.text())
     expect(page.locator('.sdk-queued').filter(has_text='rejected '+label)).to_have_count(0)
     # A successful receipt rechecked in the editor clears only its own fields.
     steer('rejected '+label);expect(box).to_have_value('')
