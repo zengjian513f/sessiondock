@@ -137,7 +137,9 @@ impl Plan {
             let home = roots.grok_home().ok_or_else(no_root)?;
             let projection = roots.grok_unified.as_ref().ok_or_else(no_root)?;
             let expected = projection.join("sessions").join(sid);
-            if origin != expected {
+            // Match the index's published spelling (Windows canonical paths
+            // carry a verbatim prefix that the inventory omits).
+            if text(row, "path") != crate::sessions::path_text(&expected) {
                 return Err(TrashError::new(
                     409,
                     "changed_since_inventory",
