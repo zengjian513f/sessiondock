@@ -122,7 +122,7 @@ browser ─HTTP/SSE─▶ SessionDock adapter ─local IPC─▶ sdkhost channel
   `preview=1` on the events stream omits the duplicate turn item array
   and completed tool replay from the subscriber's snapshot. Requests,
   active items and subsequent events remain live. Opening full history
-  subscribes again without a preview cursor to restore the full replay.
+  subscribes again without a preview cursor to restore completed tool cards.
   [Loading regression](../tests/sdk_loading_browser.py) holds unrelated Hub
   inventory and verifies two pages reuse the native connection without extra
   initialization, resume, turn recovery or inference. Before resuming, `thread/read` with
@@ -393,6 +393,7 @@ a native turn directly.
 | GET `/api/codex-sdk/models?uid=&refresh=` | `model/list` on the selected provider connection. The memory cache lasts 5 minutes. Without `uid`, the node can serve the saved catalog immediately from `<SESSIONDOCK_STATE_DIR>/models/codex-sdk.json`. A read of a saved catalog older than 5 minutes can query the running app-server in the background, once per node every 5 minutes even after failure. The next open uses the latest successful list. `refresh=1` bypasses both SessionDock caches and waits for `model/list`, which follows Codex's own provider cache policy. |
 | GET `/api/codex-sdk/limits?uid=` | `account/rateLimits/read`: windows, credits and earned reset cards (account-wide) |
 | POST `/api/codex-sdk/reset-credit` `{uid, credit_id?, idempotency_key}` | `account/rateLimitResetCredit/consume` for the chosen card, then a fresh read; returns `{outcome, limits}` |
+| GET `/api/codex-sdk/tool-output?uid=&agent=&turn=&item=` | Full output field or file changes of the selected active turn item |
 | POST `/api/codex-sdk/turns` `{uid, cursor?}` | `thread/turns/list`, newest first, with summary items and native pagination |
 | POST `/api/codex-sdk/rename` `{uid, agent?, name}` | `thread/name/set`; native name validation and persistence, then refresh the inventory and pending creation title |
 | POST `/api/codex-sdk/fork` `{uid, last_turn_id?, before_turn_id?}` | `thread/fork`; optional native child revert before a selected turn; returns the new identity and navigable session |
@@ -411,12 +412,24 @@ message forwarded).
 ### Event stream
 
 Each SSE `sdk` event is `{"seq", "method", "raw"}`; `raw` carries the native
-app-server params unchanged (it is an opaque key for the Hub's namespace
+app-server params with the projections below (it is an opaque key for the Hub's namespace
 rewrite). The first event is `{"type": "snapshot", "raw": {summary, turn,
 items, requests}}`: the turn in flight with its items as accumulated so far
 (deltas applied) and the open server requests. Snapshot and subscription are
 taken under one lock, so no event is missed or duplicated. `heartbeat` events
 keep proxies alive; a lagging page receives `bridge/reset` and reloads.
+
+DELTA. Completed command, function, dynamic tool and successful MCP results
+larger than 4096 UTF-8 bytes use a character-aligned tail. File changes keep
+paths and kinds. The node marks these items `sdk_tool_tail` and the browser
+fetches the selected field on disclosure. Error objects and exit codes are
+preserved. Command deltas remain live until completion. The bridge keeps
+newly completed output available through the current turn because native
+history can lag behind notifications. During cold recovery the native
+protocol requires one full turn to recover replies. The bridge projects
+completed tools before retaining the turn, and re-reads that turn only
+on demand for a recovered tool. After completion the browser uses the
+[history detail reader](history-pages.md#codex-tool-previews).
 
 DELTA: `open.raw.background_commands`, `snapshot.raw.background_commands`,
 and `bridge/backgroundCommands.raw.background_commands` describe running commands

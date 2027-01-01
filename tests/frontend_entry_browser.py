@@ -76,8 +76,8 @@ def show_sidebar(page, width):
 
 
 def verify_initial_reads(page, base, corpus, width):
-    main_route = base + "api/messages/" + quote(corpus.uid(MAIN_SID), safe="") + "?window=1"
-    retry_route = base + "api/messages/" + quote(corpus.uid(RETRY_SID), safe="") + "?window=1"
+    main_route = base + "api/messages/" + quote(corpus.uid(MAIN_SID), safe="") + "?window=1&tools=tail"
+    retry_route = base + "api/messages/" + quote(corpus.uid(RETRY_SID), safe="") + "?window=1&tools=tail"
     held = []
     failures = []
 

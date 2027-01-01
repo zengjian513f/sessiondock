@@ -279,6 +279,35 @@ pub async fn open(
     ))
 }
 
+#[derive(Deserialize)]
+pub struct ToolQuery {
+    uid: String,
+    #[serde(default)]
+    agent: String,
+    turn: String,
+    item: String,
+}
+
+pub async fn tool_output(
+    State(state): State<AppState>,
+    Query(query): Query<ToolQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let sdk = service(&state)?;
+    let thread = resolve_identity(&state, &query.uid, &query.agent, true).await?;
+    let item = sdk
+        .tool_output(&thread, &query.turn, &query.item)
+        .await
+        .map_err(rpc)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "tool_unavailable",
+                "工具记录已变化，请重新载入",
+            )
+        })?;
+    ok_raw(item)
+}
+
 pub async fn events(
     State(state): State<AppState>,
     Query(query): Query<Target>,

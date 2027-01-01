@@ -394,6 +394,7 @@ pub fn router() -> Router<AppState> {
         .route("/codex-sdk/limits", get(codex_sdk::limits))
         .route("/codex-sdk/recorded-usage", get(codex_sdk::recorded_usage))
         .route("/codex-sdk/reset-credit", post(codex_sdk::reset_credit))
+        .route("/codex-sdk/tool-output", get(codex_sdk::tool_output))
         .route("/codex-sdk/turns", post(codex_sdk_actions::turns))
         .route("/codex-sdk/fork", post(codex_sdk_actions::fork))
         .route("/codex-sdk/rename", post(codex_sdk_actions::rename))

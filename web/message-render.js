@@ -707,7 +707,20 @@ function eventDetailFrame(body) {
   return frame;
 }
 
-function addClippedPre(entry, cls, text, codePath = '', streaming = false) {
+function historyToolLoader(message) {
+  if (!message.tool_detail) return null;
+  const uid = S.sel, query = new URLSearchParams({...message.tool_detail, agent: S.agent || ''});
+  return async () => {
+    const response = await fetch(appUrl(`api/messages/${encodeURIComponent(uid)}?${query}`), {cache: 'no-store'});
+    if (!response.ok) throw new Error('工具记录已变化');
+    const detail = await response.json();
+    if (['id', 'call_id', 'turn_id', 'ts'].some(key => detail[key] !== (message[key] ?? null)))
+      throw new Error('工具记录已变化');
+    return detail;
+  };
+}
+
+function addClippedPre(entry, cls, text, codePath = '', streaming = false, result = null) {
   const pre = el('pre', cls);
   if (codePath) pre.dataset.codePath = codePath;
   if (streaming) { initToolStream(pre); appendToolStream(pre, text); }
@@ -716,17 +729,34 @@ function addClippedPre(entry, cls, text, codePath = '', streaming = false) {
   const actions = el('div', 'tool-out-actions');
   actions.appendChild(toolWrapButton(pre));
   entry.appendChild(actions);
-  if (text.length > OUT_CHARS || outputStats(text).lines > OUT_LINES) addToolExpansion(pre, actions);
+  const history = result && historyToolLoader(result);
+  const load = result?.loadOutput || (history && (async () => (await history()).text));
+  if (load || text.length > OUT_CHARS || outputStats(text).lines > OUT_LINES)
+    addToolExpansion(pre, actions, load, result?.diffOnly);
   return pre;
 }
 
-function addToolExpansion(pre, actions) {
-  const expandLabel = '展开全文';
+function addToolExpansion(pre, actions, load = null, diffOnly = false) {
+  const expandLabel = diffOnly ? '查看差异' : '展开全文';
   pre.classList.add('collapsed-output');
   queuePreviewTail(pre);
   const more = el('button', 'more', expandLabel);
   let expanded = false;
-  more.onclick = () => {
+  const preview = load ? pre.textContent : '';
+  more.onclick = async () => {
+    if (load && !expanded) {
+      more.disabled = true;
+      more.textContent = '载入中…';
+      try {
+        const full = await load();
+        if (!pre.isConnected) return;
+        setToolOutput(pre, full);
+        pre.scrollTop = 0;
+      } catch {
+        more.textContent = '载入失败，点击重试';
+        return;
+      } finally { more.disabled = false; }
+    } else if (load) setToolOutput(pre, preview);
     expanded = !expanded;
     pre.classList.toggle('collapsed-output', !expanded);
     if (!expanded) queuePreviewTail(pre);
@@ -751,7 +781,7 @@ function toolEntry(m) {
         entry.appendChild(head);
       }
       addClippedPre(entry, 'tool-out' + (m.error ? ' err' : ''),
-                    m.text, toolOutputPath(m));
+                    m.text, toolOutputPath(m), false, m);
     }
     if (m.media?.length) entry.insertAdjacentHTML('beforeend', mediaGallery(m.media, m.media_more));
     entry.insertAdjacentHTML('beforeend', nativeFileLinks(m.native_files));
@@ -862,7 +892,9 @@ function toolResultLabel(r, complete, stats) {
   const status = [complete ? (r.error ? '✗ 出错' : '✓ 完成') : '运行中…'];
   if (Number.isInteger(r.exit_code)) status.push(`exit ${r.exit_code}`);
   if (Number.isFinite(+r.duration_s)) status.push(formatDuration(+r.duration_s * 1000));
-  status.push(stats.lines > 1 ? `${stats.lines.toLocaleString()} 行`
+  if (r.diffOnly) status.push('文件列表');
+  else if (r.loadOutput || r.tool_detail) status.push('尾部预览');
+  else status.push(stats.lines > 1 ? `${stats.lines.toLocaleString()} 行`
     : `${stats.chars.toLocaleString()} 字符`);
   return status.join(' · ');
 }
@@ -874,8 +906,8 @@ function appendToolResult(entry, r, m) {
   if (!appendAgyOutputPreview(entry, r)) {
     entry.appendChild(el('div', 'tool-status' + (r.error ? ' err' : ''), toolResultLabel(r, entry._toolComplete, outputStats(r.text || ''))));
     if (r.error) entry.classList.add('has-status-err');
-    if (String(r.text || '').trim()) {
-      const pre = addClippedPre(entry, 'tool-out' + (r.error ? ' err' : ''), r.text, toolOutputPath(m), m.streamOutput);
+    if (r.tool_detail || r.loadOutput || String(r.text || '').trim()) {
+      const pre = addClippedPre(entry, 'tool-out' + (r.error ? ' err' : ''), r.text, toolOutputPath(m), m.streamOutput, r);
       if (m.name === 'shell') pre._outputCommand = m.text;
     }
   }
@@ -1095,7 +1127,9 @@ function fileChangeNode(m) {
   // existing summary/argument toggle so all native fields remain inspectable.
   if (m.native_type === 'PLANNER_RESPONSE') n.appendChild(toolEntry(m));
   const body = el('div', 'file-change-list');
-  for (const change of m.changes) {
+  const loadChanges = historyToolLoader(m);
+  let detail;
+  for (let [index, change] of m.changes.entries()) {
     const card = el('section', 'file-change-card');
     const path = change.new_path ? `${change.path} → ${change.new_path}` : change.path;
     const complete = change.before_complete || change.after_complete;
@@ -1140,8 +1174,34 @@ function fileChangeNode(m) {
       if (button) paintInlineFileDiff(card, change, button.dataset.diffView);
     };
     setInlineFileDiffWrap(card, true);
-    paintInlineFileDiff(card, change, 'unified');
-    queuePreviewTail(diffBody);
+    if (loadChanges) {
+      const toolbar = card.querySelector('.file-change-toolbar');
+      toolbar.hidden = diffBody.hidden = true;
+      const show = el('button', 'more file-diff-load', '查看差异');
+      show.type = 'button';
+      show.onclick = async () => {
+        show.disabled = true;
+        show.textContent = '载入中…';
+        try {
+          detail ||= loadChanges();
+          const full = (await detail).changes[index];
+          if (full.path !== change.path || !card.isConnected) throw new Error();
+          change = full;
+          toolbar.hidden = diffBody.hidden = false;
+          paintInlineFileDiff(card, change, 'unified');
+          queuePreviewTail(diffBody);
+          show.remove();
+        } catch {
+          detail = null;
+          show.disabled = false;
+          show.textContent = '载入失败，点击重试';
+        }
+      };
+      card.appendChild(show);
+    } else {
+      paintInlineFileDiff(card, change, 'unified');
+      queuePreviewTail(diffBody);
+    }
     body.appendChild(card);
   }
   n.appendChild(body);

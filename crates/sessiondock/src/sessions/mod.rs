@@ -248,6 +248,9 @@ pub struct MessageQuery {
     pub append: String,
     pub window: String,
     pub preview_batch: String,
+    pub tools: String,
+    pub tool_index: Option<usize>,
+    pub tool_end: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -675,4 +678,9 @@ fn published_entry(prepared: &Prepared) -> Option<&CandidateRef> {
     } else {
         index.agent(&prepared.request.uid, &prepared.request.agent)
     }
+}
+
+/// A display tail must start on a UTF-8 boundary even for multi-byte output.
+pub(crate) fn tool_tail(text: &str) -> &str {
+    &text[text.ceil_char_boundary(text.len().saturating_sub(4096))..]
 }

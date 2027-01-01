@@ -1002,8 +1002,23 @@ const CodexSdkView = {
       old._sdkMessage = decoratedMessage;
       return;
     }
+    if (item.sdk_tool_tail) {
+      const result = message.result || message;
+      const query = new URLSearchParams({uid: this.uid, agent: this.agent || '',
+        turn: item.sdk_turn_id || this.turn?.id, item: item.id});
+      result.loadOutput = async () => {
+        const response = await fetch(appUrl(`api/codex-sdk/tool-output?${query}`), {cache: 'no-store'});
+        if (!response.ok) throw new Error('工具记录已变化');
+        const {raw} = await response.json();
+        return item.type === 'fileChange' ? raw.map(change => change.diff || '').join('\n') : SDK_JSON(raw);
+      };
+      if (item.type === 'fileChange') {
+        result.text = message.text;
+        result.diffOnly = true;
+      }
+    }
     message.status = item.status;
-    if (old && item.type === 'commandExecution' && updateCommandOutput(old, message, appended, streamDelta)) {
+    if (old && !item.sdk_tool_tail && item.type === 'commandExecution' && updateCommandOutput(old, message, appended, streamDelta)) {
       old._updateMessageHeader?.(message);
       old._sdkMessage = decoratedMessage;
       old._sdkToolMessage = message;

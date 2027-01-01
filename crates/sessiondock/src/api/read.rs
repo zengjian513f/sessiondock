@@ -153,6 +153,15 @@ pub async fn messages(
     headers: HeaderMap,
 ) -> Result<JsonBytes, ApiError> {
     let Query(query) = query.map_err(query_error)?;
+    if let (Some(index), Some(end)) = (query.tool_index, query.tool_end) {
+        return state
+            .reader
+            .run(move |store| {
+                let snapshot = store.snapshot(&uid, &query.agent)?;
+                Ok(JsonBytes::new(&snapshot.tool_detail(index, end)?))
+            })
+            .await;
+    }
     if query.window == "preview" && query.agent.is_empty() && query.append.is_empty() {
         return state
             .reader
@@ -290,6 +299,7 @@ async fn codex_prompt_field(
 /// ignore unrelated query parameters.
 #[derive(Deserialize)]
 pub struct PageQuery {
+    tools: Option<String>,
     cursor: String,
     #[serde(default)]
     agent: String,
@@ -369,6 +379,7 @@ pub async fn history_page(
 ) -> Result<Response, ApiError> {
     page_response(state, query, move |store, resources, query| {
         let options = crate::sessions::HistoryPageOptions {
+            tool_tails: query.tools.as_deref() == Some("tail"),
             backward: query.direction.as_deref() == Some("backward"),
             limit: query.limit,
         };
@@ -422,6 +433,7 @@ pub async fn media_page(
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct ViewQuery {
+    tools: String,
     uid: String,
     agent: String,
     start: u64,
@@ -432,6 +444,7 @@ pub struct ViewQuery {
 impl ViewQuery {
     fn cursor(&self) -> MessageQuery {
         MessageQuery {
+            tools: self.tools.clone(),
             agent: self.agent.clone(),
             start: self.start,
             head: self.head.clone(),
@@ -486,6 +499,7 @@ fn packet(body: MessageBody, prompt: Option<Value>, requested: MessageQuery) -> 
         start: body.end(),
         head: body.head().into(),
         anchor: body.anchor().into(),
+        tools: requested.tools,
         agent: requested.agent,
         window: "1".into(),
         ..Default::default()

@@ -96,6 +96,8 @@ def build_corpus(root):
         if name == "AskUserQuestion" and arguments["questions"]:
             rows.append(codex_row("response_item", {"type": "function_call_output", "call_id": f"c{index}", "turn_id": "turn-tools",
                         "output": {"answers": {"first": {"answers": ["A", " ", "B"]}, "empty": {"answers": []}, "third": " C "}}}))
+    rows.append(codex_row("response_item", {"type": "function_call_output", "call_id": "large",
+        "turn_id": "turn-tools", "output": "仅全文可见" + "测试行\n" * 900 + "工具末行"}))
     for index, result in enumerate([
         [{"type": "text", "text": "Script completed\nOutput:\n" + json.dumps({"output": "actual command failed", "exit_code": 2, "wall_time_seconds": .25})},
          {"type": "text", "text": "extra wrapper tail"}],
@@ -183,6 +185,20 @@ def browser_check(corpus, base, screenshots=None):
                 expect(page.locator("#msgs")).to_contain_text("old.rs → moved.rs")
                 card = page.locator("#msgs .file-change-card").filter(has_text="edited.rs").first
                 expect(card).to_contain_text("片段")
+                if source == 'codex':
+                    expect(card).not_to_contain_text("new value")
+                    output = page.locator('#msgs .tool-entry').filter(has_text='工具末行').first
+                    expect(output).not_to_contain_text('仅全文可见')
+                    tail = output.locator('.tool-out').text_content()
+                    assert 4092 <= len(tail.encode()) <= 4096 and '�' not in tail
+                    if screenshots:
+                        output.scroll_into_view_if_needed()
+                        page.screenshot(path=str(screenshots/'history-tail.png'))
+                    output.get_by_text('展开全文', exact=True).click()
+                    expect(output).to_contain_text('仅全文可见')
+                    output.get_by_text('收起', exact=True).click()
+                    expect(output).not_to_contain_text('仅全文可见')
+                    card.locator('.file-diff-load').click()
                 expect(card).to_contain_text("new value")
                 card.locator('[data-diff-view="split"]').click()
                 expect(card.locator('[data-diff-view="split"]')).to_have_attribute("aria-pressed", "true")
@@ -194,6 +210,18 @@ def browser_check(corpus, base, screenshots=None):
                     page.screenshot(path=str(screenshots / f"{source}-1280-light.png"), full_page=True)
                 print(f"PASS Chromium {source}: existing legacy diff cards and split view")
             page.set_viewport_size({"width": 390, "height": 844})
+            page.emulate_media(color_scheme='dark')
+            page.locator(f'#side .item[data-uid="{uid(corpus, "codex")}"]').click()
+            expand_tool_process()
+            card = page.locator("#msgs .file-change-card").filter(has_text="edited.rs").first
+            expect(card.locator('.file-change-toolbar')).not_to_be_visible()
+            card.scroll_into_view_if_needed()
+            if screenshots: page.screenshot(path=str(screenshots/'history-mobile.png'))
+            card.locator('.file-diff-load').click()
+            expect(card).to_contain_text("new value")
+            if screenshots: page.screenshot(path=str(screenshots/'history-mobile-open.png'))
+            page.locator('.mobile-back').click()
+            page.emulate_media(color_scheme='light')
             # Crossing the breakpoint intentionally opens the mobile list;
             # enter detail using its normal visible session navigation.
             page.locator(f'#side .item[data-uid="{uid(corpus, "grok")}"]').click()

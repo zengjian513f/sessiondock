@@ -620,7 +620,7 @@ impl ViewSnapshot {
     ) -> Result<MessageBody, SessionError> {
         validate_message_query(query)?;
         let selection = select_batch(self, query, Some(pages))?;
-        body::message_body(self, selection, media, files, pages)
+        body::message_body(self, selection, media, files, pages, query.tools == "tail")
     }
 
     pub(crate) fn valid_checkpoint(&self, query: &MessageQuery) -> bool {

@@ -43,6 +43,9 @@ struct State {
     /// Last observed terminal outcome, without retaining completed turn items.
     last_turn: Value,
     items: IndexMap<String, Value>,
+    // Newly completed notifications need not have reached native history yet.
+    // Only retain these bodies until the end of this turn.
+    tool_bodies: IndexMap<String, Value>,
     background: super::background::Background,
     /// Open server requests keyed by the JSON spelling of their id.
     requests: IndexMap<String, Request>,
@@ -163,6 +166,14 @@ impl LiveThread {
             .as_ref()
             .and_then(|turn| turn["id"].as_str())
             .map(str::to_string)
+    }
+
+    pub(super) fn tool_body(&self, turn: &str, id: &str) -> Option<Value> {
+        let state = self.state.lock().expect("live");
+        if state.turn.as_ref()?["id"] != turn {
+            return None;
+        }
+        state.tool_bodies.get(id).cloned()
     }
 
     pub(super) fn missing_active_turn(&self) -> Option<u64> {
@@ -376,6 +387,24 @@ impl LiveThread {
             item["sdk_active"] = json!(method == "item/started");
             if turn_id.is_string() {
                 item["sdk_turn_id"] = turn_id;
+            }
+        }
+        if matches!(
+            method,
+            "turn/started" | "turn/completed" | "thread/reverted"
+        ) {
+            state.tool_bodies.clear();
+            if let Some(turn) = params.get_mut("turn") {
+                super::tool_output::compact_turn(turn);
+            }
+        } else if matches!(method, "item/started" | "item/completed")
+            && let Some(id) = params["item"]["id"].as_str().map(str::to_owned)
+        {
+            state.tool_bodies.shift_remove(&id);
+            if method == "item/completed"
+                && let Some(full) = super::tool_output::compact(&mut params["item"])
+            {
+                state.tool_bodies.insert(id, full);
             }
         }
         let previous = state.capacity.summary();

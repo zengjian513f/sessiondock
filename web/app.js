@@ -1275,6 +1275,7 @@ async function fetchMessageBody(uid, opts = {}) {
     if (opts.before) p.set('start', opts.before);
   } else if (opts.windowed) p.set('window', '1');
   const traceId = requestId();
+  if (!opts.preview && uid.startsWith('codex:')) p.set('tools', 'tail');
   const url = `api/messages/${encodeURIComponent(uid)}?${p}`;
   const started = performance.now();
   const timing = {};
@@ -1908,6 +1909,7 @@ function watchSession(uid, agent = S.agent) {
   const p = new URLSearchParams({ uid, start: e.end, head: e.version.head,
     anchor: e.anchor || '', page: AUDIT_PAGE_ID, connection: connectionId });
   if (agent) p.set('agent', agent);
+  if (uid.startsWith('codex:')) p.set('tools', 'tail');
   const es = new EventSource(appUrl('api/watch?' + p));
   _es = es;
   _esUid = uid;
@@ -4438,6 +4440,7 @@ async function fetchHistoryPage(uid, agent, cursor, signal, partial, mode = 'all
     query.set('resume', JSON.stringify(partial.resume));
     query.set('next', partial.head);
   }
+  if (uid.startsWith('codex:')) query.set('tools', 'tail');
   const url = `api/messages/${encodeURIComponent(uid)}/page`;
   const traceId = requestId();
   browserAuditEvent('http.request.started', {url, method: 'GET', agent: agent || '',

@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import tempfile
 
-from sdk_ui_fixtures import start_sdk
+from sdk_ui_fixtures import reveal_sdk_tool, start_sdk
 from playwright.sync_api import expect, sync_playwright
 from codex_sdk_browser import THREAD, build, server
 from codex_sdk_controls_browser import ControlsServer
@@ -29,8 +29,12 @@ class RecoveryServer(ControlsServer):
             self.recovered.append({'id': f'progress-{index}', 'type': 'agentMessage',
                 'text': f'后台进度 {index:02d} / persisted while away，继续核对实际结果。',
                 'phase': 'commentary'})
+        self.output = '完整输出的开头' + '历史进度记录\n' * 800 + '回放结束'
+        self.recovered.insert(-1, {'type': 'commandExecution', 'id': 'saved-tool',
+            'command': 'check-history', 'status': 'completed', 'aggregatedOutput': self.output})
         with self.rollout.open('a') as native:
             for item in self.recovered:
+                if item['type'] == 'commandExecution': continue
                 row = codex_message('user' if item['type'] == 'userMessage' else 'assistant',
                                     PROMPT if item['type'] == 'userMessage' else item['text'])
                 row['payload']['internal_chat_message_metadata_passthrough'] = {'turn_id': TURN}
@@ -92,6 +96,20 @@ def exercise(browser, binary, root, width, theme, screenshots):
             'nodes => nodes.map(n => n.dataset.sdkItem)') == [f'progress-{index}' for index in range(48)]
         assert page.locator('.sdk-msgs').inner_text().count('后台进度 00 /') == 1
         assert page.locator('.sdk-msgs').inner_text().count('后台进度 47 /') == 1
+        tool = live.locator('[data-sdk-item="saved-tool"]')
+        reveal_sdk_tool(tool)
+        expect(tool).to_contain_text('回放结束')
+        expect(tool).not_to_contain_text('完整输出的开头')
+        assert page.evaluate("CodexSdkView.turn.items.find(i => i.id==='saved-tool').aggregatedOutput.length < 4096")
+        more = tool.get_by_text('展开全文', exact=True)
+        page.route('**/api/codex-sdk/tool-output?*', lambda route: route.fulfill(status=503), times=1)
+        more.click()
+        expect(tool).to_contain_text('回放结束')
+        tool.get_by_text('载入失败，点击重试').click()
+        expect(tool.locator('.tool-out')).to_have_text(fake.output)
+        tool.get_by_text('收起', exact=True).click()
+        expect(tool).not_to_contain_text('完整输出的开头')
+        page.screenshot(path=str(screenshots/f'{width}-{theme}-tool.png'))
         status = page.locator('.sdk-pane .sdk-status')
         expect(status).to_have_text('处理中')
         assert status.evaluate('e => e.scrollWidth <= e.clientWidth + 1')

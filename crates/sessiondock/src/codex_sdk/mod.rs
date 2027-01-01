@@ -27,6 +27,7 @@ mod queue;
 mod receipts;
 mod retention;
 mod stopping;
+mod tool_output;
 pub(crate) mod usage;
 pub(crate) mod websocket;
 
@@ -1105,7 +1106,7 @@ impl Inner {
             // to recover both its expectedTurnId and the items written before
             // this bridge attached. The browser replaces that native turn's
             // history with these items; summary view omits its replies/tools.
-            let turns = connection
+            let mut turns = connection
                 .request(
                     "thread/turns/list",
                     json!({
@@ -1114,7 +1115,14 @@ impl Inner {
                     }),
                 )
                 .await?;
-            if let Some(turn) = turns["data"].as_array().and_then(|turns| turns.first()) {
+            if let Some(turn) = turns
+                .get_mut("data")
+                .and_then(Value::as_array_mut)
+                .and_then(|turns| turns.first_mut())
+            {
+                // Summary lacks replies. Drop completed tool bodies as soon as
+                // the full native reply arrives, before cloning for replay.
+                tool_output::compact_turn(turn);
                 thread.recover_active_turn(revision, turn);
                 for item in turn["items"].as_array().into_iter().flatten() {
                     self.queue.consumed(

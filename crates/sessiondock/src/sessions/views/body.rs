@@ -108,15 +108,20 @@ pub(super) fn message_body(
     media: &MediaStore,
     files: Option<&FileService>,
     pages: &PageStore,
+    tool_tails: bool,
 ) -> Result<MessageBody, SessionError> {
     let (head, split, tail) = super::batch_fields_without_presentation(snapshot, &selection);
     let view = &snapshot.view;
-    let msg_bytes = selection.selected.iter().fold(0usize, |acc, item| {
-        let len = view
-            .entry(item.index, item.event)
-            .map_or(256, |entry| entry.message_len);
-        acc.saturating_add(len).saturating_add(1)
-    });
+    let msg_bytes = if tool_tails {
+        0
+    } else {
+        selection.selected.iter().fold(0usize, |acc, item| {
+            let len = view
+                .entry(item.index, item.event)
+                .map_or(256, |entry| entry.message_len);
+            acc.saturating_add(len).saturating_add(1)
+        })
+    };
     let mut open = Vec::with_capacity(
         msg_bytes
             .saturating_add(selection.selected.len().saturating_mul(16))
@@ -134,6 +139,7 @@ pub(super) fn message_body(
         files,
         pages,
         &mut open,
+        tool_tails,
     )?;
     open.extend_from_slice(b",\"presentation\":");
     super::write_presentation_plan(&mut open, &selection.selected, split)
@@ -176,8 +182,10 @@ pub(crate) fn write_messages(
     files: Option<&FileService>,
     pages: &PageStore,
     out: &mut Vec<u8>,
+    tool_tails: bool,
 ) -> Result<(), SessionError> {
     let view = &snapshot.view;
+    let tool_tails = tool_tails && snapshot.is_codex();
     // Per-request projection for the messages that need it, in one batch
     // (one descriptor registration, like the whole-batch projection).
     let mut msg_bytes = 0usize;
@@ -198,7 +206,9 @@ pub(crate) fn write_messages(
             }
         }
     }
-    out.reserve(msg_bytes.saturating_add(512));
+    if !tool_tails {
+        out.reserve(msg_bytes.saturating_add(512));
+    }
     let projected = if special.is_empty() {
         Vec::new()
     } else {
@@ -237,7 +247,8 @@ pub(crate) fn write_messages(
                 Slot::Leaf(local) => view.parsed.encoded.message(local).is_some(),
                 Slot::Rename => false,
             };
-        if !special && retained {
+        let preview = tool_tails.then(|| tool_preview(item)).flatten();
+        if !special && retained && preview.is_none() {
             match run {
                 Some((from, Slot::Inherited(last))) if slot == Slot::Inherited(last + 1) => {
                     run = Some((from, slot));
@@ -265,14 +276,16 @@ pub(crate) fn write_messages(
             out.push(b',');
         }
         first = false;
-        if special {
-            let (_, images) = projected.next().expect("peeked");
-            let mut message = (*item.event.message).clone();
-            if !images.is_empty() {
-                message["media"] = json!(images);
-            }
-            if let Some(more) = pages::media_more(snapshot, item, Some(pages))? {
-                message["media_more"] = more;
+        if special || preview.is_some() {
+            let mut message = preview.unwrap_or_else(|| (*item.event.message).clone());
+            if special {
+                let (_, images) = projected.next().expect("peeked");
+                if !images.is_empty() {
+                    message["media"] = json!(images);
+                }
+                if let Some(more) = pages::media_more(snapshot, item, Some(pages))? {
+                    message["media_more"] = more;
+                }
             }
             serde_json::to_writer(&mut *out, &message).map_err(serialize_error)?;
         } else {
@@ -282,4 +295,69 @@ pub(crate) fn write_messages(
     flush(&mut run, out);
     out.push(b']');
     Ok(())
+}
+
+impl ViewSnapshot {
+    fn is_codex(&self) -> bool {
+        self.view.meta["uid"]
+            .as_str()
+            .is_some_and(|uid| uid.starts_with("codex:"))
+    }
+
+    // Re-resolve against this branch. An index alone can move after a
+    // rollback or a synthetic rename. Never return an arbitrary event.
+    pub(crate) fn tool_detail(&self, index: usize, end: u64) -> Result<Value, SessionError> {
+        if self.is_codex()
+            && let Some(event) = self.view.message_at(index)
+            && event.end == end
+        {
+            let m = &event.message;
+            let mut result =
+                json!({"id":m["id"],"call_id":m["call_id"],"turn_id":m["turn_id"],"ts":m["ts"]});
+            match m["role"].as_str() {
+                Some("tool_result") => result["text"] = m["text"].clone(),
+                Some("tool") if m["changes"].is_array() => result["changes"] = m["changes"].clone(),
+                _ => return Err(SessionError::new(409, "工具记录已变化，请重新载入")),
+            }
+            return Ok(result);
+        }
+        Err(SessionError::new(409, "工具记录已变化，请重新载入"))
+    }
+}
+
+fn tool_preview(item: &Selected<'_>) -> Option<Value> {
+    let m = &item.event.message;
+    let text = m["text"].as_str().unwrap_or_default();
+    let changes = match m["role"].as_str()? {
+        "tool_result" if text.len() > 4096 => None,
+        "tool" => Some(m["changes"].as_array().filter(|rows| !rows.is_empty())?),
+        _ => return None,
+    };
+    // Copy metadata only. In particular do not clone a large patch input
+    // or output just to replace it with the preview.
+    let mut result = Value::Object(
+        m.as_object()?
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "text" | "changes"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
+    result["tool_detail"] = json!({"tool_index":item.index,"tool_end":item.event.end});
+    if let Some(changes) = changes {
+        result["changes"] = changes
+            .iter()
+            .map(|c| {
+                json!({
+                    "path":c["path"],"new_path":c["new_path"],"operation":c["operation"],
+                    "before_complete":c["before_complete"],"after_complete":c["after_complete"],
+                    "added":c["added"],"removed":c["removed"],
+                })
+            })
+            .collect::<Vec<_>>()
+            .into();
+        result["text"] = json!("");
+    } else {
+        result["text"] = json!(crate::sessions::tool_tail(text));
+    }
+    Some(result)
 }

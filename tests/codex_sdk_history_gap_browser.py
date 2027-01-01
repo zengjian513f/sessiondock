@@ -18,7 +18,7 @@ from hub_fixtures import Hub, free_port
 from media_browser import PNG, image
 from node_auth_fixtures import TOKEN, node_env
 from sdk_selection_fixtures import snapshots
-from sdk_ui_fixtures import start_sdk
+from sdk_ui_fixtures import reveal_sdk_tool, start_sdk
 
 OLD = '不是，你要进行系统复核。这是很早的输入，必须留在历史缺口里面。'
 TURN = 'long-active-turn'
@@ -170,6 +170,37 @@ def exercise_preview(browser, base, daemon, shots, label, corpus):
         page.wait_for_function('atBottom(CodexSdkView.box)')
         if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-preview.png'), full_page=True)
         daemon.emit('item/completed', item=new)
+        tool_id = f'large-{label}-{width}'
+        output = '仅全文可见' + '工具的输出行\n' * 500 + '失败原因'
+        command = {'id': tool_id, 'type': 'commandExecution', 'command': 'check-output'}
+        daemon.emit('item/started', item={**command, 'status': 'inProgress'})
+        daemon.emit('item/completed', item={**command, 'status': 'failed', 'exitCode': 7,
+                                            'aggregatedOutput': output})
+        tool = page.locator(f'[data-sdk-item="{tool_id}"]')
+        expect(tool).to_contain_text('exit 7')
+        tail = page.evaluate("id => CodexSdkView.items.get(id).aggregatedOutput", tool_id)
+        assert 4092 <= len(tail.encode()) <= 4096 and output.endswith(tail)
+        reveal_sdk_tool(tool)
+        expect(tool).not_to_contain_text('仅全文可见')
+        more = tool.get_by_text('展开全文', exact=True)
+        more.scroll_into_view_if_needed()
+        if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-tool.png'))
+        more.click()
+        expect(tool.locator('pre.tool-out')).to_have_text(output)
+        tool.get_by_text('收起', exact=True).click()
+        expect(tool.locator('pre.tool-out')).to_have_text(tail)
+        diff_id = f'diff-{label}-{width}'
+        patch = {'id': diff_id, 'type': 'fileChange', 'changes': [
+            {'kind': {'type': 'update'}, 'path': 'sample.txt', 'diff': '@@ -1 +1 @@\n-before\n+after'}]}
+        daemon.emit('item/started', item={**patch, 'status': 'inProgress', 'changes': []})
+        daemon.emit('item/completed', item={**patch, 'status': 'completed'})
+        card = page.locator(f'[data-sdk-item="{diff_id}"]')
+        expect(card).to_contain_text('sample.txt')
+        reveal_sdk_tool(card)
+        expect(card).not_to_contain_text('+after')
+        card.get_by_text('查看差异', exact=True).click()
+        expect(card.locator('pre.tool-out')).to_contain_text('+after')
+        if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-diff.png'))
         if label == 'hub' and width == 675:
             daemon.emit('turn/completed', turn={'id': TURN, 'status': 'completed'})
             expect(status).to_have_text('就绪')

@@ -119,6 +119,20 @@ checkpoint or reintroduce an unread badge. Cursor changes arriving during an
 in-flight summary retain the latest checkpoint and reconcile it after that
 request finishes, without requiring another event.
 
+## Codex tool previews
+
+DELTA. The browser requests `tools=tail` for Codex history, gap pages and
+watch updates. Each tool result carries at most the last 4096 UTF-8 bytes
+starting at a character boundary. Status, timing and exit code remain visible.
+File change cards initially contain paths, operations and line counts.
+`tool_detail` supplies `tool_index` and `tool_end` for a read of that individual
+record via `GET /api/messages/{uid}` with the same agent. The browser checks
+the returned message identity before displaying output or diffs. A failed
+read can be retried without losing the preview or changing the live cursor.
+Ordinary API reads without this option, native records, search and page
+selection retain full content and original positions. See also
+[active SDK tools](codex-sdk.md#event-stream).
+
 ## Large Codex text preview
 
 DELTA. On a node advertising `codex_preview`, the web CLI and SDK views

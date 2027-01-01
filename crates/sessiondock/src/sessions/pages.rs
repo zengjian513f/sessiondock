@@ -19,6 +19,7 @@ const GRANT_TTL: Duration = Duration::from_secs(10 * 60);
 pub const DEFAULT_PAGE_EVENTS: usize = 2000;
 #[derive(Default)]
 pub(crate) struct HistoryPageOptions {
+    pub tool_tails: bool,
     pub backward: bool,
     pub limit: Option<usize>,
 }
@@ -647,7 +648,15 @@ impl ViewSnapshot {
         let (selected, page) = self.page_selection(&grant, token, pages, options)?;
         let mut body = Vec::new();
         body.extend_from_slice(b"{\"messages\":");
-        super::views::body::write_messages(self, &selected, media, files, pages, &mut body)?;
+        super::views::body::write_messages(
+            self,
+            &selected,
+            media,
+            files,
+            pages,
+            &mut body,
+            options.tool_tails,
+        )?;
         body.extend_from_slice(b",\"page\":");
         serde_json::to_writer(&mut body, &page)
             .map_err(|_| SessionError::new(500, "历史页响应序列化失败"))?;

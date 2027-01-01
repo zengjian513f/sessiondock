@@ -239,17 +239,25 @@ def main():
                 expect(page.locator("#msgs")).to_contain_text("LATEST TURN QUESTION")
                 latest=snapshot()
                 assert len(latest["text"])==247 and latest["partial"]["tail"]==242
-                assert sum(text.startswith("LATEST TURN RESULT") for text in latest["text"])==120
+                assert latest["text"].count("z" * 4096)==120
                 process=page.locator("#msgs .turn-process.folded .fold-toggle")
                 if process.count():
                     process.first.click()
                 group=page.locator("#msgs .grp").last
                 group.locator(":scope > .fold-preview .fold-toggle").click()
                 expect(group.locator(":scope > .tool-entry")).to_have_count(120)
+                expect(group).not_to_contain_text("LATEST TURN RESULT")
+                assert not any("tool_index=" in url for url in requests[start:])
+                for index in (0,119):
+                    entry=group.locator(":scope > .tool-entry").nth(index)
+                    entry.get_by_text("展开全文",exact=True).click()
+                    expect(entry.locator(".tool-out")).to_have_text(f"LATEST TURN RESULT {index:04d} " + "z"*8192)
+                assert sum("tool_index=" in url for url in requests[start:])==2
+                assert snapshot()==latest
                 expect(group).to_contain_text("LATEST TURN RESULT 0000")
                 expect(group).to_contain_text("LATEST TURN RESULT 0119")
                 assert not any("/page?" in url for url in requests[start:])
-                print("PASS latest turn: question, all 120 tool calls/results and answer available on opening",flush=True)
+                print("PASS latest turn: question, 120 tool tails, two exact disclosures on demand, checkpoint unchanged",flush=True)
 
                 select("claude-queue-window", "QUEUE LATEST ANSWER")
                 expect(page.locator("#msgs")).to_contain_text("QUEUE LATEST QUESTION")
@@ -468,7 +476,7 @@ def main():
                 # An explicit window reload is a reset, not an append-safe gap
                 # splice. Delay its real response and accept a newer SSE first.
                 mode["error"]=410;click_page();settled()
-                reload_pattern="**/api/messages/*?window=1"
+                reload_pattern="**/api/messages/*?window=1&tools=tail"
                 def hold_reload(request):
                     held.append((request,request.fetch()))
                 page.route(reload_pattern,hold_reload)
@@ -528,9 +536,9 @@ def main():
                         response=route.fetch()
                         opening.append(response.body())
                         route.fulfill(response=response)
-                    page.route("**/api/messages/*?window=1",capture_open)
+                    page.route("**/api/messages/*?window=1&tools=tail",capture_open)
                     select(name,marker)
-                    page.unroute("**/api/messages/*?window=1",capture_open)
+                    page.unroute("**/api/messages/*?window=1&tools=tail",capture_open)
                     assert len(opening)==1
                     wire=json.loads(opening[0])
                     recent=snapshot()
@@ -594,7 +602,7 @@ def main():
                 expect(page.locator('#msgs .turn-process[data-interrupted="true"]')).to_have_count(1)
                 assert not errors,errors
                 assert all(url.startswith(base+"/") for url in requests),requests
-                assert all("/page?" in url or "window=1" in url or "start=" in url for url in requests if "/api/messages/" in url), "unbounded full-history fetch occurred"
+                assert all("/page?" in url or "window=1" in url or "start=" in url or "tool_index=" in url for url in requests if "/api/messages/" in url), "unbounded full-history fetch occurred"
                 assert native_bytes(corpus.root)==expected_native,"native bytes changed outside owned test mutations"
                 print("PASS history pages: bounded ordered pages, exact agent scope, HTTP/render/reload SSE races, cancelled prepared render preserves selected view/DOM, activity-only/covered interruption, invalid payload preservation, stale view/reset responses discarded, explicit404/409/410 recovery, mobile gap anchor, console, no full-history fetch")
             finally:

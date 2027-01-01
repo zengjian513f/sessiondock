@@ -1780,7 +1780,7 @@ pre.event-detail-body { white-space: pre-wrap; overflow-wrap: anywhere; font-fam
 .file-change-head i { font: 600 11px/1 var(--terminal-font); font-style: normal; }
 .file-change-head i.add { color: var(--diff-add-fg); }
 .file-change-head i.del { color: var(--diff-del-fg); }
-.file-change-toolbar { display: flex; flex: none; gap: 2px; margin: -3px -5px -3px 1px; }
+.file-change-toolbar:not([hidden]) { display: flex; flex: none; gap: 2px; margin: -3px -5px -3px 1px; }
 :is(.file-change-toolbar, .mermaid-toolbar) button {
   padding: 3px 7px; border: 1px solid transparent; border-radius: 5px;
   background: transparent; color: var(--muted); font: inherit; font-size: 12px; line-height: 1.35; cursor: pointer;
