@@ -138,6 +138,10 @@ Each earlier-page click adds up to 200 more texts. Empty ranges do not
 end a batch. Excess texts stay buffered for the next click. Preview
 commentary stays expanded because these fragments omit turn boundaries.
 A failed read leaves the displayed history available for retry.
+In SDK preview mode the text ranges own history. Since these ranges lack
+native item IDs, only active items from the current turn snapshot are
+rendered alongside them. Incoming starts and streaming deltas remain live
+across backfills. Full history restores the normal native-item join.
 A preview never establishes an append checkpoint, media capability, SSE
 subscription or ordinary page cursor. Each message carries its page's
 `preview_end` for [file link resolution](files.md). Draft identity and

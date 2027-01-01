@@ -570,9 +570,11 @@ const CodexSdkView = {
         message.turn_id && message.turn_id !== turnId);
     const crossesGap = firstTailItem && !startsInTail && (nativeStart < tailStart || firstTailItem.role !== 'user'
       || !firstTailItem.native_item_id || firstTailItem.native_item_id !== replayUser?.id);
-    this.replayOmitted = new Set();
     this.messageTimeReplayStart = null;
-    if (crossesGap || (turnId && nativeStart < 0)) {
+    // Preview ranges omit native item IDs and turn boundaries. Keep the
+    // snapshot exclusions across backfills, without hiding later events.
+    if (!partial?.preview) this.replayOmitted = new Set();
+    if (!partial?.preview && (crossesGap || (turnId && nativeStart < 0))) {
       // A turn can span hours and the omitted middle. Turn identity alone does
       // not locate its replay relative to the history gap. Join at an actual
       // native item in the loaded tail, retaining all history before that item.
@@ -593,7 +595,7 @@ const CodexSdkView = {
       // history until an identifiable overlap arrives; never relocate replay
       // before the gap into the live tail or discard loaded native messages.
       if (crossesGap && !joined) this.replayOmitted = new Set(items.map(item => item.id));
-    } else if (nativeStart >= 0) {
+    } else if (!partial?.preview && nativeStart >= 0) {
       this.messageTimeReplayStart = nativeStart;
       messages = messages.slice(0, nativeStart);
       tailComplete = true;
@@ -645,11 +647,17 @@ const CodexSdkView = {
     job.timer = setTimeout(drain, 0);
   },
 
+  previewingHistory() {
+    return this.historyData ? !!this.historyData.partial?.preview : useCodexPreview(this.uid, this.agent);
+  },
+
   applySnapshot(raw, queued = false) {
     const backlog = this.eventDrain || this.snapshotBuild;
     if (!queued && backlog) { backlog.events.push({snapshot: raw}); return; }
     const items = raw.items || [];
-    if (items.length < 80) { this.applySnapshotNow(raw); return; }
+    // A long active turn may contain thousands of completed tools. Avoid
+    // building their detached DOM while the text preview is being filled.
+    if (items.length < 80 || this.previewingHistory()) { this.applySnapshotNow(raw); return; }
     this.scheduleSnapshotPrepare(items, {
       workName: 'codex.prepare', jobExtra: {events: []},
       buildItem: (item, nodes) => {
@@ -690,6 +698,11 @@ const CodexSdkView = {
     for (const request of this.requests.values()) this.paintRequest(request);
     CodexSdkQuestions.paint(this);
     this.replayOmitted = new Set();
+    if (this.previewingHistory()) {
+      for (const item of this.items.values()) {
+        if (!(item.sdk_active ?? item.status === 'inProgress')) this.replayOmitted.add(item.id);
+      }
+    }
     if (this.historyData) this.paintHistory();
     else for (const item of this.items.values()) this.paintItem(item);
     SdkUI.groupTools(this);
@@ -720,6 +733,8 @@ const CodexSdkView = {
       if (this.summary) this.summary.retry_error = null;
       const target = this.items.get(raw.itemId);
       if (target && method !== 'item/reasoning/textDelta') {
+        // Recovered snapshots can lack sdk_active. A delta proves this item is live.
+        if (this.replayOmitted.has(target.id) && this.previewingHistory()) this.replayOmitted.delete(target.id);
         if (method === 'item/reasoning/summaryTextDelta') {
           const parts = Array.isArray(target.summary) ? target.summary : (target.summary = []);
           const index = raw.summaryIndex || 0;
@@ -820,6 +835,7 @@ const CodexSdkView = {
     if (method === 'item/started' || method === 'item/completed') {
       if (item) {
         item.sdk_active = method === 'item/started';
+        if (item.sdk_active && this.previewingHistory()) this.replayOmitted.delete(item.id);
         item.sdk_turn_id ??= raw.turnId;
         if (item.type === 'contextCompaction')
           item.status = method === 'item/started' ? 'inProgress' : 'completed';
