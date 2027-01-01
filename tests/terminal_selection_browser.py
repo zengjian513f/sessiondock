@@ -36,7 +36,7 @@ while True:
   if mode not in ('none', '1000', '1002', '1003'): continue
   os.write(1, b'\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006h')
   if mode != 'none': os.write(1, ('\x1b[?' + mode + 'h').encode())
-  os.write(1, '\x1b[?2004h\x1b[2J\x1b[HSELECT_FIRST second_word\r\nNEXT_LINE 中文查找 中文查找\r\n'.encode())
+  os.write(1, "\x1b[?2004h\x1b[2J\x1b[HSELECT_FIRST second_word\r\nNEXT_LINE 中文查找 中文查找\r\nIf it doesn't open, click \x1b[4mhere\x1b[0m to copy.\r\n\x1b[4mCopying not working? Click here\x1b[0m\r\n".encode())
 '''
 
 # Only observe transport writes; all commands and selections use browser input.
@@ -134,6 +134,8 @@ def check_surface(pw, surface, mobile=False):
                     page.wait_for_function('selectionBytes.length >= 2')
                     data = bytes(sum(page.evaluate('selectionBytes'), []))
                     assert b'\x1b[<' in data and data.endswith(b'm'), (surface, mode, data)
+                    if mode == '1003':
+                        assert data.startswith(b'\x1b[<35;') and b'\x1b[<32;' in data, data
                     assert page.evaluate('navigator.clipboard.readText()') == 'remote-gesture-sentinel'
             check_scaled_rows(page, root, keyboard, surface)
             keyboard.focus()
@@ -305,6 +307,14 @@ def check_touch(page, context, root, keyboard, surface):
         page.wait_for_function("selectionTerm.getSelection() === ''")
         assert (root / 'work/input.bin').read_bytes() == before
         assert not page.evaluate('selectionBytes')
+        # Touch-generated mousemove must not start a drag before either action.
+        if mode == '1003':
+            for col, row in [(28, 3), (29, 4)]:
+                page.touchscreen.tap(b['x'] + (col - .5)*b['cw'], b['y'] + (row - .5)*b['ch'])
+                before += f'\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m'.encode()
+                page.wait_for_timeout(150)
+                actual = (root / 'work/input.bin').read_bytes()
+                assert actual == before, (mode, actual, before)
         # A cancelled gesture must not copy; a quick swipe must not select.
         touch('touchStart', x, y)
         page.wait_for_timeout(550)

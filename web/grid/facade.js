@@ -423,7 +423,10 @@ export class GridTerm {
       if (!selecting && !tracking) return;
       const cell = this._cellFromEvent(event);
       if (tracking) {
-        const button = this._mouseHeld ? this._mouseHeld.button : 0;
+        // A tap's compatibility mousemove is neither hover nor drag.
+        if (!this._mouseHeld && event.sourceCapabilities?.firesTouchEvents) return;
+        // Xterm button 3 means no button is held during motion.
+        const button = this._mouseHeld ? this._mouseHeld.button : 3;
         const last = this._lastMouseCell;
         if (!last || last.col !== cell.col || last.line !== cell.line) {
           this._emitData(this._mouseSeq('move', button, cell, event));
