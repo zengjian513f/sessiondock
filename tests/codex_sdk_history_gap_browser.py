@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Join a full active Codex replay to real paginated history without moving old input."""
 import argparse
+import asyncio
+import time
 from base64 import b64encode
 from pathlib import Path
 from struct import pack
@@ -106,50 +108,59 @@ def corpus_rows():
     return rows, items
 
 
-def exercise_preview(browser, base, events, shots, label, corpus):
-    items = [{'id': f'cmd-{i}', 'type': 'commandExecution', 'command': f'check {i}',
-              'status': 'completed', 'aggregatedOutput': '检查结果' * 20} for i in range(3090)]
-    items.extend([{'id': 'saved', 'type': 'agentMessage', 'text': '已写入的尾部回复', 'sdk_active': False},
-                  {'id': 'stream', 'type': 'agentMessage', 'text': '正在回复', 'sdk_active': True}])
+class PreviewDaemon(StatusDaemon):
+    async def _handle(self, writer, message):
+        if message.get('method') == 'thread/resume':
+            result = {'thread': {'id': THREAD, 'status': {'type': 'active'}, 'turns': []},
+                      'model': 'fake-sol', 'reasoningEffort': 'low'}
+        elif message.get('method') == 'thread/turns/list':
+            items = [{'id': f'cmd-{i}', 'type': 'commandExecution', 'command': f'check {i}',
+                      'status': 'completed', 'aggregatedOutput': '检查结果' * 20} for i in range(3090)]
+            items.extend([{'id': 'saved', 'type': 'agentMessage', 'text': '已写入的尾部回复', 'sdk_active': False},
+                          {'id': 'stream', 'type': 'agentMessage', 'text': '正在回复', 'sdk_active': True}])
+            result = {'data': [{'id': TURN, 'status': 'inProgress', 'items': items}], 'nextCursor': None}
+        else:
+            return await super()._handle(writer, message)
+        await self.send(writer, {'id': message['id'], 'result': result})
+
+    def emit(self, method, **raw):
+        asyncio.run_coroutine_threadsafe(self.notify(method, {'turnId': TURN, **raw}), self.loop).result(timeout=5)
+
+
+def exercise_preview(browser, base, daemon, shots, label, corpus):
     for width, theme in [(1440, 'dark'), (675, 'light')]:
         context = browser.new_context(viewport={'width': width, 'height': 515 if width == 675 else 960},
                                       color_scheme=theme, service_workers='block')
         page = context.new_page()
-        events.packet = {'type': 'snapshot', 'seq': 0, 'raw': {
-            'turn': {'id': TURN, 'status': 'inProgress'}, 'items': items,
-            'summary': {'settings': {}, 'queue': [], 'status': {'type': 'active'}}}}
-        context.route('**/api/codex-sdk/open', lambda r: r.fulfill(json={'ok': True, 'raw': {}}))
-        context.route('**/api/codex-sdk/events?*', lambda r: r.continue_(url=events.url))
-        for endpoint in ('models', 'limits'):
-            context.route(f'**/api/codex-sdk/{endpoint}*', lambda r: r.fulfill(json={'ok': True, 'raw': {}}))
-        pending = []
-        page.route('**/api/messages/*start=*', lambda r: pending.append(r), times=1)
+        reads = []
+        page.on('request', lambda r: reads.append(r.url) if '/api/messages/' in r.url else None)
         page.goto(base, wait_until='domcontentloaded')
         page.wait_for_function('T.listLoaded')
+        page.locator('#side .item[data-uid^="codex:"]').first.wait_for()
+        started = time.monotonic()
         page.locator('#side .item[data-uid^="codex:"]').first.click()
         if page.locator('.sdk-pane').count() == 0: page.locator('#a-sdk').click()
         start_sdk(page)
         history = page.locator('.sdk-history .msg')
-        expect(history).to_have_count(2)
+        expect(history).to_have_count(200, timeout=20000)
+        assert len(reads) == 1 and 'preview_batch=1' in reads[0], reads
         live = page.locator('.sdk-live .msg')
         expect(live.last).to_contain_text('正在回复', timeout=20000)
-        expect(live).to_have_count(1)
-        assert pending
-        pending[0].continue_()
-        expect(history).to_have_count(200, timeout=20000)
+        assert page.evaluate("!CodexSdkView.items.has('cmd-0') && !CodexSdkView.turn.items")
+        print(f'{label} {width}: click to history + live {time.monotonic()-started:.2f}s', flush=True)
         expect(live).to_have_count(1)
         page.wait_for_function('atBottom(CodexSdkView.box)')
         expect(live).to_be_in_viewport()
-        events.publish({'seq': 1, 'method': 'item/agentMessage/delta',
-                        'raw': {'itemId': 'stream', 'delta': '，增量可见'}})
-        expect(live).to_contain_text('增量可见')
+        daemon.emit('item/agentMessage/delta', itemId='stream', delta=f'，增量可见 {label}-{width}')
+        expect(live).to_contain_text(f'增量可见 {label}-{width}')
         expect(live).to_be_in_viewport()
-        events.publish({'seq': 2, 'method': 'item/started', 'raw': {'turnId': TURN, 'item': {
-            'id': 'new', 'type': 'agentMessage', 'text': '后续实时消息'}}})
+        new = {'id': 'new', 'type': 'agentMessage', 'text': '后续实时消息'}
+        daemon.emit('item/started', item=new)
         expect(live.last).to_contain_text('后续实时消息')
         expect(live).to_have_count(2)
         page.wait_for_function('atBottom(CodexSdkView.box)')
         if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-preview.png'), full_page=True)
+        daemon.emit('item/completed', item=new)
         context.close()
         print(f'PASS {label} {width} {theme}: sparse preview and active SDK replay', flush=True)
 
@@ -419,15 +430,21 @@ def main():
             root = Path(tmp); corpus = build(root)
             corpus.paths['sdk'].write_bytes(b''.join(encoded(row) for row in rows))
             if check is exercise_preview:
-                padding = encoded(codex_row('turn_context', {'padding': 'x' * 65536}))
+                # Sparse tool output: only two texts in the last range and
+                # over a hundred 8 MiB ranges to reach the 200th text.
+                padding = encoded(codex_row('response_item', {
+                    'type': 'custom_tool_call_output', 'output': 'x' * 65536}))
                 with corpus.paths['sdk'].open('ab') as stream:
-                    for _ in range(4096): stream.write(padding)
-                    for i in range(200): stream.write(encoded(codex_message('assistant', f'检查进度 {i}')))
-                    for _ in range(130): stream.write(padding)
+                    for i in range(100):
+                        for j in range(2):
+                            stream.write(encoded(codex_message('assistant', f'检查进度 {2*i+j}')))
+                        for _ in range(144): stream.write(padding)
                     stream.write(encoded(codex_message('user', '继续检查')))
                     stream.write(encoded(codex_message('assistant', '已写入的尾部回复')))
             extra = node_env(root, free_port(), '127.0.0.0/8')
-            with StatusDaemon(root/'app.sock', corpus.paths['sdk'], THREAD), server(corpus, args.binary, root/'app.sock', extra) as base, snapshots() as events:
+            fake = PreviewDaemon if check is exercise_preview else StatusDaemon
+            with fake(root/'app.sock', corpus.paths['sdk'], THREAD) as daemon, server(corpus, args.binary, root/'app.sock', extra) as base, snapshots() as events:
+                if check is exercise_preview: events = daemon
                 check(browser, base, events, args.screenshots, 'node', corpus)
                 hub_root = root/'hub'; hub_root.mkdir()
                 hub = Hub(args.binary.resolve().with_name('sessiondock-hub'), hub_root,

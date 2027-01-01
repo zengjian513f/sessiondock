@@ -54,7 +54,8 @@ pub async fn get_goal(
     State(state): State<AppState>,
     Json(body): Json<Target>,
 ) -> Result<Json<Value>, ApiError> {
-    let (sdk, id) = resolve_thread(&state, &body.uid, &body.agent).await?;
+    let sdk = super::codex_sdk::service(&state)?;
+    let id = super::codex_sdk::resolve_identity(&state, &body.uid, &body.agent, true).await?;
     ok_raw(sdk.goal(&id, "get", Value::Null).await.map_err(rpc)?)
 }
 

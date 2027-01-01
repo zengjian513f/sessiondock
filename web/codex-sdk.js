@@ -186,8 +186,10 @@ const CodexSdkView = {
         } else this.scheduleReconnect();
       }
     };
-    this.openSdkEventStream(generation, 'api/codex-sdk/events',
-      this.observeOnly ? {observe: '1'} : {}, {
+    const params = this.observeOnly ? {observe: '1'} : {};
+    this.previewStream = this.previewingHistory();
+    if (this.previewStream) params.preview = '1';
+    this.openSdkEventStream(generation, 'api/codex-sdk/events', params, {
         onResumed: () => { received = true; },
         onStall: (es, query) => disconnected(es, query, true),
         onPacket: (packet, event, es) => {
@@ -537,6 +539,12 @@ const CodexSdkView = {
   paintHistory() {
     const data = this.historyData;
     if (!data || !this.history) return;
+    if (this.previewStream && !data.partial?.preview && this.es) {
+      // Full history needs the unabridged turn, including completed tools.
+      this.previewStream = false;
+      this.sdkCursor = null;
+      this.reconnect();
+    }
     if(this.readOnly && this.recordedEnd!==data.end) {
       this.recordedEnd=data.end;
       void this.loadRecordedUsage(this.generation);

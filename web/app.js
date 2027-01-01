@@ -1271,6 +1271,7 @@ async function fetchMessageBody(uid, opts = {}) {
   if (opts.fromPreview) p.set('from_preview', '1');
   if (opts.preview) {
     p.set('window', 'preview');
+    p.set('preview_batch', '1');
     if (opts.before) p.set('start', opts.before);
   } else if (opts.windowed) p.set('window', '1');
   const traceId = requestId();
@@ -4217,7 +4218,7 @@ let renderSeq = 0;
 // append, page or watch as a validated native checkpoint.
 const PREVIEW_BATCH = 200;
 
-// Each native range can contain zero to 100 text messages. Keep any excess
+// Older nodes return a single native range. Keep any excess
 // from the oldest range with its original preview_end for file resolution.
 async function previewBatch(uid, entry, signal, mode) {
   const prepend = mode !== 'refresh';
@@ -4667,7 +4668,7 @@ async function renderSession(meta, msgs, activity = null, { startWatch = true, h
   disposeMessageObservers($('#msgs'));
   d.replaceChildren();
   const entry = cache.get(viewKey(uid, agent));
-  // Paint the first range immediately while older text loads.
+  // Older nodes need client-side backfill after their first range.
   if (entry?.partial?.preview && entry.partial.before && entry.msgs.length < PREVIEW_BATCH
       && !entry.partial.pending && !entry.loadingPreview)
     void readCodexPreview(uid, entry, inflight?.signal, 'initial');

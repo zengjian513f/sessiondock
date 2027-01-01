@@ -247,6 +247,7 @@ pub struct MessageQuery {
     /// Legacy query parameters are strings, not JSON booleans.
     pub append: String,
     pub window: String,
+    pub preview_batch: String,
 }
 
 #[derive(Clone, Debug)]

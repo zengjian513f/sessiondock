@@ -63,7 +63,7 @@ impl Input {
             head: self.head.clone(),
             anchor: self.anchor.clone(),
             append: "1".into(),
-            window: String::new(),
+            ..Default::default()
         };
         match store
             .snapshot(&self.uid, &self.agent)

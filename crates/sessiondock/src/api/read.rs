@@ -157,7 +157,8 @@ pub async fn messages(
         return Ok(state
             .reader
             .run(move |store| {
-                let preview = store.codex_preview(&uid, query.start)?;
+                let preview =
+                    store.codex_preview_window(&uid, query.start, query.preview_batch == "1")?;
                 Ok(JsonBytes::new(&preview))
             })
             .await?);

@@ -112,6 +112,11 @@ browser ─HTTP/SSE─▶ SessionDock adapter ─local IPC─▶ sdkhost channel
   connection; later pages reuse it. DELTA: after fresh runtime ownership confirms
   the thread is running, browser re-entry subscribes directly to its snapshot
   without an extra `open` request. Explicit Start still opens the thread.
+  For [large text previews](history-pages.md#large-codex-text-preview),
+  `preview=1` on the events stream omits the duplicate turn item array
+  and completed tool replay from the subscriber's snapshot. Requests,
+  active items and subsequent events remain live. Opening full history
+  subscribes again without a preview cursor to restore the full replay.
   [Loading regression](../tests/sdk_loading_browser.py) holds unrelated Hub
   inventory and verifies two pages reuse the native connection without extra
   initialization, resume, turn recovery or inference. Before resuming, `thread/read` with

@@ -132,10 +132,11 @@ It targets 100 messages or 512 KiB of text. Tool events, attachments,
 inherited history and records larger than the range require normal history.
 `partial.preview` distinguishes these fragments. A positive `partial.before`
 can be used as `start` with the same preview query to read earlier text.
-The web view paints the first range immediately, then reads backward to
-fill a batch of 200 user and assistant texts or reach the file start.
-Each earlier-page click adds up to 200 more texts. Empty ranges do not
-end a batch. Excess texts stay buffered for the next click. Preview
+The web view requests `preview_batch=1` so the node walks the ranges
+locally and returns the latest 200 user and assistant texts or reaches
+the file start in one request. Each earlier-page click adds up to 200
+more texts. Empty ranges do not end a batch. Older nodes ignore the
+parameter and the browser fills the batch from their individual ranges. Preview
 commentary stays expanded because these fragments omit turn boundaries.
 A failed read leaves the displayed history available for retry.
 In SDK preview mode the text ranges own history. Since these ranges lack
@@ -146,7 +147,8 @@ A preview never establishes an append checkpoint, media capability, SSE
 subscription or ordinary page cursor. Each message carries its page's
 `preview_end` for [file link resolution](files.md). Draft identity and
 read-only background task discovery use the indexed main rollout's declared
-ID for large Codex files. The visible tail refreshes on list
+ID for large Codex files. SDK open, event subscription, model listing and
+Goal display use the same indexed identity for supported main rollouts. The visible tail refreshes on list
 changes while following the bottom. “读取完整历史” requests the regular
 indexed opening window and its normal gap controls. Only this explicit
 transition (`window=1&from_preview=1`) has a 120 second Hub idle deadline.

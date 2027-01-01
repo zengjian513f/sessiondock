@@ -79,6 +79,15 @@ pub(super) async fn thread_id(
     uid: &str,
     agent: &str,
 ) -> Result<String, ApiError> {
+    resolve_identity(state, uid, agent, false).await
+}
+
+pub(super) async fn resolve_identity(
+    state: &AppState,
+    uid: &str,
+    agent: &str,
+    allow_preview: bool,
+) -> Result<String, ApiError> {
     if agent.is_empty()
         && let Some(thread) = state
             .codex_sdk
@@ -91,7 +100,16 @@ pub(super) async fn thread_id(
     let agent = agent.to_string();
     let scope = state
         .reader
-        .run(move |sessions| sessions.native_scope(&uid, &agent))
+        .run(move |sessions| {
+            if allow_preview
+                && agent.is_empty()
+                && let Some((scope, row)) = sessions.large_codex_main(&uid)?
+                && row["supported"] != false
+            {
+                return Ok(scope);
+            }
+            sessions.native_scope(&uid, &agent)
+        })
         .await?;
     if scope.source != "codex" || scope.session_id.is_empty() {
         return Err(ApiError::new(
@@ -126,6 +144,7 @@ pub struct Target {
     agent: String,
     #[serde(default)]
     observe: Option<String>,
+    preview: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -252,7 +271,7 @@ pub async fn open(
         super::lifecycle::check_desktop(&state, &body.uid).await?;
     }
     crate::log::phase("sdk_thread_identity");
-    let thread = thread_id(&state, &body.uid, &body.agent).await?;
+    let thread = resolve_identity(&state, &body.uid, &body.agent, true).await?;
     crate::log::phase("sdk_open");
     let summary = sdk.open(&thread).await.map_err(rpc)?;
     Ok(Json(
@@ -266,10 +285,15 @@ pub async fn events(
 ) -> Result<Response, ApiError> {
     let sdk = service(&state)?;
     crate::log::phase("sdk_thread_identity");
-    let thread = thread_id(&state, &query.uid, &query.agent).await?;
+    let thread = resolve_identity(&state, &query.uid, &query.agent, true).await?;
+    let preview = query.preview.as_deref() == Some("1") && query.agent.is_empty();
     crate::log::phase("sdk_stream_attach");
     let scope = super::sdk_resume::Scope(
-        "codex_sdk",
+        if preview {
+            "codex_sdk_preview"
+        } else {
+            "codex_sdk"
+        },
         thread.clone(),
         query.agent.clone(),
         query.observe.as_deref() == Some("1"),
@@ -278,12 +302,31 @@ pub async fn events(
     if resumable && let Some(response) = state.sdk_streams.resume(&scope, query.cursor.as_deref()) {
         return Ok(response);
     }
-    let attached = if query.observe.as_deref() == Some("1") {
+    let mut attached = if query.observe.as_deref() == Some("1") {
         sdk.attach_existing(&thread).await
     } else {
         sdk.attach(&thread).await
     }
     .map_err(rpc)?;
+    if preview {
+        // Strip completed tool payloads only from this subscriber's copy.
+        let raw = &mut attached.snapshot["raw"];
+        if let Some(turn) = raw["turn"].as_object_mut() {
+            turn.remove("items");
+        }
+        if let Some(items) = raw["items"].as_array_mut() {
+            items.retain(|item| {
+                item["sdk_active"]
+                    .as_bool()
+                    .unwrap_or(item["status"] == "inProgress")
+                    || matches!(
+                        item["type"].as_str(),
+                        Some("userMessage" | "agentMessage" | "reasoning")
+                    )
+                    || item.get("questions").is_some()
+            });
+        }
+    }
     let shutdown = state.shutdown.clone();
     let stream = async_stream::stream! {
         let guard = attached.guard;
@@ -604,10 +647,11 @@ pub async fn models(
     // Models are per daemon. The Hub accepts either uid or an explicit node.
     let thread = if let Some(uid) = query.get("uid").filter(|s| !s.is_empty()) {
         Some(
-            thread_id(
+            resolve_identity(
                 &state,
                 uid,
                 query.get("agent").map(String::as_str).unwrap_or(""),
+                true,
             )
             .await?,
         )
