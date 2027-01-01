@@ -5,7 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{collections::HashMap, ffi::OsString, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 use tokio_util::sync::CancellationToken;
 
 type Reply = oneshot::Sender<Result<Value, RpcError>>;
@@ -45,6 +45,12 @@ impl Query {
         }
     }
     async fn connect(&self) -> Result<Socket, RpcError> {
+        // thread/turns/list can return a single active turn with all its
+        // tool output in one frame. The local native protocol has no page
+        // boundary within a turn.
+        let config = WebSocketConfig::default()
+            .max_frame_size(None)
+            .max_message_size(None);
         let failure = |e: String| RpcError::Unavailable(e);
         #[cfg(unix)]
         {
@@ -54,9 +60,10 @@ impl Query {
                 let stream = tokio::net::UnixStream::connect(path)
                     .await
                     .map_err(|e| failure(e.to_string()))?;
-                return tokio_tungstenite::client_async(
+                return tokio_tungstenite::client_async_with_config(
                     "ws://localhost/",
                     Box::new(stream) as Box<dyn Transport>,
+                    Some(config),
                 )
                 .await
                 .map(|(s, _)| s)
@@ -80,10 +87,14 @@ impl Query {
         let stream = tokio::net::TcpStream::connect(authority)
             .await
             .map_err(|e| failure(e.to_string()))?;
-        tokio_tungstenite::client_async(request, Box::new(stream) as Box<dyn Transport>)
-            .await
-            .map(|(s, _)| s)
-            .map_err(|e| failure(e.to_string()))
+        tokio_tungstenite::client_async_with_config(
+            request,
+            Box::new(stream) as Box<dyn Transport>,
+            Some(config),
+        )
+        .await
+        .map(|(s, _)| s)
+        .map_err(|e| failure(e.to_string()))
     }
     pub async fn request(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, RpcError> {
         let (reply, result) = oneshot::channel();
@@ -152,13 +163,13 @@ async fn run(socket: Socket, mut work: mpsc::UnboundedReceiver<Work>, closed: Ca
             }
             next = stream.next() => {
                 let text = match next {
-                    Some(Ok(Message::Text(t))) => t.to_string(),
-                    Some(Ok(Message::Binary(b))) => match String::from_utf8(b.to_vec()) { Ok(t) => t, Err(_) => break },
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(Message::Binary(b))) => match b.try_into() { Ok(t) => t, Err(_) => break },
                     Some(Ok(Message::Ping(b))) => { if output.send(Message::Pong(b)).is_err() { break; } continue; },
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                     _ => continue,
                 };
-                let Ok(frame) = serde_json::from_str::<Value>(&text) else { break };
+                let Ok(mut frame) = serde_json::from_str::<Value>(&text) else { break };
                 let Some(id) = frame["id"].as_str() else { continue };
                 if frame.get("method").is_some() { continue; }
                 if id == "query:initialize" {
@@ -168,7 +179,7 @@ async fn run(socket: Socket, mut work: mpsc::UnboundedReceiver<Work>, closed: Ca
                 } else if let Some((reply, _)) = pending.remove(id) {
                     let result = match frame.get("error") {
                         Some(error) => Err(RpcError::Remote { code:error["code"].as_i64().unwrap_or(0), message:error["message"].as_str().unwrap_or("query failed").into() }),
-                        None => Ok(frame["result"].clone()),
+                        None => Ok(frame.get_mut("result").map(Value::take).unwrap_or_default()),
                     };
                     let _ = reply.send(result);
                 }

@@ -114,8 +114,11 @@ class PreviewDaemon(StatusDaemon):
             result = {'thread': {'id': THREAD, 'status': {'type': 'active'}, 'turns': []},
                       'model': 'fake-sol', 'reasoningEffort': 'low'}
         elif message.get('method') == 'thread/turns/list':
+            # One recovered native turn crosses both the default WebSocket
+            # frame and message limits before any browser projection runs.
+            output = 'synthetic tool output\n' * 1100
             items = [{'id': f'cmd-{i}', 'type': 'commandExecution', 'command': f'check {i}',
-                      'status': 'completed', 'aggregatedOutput': '检查结果' * 20} for i in range(3090)]
+                      'status': 'completed', 'aggregatedOutput': output} for i in range(3090)]
             items.extend([{'id': 'saved', 'type': 'agentMessage', 'text': '已写入的尾部回复', 'sdk_active': False},
                           {'id': 'stream', 'type': 'agentMessage', 'text': '正在回复', 'sdk_active': True}])
             result = {'data': [{'id': TURN, 'status': 'inProgress', 'items': items}], 'nextCursor': None}
@@ -132,6 +135,8 @@ def exercise_preview(browser, base, daemon, shots, label, corpus):
         context = browser.new_context(viewport={'width': width, 'height': 515 if width == 675 else 960},
                                       color_scheme=theme, service_workers='block')
         page = context.new_page()
+        if label == 'hub':
+            page.route('**/api/codex-sdk/events?*', lambda route: route.fulfill(status=502), times=1)
         reads = []
         page.on('request', lambda r: reads.append(r.url) if '/api/messages/' in r.url else None)
         page.goto(base, wait_until='domcontentloaded')
@@ -140,6 +145,10 @@ def exercise_preview(browser, base, daemon, shots, label, corpus):
         started = time.monotonic()
         page.locator('#side .item[data-uid^="codex:"]').first.click()
         if page.locator('.sdk-pane').count() == 0: page.locator('#a-sdk').click()
+        status = page.locator('.sdk-pane .sdk-status [role="status"]')
+        if label == 'hub':
+            expect(status).to_have_text('重连中')
+            if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-retry.png'))
         start_sdk(page)
         history = page.locator('.sdk-history .msg')
         expect(history).to_have_count(200, timeout=20000)
@@ -161,6 +170,11 @@ def exercise_preview(browser, base, daemon, shots, label, corpus):
         page.wait_for_function('atBottom(CodexSdkView.box)')
         if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-preview.png'), full_page=True)
         daemon.emit('item/completed', item=new)
+        if label == 'hub' and width == 675:
+            daemon.emit('turn/completed', turn={'id': TURN, 'status': 'completed'})
+            expect(status).to_have_text('就绪')
+            assert not daemon.methods('turn/start')
+            if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-ready.png'))
         context.close()
         print(f'PASS {label} {width} {theme}: sparse preview and active SDK replay', flush=True)
 
@@ -442,8 +456,13 @@ def main():
                     stream.write(encoded(codex_message('user', '继续检查')))
                     stream.write(encoded(codex_message('assistant', '已写入的尾部回复')))
             extra = node_env(root, free_port(), '127.0.0.0/8')
-            fake = PreviewDaemon if check is exercise_preview else StatusDaemon
-            with fake(root/'app.sock', corpus.paths['sdk'], THREAD) as daemon, server(corpus, args.binary, root/'app.sock', extra) as base, snapshots() as events:
+            if check is exercise_preview:
+                extra['SESSIONDOCK_CODEX_APP_SERVER_TOKEN'] = 'synthetic-preview-token'
+                fake = PreviewDaemon('ws://127.0.0.1:0', corpus.paths['sdk'], THREAD,
+                                     token=extra['SESSIONDOCK_CODEX_APP_SERVER_TOKEN'])
+            else:
+                fake = StatusDaemon(root/'app.sock', corpus.paths['sdk'], THREAD)
+            with fake as daemon, server(corpus, args.binary, daemon.socket_path, extra) as base, snapshots() as events:
                 if check is exercise_preview: events = daemon
                 check(browser, base, events, args.screenshots, 'node', corpus)
                 hub_root = root/'hub'; hub_root.mkdir()

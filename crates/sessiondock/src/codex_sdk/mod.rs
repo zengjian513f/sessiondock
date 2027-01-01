@@ -495,13 +495,17 @@ impl CodexSdk {
 
     /// Snapshot plus the event stream from the same instant: no gap, no
     /// duplicate between the two.
-    pub async fn attach(&self, thread_id: &str) -> Result<Attached, RpcError> {
+    pub async fn attach(&self, thread_id: &str, preview: bool) -> Result<Attached, RpcError> {
         let thread = self.inner.ensure(thread_id).await?;
         self.inner.refresh_background(&thread).await;
-        Ok(Self::observe(thread))
+        Ok(Self::observe(thread, preview))
     }
 
-    pub async fn attach_existing(&self, thread_id: &str) -> Result<Attached, RpcError> {
+    pub async fn attach_existing(
+        &self,
+        thread_id: &str,
+        preview: bool,
+    ) -> Result<Attached, RpcError> {
         let stopped = self
             .inner
             .stopped
@@ -520,11 +524,11 @@ impl CodexSdk {
             .cloned()
             .ok_or_else(|| RpcError::Unavailable("原生线程当前未连接".into()))?;
         self.inner.refresh_background(&thread).await;
-        Ok(Self::observe(thread))
+        Ok(Self::observe(thread, preview))
     }
 
-    fn observe(thread: Arc<LiveThread>) -> Attached {
-        let (snapshot, events) = thread.attach();
+    fn observe(thread: Arc<LiveThread>, preview: bool) -> Attached {
+        let (snapshot, events) = thread.attach(preview);
         Attached {
             snapshot,
             events,

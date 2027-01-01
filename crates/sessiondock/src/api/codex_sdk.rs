@@ -302,31 +302,12 @@ pub async fn events(
     if resumable && let Some(response) = state.sdk_streams.resume(&scope, query.cursor.as_deref()) {
         return Ok(response);
     }
-    let mut attached = if query.observe.as_deref() == Some("1") {
-        sdk.attach_existing(&thread).await
+    let attached = if query.observe.as_deref() == Some("1") {
+        sdk.attach_existing(&thread, preview).await
     } else {
-        sdk.attach(&thread).await
+        sdk.attach(&thread, preview).await
     }
     .map_err(rpc)?;
-    if preview {
-        // Strip completed tool payloads only from this subscriber's copy.
-        let raw = &mut attached.snapshot["raw"];
-        if let Some(turn) = raw["turn"].as_object_mut() {
-            turn.remove("items");
-        }
-        if let Some(items) = raw["items"].as_array_mut() {
-            items.retain(|item| {
-                item["sdk_active"]
-                    .as_bool()
-                    .unwrap_or(item["status"] == "inProgress")
-                    || matches!(
-                        item["type"].as_str(),
-                        Some("userMessage" | "agentMessage" | "reasoning")
-                    )
-                    || item.get("questions").is_some()
-            });
-        }
-    }
     let shutdown = state.shutdown.clone();
     let stream = async_stream::stream! {
         let guard = attached.guard;

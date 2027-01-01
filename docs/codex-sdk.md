@@ -58,7 +58,13 @@ browser ─HTTP/SSE─▶ SessionDock adapter ─local IPC─▶ sdkhost channel
   DELTA (repeatable reads): loaded-thread polling, history/turn reads, model and
   configuration reads, account limits and goal reads use a separate unsubscribed
   WebSocket. It initializes as `sessiondock-query`, multiplexes pending reads and
-  never resumes threads, sends input or answers approvals. Its requests/results
+  never resumes threads, sends input or answers approvals. Local query replies
+  can carry a complete native turn in one WebSocket message. Both Unix and
+  loopback transports accept it without a separate frame or message size limit.
+  Preview subscriptions filter completed tools before copying the snapshot.
+  A failed initial event stream shows 重连中 until a snapshot or resumed stream
+  confirms the thread state. See [large turn recovery](../tests/codex_sdk_history_gap_browser.py).
+  Its requests/results
   do not enter the durable channel, checkpoints, raw output or transport receipts.
   Its writer runs independently of the response reader, so a large pending
   request cannot block draining a large reply. Each pending request has its own

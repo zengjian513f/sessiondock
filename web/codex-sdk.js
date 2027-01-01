@@ -128,7 +128,7 @@ const CodexSdkView = {
     this.openRetryTimer = 0;
     const read = new AbortController();
     this.openRead = read;
-    this.setNotice('载入中', 'connecting');
+    this.setNotice(this.reconnecting ? '重连中' : '载入中', 'connecting');
     const uid = this.uid;
     // Account reads do not depend on resuming this thread or recovering its turn.
     this.loadLimits(generation);
@@ -161,7 +161,7 @@ const CodexSdkView = {
     }
     if (!this.current(generation)) return;
     this.openFailed = false; this.openRetryDelay = 1000;
-    this.setNotice('载入中', 'connecting');
+    this.setNotice(this.reconnecting ? '重连中' : '载入中', 'connecting');
     this.loadModels(generation);
     this.connectEvents(generation);
   },
@@ -171,15 +171,16 @@ const CodexSdkView = {
     const disconnected = (es, query, stalled = false) => {
       if (this.snapshotBuild || this.eventDrain) this.sdkCursor = null;
       this.cancelSnapshotBuild();
-      this.reconnecting ||= this.connected;
+      this.reconnecting = true;
       this.setConnected(false);
-      this.setNotice(this.reconnecting ? '重连中' : '载入中', 'connecting');
+      this.setNotice('重连中', 'connecting');
       if (stalled || ((this.sdkCursor || query.has('cursor')) && (received || es.readyState !== EventSource.CLOSED))) {
         es.close();
         this.scheduleReconnect();
       } else if (es.readyState === EventSource.CLOSED) {
         if (this.observeOnly) {
           this.es = null;
+          this.reconnecting = false;
           this.readOnly = true;
           this.setNotice('未运行', 'idle');
           void refreshLive(true).catch(() => {});

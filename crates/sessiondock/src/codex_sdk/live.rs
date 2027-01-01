@@ -194,8 +194,12 @@ impl LiveThread {
         // read precedence over the older recovered bodies.
         recovered.extend(std::mem::take(&mut state.items));
         state.items = recovered;
-        let event = state.event("turn/started", json!({"threadId":self.id,"turn":turn}));
-        let _ = self.tx.send(event);
+        // Cold recovery precedes the first subscription. Avoid serializing
+        // the entire turn into a notification with no receivers.
+        if self.tx.receiver_count() != 0 {
+            let event = state.event("turn/started", json!({"threadId":self.id,"turn":turn}));
+            let _ = self.tx.send(event);
+        }
     }
 
     pub(super) fn capacity_check(&self) -> Option<(String, String)> {
@@ -282,16 +286,41 @@ impl LiveThread {
         self.state.lock().expect("live").starting = value;
     }
 
-    pub fn attach(&self) -> (Value, broadcast::Receiver<Arc<str>>) {
+    pub fn attach(&self, preview: bool) -> (Value, broadcast::Receiver<Arc<str>>) {
         let state = self.state.lock().expect("live");
         self.subscribers.fetch_add(1, Ordering::SeqCst);
+        // Project before cloning: the original turn and the reconciled item
+        // map can each contain hundreds of MiB of completed tool output.
+        let mut turn = state.turn.as_ref();
+        let projected;
+        if preview && let Some(fields) = turn.and_then(Value::as_object) {
+            projected = Value::Object(
+                fields
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "items")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            );
+            turn = Some(&projected);
+        }
+        let items = state.items.values().filter(|item| {
+            !preview
+                || item["sdk_active"]
+                    .as_bool()
+                    .unwrap_or(item["status"] == "inProgress")
+                || matches!(
+                    item["type"].as_str(),
+                    Some("userMessage" | "agentMessage" | "reasoning")
+                )
+                || item.get("questions").is_some()
+        });
         let snapshot = json!({
             "seq": state.seq, "type": "snapshot",
             "raw": {
                 "summary": summary(&state),
                 "background_commands": state.background.rows(),
-                "turn": state.turn,
-                "items": state.items.values().collect::<Vec<_>>(),
+                "turn": turn,
+                "items": items.collect::<Vec<_>>(),
                 "requests": state.requests.iter().map(|(key, request)| json!({
                     "key": key, "method": request.method, "params": request.params,
                 })).collect::<Vec<_>>(),
