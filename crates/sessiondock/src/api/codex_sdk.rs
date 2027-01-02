@@ -72,16 +72,18 @@ pub(super) fn rpc(error: RpcError) -> ApiError {
     }
 }
 
-/// Resolve the selected Codex view through inventory ownership and native identity.
-/// A child uses its own thread; only an unpersisted main view uses a start receipt.
-pub(super) async fn thread_id(
+// Input and receipt lookup must use the same main thread as the live stream.
+// A growing large rollout can invalidate a full snapshot before it finishes.
+pub(super) async fn input_thread_id(
     state: &AppState,
     uid: &str,
     agent: &str,
 ) -> Result<String, ApiError> {
-    resolve_identity(state, uid, agent, false).await
+    resolve_identity(state, uid, agent, true).await
 }
 
+/// Resolve the selected Codex view through inventory ownership and native identity.
+/// A child uses its own thread; only an unpersisted main view uses a start receipt.
 pub(super) async fn resolve_identity(
     state: &AppState,
     uid: &str,
@@ -127,7 +129,7 @@ pub(super) async fn resolve_thread(
     agent: &str,
 ) -> Result<(Arc<CodexSdk>, String), ApiError> {
     let sdk = service(state)?;
-    let thread = thread_id(state, uid, agent).await?;
+    let thread = resolve_identity(state, uid, agent, false).await?;
     Ok((sdk, thread))
 }
 
@@ -409,7 +411,7 @@ pub async fn turn(
             "消息内容为空",
         ));
     }
-    let thread = thread_id(&state, &body.uid, &body.agent).await?;
+    let thread = input_thread_id(&state, &body.uid, &body.agent).await?;
     let request_id = match body.request_id {
         Some(id) => id,
         None => crate::conversation::random_id().map_err(super::conversation::error)?,
@@ -508,7 +510,8 @@ pub async fn queue_action(
     State(state): State<AppState>,
     Json(body): Json<QueueInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let (sdk, thread) = resolve_thread(&state, &body.uid, &body.agent).await?;
+    let sdk = service(&state)?;
+    let thread = input_thread_id(&state, &body.uid, &body.agent).await?;
     let action = match body.action {
         QueueAction::Dismiss => "dismiss",
         QueueAction::Cancel => "cancel",

@@ -22,7 +22,7 @@ pub(super) async fn get(
     Query(q): Query<Submission>,
 ) -> Result<Json<Value>, ApiError> {
     let receipt = if q.uid.starts_with("codex:") {
-        let thread = super::codex_sdk::thread_id(&state, &q.uid, &q.agent).await?;
+        let thread = super::codex_sdk::input_thread_id(&state, &q.uid, &q.agent).await?;
         let sdk = super::codex_sdk::service(&state)?;
         tokio::task::spawn_blocking(move || sdk.submission(&thread, &q.request_id))
             .await

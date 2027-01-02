@@ -123,6 +123,9 @@ browser ─HTTP/SSE─▶ SessionDock adapter ─local IPC─▶ sdkhost channel
   and completed tool replay from the subscriber's snapshot. Requests,
   active items and subsequent events remain live. Opening full history
   subscribes again without a preview cursor to restore completed tool cards.
+  Sending, steering, queue actions and receipt lookup use the same indexed
+  main thread as the stream so concurrent appends cannot invalidate a full
+  history read during delivery. Child views still resolve their own native scope.
   [Loading regression](../tests/sdk_loading_browser.py) holds unrelated Hub
   inventory and verifies two pages reuse the native connection without extra
   initialization, resume, turn recovery or inference. Before resuming, `thread/read` with

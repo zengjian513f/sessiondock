@@ -110,6 +110,9 @@ def corpus_rows():
 
 class PreviewDaemon(StatusDaemon):
     async def _handle(self, writer, message):
+        if message.get('method') == 'turn/steer':
+            self.turn = TURN
+            return await super()._handle(writer, message)
         if message.get('method') == 'turn/interrupt':
             self.turn = TURN
             await asyncio.sleep(11)  # Beyond the ordinary Hub response deadline.
@@ -230,6 +233,31 @@ def exercise_preview(browser, base, daemon, shots, label, corpus):
             expect(live.first).to_contain_text(f'已收到 {n}')
             expect(bubbles).to_have_count(n)
         if shots: page.screenshot(path=str(shots/f'{label}-{width}-{theme}-inputs.png'))
+        if width == 675:
+            # The rollout keeps growing while the user steers the active turn.
+            box = page.locator('#sdk-input')
+            text = f'继续检查 {label}'
+            box.fill(text)
+            before = len(daemon.methods('turn/steer'))
+            with corpus.paths['sdk'].open('ab', buffering=0) as stream:
+                progress = encoded(codex_row('event_msg', {'type': 'token_count'}))
+                stream.write(progress)
+                with page.expect_response('**/api/codex-sdk/turn', timeout=5000) as response:
+                    page.locator('#sdk-send').click()
+                    while not response.is_done():
+                        stream.write(progress)
+                        page.wait_for_timeout(50)
+            assert response.value.ok, response.value.text()
+            expect(box).to_have_value('')
+            body = response.value.request.post_data_json
+            receipt = page.request.get(base + '/api/session/submission', params={
+                'uid': body['uid'], 'request_id': body['request_id']})
+            assert receipt.ok and receipt.json()['turn_id'] == TURN, receipt.text()
+            calls = daemon.methods('turn/steer')[before:]
+            assert len(calls) == 1
+            params = calls[0]['params']
+            assert params['threadId'] == THREAD and params['expectedTurnId'] == TURN
+            assert params['input'][0]['text'] == text
         if label == 'hub' and width == 675:
             stop = page.locator('#sdk-stop')
             with page.expect_response('**/api/codex-sdk/interrupt') as response:
