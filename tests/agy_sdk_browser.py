@@ -140,6 +140,9 @@ def exercise_create_close(browser, base, fixture, binary):
         page = context.new_page()
         page.goto(base, wait_until='domcontentloaded')
         page.wait_for_function('T.listLoaded')
+        # Native init, the creation receipt and the catalog URI may spell the
+        # same directory differently (notably Windows verbatim paths).
+        (fixture.root / 'alternate-init-cwd').touch()
         created = create_and_send(page, fixture, stall_after_eof=True)
         assert create_and_send(page, fixture)['session_id'] != created['session_id']
         env = {key: os.environ[key] for key in ('PATH', 'LANG', 'HOME') if key in os.environ}

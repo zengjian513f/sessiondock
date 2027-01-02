@@ -85,7 +85,7 @@ async fn read(process: &ProcessConfig, live: &Live) -> Result<(Value, bool), Str
     };
     let binding: Binding =
         serde_json::from_slice(&bytes).map_err(|_| "无法读取当前 Agy 实例的上下文绑定。")?;
-    if binding.sid != live.sid || binding.cwd != live.cwd {
+    if binding.sid != live.sid || !super::same_cwd(&binding.cwd, &live.cwd) {
         return Err("Agy 上下文实例身份不匹配。".into());
     }
     let runtime = if binding.turn.runtime_id.is_empty() {

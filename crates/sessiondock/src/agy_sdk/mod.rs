@@ -27,6 +27,18 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use transport::{Native, ProcessConfig};
 
+// Init, the creation receipt and the catalog URI can spell the same cwd
+// differently, especially on Windows (verbatim paths vs forward slashes).
+fn same_cwd(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let (left, right) = (std::path::Path::new(left), std::path::Path::new(right));
+    left.is_absolute()
+        && right.is_absolute()
+        && matches!((left.canonicalize(), right.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 pub struct Bridge {
     process: Arc<ProcessConfig>,
     mirror: PathBuf,
@@ -703,7 +715,7 @@ impl Bridge {
         let cwd = text(target, "cwd")?;
         transport::validate_sid(&sid)?;
         if let Ok(live) = self.lookup(&key) {
-            if live.sid != sid || live.cwd != cwd {
+            if live.sid != sid || !same_cwd(&live.cwd, &cwd) {
                 return Err("agy_sdk_identity_changed".into());
             }
             return Ok(Some(live));
@@ -711,7 +723,7 @@ impl Bridge {
         let binding = self.read_binding(&sid)?;
         let mut recover = false;
         if let Some(binding) = &binding {
-            if binding.sid != sid || binding.cwd != cwd {
+            if binding.sid != sid || !same_cwd(&binding.cwd, &cwd) {
                 return Err("agy_sdk_identity_changed".into());
             }
             if let Some(dir) = &self.process.host_dir {
@@ -886,7 +898,7 @@ impl Bridge {
     ) -> Result<Arc<Live>, String> {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(live) = sessions.native.get(&sid).cloned() {
-            if live.cwd != cwd {
+            if !same_cwd(&live.cwd, &cwd) {
                 return Err("agy_sdk_identity_changed".into());
             }
             sessions.keys.insert(key, live.clone());

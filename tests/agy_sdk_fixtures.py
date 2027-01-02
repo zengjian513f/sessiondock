@@ -344,6 +344,8 @@ if delay_file.exists() and not option('--conversation'):
     threading.Event().wait(delay)
 init_sid='a7600000-0000-4000-8000-999999999999' if (root/'wrong-sid').exists() else sid
 init=dict(cwd=os.getcwd(),permission_mode='request-review',tools=['view_file','run_command'])
+if (root/'alternate-init-cwd').exists():
+    init['cwd'] += os.sep + '.'
 model=option('--model') or ((root/'init-model').read_text() if (root/'init-model').exists() else None)
 if model:init['model']=model
 emit({'event':'init','conversation_id':init_sid,'init':init})
